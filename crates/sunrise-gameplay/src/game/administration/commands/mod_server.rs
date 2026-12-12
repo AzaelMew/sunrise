@@ -2036,7 +2036,7 @@ impl crate::game::ServerGame<'_> {
                 self.player_entity_id_by_connection(lp, self.server.players.actor_conn())
             }
             Target::Guest(conn) => host?.hub.guest(conn).map(|g| g.entity_id),
-            other => targets::non_player_entity_id(other),
+            other => other.non_player_entity_id(),
         }
     }
     /// Player.getDisplayName: the name (team-formatted), suggesting a
@@ -2594,44 +2594,18 @@ impl crate::game::ServerGame<'_> {
             let lv = &mut lp.common.lv;
             let world = &lv.world;
             let bodies = &mut lv.bodies;
-            let landed = match family {
-                Family::Mob => landing(
-                    mob_synced_ref(&lv.store, key)
-                        .zip(bodies.mobs.get_mut(key))
-                        .map(|(synced, mob)| MobEntityMut { mob, synced })
-                        .as_mut(),
-                    &base,
-                    world,
-                    binding,
-                    tags,
-                ),
-                Family::Item => landing(bodies.items.get_mut(key), &base, world, binding, tags),
-                Family::Orb => landing(bodies.orbs.get_mut(key), &base, world, binding, tags),
-                Family::Projectile => {
-                    landing(bodies.projectiles.get_mut(key), &base, world, binding, tags)
-                }
-                Family::Trident => {
-                    landing(bodies.tridents.get_mut(key), &base, world, binding, tags)
-                }
-                Family::Rocket => landing(bodies.rockets.get_mut(key), &base, world, binding, tags),
-                Family::Tnt => landing(bodies.tnts.get_mut(key), &base, world, binding, tags),
-                Family::Falling => {
-                    landing(bodies.falling.get_mut(key), &base, world, binding, tags)
-                }
-                Family::Boat => landing(bodies.boats.get_mut(key), &base, world, binding, tags),
-                Family::Cart => landing(bodies.carts.get_mut(key), &base, world, binding, tags),
-                Family::ArmorStand => landing(
-                    bodies.armor_stands.get_mut(key),
-                    &base,
-                    world,
-                    binding,
-                    tags,
-                ),
-                Family::General => {
-                    landing(bodies.general.get_mut(key), &base, world, binding, tags)
-                }
-                _ => false,
-            };
+            let landed = sunrise_gameplay_common::level_body!(
+                walked,
+                get_mut,
+                bodies,
+                family,
+                key,
+                mob = mut(mob_synced_ref(&lv.store, key)
+                    .zip(bodies.mobs.get_mut(key))
+                    .map(|(synced, mob)| MobEntityMut { mob, synced })),
+                e => landing(Some(e), &base, world, binding, tags)
+            )
+            .unwrap_or(false);
             if landed {
                 g.edit_actor(lp, key, |actor| actor.set_on_ground(true));
             }
@@ -2741,7 +2715,7 @@ use crate::game::server_side::creatures_server::borrowed_tick::lend_mob_synced;
 use crate::game::server_side::native_mob_refs::mob_row;
 use sunrise_gameplay_common::game::native_entity_refs_common::store_family;
 use sunrise_gameplay_common::game::side_ops::world::SideOps as _;
-use sunrise_sim::store::{base::EntityBase, family::Family};
+use sunrise_sim::store::base::EntityBase;
 
 type LevelStore =
     sunrise_sim::store::entity_store::EntityStore<sunrise_sim::store::occupant::ServerOccupant>;

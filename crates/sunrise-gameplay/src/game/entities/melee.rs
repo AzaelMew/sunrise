@@ -360,8 +360,7 @@ impl crate::game::ServerGame<'_> {
                         );
                         mob.attacker_aim = None;
                     }
-                    self.commit_base(lp, key, &base);
-                    self.write_back_mob(lp, key, Some(&synced));
+                    self.settle_mob_row(lp, key, Some(&base), Some(&synced));
                 }
                 self.common
                     .stop_sprint_after_extra_knockback(&mut lp.common);

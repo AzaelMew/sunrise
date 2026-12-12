@@ -96,7 +96,6 @@ impl Scene {
                 &[],
                 &self.entities,
                 &riding,
-                &[],
                 &codec_context,
                 &mut viewers,
                 None,
@@ -105,12 +104,11 @@ impl Scene {
         } else if self.level.send_apart_always == Some(true) {
             let now = self.level.ticks();
             self.level
-                .send_on_threads(rows, &riding, &[], &codec_context, &mut viewers, now, None);
+                .send_on_threads(rows, &riding, &codec_context, &mut viewers, now, None);
         } else {
             self.level.send_in_order(
                 rows,
                 &riding,
-                &[],
                 &codec_context,
                 &mut viewers,
                 &self.active,

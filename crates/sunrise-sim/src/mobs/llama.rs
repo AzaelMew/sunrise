@@ -195,7 +195,7 @@ fn spit(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     let mut random = crate::random_source::fresh_entity_random();
     p.shoot(&mut velocity, &mut random, [xd, yd + yo, zd], 1.5, 10.0);
     cx.events.push(MobEvent::Projectile {
-        projectile: p,
+        projectile: Box::new(p),
         velocity,
         random,
     });

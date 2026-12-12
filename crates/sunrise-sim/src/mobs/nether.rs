@@ -139,7 +139,7 @@ impl Goal for BlazeAttack {
                     )
                     .facing_shooter(m.yaw, m.head_pitch);
                     cx.events.push(MobEvent::Projectile {
-                        projectile,
+                        projectile: Box::new(projectile),
                         velocity,
                         random: crate::random_source::fresh_entity_random(),
                     });
@@ -441,7 +441,7 @@ impl Goal for GhastShoot {
                 )
                 .facing_shooter(m.yaw, m.head_pitch);
                 cx.events.push(MobEvent::Projectile {
-                    projectile,
+                    projectile: Box::new(projectile),
                     velocity,
                     random: crate::random_source::fresh_entity_random(),
                 });

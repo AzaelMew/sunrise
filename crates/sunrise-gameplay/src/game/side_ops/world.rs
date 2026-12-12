@@ -107,7 +107,7 @@ impl SideOps for crate::game::server_side::ServerState {
                 let target = match entry.occupant {
                     ServerOccupant::Entity(key) => {
                         let base = store.base(key).filter(|base| !base.is_removed())?;
-                        let target = family_target(store_family(base.kind)?, id);
+                        let target = Target::from_family(store_family(base.kind)?, id);
                         if !game.resident_source_target_visible(lp, dim.key(), target)
                             || (matches!(target, Target::Mob(_))
                                 && mob_body_removed(lp, game, entry.level, key))
@@ -269,7 +269,6 @@ use sunrise_sim::lan::PlayerKey;
 use sunrise_sim::lan::player_record::PlayerBody;
 use sunrise_sim::mobs::Mob;
 use sunrise_sim::store::entity_store::EntityStore;
-use sunrise_sim::store::family::Family;
 use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::store::level_lifetime::LevelInstance;
 use sunrise_sim::store::occupant::ServerOccupant;
@@ -309,36 +308,6 @@ fn mob_body_removed(
             .and_then(|(common, _)| common.bodies.mobs.get(key))
     };
     mob.is_some_and(|mob| mob.removed)
-}
-
-fn family_target(family: Family, id: u32) -> Target {
-    match family {
-        Family::Mob => Target::Mob(id),
-        Family::Item => Target::Item(id),
-        Family::Orb => Target::Orb(id),
-        Family::Projectile => Target::Projectile(id),
-        Family::Trident => Target::Trident(id),
-        Family::Rocket => Target::Rocket(id),
-        Family::Tnt => Target::Tnt(id),
-        Family::Falling => Target::Falling(id),
-        Family::Boat => Target::Boat(id),
-        Family::Cart => Target::Cart(id),
-        Family::ArmorStand => Target::Stand(id),
-        Family::ItemFrame => Target::Frame(id),
-        Family::Painting => Target::Painting(id),
-        Family::Cushion => Target::Cushion(id),
-        Family::Knot => Target::Knot(id),
-        Family::Hook => Target::Hook(id),
-        Family::Bolt => Target::Bolt(id),
-        Family::Crystal => Target::Crystal(id),
-        Family::Fangs => Target::Fangs(id),
-        Family::OminousSpawner => Target::Spawner(id),
-        Family::Cloud => Target::Cloud(id),
-        Family::Dragon => Target::Dragon(id),
-        Family::General => Target::General(id),
-        Family::EyeOfEnder => Target::Eye(id),
-        Family::Other => Target::Other(id),
-    }
 }
 
 fn player_target(

@@ -294,6 +294,36 @@ impl HudBatch {
             inline_profiles: Vec::new(),
         }
     }
+    /// [`Self::for_frame`] in place, keeping this batch's buffer capacity.
+    pub fn reset_for_frame(&mut self, frame: &GuiFrame) {
+        self.reset_to(Self::for_frame(frame));
+    }
+
+    /// [`Self::new`] in place, keeping this batch's buffer capacity.
+    pub fn reset_new(&mut self, window: [u32; 2], inputs: GuiScale) {
+        self.reset_to(Self::new(window, inputs));
+    }
+
+    fn reset_to(&mut self, fresh: Self) {
+        let mut old = std::mem::replace(self, fresh);
+        old.pictures.clear();
+        old.vertices.clear();
+        old.full_target.clear();
+        old.patches.clear();
+        old.dynamic_commands.clear();
+        old.blends.clear();
+        old.scissors.clear();
+        old.inline_profiles.clear();
+        self.pictures = old.pictures;
+        self.vertices = old.vertices;
+        self.full_target = old.full_target;
+        self.patches = old.patches;
+        self.dynamic_commands = old.dynamic_commands;
+        self.blends = old.blends;
+        self.scissors = old.scissors;
+        self.inline_profiles = old.inline_profiles;
+    }
+
     /// An offscreen or test batch, independent of the active view's settings.
     pub fn scratch(window: [u32; 2]) -> Self {
         Self::new(

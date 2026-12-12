@@ -13,7 +13,6 @@ use sunrise_sim::{
         entity_store::FamilyBody,
         family::Family,
         key::EntityKey,
-        riding_authority::Membership,
     },
 };
 
@@ -205,7 +204,7 @@ impl crate::game::ClientGame<'_> {
         self.spawn_entity_with_uuid(lp, id, uuid, kind, position, rotation);
     }
 
-    /// `spawn_entity` with the UUID given, so the store carries it from the first tick.
+    /// `spawn_entity` with the UUID given, so the store carries it from the first tick; the admitted replica's key.
     pub fn spawn_entity_with_uuid(
         &mut self,
         lp: &mut crate::game::ClientTurn,
@@ -214,7 +213,7 @@ impl crate::game::ClientGame<'_> {
         kind: &str,
         position: [f64; 3],
         rotation: [f32; 3],
-    ) {
+    ) -> Option<EntityKey> {
         self.detach_remote_tracking_entity(lp, id);
         let [yaw, pitch, head] = rotation;
         let at = Vec3::new(position[0], position[1], position[2]);
@@ -303,6 +302,7 @@ impl crate::game::ClientGame<'_> {
         if let Some(r) = self.client.remote.as_mut() {
             r.synced_attributes.remove(&id);
         }
+        key
     }
 
     /// `ItemEntity(EntityType, Level)` on `recreateFromPacket`: the body exists from AddEntity with an empty stack, and its data sets the stack.
@@ -415,7 +415,6 @@ impl crate::game::ClientGame<'_> {
             EndpointFact {
                 is_player: kind_key == vt::PLAYER,
                 is_mob: traits.map_or(is_mob_body, |t| t.is_mob),
-                membership: Membership::Ticking,
                 ..EndpointFact::new(kind_key)
             },
         );

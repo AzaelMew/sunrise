@@ -343,8 +343,7 @@ impl ServerGame<'_> {
                 amount,
                 source,
             );
-            self.commit_base(lp, key, &base);
-            self.write_back_mob(lp, key, Some(&synced));
+            self.settle_mob_row(lp, key, Some(&base), Some(&synced));
             hurt
         };
         if let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) {
@@ -688,7 +687,7 @@ impl ServerGame<'_> {
             team: self.player_team(lp).cloned(),
         };
         if self.server.players.actor_conn().is_some() {
-            self.server.smash_pushes.push(push);
+            self.server.smash_pushes.push((lp.lv.hub_level(), push));
         } else {
             self.smash_push_players(lp, &push);
         }
@@ -710,7 +709,12 @@ impl ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
     ) {
-        for push in std::mem::take(&mut self.server.smash_pushes) {
+        let level = lp.lv.hub_level();
+        let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.server.smash_pushes)
+            .into_iter()
+            .partition(|(origin, _)| *origin == level);
+        self.server.smash_pushes = kept;
+        for (_, push) in due {
             self.smash_push_players(lp, &push);
         }
     }
@@ -760,6 +764,7 @@ impl ServerGame<'_> {
             return;
         };
         let attack = self.attack_of(lp, player.entity_id);
+        let player_id = u32::try_from(player.entity_id).ok();
         let from = [player.position.x, player.position.y, player.position.z];
         let area = target.inflate(Vec3::new(1.0, 0.25, 1.0));
         let near = |at: Vec3| {
@@ -797,7 +802,6 @@ impl ServerGame<'_> {
         let base = sweep_base_damage(ratio, attribute, scale);
         let (xd, zd) = self.extra_knockback_direction(lp);
         let uuid = Some(self.acting_uuid(lp));
-        let allies = self.player_allies(lp);
         // getEntitiesOfClass walks the entity sections (x, then z, then y)
         // under the box, each in the order its entities were added.
         let section = |at: Vec3| {
@@ -808,6 +812,8 @@ impl ServerGame<'_> {
             )
         };
         let mut victims: Vec<((i32, i32, i32), u32, EntityKey, bool)> = Vec::new();
+        let at = crate::game::server_side::ServerAtRef { g: self, lp: &*lp };
+        let teams = at.teams_view();
         let lv = &lp.common.lv;
         for (key, m) in lv.bodies.mobs.iter() {
             let Some(base) = lv.store.base(key) else {
@@ -817,7 +823,7 @@ impl ServerGame<'_> {
             if spared != Spared::Mob(id)
                 && mob_synced_ref(&lv.store, key).is_some_and(MobSyncedRef::alive)
                 && !base.is_removed()
-                && !allies.contains(&id)
+                && !player_id.is_some_and(|pid| teams.player_allied(id, pid))
                 && !ally_of_player(m, uuid)
                 && m.bounds(base).intersects(area)
                 && near(at)
@@ -891,8 +897,7 @@ impl ServerGame<'_> {
                 {
                     mob.knockback(&mut base, &mut synced, level, 0.4, xd, zd, &source, amount);
                     mob.attacker_aim = None;
-                    self.commit_base(lp, key, &base);
-                    self.write_back_mob(lp, key, Some(&synced));
+                    self.settle_mob_row(lp, key, Some(&base), Some(&synced));
                 }
                 let held = self.common.held(&lp.common).cloned();
                 self.post_player_melee(

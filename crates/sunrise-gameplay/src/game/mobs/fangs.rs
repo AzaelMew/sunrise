@@ -298,8 +298,7 @@ impl ServerGame<'_> {
                     attacker_species: None,
                 },
             );
-            self.commit_base(lp, victim_key, &base);
-            self.write_back_mob(lp, victim_key, Some(&synced));
+            self.settle_mob_row(lp, victim_key, Some(&base), Some(&synced));
             let Some((victim_key, hurt)) = self.complete_mob_hurt(lp, victim_key, hurt) else {
                 continue;
             };

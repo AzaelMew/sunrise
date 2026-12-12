@@ -696,6 +696,7 @@ enum ForwarderCall<'a> {
     Inherent {
         owner: &'a str,
         receiver: Option<ForwarderBorrow>,
+        turn: bool,
     },
 }
 
@@ -815,6 +816,7 @@ fn forwarder_plan(areas: &[Area]) -> Result<Vec<ForwarderImpl<'_>>, String> {
                             ForwarderCall::Inherent {
                                 owner: target_kind.type_name(),
                                 receiver,
+                                turn: false,
                             }
                         };
                         Ok((entry, call))
@@ -993,7 +995,11 @@ fn render_forwarders(
                         call
                     }
                 }
-                ForwarderCall::Inherent { owner, receiver } => {
+                ForwarderCall::Inherent {
+                    owner,
+                    receiver,
+                    turn,
+                } => {
                     let owner = if split.is_some() && !owner.contains("::") {
                         Cow::Owned(format!("crate::game::{owner}"))
                     } else {
@@ -1001,17 +1007,15 @@ fn render_forwarders(
                     };
                     // On the side's view the game is `self.g`, and a method that takes the turn gets `self.lp`.
                     let view = split.is_some_and(|(_, package)| package != GameplayPackage::Common);
-                    let package = split.map_or(GameplayPackage::Common, |(_, package)| package);
-                    let (this, turn) =
-                        match (view, receiver, crate::gameplay::takes_lp(package, &method)) {
-                            (true, Some(ForwarderBorrow::Mutable), turn) => {
-                                ("&mut *self.g", turn.map(|_| "&mut *self.lp"))
-                            }
-                            (true, Some(ForwarderBorrow::Shared), turn) => {
-                                ("self.g", turn.map(|_| "self.lp"))
-                            }
-                            _ => ("self", None),
-                        };
+                    let (this, turn) = match (view, receiver) {
+                        (true, Some(ForwarderBorrow::Mutable)) => {
+                            ("&mut *self.g", turn.then_some("&mut *self.lp"))
+                        }
+                        (true, Some(ForwarderBorrow::Shared)) => {
+                            ("self.g", turn.then_some("self.lp"))
+                        }
+                        _ => ("self", None),
+                    };
                     let args = match (receiver.is_none(), args.is_empty(), turn) {
                         (true, _, _) => args,
                         (false, true, None) => this.into(),
@@ -1265,6 +1269,7 @@ fn gameplay_forwarder_plan<'a>(
         ForwarderTarget::Server | ForwarderTarget::ServerRef => package == GameplayPackage::Server,
         ForwarderTarget::Client | ForwarderTarget::ClientRef => package == GameplayPackage::Client,
     });
+    let mut lent = BTreeSet::new();
     for implementation in &mut plan {
         let trait_name = &implementation.trait_name;
         let target = implementation.target;
@@ -1292,7 +1297,9 @@ fn gameplay_forwarder_plan<'a>(
                             None => (call, "table"),
                         }
                     }
-                    ForwarderCall::Inherent { receiver, .. } => {
+                    ForwarderCall::Inherent {
+                        owner, receiver, ..
+                    } => {
                         if let ForwarderTarget::Table(table) = target {
                             split_table(package, table)?;
                             (call, "table")
@@ -1304,7 +1311,18 @@ fn gameplay_forwarder_plan<'a>(
                             };
                             routed_call(route, borrow, package, &game_method(entry)?)?
                         } else if receiver.is_some() {
-                            (call, "local_default")
+                            let turn = routing.lends_turn(package, &key);
+                            if turn {
+                                lent.insert(key.clone());
+                            }
+                            (
+                                ForwarderCall::Inherent {
+                                    owner,
+                                    receiver,
+                                    turn,
+                                },
+                                "local_default",
+                            )
                         } else {
                             return Err("static call requires an explicit owner".into());
                         }
@@ -1353,6 +1371,16 @@ fn gameplay_forwarder_plan<'a>(
             }
         }
         implementation.methods = methods;
+    }
+    for key in routing.lp.get(&package).into_iter().flatten() {
+        if !lent.contains(key) {
+            audit.issue(
+                package,
+                key,
+                "host",
+                "turn row names no forwarder that calls the game directly".into(),
+            );
+        }
     }
     Ok(plan)
 }
@@ -1415,7 +1443,9 @@ pub(crate) fn host_callees(
                         arity,
                     );
                 }
-                ForwarderCall::Inherent { owner, receiver } => {
+                ForwarderCall::Inherent {
+                    owner, receiver, ..
+                } => {
                     let owner = if owner.contains("::") {
                         owner.to_owned()
                     } else {

@@ -24,7 +24,6 @@ pub(in crate::game) mod profiles;
 pub(in crate::game) mod raid;
 pub(in crate::game) mod selector_bounds;
 pub(in crate::game) mod selectors;
-pub(in crate::game) mod targets;
 pub mod terrain_cmds;
 pub(in crate::game) mod test_locate;
 pub(in crate::game) mod test_runs;
@@ -273,7 +272,7 @@ impl crate::game::ServerGame<'_> {
         let mut by_id = FxHashMap::<i32, Target>::default(); // LOOKUP: finds candidates by id
         for target in &original {
             *remaining.entry(*target).or_default() += 1;
-            if let Some(id) = targets::non_player_entity_id(*target) {
+            if let Some(id) = target.non_player_entity_id() {
                 by_id.entry(id).or_insert(*target);
             }
         }
@@ -317,7 +316,7 @@ impl crate::game::ServerGame<'_> {
         lp: &crate::game::server_side::ServerTurn,
         t: Target,
     ) -> Option<Dim> {
-        let Some(id) = targets::non_player_entity_id(t) else {
+        let Some(id) = t.non_player_entity_id() else {
             return Some(self.target_level(lp, t));
         };
         let levels = &self.server.levels.0;
@@ -914,7 +913,8 @@ impl crate::game::ServerGame<'_> {
             Target::Hook(_) | Target::DragonPart(_) | Target::Knot(_) => {}
         }
         if !matches!(t, Target::Player | Target::Guest(_) | Target::Mob(_))
-            && let Some(key) = targets::non_player_entity_id(t)
+            && let Some(key) = t
+                .non_player_entity_id()
                 .and_then(|id| entity_key_of(&lp.common.lv.store, id as u32))
         {
             if let Some(velocity) = lp.common.lv.store.base(key).map(|base| base.velocity)
@@ -2673,7 +2673,6 @@ pub(in crate::game) mod summon_tests {
 #[cfg(test)]
 pub(in crate::game) mod look_at_tests {
     use super::Target;
-    use super::targets::non_player_entity_id;
 
     #[test]
     fn look_at_entity_form_names_any_entity_by_its_id() {
@@ -2696,12 +2695,12 @@ pub(in crate::game) mod look_at_tests {
             Target::Bolt(7),
             Target::Eye(7),
         ] {
-            assert_eq!(non_player_entity_id(t), Some(7), "{t:?}");
+            assert_eq!(t.non_player_entity_id(), Some(7), "{t:?}");
         }
         // Players are the hub's to name; a dragon part's id is no entity id.
-        assert_eq!(non_player_entity_id(Target::Player), None);
-        assert_eq!(non_player_entity_id(Target::Guest(3)), None);
-        assert_eq!(non_player_entity_id(Target::Mob(u32::MAX - 4096)), None);
+        assert_eq!(Target::Player.non_player_entity_id(), None);
+        assert_eq!(Target::Guest(3).non_player_entity_id(), None);
+        assert_eq!(Target::Mob(u32::MAX - 4096).non_player_entity_id(), None);
     }
 }
 

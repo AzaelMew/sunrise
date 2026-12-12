@@ -982,8 +982,7 @@ impl crate::game::ServerGame<'_> {
                                     (6 << amp.min(30)) as f32,
                                     Damage::of(DamageKind::Magic),
                                 );
-                                self.commit_base(lp, key, &base);
-                                self.write_back_mob(lp, key, Some(&synced));
+                                self.settle_mob_row(lp, key, Some(&base), Some(&synced));
                                 self.finish_mob_damage_at(lp, key);
                             } else {
                                 m.heal(
@@ -1190,8 +1189,7 @@ impl crate::game::ServerGame<'_> {
                                     source,
                                     "minecraft:area_effect_cloud",
                                 );
-                                self.commit_base(lp, key, &base);
-                                self.write_back_mob(lp, key, Some(&synced));
+                                self.settle_mob_row(lp, key, Some(&base), Some(&synced));
                                 self.finish_mob_damage_at(lp, key);
                             } else {
                                 let Some(base) = lp.common.lv.store.base(key).copied() else {
@@ -1826,8 +1824,7 @@ impl crate::game::ServerGame<'_> {
                         source,
                         "minecraft:splash_potion",
                     );
-                    self.commit_base(lp, key, &base);
-                    self.write_back_mob(lp, key, Some(&synced));
+                    self.settle_mob_row(lp, key, Some(&base), Some(&synced));
                     self.finish_mob_damage_at(lp, key);
                 } else {
                     let Some(base) = lp.common.lv.store.base(key).copied() else {

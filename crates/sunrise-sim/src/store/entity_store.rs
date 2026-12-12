@@ -3274,9 +3274,22 @@ pub struct StoreTrackRead<'a> {
     bodies: &'a SplitSlotColumn<FamilyBody>,
     players: &'a PlayerTable,
     directory: &'a EntityDirectory,
+    riding: &'a RidingGraph<ServerOccupant>,
 }
 
-impl StoreTrackRead<'_> {
+impl<'a> StoreTrackRead<'a> {
+    pub fn riding(&self) -> &'a RidingGraph<ServerOccupant> {
+        self.riding
+    }
+
+    pub fn by_id(&self, id: EntityId) -> Option<ServerOccupant> {
+        self.directory.by_id(id)
+    }
+
+    pub fn base(&self, key: EntityKey) -> Option<&'a EntityBase> {
+        self.bases.get(key)
+    }
+
     pub fn pack_non_default(
         &self,
         id: u32,
@@ -3312,27 +3325,6 @@ impl StoreTrackRead<'_> {
                         out,
                     );
                     return true;
-                }
-            }
-            None => {}
-        }
-        false
-    }
-
-    pub fn has_dirty(&self, id: u32) -> bool {
-        let Some(eid) = EntityId::new(id) else {
-            return false;
-        };
-        match self.directory.by_id(eid) {
-            Some(ServerOccupant::Entity(key)) => {
-                if let (Some(base), Some(body)) = (self.bases.get(key), self.bodies.get(key)) {
-                    return base.synced().dirty != 0 || body.header().any_dirty();
-                }
-            }
-            Some(ServerOccupant::Player(body)) => {
-                if let Some(player) = self.players.get(body) {
-                    return player.synced_base().dirty != 0
-                        || player.synced_slots().header.any_dirty();
                 }
             }
             None => {}
@@ -4281,6 +4273,7 @@ impl EntityStore<ServerOccupant> {
             bodies,
             players,
             directory,
+            riding,
             tracker,
             tracker_stream,
             ..
@@ -4294,6 +4287,7 @@ impl EntityStore<ServerOccupant> {
                 bodies,
                 players,
                 directory,
+                riding,
             },
         )
     }
@@ -4619,6 +4613,51 @@ impl<O: OccupantKey> SyncedHost<O> for EntityStore<O> {
 }
 
 impl<O: OccupantKey> EntityStore<O> {
+    fn insert_columns(
+        &mut self,
+        base: EntityBase,
+        cold: ColdBase,
+        bounds: Aabb,
+        body: FamilyBody,
+    ) -> EntityKey {
+        let key = self.bases.alloc(base);
+        if let Some(slot) = self.bases.get_mut(key) {
+            slot.set_key(key);
+        }
+        self.lookup_order.push_back(key);
+        self.cold.insert(key, cold);
+        self.bounds.insert(key, bounds);
+        self.bodies.insert(key, body);
+        key
+    }
+
+    fn seat_and_announce_spawn(
+        &mut self,
+        o: O,
+        key: EntityKey,
+        ticking: bool,
+        directory: Option<DirectoryRow>,
+        part_aliases: Vec<(EntityId, PartAlias)>,
+    ) {
+        let base = self.bases.get(key).expect("spawned entity is live");
+        let (id, kind, pos) = (base.id, base.kind, base.position());
+        let seat = self.sections.insert(o, section_for_position(pos));
+        let added_tick = ticking && self.tick_list.add(o);
+        let notice = Notice::Joined { at: o, id, kind };
+        if self.journal.is_open() {
+            self.journal.push_inverse(Inverse::Spawned {
+                key,
+                directory,
+                part_aliases,
+                seat: Some(seat),
+                ticked: added_tick,
+            });
+            self.notices.push_staged(notice);
+        } else {
+            self.notices.push_released(notice);
+        }
+    }
+
     fn slot_spec(&self, occupant: O, index: u8) -> Option<&'static SlotSpec> {
         let spec = match occupant.entity_key() {
             Some(key) => layout_kind_spec(self.bases.get(key)?.kind, self.bodies.get(key)),
@@ -5687,37 +5726,14 @@ impl ClientEdit<'_> {
         ticking: bool,
     ) -> Result<EntityKey, DirectoryClash> {
         self.core.store.journal.flush_pending_tag_undo();
-        let id = base.id;
-        let kind = base.kind;
-        let pos = base.position();
-        let key = self.core.store.bases.alloc(base);
-        if let Some(slot) = self.core.store.bases.get_mut(key) {
-            slot.set_key(key);
-        }
-        self.core.store.lookup_order.push_back(key);
-        self.core.store.cold.insert(key, cold);
-        self.core.store.bounds.insert(key, bounds);
-        self.core.store.bodies.insert(key, body);
-        let o = ClientOccupant(key);
-        let seat = self
-            .core
-            .store
-            .sections
-            .insert(o, section_for_position(pos));
-        let added_tick = ticking && self.core.store.tick_list.add(o);
-        let notice = Notice::Joined { at: o, id, kind };
-        if self.core.store.journal.is_open() {
-            self.core.store.journal.push_inverse(Inverse::Spawned {
-                key,
-                directory: None,
-                part_aliases: Vec::new(),
-                seat: Some(seat),
-                ticked: added_tick,
-            });
-            self.core.store.notices.push_staged(notice);
-        } else {
-            self.core.store.notices.push_released(notice);
-        }
+        let key = self.core.store.insert_columns(base, cold, bounds, body);
+        self.core.store.seat_and_announce_spawn(
+            ClientOccupant(key),
+            key,
+            ticking,
+            None,
+            Vec::new(),
+        );
         Ok(key)
     }
 
@@ -6003,14 +6019,16 @@ impl<'a> ServerEdit<'a> {
         part_ids: &[EntityId],
         ticking: bool,
     ) -> Result<EntityKey, ServerClash> {
-        // A server mob's one random is `Mob.random`.
-        if matches!(body, FamilyBody::Mob(_) | FamilyBody::Mannequin(_)) {
+        // A server mob, mannequin or dragon owns its one random on its body.
+        if matches!(
+            body,
+            FamilyBody::Mob(_) | FamilyBody::Mannequin(_) | FamilyBody::Dragon(_)
+        ) {
             cold.random = None;
         }
         self.core.store.journal.flush_pending_tag_undo();
         let level = self.core.authority.level;
         let id = base.id;
-        let kind = base.kind;
         let uuid = base.uuid_u128();
         let pos = base.position();
         if let Some(held) = self.core.authority.directory.entry(id) {
@@ -6053,14 +6071,7 @@ impl<'a> ServerEdit<'a> {
                 }));
             }
         }
-        let key = self.core.store.bases.alloc(base);
-        if let Some(slot) = self.core.store.bases.get_mut(key) {
-            slot.set_key(key);
-        }
-        self.core.store.lookup_order.push_back(key);
-        self.core.store.cold.insert(key, cold);
-        self.core.store.bounds.insert(key, bounds);
-        self.core.store.bodies.insert(key, body);
+        let key = self.core.store.insert_columns(base, cold, bounds, body);
         let o = ServerOccupant::Entity(key);
         let row = DirectoryRow { id, uuid, at: o };
         self.core
@@ -6103,25 +6114,9 @@ impl<'a> ServerEdit<'a> {
                 }));
             self.core.store.part_aliases.insert(key, aliases.clone());
         }
-        let seat = self
-            .core
+        self.core
             .store
-            .sections
-            .insert(o, section_for_position(pos));
-        let added_tick = ticking && self.core.store.tick_list.add(o);
-        let notice = Notice::Joined { at: o, id, kind };
-        if self.core.store.journal.is_open() {
-            self.core.store.journal.push_inverse(Inverse::Spawned {
-                key,
-                directory: Some(row),
-                part_aliases: aliases,
-                seat: Some(seat),
-                ticked: added_tick,
-            });
-            self.core.store.notices.push_staged(notice);
-        } else {
-            self.core.store.notices.push_released(notice);
-        }
+            .seat_and_announce_spawn(o, key, ticking, Some(row), aliases);
         Ok(key)
     }
 
@@ -6867,6 +6862,47 @@ mod family_body_coverage_tests {
             assert!(edit.commit().is_some());
         }
         assert_eq!(ids(&store), vec![4, 6, 7, 9]);
+    }
+
+    #[test]
+    fn optional_random_cold_takes_no_seed_and_server_dragon_spawn_drops_its_cold_random() {
+        use crate::store::{
+            base::DEFAULT_MAX_AIR,
+            level_lifetime::{LevelLives, LevelRegistryPin as _},
+        };
+        use sunrise_core::java_hash_set::JavaHashSet;
+        use sunrise_level::random_source::{fresh_entity_random, record_seeds};
+
+        let (cold, tape) =
+            record_seeds(|| ColdBase::with_optional_random_and_tags(None, JavaHashSet::default()));
+        assert!(cold.random.is_none());
+        assert!(tape.complete(), "no seed may be drawn for a None random");
+        let (cold, tape) = record_seeds(|| {
+            ColdBase::with_optional_random_and_tags(
+                Some(fresh_entity_random()),
+                JavaHashSet::default(),
+            )
+        });
+        assert!(cold.random.is_some());
+        assert!(!tape.complete(), "a supplied random took exactly one seed");
+
+        let mut lives = LevelLives::default();
+        let lifetime = lives.open(LevelKey::OVERWORLD);
+        let mut store = EntityStore::<ServerOccupant>::new(lifetime);
+        let mut directory = ServerDirectory::default();
+        let pin = lives.pin(lifetime).unwrap();
+        let mut edit = store.edit_server_direct(&mut directory, pin);
+        let base = EntityBase::new(
+            EntityId::new(1).unwrap(),
+            vt::ENDER_DRAGON,
+            [0, 0, 0, 1],
+            Vec3::ZERO,
+            DEFAULT_MAX_AIR,
+        );
+        let bounds = Aabb::new(Vec3::ZERO, Vec3::ZERO);
+        let dragon = edit.spawn(base, ColdBase::new(), bounds, true).unwrap();
+        assert!(matches!(edit.body(dragon), Some(FamilyBody::Dragon(_))));
+        assert!(edit.cold(dragon).expect("live dragon").random.is_none());
     }
 
     #[test]

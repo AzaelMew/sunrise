@@ -493,13 +493,10 @@ impl ServerGame<'_> {
             m.random = LegacyRandom::from((r.state(), r.cached_gaussian()));
             return Some(out);
         }
-        let random = lv.store.random_mut(key)?;
-        let out = effect(random);
-        let copy = random.clone();
         if let Some(d) = lv.bodies.dragons.get_mut(key) {
-            d.random = copy;
+            return Some(effect(&mut d.random));
         }
-        Some(out)
+        lv.store.random_mut(key).map(effect)
     }
     /// A clone of `Entity::random` for read-only mod API queries (`modify_knockback`), its own stream left where it is.
     pub(in crate::game) fn damage_victim_random_copy(
@@ -531,6 +528,9 @@ impl ServerGame<'_> {
         let key = random_copy_key(lp, id)?;
         if let Some(m) = lp.common.lv.bodies.mobs.get(key) {
             return Some(EntityRandom::own(m.random.clone()));
+        }
+        if let Some(d) = lp.common.lv.bodies.dragons.get(key) {
+            return Some(copy(&d.random));
         }
         let random = lp.common.lv.store.cold(key)?.random.as_ref()?;
         Some(copy(random))

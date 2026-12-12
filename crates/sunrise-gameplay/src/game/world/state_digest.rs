@@ -212,6 +212,9 @@ impl Walk<'_, '_> {
         one.finish().hash(&mut self.entities);
         self.count += 1;
         let random = e.body_random().map(random_words).or_else(|| {
+            if let Some(d) = self.lp.common.lv.bodies.dragons.get(key) {
+                return Some(random_words(&d.random));
+            }
             let cold = self.lp.common.lv.store.cold(key)?;
             cold.random
                 .as_ref()

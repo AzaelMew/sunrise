@@ -16,72 +16,12 @@ use sunrise_gameplay_common::game::native_entity_motion_values::{
 };
 use sunrise_gameplay_common::game::native_entity_refs_common::ClipRay;
 use sunrise_gameplay_common::game::native_entity_refs_common::store_family;
+use sunrise_gameplay_common::game::resident_state::walks;
 use sunrise_level::collisions::SceneCollisions;
 use sunrise_sim::motion::player_context;
 use sunrise_sim::store::{
     entity_store::LiveActorMut, family::Family, key::EntityKey, occupant::ServerOccupant,
 };
-
-/// Maps `$body` over the live body of `$key` in `$family`, for the families the shared entity walk covers.
-macro_rules! walk_body {
-    ($bodies:expr, $family:expr, $key:expr, $e:ident => $body:expr) => {{
-        let (bodies, key) = ($bodies, $key);
-        match $family {
-            Family::Item => bodies.items.get(key).map(|$e| $body),
-            Family::Orb => bodies.orbs.get(key).map(|$e| $body),
-            Family::Projectile => bodies.projectiles.get(key).map(|$e| $body),
-            Family::Trident => bodies.tridents.get(key).map(|$e| $body),
-            Family::Rocket => bodies.rockets.get(key).map(|$e| $body),
-            Family::Tnt => bodies.tnts.get(key).map(|$e| $body),
-            Family::Falling => bodies.falling.get(key).map(|$e| $body),
-            Family::Boat => bodies.boats.get(key).map(|$e| $body),
-            Family::Cart => bodies.carts.get(key).map(|$e| $body),
-            Family::ArmorStand => bodies.armor_stands.get(key).map(|$e| $body),
-            Family::General => bodies.general.get(key).map(|$e| $body),
-            _ => None,
-        }
-    }};
-}
-
-/// Mutable form of [`walk_body`].
-macro_rules! walk_body_mut {
-    ($bodies:expr, $family:expr, $key:expr, $e:ident => $body:expr) => {{
-        let (bodies, key) = ($bodies, $key);
-        match $family {
-            Family::Item => bodies.items.get_mut(key).map(|$e| $body),
-            Family::Orb => bodies.orbs.get_mut(key).map(|$e| $body),
-            Family::Projectile => bodies.projectiles.get_mut(key).map(|$e| $body),
-            Family::Trident => bodies.tridents.get_mut(key).map(|$e| $body),
-            Family::Rocket => bodies.rockets.get_mut(key).map(|$e| $body),
-            Family::Tnt => bodies.tnts.get_mut(key).map(|$e| $body),
-            Family::Falling => bodies.falling.get_mut(key).map(|$e| $body),
-            Family::Boat => bodies.boats.get_mut(key).map(|$e| $body),
-            Family::Cart => bodies.carts.get_mut(key).map(|$e| $body),
-            Family::ArmorStand => bodies.armor_stands.get_mut(key).map(|$e| $body),
-            Family::General => bodies.general.get_mut(key).map(|$e| $body),
-            _ => None,
-        }
-    }};
-}
-
-/// Whether the shared entity walk covers `family`.
-const fn walks(family: Family) -> bool {
-    matches!(
-        family,
-        Family::Mob
-            | Family::Item
-            | Family::Orb
-            | Family::Projectile
-            | Family::Trident
-            | Family::Rocket
-            | Family::Tnt
-            | Family::Falling
-            | Family::Boat
-            | Family::Cart
-            | Family::ArmorStand
-            | Family::General
-    )
-}
 
 /// The end of a ray `distance` blocks from `from` along the unit vector `look`
 /// (`from.add(look.scale(distance))`).
@@ -192,8 +132,9 @@ impl crate::game::ServerGame<'_> {
                 .and_then(|(key, family)| {
                     let previous = match family {
                         Family::Mob => lp.common.lv.bodies.mobs.get(key)?.previous,
-                        _ => walk_body!(
-                            &lp.common.lv.bodies, family, key, e => e.previous_position()
+                        _ => sunrise_gameplay_common::level_body!(
+                            walked, get, &lp.common.lv.bodies, family, key, mob = none,
+                            e => e.previous_position()
                         )?,
                     };
                     Some(lp.common.lv.store.base(key)?.position().subtract(previous))
@@ -455,8 +396,9 @@ impl crate::game::ServerGame<'_> {
                                 ),
                         )
                     }
-                    _ => walk_body_mut!(&mut lv.bodies, family, key, e => {
-                        e.update_retained_ground(
+                    _ => sunrise_gameplay_common::level_body!(
+                        walked, get_mut, &mut lv.bodies, family, key, mob = none,
+                        e => e.update_retained_ground(
                             &base,
                             &lv.world,
                             self.common.collision,
@@ -464,7 +406,7 @@ impl crate::game::ServerGame<'_> {
                             on_ground,
                             None,
                         )
-                    }),
+                    ),
                 }
                 .ok_or(MoveWriteError::Unavailable)?;
                 // The flag is written before the support scan, so a failed scan keeps it.
@@ -661,7 +603,10 @@ impl crate::game::ServerGame<'_> {
         let (key, family) = self.walked(lp, entity)?;
         let ground = match family {
             Family::Mob => Some(lp.common.lv.bodies.mobs.get(key)?.ground),
-            _ => walk_body!(&lp.common.lv.bodies, family, key, e => e.ground_state().copied())?,
+            _ => sunrise_gameplay_common::level_body!(
+                walked, get, &lp.common.lv.bodies, family, key, mob = none,
+                e => e.ground_state().copied()
+            )?,
         };
         if let Some(ground) = ground {
             return ground.supporting_block;

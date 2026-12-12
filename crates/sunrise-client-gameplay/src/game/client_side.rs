@@ -1287,6 +1287,23 @@ impl<'g> sunrise_gameplay_common::game::SideAt for ClientAt<'_, 'g> {
     }
 }
 
+/// Per-frame CPU geometry storage that `render_with_hooks` takes and returns to keep its capacity.
+#[derive(Default)]
+pub(in crate::game::client_side) struct FrameScratch {
+    /// Entity shadow casters: (placement pos, distance pos, radius, strength).
+    pub(in crate::game::client_side) shadow_casters: Vec<(glam::DVec3, glam::DVec3, f32, f32)>,
+    /// Block entities the camera draws.
+    pub(in crate::game::client_side) block_entity_camera: Vec<([i32; 3], u32)>,
+    /// Block entities near enough to warm the GPU cache.
+    pub(in crate::game::client_side) block_entity_cache: Vec<([i32; 3], u32)>,
+    pub(in crate::game::client_side) hand: Vec<Vertex>,
+    pub(in crate::game::client_side) hand_items: Vec<(u32, i32)>,
+    pub(in crate::game::client_side) weather: Vec<sunrise_client::weather::Vertex>,
+    /// Snow columns, appended to `weather` after the rain ones.
+    pub(in crate::game::client_side) snow: Vec<sunrise_client::weather::Vertex>,
+    pub(in crate::game::client_side) outline: Vec<[f64; 6]>,
+}
+
 pub struct ClientState {
     /// The replicas this client holds: wire ids, keys, serials and their client-only columns.
     pub replicas: replicas::ReplicaRegistry,
@@ -1510,6 +1527,10 @@ pub struct ClientState {
     pub(in crate::game::client_side) last_device_recovery: Option<Instant>,
     /// CPU geometry storage retained across frames, including empty/title frames.
     pub(in crate::game::client_side) entity_vertices: Vec<Vertex>,
+    /// The HUD batch each frame and loading screen refills, keeping its buffers' capacity.
+    pub(in crate::game::client_side) hud_batch: sunrise_client::hud::HudBatch,
+    /// The frame's other CPU geometry storage (`FrameScratch`).
+    pub(in crate::game::client_side) frame_scratch: FrameScratch,
     /// Sunrise Extras' dynamic lights this frame (`dynamic_lights.rs`), and how brightly each
     /// item glows (built the first time the extra is on).
     pub(in crate::game::client_side) dynamic_lights: Vec<[f32; 4]>,
@@ -2328,6 +2349,8 @@ impl ClientState {
             resize_gui_geometry: None,
             last_device_recovery: None,
             entity_vertices: Vec::new(),
+            hud_batch: sunrise_client::hud::HudBatch::scratch([1, 1]),
+            frame_scratch: FrameScratch::default(),
             dynamic_lights: Vec::new(),
             luminance: Default::default(),
             see_through_vertices: Vec::new(),

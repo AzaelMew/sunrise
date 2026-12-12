@@ -11,7 +11,7 @@ use sunrise_gameplay_common::game::{
 };
 use sunrise_sim::store::base::{BaseFlags, SHARED_FLAG_GLOWING, SHARED_FLAG_ON_FIRE};
 use sunrise_sim::store::classes_generated::EntityC;
-use sunrise_sim::store::{key::EntityKey, occupant::ServerOccupant};
+use sunrise_sim::store::{family::Family, key::EntityKey, occupant::ServerOccupant};
 
 /// An entity's base state with what the host reads beside it.
 #[derive(Clone, Copy, Debug)]
@@ -482,10 +482,7 @@ impl ServerGame<'_> {
                 let key = entity_key_of(&lv.store, id)?;
                 let p = lv.bodies.projectiles.get(key)?;
                 base.no_gravity = p.no_gravity;
-                base.invulnerable |= lv
-                    .store
-                    .base(key)
-                    .is_some_and(|b| b.flags.contains(BaseFlags::INVULNERABLE));
+                base.invulnerable = stored_invulnerable(id)?;
                 match p.arrow.as_ref() {
                     Some(a) => {
                         base.fire_ticks = a.fire_ticks;
@@ -503,10 +500,7 @@ impl ServerGame<'_> {
                 let t = lv.bodies.tridents.get(key)?;
                 base.fire_ticks = t.fire_ticks;
                 base.no_gravity = t.no_gravity;
-                base.invulnerable |= lv
-                    .store
-                    .base(key)
-                    .is_some_and(|b| b.flags.contains(BaseFlags::INVULNERABLE));
+                base.invulnerable = stored_invulnerable(id)?;
                 (FIRE | INVULNERABLE | NO_GRAVITY, false)
             }
             Target::Tnt(id) => {
@@ -524,10 +518,7 @@ impl ServerGame<'_> {
                 let f = lv.bodies.falling.get(key)?;
                 base.fire_ticks = f.fire_ticks;
                 base.no_gravity = f.no_gravity;
-                base.invulnerable |= lv
-                    .store
-                    .base(key)
-                    .is_some_and(|b| b.flags.contains(BaseFlags::INVULNERABLE));
+                base.invulnerable = stored_invulnerable(id)?;
                 (FIRE | INVULNERABLE | NO_GRAVITY, false)
             }
             Target::Crystal(id) => {
@@ -923,34 +914,166 @@ fn write_saved(base: &NativeEntityBase, tag: &mut Tag, mask: u8) {
 }
 
 fn synced_entity_base_id(t: Target) -> Option<u32> {
-    match t {
-        Target::Stand(id)
-        | Target::Item(id)
-        | Target::Orb(id)
-        | Target::Boat(id)
-        | Target::Cart(id)
-        | Target::Projectile(id)
-        | Target::Trident(id)
-        | Target::Tnt(id)
-        | Target::Falling(id)
-        | Target::Crystal(id)
-        | Target::Rocket(id)
-        | Target::Fangs(id)
-        | Target::Dragon(id)
-        | Target::Cloud(id)
-        | Target::General(id)
-        | Target::Hook(id)
-        | Target::Knot(id)
-        | Target::Eye(id)
-        | Target::Frame(id)
-        | Target::Painting(id)
-        | Target::Cushion(id)
-        | Target::Other(id)
-        | Target::Spawner(id) => Some(id),
-        Target::Player
-        | Target::Guest(_)
-        | Target::Mob(_)
-        | Target::Bolt(_)
-        | Target::DragonPart(_) => None,
+    match t.family()? {
+        Family::Mob | Family::Bolt => None,
+        _ => t.entity_id(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::native_entity_refs::tests::with_game;
+    use std::sync::Arc;
+    use sunrise_core::geometry::{Aabb, Vec3};
+    use sunrise_core::position::BlockPos;
+    use sunrise_gameplay_common::game::{FallingBlock, resident_state::LevelBodies};
+    use sunrise_level::chunk::Chunk;
+    use sunrise_sim::projectiles::{Projectile, ProjectileKind};
+    use sunrise_sim::store::{
+        base::{DEFAULT_MAX_AIR, EntityBase},
+        cold::ColdBase,
+        entity_store::FamilyBody,
+    };
+    use sunrise_sim::thrown_trident::ThrownTrident;
+
+    const AT: Vec3 = Vec3::new(0.5, 64.0, 0.5);
+
+    fn with_level(
+        test: impl FnOnce(&mut ServerGame<'_>, &mut crate::game::server_side::ServerTurn),
+    ) {
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                test(game, lp)
+            })
+        });
+    }
+
+    fn saved_invulnerable() -> Tag {
+        let mut saved = Compound::new();
+        saved.insert("Invulnerable".into(), Tag::Byte(1));
+        Tag::Compound(saved)
+    }
+
+    fn admit(
+        game: &mut ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        kind: &str,
+        bounds: Aabb,
+        insert: impl FnOnce(&mut LevelBodies, EntityKey),
+    ) {
+        let kind = mod_api::__private::resolved_entity_type_key(kind).unwrap();
+        let base = EntityBase::new(
+            mod_api::EntityId::new(id).unwrap(),
+            kind,
+            [0, 0, 0, id as i32],
+            AT,
+            DEFAULT_MAX_AIR,
+        );
+        crate::game::server_side::entity_io::admit_loaded_body(
+            game,
+            lp,
+            base,
+            ColdBase::new(),
+            bounds,
+            FamilyBody::for_kind(kind),
+            &[],
+            true,
+            insert,
+        )
+        .unwrap();
+    }
+
+    /// A flag set then cleared through the base API reads back clear, whatever the saved compound still says.
+    fn clearing_reads_back_false(
+        game: &mut ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+        target: Target,
+    ) {
+        assert!(game.update_entity_base(lp, target, |b| b.invulnerable = true));
+        assert!(game.read_entity_base(lp, target).unwrap().base.invulnerable);
+        assert!(game.update_entity_base(lp, target, |b| b.invulnerable = false));
+        assert!(!game.read_entity_base(lp, target).unwrap().base.invulnerable);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_projectile_loaded_invulnerable_reads_clear_once_cleared() {
+        with_level(|game, lp| {
+            let shot = Projectile::new(ProjectileKind::Snowball, AT, None);
+            let kind = shot.entity_type();
+            let bounds = shot.bounds_at(AT);
+            admit(game, lp, 71, kind, bounds, |bodies, key| {
+                bodies.projectiles.insert(key, shot);
+            });
+            lp.common.lv.persist.raw.insert(71, saved_invulnerable());
+            clearing_reads_back_false(game, lp, Target::Projectile(71));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_trident_loaded_invulnerable_reads_clear_once_cleared() {
+        with_level(|game, lp| {
+            let trident = ThrownTrident::remote(AT, 0.0, 0.0);
+            let bounds = trident.bounds_at(AT);
+            admit(game, lp, 72, "minecraft:trident", bounds, |bodies, key| {
+                bodies.tridents.insert(key, trident);
+            });
+            lp.common.lv.persist.raw.insert(72, saved_invulnerable());
+            clearing_reads_back_false(game, lp, Target::Trident(72));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_falling_block_loaded_invulnerable_reads_clear_once_cleared() {
+        with_level(|game, lp| {
+            let state = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:sand")
+                .unwrap();
+            let body = FallingBlock {
+                size_answer: None,
+                ground: Default::default(),
+                fire_ticks: 0,
+                sync_velocity: false,
+                attachment_lifetime: Default::default(),
+                rotation: [0.0; 2],
+                state,
+                blocks_building: true,
+                start_pos: BlockPos::new(0, 64, 0),
+                previous: AT,
+                age: 0,
+                no_gravity: false,
+                portal: Default::default(),
+                drop_item: false,
+                fall_distance: 0.0,
+                stuck: Vec3::ZERO,
+                damage: Default::default(),
+                saved: None,
+            };
+            let base = EntityBase::new(
+                mod_api::EntityId::new(73).unwrap(),
+                mod_api::__private::entity_types::FALLING_BLOCK,
+                [0, 0, 0, 73],
+                AT,
+                DEFAULT_MAX_AIR,
+            );
+            game.admit_new_falling(lp, base, ColdBase::new(), body);
+            assert!(game.with_saved_entity_mut(lp, Target::Falling(73), |tag| {
+                *tag = saved_invulnerable();
+            }));
+            clearing_reads_back_false(game, lp, Target::Falling(73));
+        });
     }
 }

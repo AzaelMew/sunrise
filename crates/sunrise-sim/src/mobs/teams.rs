@@ -99,6 +99,30 @@ impl<'a> TeamsView<'a> {
         self.board.players_team(self.actors.player_name(id)?)
     }
 
+    /// `Entity.isAlliedTo` between a mob and the real player whose body has `player_id`, either direction.
+    pub fn player_allied(&self, mob_id: u32, player_id: u32) -> bool {
+        if mob_id == player_id {
+            return true;
+        }
+        let player_name = self.actors.player_name(player_id);
+        let player_team = self.of_player(player_id);
+        let mob_considers_player = match self
+            .actors
+            .tame_owner(mob_id)
+            .and_then(|owner| self.root_owner(owner))
+        {
+            Some(TeamHolder::Player(name)) => {
+                player_name == Some(name)
+                    || crate::scoreboard::teams_allied(self.board.players_team(name), player_team)
+            }
+            Some(TeamHolder::Entity(root)) => {
+                root == player_id || crate::scoreboard::teams_allied(self.own(root), player_team)
+            }
+            None => crate::scoreboard::teams_allied(self.own(mob_id), player_team),
+        };
+        mob_considers_player || crate::scoreboard::teams_allied(player_team, self.entity(mob_id))
+    }
+
     /// `TamableAnimal.getTeam`: the entity's own team, else, while tamed, its root owner's.
     fn entity(&self, id: u32) -> Option<&'a Team> {
         if let Some(team) = self.own(id) {
@@ -169,18 +193,21 @@ impl UuidName {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use crate::fast_hash::FxHashMap;
 
     const WOLF: [i32; 4] = [1, 2, 3, 4];
     const CAT: [i32; 4] = [5, 6, 7, 8];
     const STEVE: [i32; 4] = [9, 10, 11, 12];
+    const ALEX: [i32; 4] = [13, 14, 15, 16];
+    const BOB: [i32; 4] = [17, 18, 19, 20];
+    const WOLF_NAME: &str = "00000001-0000-0002-0000-000300000004";
 
     #[derive(Default)]
     struct Level {
         acting: &'static str,
-        players: HashMap<u32, (&'static str, [i32; 4])>,
-        entities: HashMap<u32, [i32; 4]>,
-        owners: HashMap<u32, [i32; 4]>,
+        players: FxHashMap<u32, (&'static str, [i32; 4])>,
+        entities: FxHashMap<u32, [i32; 4]>,
+        owners: FxHashMap<u32, [i32; 4]>,
     }
 
     impl ActorTeams for Level {
@@ -207,6 +234,94 @@ mod tests {
 
     fn name(team: Option<&Team>) -> Option<&str> {
         team.map(|t| t.name.as_str())
+    }
+
+    // Steve is the host (id 1), Alex (id 4) and Bob (id 5) are guests, the wolf is id 2.
+    fn level(acting: &'static str) -> Level {
+        let mut level = Level {
+            acting,
+            ..Level::default()
+        };
+        level.players.insert(1, ("Steve", STEVE));
+        level.players.insert(4, ("Alex", ALEX));
+        level.players.insert(5, ("Bob", BOB));
+        level.entities.insert(2, WOLF);
+        level
+    }
+
+    #[test]
+    fn host_and_guest_on_an_untamed_mobs_team_are_allied_to_it() {
+        let mut board = Scoreboard::default();
+        board.add_team("red");
+        board.add_to_team("Steve", "red");
+        board.add_to_team("Alex", "red");
+        board.add_to_team(WOLF_NAME, "red");
+        let level = level("Steve");
+        let view = TeamsView::new(&board, &level);
+        assert!(view.player_allied(2, 1));
+        assert!(view.player_allied(2, 4));
+        assert!(!view.player_allied(2, 5));
+    }
+
+    #[test]
+    fn a_tamed_mob_is_allied_to_its_owner_with_no_teams_on_the_board() {
+        let board = Scoreboard::default();
+        let mut level = level("Steve");
+        level.owners.insert(2, STEVE);
+        let view = TeamsView::new(&board, &level);
+        assert!(view.player_allied(2, 1));
+        assert!(!view.player_allied(2, 4));
+    }
+
+    #[test]
+    fn a_tamed_mob_is_allied_both_to_its_owners_team_and_to_its_own() {
+        let mut board = Scoreboard::default();
+        board.add_team("red");
+        board.add_team("blue");
+        board.add_to_team(WOLF_NAME, "red");
+        board.add_to_team("Steve", "blue");
+        board.add_to_team("Alex", "blue");
+        board.add_to_team("Bob", "red");
+        let mut level = level("Steve");
+        level.owners.insert(2, STEVE);
+        let view = TeamsView::new(&board, &level);
+        assert!(
+            view.player_allied(2, 4),
+            "the owner's team, through the mob"
+        );
+        assert!(
+            view.player_allied(2, 5),
+            "the mob's own team, through the player"
+        );
+        level.players.insert(6, ("Carl", [21; 4]));
+        assert!(!TeamsView::new(&board, &level).player_allied(2, 6));
+    }
+
+    #[test]
+    fn a_tamed_mob_with_an_unloaded_owner_falls_back_to_its_own_team() {
+        let mut board = Scoreboard::default();
+        board.add_team("red");
+        board.add_team("blue");
+        board.add_to_team(WOLF_NAME, "red");
+        board.add_to_team("Alex", "red");
+        board.add_to_team("Bob", "blue");
+        let mut level = level("Steve");
+        level.owners.insert(2, [99; 4]);
+        let view = TeamsView::new(&board, &level);
+        assert!(view.player_allied(2, 4));
+        assert!(!view.player_allied(2, 5));
+    }
+
+    #[test]
+    fn a_guest_turn_asks_about_the_guest_and_not_the_acting_host() {
+        let mut board = Scoreboard::default();
+        board.add_team("red");
+        board.add_to_team("Steve", "red");
+        board.add_to_team(WOLF_NAME, "red");
+        let level = level("Steve");
+        let view = TeamsView::new(&board, &level);
+        assert!(view.player_allied(2, 1));
+        assert!(!view.player_allied(2, 4));
     }
 
     #[test]

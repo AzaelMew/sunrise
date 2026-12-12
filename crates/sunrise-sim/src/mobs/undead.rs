@@ -1112,7 +1112,7 @@ pub(super) fn bow_shot(m: &mut Mob, who: Who, cx: &mut Cx, power: f32) {
             m.extra.main_hand_stack().cloned()
         }
         .unwrap_or_else(|| crate::items::ItemStack::new("minecraft:bow", 1)),
-        arrow: p,
+        arrow: Box::new(p),
         velocity,
         random,
     });

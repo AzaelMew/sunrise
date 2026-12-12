@@ -4,7 +4,10 @@
 use crate::game::client_side::replicas::OwnedPose;
 use crate::game::{ClientGame, stock_layer_mask::StockLayerMask};
 use mod_api::{Hand, StockLayer};
-use sunrise_client::{mesher::Vertex, mobs::render, particles::ELDER_GUARDIAN_LIFETIME};
+use std::borrow::Cow;
+use sunrise_client::{
+    item_render::ItemRenderState, mesher::Vertex, mobs::render, particles::ELDER_GUARDIAN_LIFETIME,
+};
 use sunrise_core::geometry::trig::Mth as _;
 use sunrise_gameplay_common::game::item_abilities::{ItemAbilitiesGameExt1 as _, ability};
 use sunrise_items::items::ItemStack;
@@ -690,6 +693,7 @@ impl ClientGame<'_> {
         let rides = self.mob_rides();
         let (origins, origin_count) =
             layer_origins(mob, base, synced, alpha as f32, camera, in_world);
+        let mut body_poses = sunrise_sim::mobs::anim::Poses::pooled();
         // ItemInHandLayer submits with OverlayTexture.NO_OVERLAY: no hurt tint.
         for (slot, off_hand) in [
             (sunrise_items::equipment::MAINHAND, false),
@@ -744,6 +748,7 @@ impl ClientGame<'_> {
                     &origins[..origin_count],
                     &crate::game::client_side::ClientAtRef { g: self, lp },
                     left,
+                    &mut body_poses,
                     &mut poses,
                 );
                 if n == 0 {
@@ -757,7 +762,7 @@ impl ClientGame<'_> {
                 sunrise_sim::mobs::gear::MAIN
             };
             let local_player = self.is_local_avatar(wire, mob);
-            let mut stack = if local_player {
+            let mut stack: Cow<'_, ItemStack> = if local_player {
                 let Some(stack) = self.common.stack_in(
                     &lp.common,
                     if off_hand {
@@ -768,13 +773,13 @@ impl ClientGame<'_> {
                 ) else {
                     continue;
                 };
-                stack.clone()
+                Cow::Borrowed(stack)
             } else if mob.species() == Species::Witch
                 && sunrise_sim::mobs::witch::holds_potion(item)
                 && &**item != "minecraft:potion"
             {
                 // A drinking witch's main hand holds the potion's type, drawn as a potion item.
-                ItemStack::new("minecraft:potion", 1).with_potion(item)
+                Cow::Owned(ItemStack::new("minecraft:potion", 1).with_potion(item))
             } else {
                 // The stack the equipment packet (or the mob's own AI) left:
                 // its components are what the item model reads, a loaded
@@ -782,53 +787,14 @@ impl ClientGame<'_> {
                 let Some(stack) = render::held_item_stack(&mob.extra, off_hand) else {
                     continue;
                 };
-                stack
+                Cow::Borrowed(stack)
             };
             if !local_player && sunrise_sim::mobs::gear::enchanted(mob, slot) {
                 // The gear's enchantments are not tracked, only that it has some.
-                stack.enchant("minecraft:unbreaking", 1);
+                stack.to_mut().enchant("minecraft:unbreaking", 1);
             }
             if &**item == "minecraft:crossbow" && mob.extra.flag2 {
-                stack.data_mut().charged = vec![ItemStack::new("minecraft:arrow", 1)];
-            }
-            let mut owner = super::item_draw::owner_at(
-                [pose.pos.x, pose.pos.y, pose.pos.z],
-                mob.body_yaw,
-                &mob.kind.id,
-            );
-            owner.entity_id = if local_player {
-                u32::try_from(self.own_entity_id(lp)).ok()
-            } else {
-                Some(wire)
-            };
-            owner.fishing_cast_with_this_item = if local_player {
-                self.cast_rod(lp).is_some() && self.main_hand_rod(lp) != off_hand
-            } else {
-                let active = self
-                    .client
-                    .replicas
-                    .iter_hook_owners()
-                    .filter(|(_, m)| m.owner_fishing);
-                fishing_cast_item(
-                    wire,
-                    active.map(|(_, m)| m.owner),
-                    mob.extra.main_hand_stack().is_some_and(|s| {
-                        self.stack_can_perform(
-                            lp,
-                            s,
-                            ability::FISHING_ROD_CAST,
-                            &*s.item == "minecraft:fishing_rod",
-                        )
-                    }),
-                    off_hand,
-                )
-            };
-            owner.main_arm_left = synced.main_arm_left();
-            if off_hand == synced.using_off_hand() && mob.extra.using_item > 0 {
-                owner.using_this_item = true;
-                owner.use_duration = 72_000;
-                owner.use_item_remaining_ticks = 72_000 - mob.extra.using_item;
-                owner.crossbow_charge_duration = 25;
+                stack.to_mut().data_mut().charged = vec![ItemStack::new("minecraft:arrow", 1)];
             }
             use sunrise_assets::item_model::DisplayContext as Context;
             // PandaHoldsItemLayer, FoxHeldItemLayer and DolphinCarryingItemLayer
@@ -842,15 +808,32 @@ impl ClientGame<'_> {
                 (_, true) => (Context::ThirdPersonLeftHand, 1),
                 (_, false) => (Context::ThirdPersonRightHand, 2),
             };
-            // `updateForLiving`: seeded by the entity id plus the context ordinal.
-            let seed = wire as i32 + ordinal;
-            let hand = if off_hand {
-                sunrise_client::cit::Hand::Off
-            } else {
-                sunrise_client::cit::Hand::Main
+            let in_use = off_hand == synced.using_off_hand() && mob.extra.using_item > 0;
+            // A static stack's state is memoized by context; one in use resolves as the GUI's does.
+            let memo_key = (!in_use)
+                .then(|| self.world_item_key(&stack, context))
+                .flatten();
+            let cached = self.cached_world_item(memo_key);
+            let mut state: Cow<'_, ItemRenderState> = match &cached {
+                Some(cached) => Cow::Borrowed(&**cached),
+                None => {
+                    let state = self.resolve_held_item(
+                        lp,
+                        wire,
+                        pose,
+                        mob,
+                        synced,
+                        &stack,
+                        off_hand,
+                        local_player,
+                        in_use,
+                        context,
+                        ordinal,
+                    );
+                    self.record_world_item(memo_key, &state);
+                    Cow::Owned(state)
+                }
             };
-            let mut state =
-                self.resolve_item_in_hand(lp, &stack, context, Some(&owner), seed, hand);
             if in_world {
                 let entity_id = if local_player {
                     self.own_entity_id(lp) as u32
@@ -862,7 +845,11 @@ impl ClientGame<'_> {
                 } else {
                     mod_api::Hand::Main
                 };
-                self.tint_held_item(lp, &mut state, &stack, entity_id, hand, alpha as f32);
+                if let Some(rgb) =
+                    self.held_item_tint(lp, &state, &stack, entity_id, hand, alpha as f32)
+                {
+                    state.to_mut().set_held_tint(rgb);
+                }
                 if let Some(skinned) = skin.as_deref_mut()
                     && self.skin_item_into(lp, &state, &poses[..pose_count], light, skinned)
                 {
@@ -873,6 +860,70 @@ impl ClientGame<'_> {
                 self.submit_item_unlit_poses(&state, &poses[..pose_count], light, out);
             }
         }
+    }
+    /// `ItemInHandLayer`'s model for one hand of `mob` with its `ItemOwner` and level (memo miss).
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_held_item(
+        &self,
+        lp: &crate::game::ClientTurn,
+        wire: u32,
+        pose: &OwnedPose,
+        mob: &Mob,
+        synced: MobSyncedRef<'_>,
+        stack: &ItemStack,
+        off_hand: bool,
+        local_player: bool,
+        in_use: bool,
+        context: sunrise_assets::item_model::DisplayContext,
+        ordinal: i32,
+    ) -> ItemRenderState {
+        let mut owner = super::item_draw::owner_at(
+            [pose.pos.x, pose.pos.y, pose.pos.z],
+            mob.body_yaw,
+            &mob.kind.id,
+        );
+        owner.entity_id = if local_player {
+            u32::try_from(self.own_entity_id(lp)).ok()
+        } else {
+            Some(wire)
+        };
+        owner.fishing_cast_with_this_item = if local_player {
+            self.cast_rod(lp).is_some() && self.main_hand_rod(lp) != off_hand
+        } else {
+            let active = self
+                .client
+                .replicas
+                .iter_hook_owners()
+                .filter(|(_, m)| m.owner_fishing);
+            fishing_cast_item(
+                wire,
+                active.map(|(_, m)| m.owner),
+                mob.extra.main_hand_stack().is_some_and(|s| {
+                    self.stack_can_perform(
+                        lp,
+                        s,
+                        ability::FISHING_ROD_CAST,
+                        &*s.item == "minecraft:fishing_rod",
+                    )
+                }),
+                off_hand,
+            )
+        };
+        owner.main_arm_left = synced.main_arm_left();
+        if in_use {
+            owner.using_this_item = true;
+            owner.use_duration = 72_000;
+            owner.use_item_remaining_ticks = 72_000 - mob.extra.using_item;
+            owner.crossbow_charge_duration = 25;
+        }
+        // `updateForLiving`: seeded by the entity id plus the context ordinal.
+        let seed = wire as i32 + ordinal;
+        let hand = if off_hand {
+            sunrise_client::cit::Hand::Off
+        } else {
+            sunrise_client::cit::Hand::Main
+        };
+        self.resolve_item_in_hand(lp, stack, context, Some(&owner), seed, hand)
     }
     /// `CustomHeadLayer`: non-armour items worn in the head slot (carved
     /// pumpkins, mob skulls and player heads, or custom blocks) on players

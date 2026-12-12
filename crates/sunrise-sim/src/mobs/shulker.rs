@@ -943,7 +943,7 @@ impl Goal for ShulkerAttack {
         );
         cx.events
             .push(cx.w.route_player_event(MobEvent::Projectile {
-                projectile: bullet,
+                projectile: Box::new(bullet),
                 velocity: Vec3::ZERO,
                 random,
             }));

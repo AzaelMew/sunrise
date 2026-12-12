@@ -878,8 +878,7 @@ impl crate::game::ServerGame<'_> {
                             sunrise_sim::mobs::Damage::player(at),
                         );
                         drop(credit);
-                        self.commit_base(lp, key, &base);
-                        self.write_back_mob(lp, key, Some(&synced));
+                        self.settle_mob_row(lp, key, Some(&base), Some(&synced));
                         self.remember_mob_player_credit(lp, id);
                         self.finish_mob_damage_at(lp, key);
                     }

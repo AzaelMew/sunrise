@@ -20,17 +20,25 @@ use sunrise_sim::store::{
 
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
+    /// The packet hints overlaid on the live replica store, with every non-player frozen when `frozen_ticks`.
+    pub(in crate::game) fn live_fact_source(
+        &self,
+        frozen_ticks: bool,
+    ) -> LiveReplicaFactSource<'_> {
+        LiveReplicaFactSource::new(
+            self.client.replica_store.view(),
+            &self.client.endpoint_facts,
+            frozen_ticks,
+        )
+    }
+
     /// How the client level ticks the replica `key` this tick: skipped, as a root, or at its ride visit.
     pub(in crate::game) fn client_tick_eligibility(
         &self,
         key: EntityKey,
         frozen: bool,
     ) -> TickEligibility {
-        let source = LiveReplicaFactSource::new(
-            self.client.replica_store.view(),
-            &self.client.endpoint_facts,
-            frozen,
-        );
+        let source = self.live_fact_source(frozen);
         let facts = ReplicaFacts::new(&self.client.replicas, &source);
         client_tick(
             self.client.replica_store.view().riding(),
@@ -949,7 +957,8 @@ impl crate::game::ClientGame<'_> {
             .replicas
             .local()
             .and_then(|(local, _)| {
-                let facts = ReplicaFacts::new(&self.client.replicas, &self.client.endpoint_facts);
+                let source = self.live_fact_source(false);
+                let facts = ReplicaFacts::new(&self.client.replicas, &source);
                 self.client
                     .replica_store
                     .view()

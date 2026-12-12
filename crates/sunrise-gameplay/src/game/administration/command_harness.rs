@@ -730,7 +730,7 @@ impl ServerGame<'_> {
                                     .world
                                     .loaded_entities
                                     .iter()
-                                    .any(|(key, _)| *key == (x, z)),
+                                    .any(|chunk| chunk.key == (x, z)),
                         ])
                     })?;
                     #[cfg(feature = "state-digest")]
@@ -784,7 +784,7 @@ impl ServerGame<'_> {
                                         .world
                                         .loaded_entities
                                         .iter()
-                                        .any(|(key, _)| *key == (x, z))
+                                        .any(|chunk| chunk.key == (x, z))
                             }) {
                                 // The oracle waits for `areEntitiesLoaded` too.
                                 lp.common.lv.world.entities_pending.clear();

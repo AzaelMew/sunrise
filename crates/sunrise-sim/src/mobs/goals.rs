@@ -752,7 +752,10 @@ impl Mob {
             return false;
         }
         // TargetingConditions.isCombat: never an ally.
-        if p.creative || p.allies.contains(&base.id.get()) {
+        if p.creative
+            || w.selected_player_identity()
+                .is_some_and(|(_, pid)| w.teams.player_allied(base.id.get(), pid))
+        {
             return false;
         }
         self.player_in_range(base, w, range, check_sight, true)
@@ -772,7 +775,10 @@ impl Mob {
         if self.spares_players(synced, w) {
             return false;
         }
-        if p.creative || p.allies.contains(&base.id.get()) {
+        if p.creative
+            || w.selected_player_identity()
+                .is_some_and(|(_, pid)| w.teams.player_allied(base.id.get(), pid))
+        {
             return false;
         }
         self.player_in_range(base, w, range, true, false)

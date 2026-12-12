@@ -54,8 +54,8 @@ pub struct Seen {
     pub caravan: u32,
     /// A schooling fish's leader and how many fish follow it.
     pub school: (Option<u32>, i32),
-    /// `MobExtra::section` and `section_seq`.
-    pub section: ([i32; 3], u64),
+    /// The entity-section seat the store lists this mob at (`EntitySectionStorage` order).
+    pub section: crate::store::section_index::SectionSeat,
     /// A wandering trader's despawn delay.
     pub delay: i32,
     /// `getLastHurtByMob` and its timestamp.
@@ -161,7 +161,7 @@ impl Seen {
             leash: None,
             caravan: 0,
             school: (None, 0),
-            section: ([0; 3], 0),
+            section: crate::store::section_index::SectionSeat { section: 0, at: 0 },
             delay: 0,
             hurt_by: None,
             invisible: false,

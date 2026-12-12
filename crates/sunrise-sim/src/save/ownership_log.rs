@@ -533,17 +533,6 @@ fn frame(entry: &LogEntry, out: &mut Vec<u8>) {
 
 /// The entries of the valid prefix and its length; a torn or damaged record ends the log and is dropped with all after it.
 fn scan(bytes: &[u8]) -> io::Result<(Vec<LogEntry>, usize)> {
-    let (framed, valid) = scan_with_offsets(bytes)?;
-    Ok((framed.into_iter().map(|(_, entry)| entry).collect(), valid))
-}
-
-#[cfg(test)]
-pub(crate) fn scan_raw_entries(bytes: &[u8]) -> io::Result<Vec<LogEntry>> {
-    scan(bytes).map(|(entries, _)| entries)
-}
-
-/// `scan` with each entry's frame start offset in the file.
-fn scan_with_offsets(bytes: &[u8]) -> io::Result<(Vec<(u64, LogEntry)>, usize)> {
     if bytes.len() < MAGIC.len() {
         return if MAGIC.starts_with(bytes) {
             Ok((Vec::new(), 0))
@@ -570,10 +559,15 @@ fn scan_with_offsets(bytes: &[u8]) -> io::Result<(Vec<(u64, LogEntry)>, usize)> 
         let Ok(entry) = decode_entry(payload) else {
             break;
         };
-        entries.push((at as u64, entry));
+        entries.push(entry);
         at += FRAME_HEAD + len;
     }
     Ok((entries, at))
+}
+
+#[cfg(test)]
+pub(crate) fn scan_raw_entries(bytes: &[u8]) -> io::Result<Vec<LogEntry>> {
+    scan(bytes).map(|(entries, _)| entries)
 }
 
 /// Which commits the log's own bytes name.
@@ -708,11 +702,12 @@ fn gate_pass(gate: &Option<Arc<IoGate>>, point: GatePoint) -> io::Result<()> {
     gate.as_ref().map_or(Ok(()), |gate| gate.pass(point))
 }
 
-/// Append-only, fsynced log file; after any failed write or fsync its cached bytes are not evidence and it is reopened.
+/// Append-only, fsynced log file; after any failed write or fsync its cached bytes are not evidence and it is truncated back to `len` before reuse.
 #[derive(Debug)]
 pub struct OwnershipLog {
     path: PathBuf,
     file: Option<File>,
+    // The length the last successful fsync covered; `index` names exactly the entries before it.
     len: u64,
     index: LogIndex,
     #[cfg(test)]
@@ -741,73 +736,65 @@ impl OwnershipLog {
         };
         let mut seen = BTreeSet::new(); // LOOKUP
         entries.retain(|entry| !matches!(entry, LogEntry::Retired { id } if !seen.insert(id.0)));
-        log.reopen_at(valid, bytes.len())?;
+        log.reopen_at(valid as u64)?;
         Ok((log, entries))
     }
 
-    fn reopen_at(&mut self, valid: usize, on_disk: usize) -> io::Result<()> {
+    /// Opens the file cut to `valid` bytes (a fresh log when 0) and forces that length before it counts as `len`.
+    fn reopen_at(&mut self, valid: u64) -> io::Result<()> {
         assert_core_free();
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(valid == 0)
             .truncate(false)
             .open(&self.path)?;
         let mut valid = valid;
         if valid == 0 {
             file.set_len(0)?;
             file.write_all(MAGIC)?;
-            valid = MAGIC.len();
-        } else if on_disk > valid {
-            file.set_len(valid as u64)?;
+            valid = MAGIC.len() as u64;
+        } else {
+            file.set_len(valid)?;
         }
         file.sync_all()?;
         region::sync_parent(&self.path)?;
-        self.len = valid as u64;
+        self.len = valid;
         self.file = Some(file);
         Ok(())
     }
 
-    /// Rereads the file from disk, drops a torn tail and rebuilds the index; only the file's own bytes count, and those bytes are returned.
-    fn repair(&mut self) -> io::Result<Vec<u8>> {
+    /// Truncates the log back to `offset`, a length an earlier fsync covered, forces the cut and reopens it; no byte past `offset` is read.
+    fn recover_at(&mut self, offset: u64) -> io::Result<()> {
         assert_core_free();
-        self.file = None;
-        let bytes = fs::read(&self.path)?;
-        let (entries, valid) = scan(&bytes)?;
-        let index = LogIndex::of(&entries);
-        self.reopen_at(valid, bytes.len())?;
-        self.index = index;
-        Ok(bytes)
-    }
-
-    /// The file's bytes in one read, repaired first when the last write or fsync failed; a torn tail past them scans as absent.
-    fn read_repaired(&mut self) -> io::Result<Vec<u8>> {
-        if self.file.is_none() {
-            return self.repair();
+        if offset < MAGIC.len() as u64 || offset > self.len {
+            return Err(invalid("ownership log recovery is not at a fsynced length"));
         }
-        assert_core_free();
-        fs::read(&self.path)
+        self.file = None;
+        if offset < self.len {
+            let bytes = fs::read(&self.path)?;
+            let durable = bytes
+                .get(..offset as usize)
+                .ok_or_else(|| invalid("the ownership log is shorter than its fsynced length"))?;
+            let (entries, valid) = scan(durable)?;
+            if valid as u64 != offset {
+                return Err(invalid("ownership log recovery is not at a frame boundary"));
+            }
+            self.index = LogIndex::of(&entries);
+            self.len = offset;
+        }
+        self.reopen_at(offset)
     }
 
-    /// Every entry whose frame starts at or after `offset` in the repaired file.
-    fn surviving_from(&mut self, offset: u64) -> io::Result<Vec<LogEntry>> {
-        let bytes = self.read_repaired()?;
-        let (framed, _) = scan_with_offsets(&bytes)?;
-        Ok(framed
-            .into_iter()
-            .filter(|(at, _)| *at >= offset)
-            .map(|(_, entry)| entry)
-            .collect())
-    }
-
-    /// Whether the last write or fsync failed and the next use must reread the file.
+    /// Whether the last write or fsync failed and the next use must first cut the log back to `len`.
     pub fn needs_repair(&self) -> bool {
         self.file.is_none()
     }
 
+    /// Reopens a log whose last write or fsync failed, dropping every byte past its last fsynced length.
     pub fn ensure_open(&mut self) -> io::Result<()> {
         if self.file.is_none() {
-            self.repair()?;
+            self.recover_at(self.len)?;
         }
         Ok(())
     }
@@ -832,7 +819,7 @@ impl OwnershipLog {
         self.len <= MAGIC.len() as u64
     }
 
-    /// Writes the entries and fsyncs; any failure leaves the log unusable until it is repaired from disk.
+    /// Writes the entries and fsyncs; any failure leaves the log closed until `ensure_open` cuts it back to `len`.
     pub fn append(&mut self, entries: &[LogEntry]) -> io::Result<()> {
         if entries.is_empty() {
             return Ok(());
@@ -869,11 +856,19 @@ impl OwnershipLog {
         }
     }
 
-    /// Atomically drops the `Intent`, `Decided` and `Retired` entries of rolled-back commits that an older durable record of their file supersedes.
+    /// Atomically drops the `Intent`, `Decided` and `Retired` entries of rolled-back commits that an older durable record of their file supersedes; refused while the log needs repair.
     pub fn compact(&mut self) -> io::Result<bool> {
+        if self.needs_repair() {
+            return Err(io::Error::other(
+                "ownership log needs repair before compaction",
+            ));
+        }
         assert_core_free();
-        let bytes = self.read_repaired()?;
-        let (entries, _) = scan(&bytes)?;
+        let bytes = fs::read(&self.path)?;
+        let durable = bytes
+            .get(..self.len as usize)
+            .ok_or_else(|| invalid("the ownership log is shorter than its fsynced length"))?;
+        let (entries, _) = scan(durable)?;
         let mut targets = BTreeMap::new(); // LOOKUP
         let mut rolled_back = BTreeSet::new(); // LOOKUP
         let mut retired = BTreeSet::new(); // LOOKUP
@@ -921,8 +916,10 @@ impl OwnershipLog {
             return Ok(false);
         }
         let mut out = MAGIC.to_vec();
+        let mut index = LogIndex::default();
         for entry in keep {
             frame(entry, &mut out);
+            index.add(entry);
         }
         let temporary = self.path.with_extension("log.compact");
         region::remove_file_if_exists(&temporary)?;
@@ -935,8 +932,9 @@ impl OwnershipLog {
             let _ = fs::remove_file(&temporary);
             return Err(e);
         }
-        region::sync_parent(&self.path)?;
-        self.repair()?;
+        self.len = out.len() as u64;
+        self.index = index;
+        self.reopen_at(self.len)?;
         Ok(true)
     }
 }
@@ -1619,10 +1617,11 @@ struct LogState {
     pending_update: Option<PendingTreeUpdate>,
 }
 
-/// A tree update whose log force failed: its entries may have survived from `offset_before`, and the trees wait for them before the next protocol step.
-#[derive(Clone, Copy, Debug)]
+/// A tree update whose log force failed: the log is cut back to `offset_before`, `entries` are forced again and only then applied, before the next protocol step.
+#[derive(Debug)]
 struct PendingTreeUpdate {
     offset_before: u64,
+    entries: Vec<LogEntry>,
 }
 
 /// The authority and its bookkeeping, behind the state lock.
@@ -1646,13 +1645,6 @@ fn lock_core(state: &Mutex<WorldCore>) -> LockResult<CoreGuard<'_>> {
             poisoned.into_inner(),
         ))),
     }
-}
-
-fn is_tree_entry(entry: &LogEntry) -> bool {
-    matches!(
-        entry,
-        LogEntry::HandoffOpen { .. } | LogEntry::Retarget { .. } | LogEntry::Cancelled { .. }
-    )
 }
 
 impl WorldOwnership {
@@ -2011,10 +2003,10 @@ impl WorldCore {
         Vec::from(std::mem::take(&mut self.outcomes))
     }
 
-    /// Replays a failed tree update's surviving entries as `open` replays them, all or none.
-    fn replay_surviving(&mut self, surviving: &[LogEntry]) -> io::Result<()> {
+    /// Applies a re-forced tree update's entries as `open` replays them, all or none.
+    fn apply_forced_tree_entries(&mut self, entries: &[LogEntry]) -> io::Result<()> {
         let confirmed = self.authority.trees.clone();
-        for entry in surviving.iter().filter(|entry| is_tree_entry(entry)) {
+        for entry in entries {
             if let Err(why) = self.authority.replay_tree_entry(entry) {
                 self.authority.trees = confirmed;
                 return Err(io::Error::new(
@@ -2315,20 +2307,31 @@ impl<'a> Publisher<'a> {
         self.resolve_pending_update()
     }
 
+    /// Cuts the log back to the pending update's `offset_before`, forces its entries again and applies them only once that force succeeded; a failed cut or force keeps it pending and applies nothing.
     fn resolve_pending_update(&mut self) -> io::Result<()> {
-        let Some(pending) = self.log.pending_update else {
+        let Some(pending) = self.log.pending_update.take() else {
             return Ok(());
         };
-        let surviving = self.log.log.surviving_from(pending.offset_before)?;
-        self.core_mut().replay_surviving(&surviving)?;
-        self.log.pending_update = None;
+        let forced = self.log.log.recover_at(pending.offset_before);
+        if let Err(error) = forced.and_then(|()| self.log.log.append(&pending.entries)) {
+            self.log.pending_update = Some(pending);
+            return Err(error);
+        }
+        let applied = self.core_mut().apply_forced_tree_entries(&pending.entries);
+        if let Err(error) = applied {
+            self.await_repair(pending.offset_before, Vec::new());
+            return Err(error);
+        }
         self.repair_pending.store(false, Ordering::Release);
         Ok(())
     }
 
-    /// Entries from `offset_before` may have survived a failed force; the trees wait for them in `ensure_synced`.
-    fn await_repair(&mut self, offset_before: u64) {
-        self.log.pending_update = Some(PendingTreeUpdate { offset_before });
+    /// The log must end at `offset_before` followed by `entries` before the trees take them in `ensure_synced`; no entries rolls the log back.
+    fn await_repair(&mut self, offset_before: u64, entries: Vec<LogEntry>) {
+        self.log.pending_update = Some(PendingTreeUpdate {
+            offset_before,
+            entries,
+        });
         self.repair_pending.store(true, Ordering::Release);
     }
 
@@ -2359,7 +2362,7 @@ impl<'a> Publisher<'a> {
         self.log.log.ensure_open()?;
         let offset_before = self.log.log.len();
         if let Err(error) = self.log.log.append(&queued) {
-            self.await_repair(offset_before);
+            self.await_repair(offset_before, queued);
             return Err(error);
         }
         let applied = {
@@ -2374,13 +2377,17 @@ impl<'a> Publisher<'a> {
                     .try_for_each(|entry| core.authority.replay_tree_entry(entry)),
             }
         };
-        applied.map(|()| out).map_err(|why| {
-            self.await_repair(offset_before);
-            io::Error::new(
+        if let Err(why) = applied {
+            self.await_repair(offset_before, Vec::new());
+            if let Err(e) = self.resolve_pending_update() {
+                log::warn!("Sunrise: a refused tree update waits to be cut from the log: {e}");
+            }
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("a forced tree entry was refused on apply: {why:?}"),
-            )
-        })
+            ));
+        }
+        Ok(out)
     }
 
     fn flush_pending(&mut self) -> io::Result<()> {
@@ -2486,6 +2493,7 @@ impl<'a> Publisher<'a> {
     /// Save-all compaction of the log; true when entries were dropped.
     pub fn compact_log(&mut self) -> io::Result<bool> {
         self.resolve_pending_update()?;
+        self.log.log.ensure_open()?;
         self.log.log.compact()
     }
 
@@ -3780,7 +3788,11 @@ impl<'a> Publisher<'a> {
             log::warn!("Sunrise: retiring {count} ownership commits is retried: {e}");
         }
         if self.log.log.len() > COMPACT_AT
-            && let Err(e) = self.log.log.compact()
+            && let Err(e) = self
+                .log
+                .log
+                .ensure_open()
+                .and_then(|()| self.log.log.compact())
         {
             log::warn!("Sunrise: the ownership log is not compacted: {e}");
         }
@@ -3796,5 +3808,177 @@ impl<'a> Publisher<'a> {
         }
         self.drain();
         self.state().authority.reconcile_order()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entity_source(x: i32, root: Uuid) -> OccurrenceRef {
+        OccurrenceRef {
+            r#gen: RecordGen {
+                file: SaveFile::Region {
+                    dimension: "minecraft:overworld".into(),
+                    folder: RegionFolder::Entities,
+                    chunk_x: x,
+                    chunk_z: 0,
+                },
+                seq: 0,
+            },
+            path: smallvec::smallvec![0],
+            root_uuid: root,
+        }
+    }
+
+    fn begin(publisher: &mut Publisher<'_>, from: &OccurrenceRef) -> io::Result<HandoffGen> {
+        publisher
+            .update(|t| {
+                t.begin(
+                    from.clone(),
+                    smallvec::smallvec![from.root_uuid],
+                    SaveFile::Player(from.root_uuid),
+                )
+                .map(|(handoff, _)| handoff)
+            })?
+            .map_err(refusal_error)
+    }
+
+    fn handoffs(world: &WorldOwnership) -> usize {
+        world
+            .state()
+            .unwrap()
+            .authority()
+            .trees()
+            .handoffs()
+            .count()
+    }
+
+    fn on_disk(world: &WorldOwnership) -> Vec<LogEntry> {
+        scan_raw_entries(&fs::read(world.layout().log_path()).unwrap()).unwrap()
+    }
+
+    fn never_fails() -> Arc<IoGate> {
+        IoGate::fail(GatePoint::LogSync, u32::MAX, io::ErrorKind::Other)
+    }
+
+    #[test]
+    fn a_failed_tree_update_is_forced_again_from_its_own_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut world = WorldOwnership::open(dir.path()).unwrap();
+        let log_path = world.layout().log_path();
+        world.gate_io(IoGate::fail(GatePoint::LogSync, 1, io::ErrorKind::Other));
+        let a = entity_source(0, [1, 2, 3, 4]);
+        assert!(begin(&mut world.publisher(), &a).is_err());
+        assert!(world.has_pending_repair());
+        assert_eq!(handoffs(&world), 0);
+        let b = entity_source(1, [5, 6, 7, 8]);
+        let mut unforced = Vec::new();
+        frame(
+            &LogEntry::HandoffOpen {
+                r#gen: HandoffGen::mint(100),
+                assign: AssignmentToken::mint(100),
+                source: b.clone(),
+                dest: SaveFile::Player(b.root_uuid),
+                nodes: smallvec::smallvec![b.root_uuid],
+            },
+            &mut unforced,
+        );
+        OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap()
+            .write_all(&unforced)
+            .unwrap();
+        world.publisher().ensure_synced().unwrap();
+        assert!(!world.has_pending_repair());
+        assert_eq!(handoffs(&world), 1);
+        let entries = on_disk(&world);
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(&entries[0], LogEntry::HandoffOpen { source, .. } if *source == a));
+        drop(world);
+        assert_eq!(handoffs(&WorldOwnership::open(dir.path()).unwrap()), 1);
+    }
+
+    #[test]
+    fn a_failed_resync_keeps_the_update_pending_and_unapplied() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut world = WorldOwnership::open(dir.path()).unwrap();
+        world.gate_io(IoGate::fail(GatePoint::LogSync, 1, io::ErrorKind::Other));
+        assert!(begin(&mut world.publisher(), &entity_source(0, [1, 2, 3, 4])).is_err());
+        let retry = IoGate::fail(GatePoint::LogSync, 1, io::ErrorKind::Other);
+        world.gate_io(Arc::clone(&retry));
+        assert!(world.publisher().ensure_synced().is_err());
+        assert_eq!(retry.injected(), 1);
+        assert!(world.has_pending_repair());
+        assert_eq!(handoffs(&world), 0);
+        world.gate_io(never_fails());
+        world.publisher().ensure_synced().unwrap();
+        assert!(!world.has_pending_repair());
+        assert_eq!(handoffs(&world), 1);
+        assert_eq!(on_disk(&world).len(), 1);
+        world.publisher().ensure_synced().unwrap();
+        assert_eq!(on_disk(&world).len(), 1);
+    }
+
+    #[test]
+    fn compaction_waits_for_the_log_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = OwnershipLog::open(&dir.path().join("ownership.log")).unwrap();
+        log.gate = Some(IoGate::fail(GatePoint::LogSync, 1, io::ErrorKind::Other));
+        assert!(
+            log.append(&[LogEntry::Retired { id: CommitId(1) }])
+                .is_err()
+        );
+        assert!(log.needs_repair());
+        assert!(log.compact().is_err());
+        log.ensure_open().unwrap();
+        assert!(!log.needs_repair());
+        assert!(!log.compact().unwrap());
+    }
+
+    #[test]
+    fn a_failed_decision_force_is_not_evidence_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ownership.log");
+        let (mut log, _) = OwnershipLog::open(&path).unwrap();
+        let id = CommitId(7);
+        let target = RecordGen {
+            file: SaveFile::Data("data/raids.dat".into()),
+            seq: 1,
+        };
+        let absent = Generation {
+            at: Location::Absent,
+            digest: NO_DIGEST,
+            len: 0,
+        };
+        let intent = LogEntry::Intent(PublishIntent {
+            id,
+            target: target.clone(),
+            old: absent.clone(),
+            prepared: absent,
+            receives: SmallVec::new(),
+            retires: SmallVec::new(),
+            holds: SmallVec::new(),
+        });
+        log.append(std::slice::from_ref(&intent)).unwrap();
+        let forced = log.len();
+        log.gate = Some(IoGate::fail(GatePoint::LogSync, 1, io::ErrorKind::Other));
+        let decided = LogEntry::Decided {
+            id,
+            outcome: Decision::Durable(target),
+        };
+        assert!(log.append(&[decided, LogEntry::Retired { id }]).is_err());
+        assert!(fs::metadata(&path).unwrap().len() > forced);
+        log.ensure_open().unwrap();
+        assert!(log.has_intent(id));
+        assert_eq!(log.decision_on_disk(id), None);
+        assert!(!log.has_retired(id));
+        assert_eq!(log.len(), forced);
+        assert_eq!(fs::metadata(&path).unwrap().len(), forced);
+        assert_eq!(
+            scan_raw_entries(&fs::read(&path).unwrap()).unwrap(),
+            [intent]
+        );
     }
 }

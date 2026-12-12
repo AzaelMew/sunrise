@@ -727,7 +727,8 @@ impl crate::game::ServerGame<'_> {
         Ok(())
     }
 
-    /// `Entity.load` into the store: base fields and tags from `tag`, unknown top-level keys kept (OD-G3(a)), then the family body.    #[allow(clippy::too_many_arguments)]
+    /// `Entity.load` into the store: base fields and tags from `tag`, unknown top-level keys kept (OD-G3(a)), then the family body.
+    #[allow(clippy::too_many_arguments)]
     fn admit_loaded<T>(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -2656,16 +2657,24 @@ impl crate::game::ServerGame<'_> {
                 {
                     continue;
                 }
-                let Ok(tags) = lp.lv.save.0.load_entities(key.0, key.1) else {
+                let Ok((read_gen, tags)) = lp.lv.save.0.load_entities_with_gen(key.0, key.1) else {
                     failed.insert(key);
                     continue;
                 };
                 lp.common.lv.persist.hidden_entity_sections.insert(key);
                 keys.insert(key);
                 if !tags.is_empty() {
-                    // Ownership is already set. Queue admission, not a worker
-                    // snapshot which would be ignored for an owned section.
-                    lp.common.lv.world.queue_entity_nbt(key, tags);
+                    // Ownership is already set: queue ordinary admission judged at `read_gen`, not an ignored worker snapshot.
+                    lp.common.lv.world.loaded_entities.push(
+                        sunrise_level::world::LoadedEntityChunk {
+                            key,
+                            read_gen,
+                            entities: tags
+                                .into_iter()
+                                .map(sunrise_level::world::PendingEntity::from)
+                                .collect(),
+                        },
+                    );
                     queued = true;
                 }
             }

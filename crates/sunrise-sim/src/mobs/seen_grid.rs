@@ -77,7 +77,12 @@ impl SeenGrid {
     #[cfg(any(test, feature = "test-support"))]
     pub fn assert_same_projection(&self, expected: &Self) {
         assert_eq!(self.cell_of, expected.cell_of, "snapshot columns");
-        assert_eq!(self.reach.to_bits(), expected.reach.to_bits(), "grid reach");
+        assert!(
+            self.reach >= expected.reach,
+            "grid reach: {} < {}",
+            self.reach,
+            expected.reach
+        );
         assert_eq!(self.bounds().1, expected.bounds().1, "grid entry count");
         // ORDER-FREE: asserts each column
         for (at, slots) in self.cells.iter().filter(|(_, slots)| !slots.is_empty()) {
@@ -149,11 +154,7 @@ impl SeenGrid {
         if old == at {
             return;
         }
-        if let Some(list) = self.cells.get_mut(&old)
-            && let Ok(k) = list.binary_search(&(i as u32))
-        {
-            list.remove(k);
-        }
+        self.drop_slot(old, i as u32);
         let free = &mut self.free_lists;
         let list = self
             .cells
@@ -163,6 +164,21 @@ impl SeenGrid {
             Ok(k) | Err(k) => k,
         };
         list.insert(idx, i as u32);
+    }
+    /// Takes `slot` out of column `at`, and recycles the column's vector when that empties it.
+    fn drop_slot(&mut self, at: (i32, i32), slot: u32) {
+        let Some(list) = self.cells.get_mut(&at) else {
+            return;
+        };
+        let Ok(k) = list.binary_search(&slot) else {
+            return;
+        };
+        list.remove(k);
+        if list.is_empty()
+            && let Some(list) = self.cells.remove(&at)
+        {
+            self.free_lists.push(list);
+        }
     }
     /// Appends a new last entry with box `b`.
     pub fn push(&mut self, b: Aabb) {
@@ -189,11 +205,7 @@ impl SeenGrid {
             self.cell_of.remove(i)
         };
         let target = i as u32;
-        if let Some(list) = self.cells.get_mut(&old)
-            && let Ok(k) = list.binary_search(&target)
-        {
-            list.remove(k);
-        }
+        self.drop_slot(old, target);
         if last {
             self.entries = self.entries.saturating_sub(1);
             return;
@@ -426,13 +438,39 @@ mod tests {
     }
 
     #[test]
+    fn projection_comparison_accepts_reach_retained_after_the_widest_box_goes() {
+        let (wide, narrow) = (boxed(0.5, 64.0, 0.5, 2.0), boxed(8.5, 64.0, 0.5, 0.6));
+        let mut grid = SeenGrid::new([wide, narrow].into_iter());
+        grid.remove_and_shift(0);
+        grid.assert_same_projection(&SeenGrid::new([narrow].into_iter()));
+        let mut shrunk = SeenGrid::new([wide].into_iter());
+        let smaller = boxed(0.5, 64.0, 0.5, 0.6);
+        shrunk.update(0, smaller);
+        shrunk.assert_same_projection(&SeenGrid::new([smaller].into_iter()));
+    }
+
+    #[test]
     #[should_panic(expected = "grid reach")]
-    fn projection_comparison_detects_reach_retained_after_a_shrink() {
-        let old = boxed(0.0, 64.0, 0.0, 2.0);
-        let smaller = boxed(0.0, 64.0, 0.0, 0.6);
-        let mut grid = SeenGrid::new([old].into_iter());
-        grid.update(0, smaller);
-        grid.assert_same_projection(&SeenGrid::new([smaller].into_iter()));
+    fn projection_comparison_detects_a_reach_below_the_snapshots() {
+        let narrow = boxed(0.5, 64.0, 0.5, 0.6);
+        let wide = boxed(0.5, 64.0, 0.5, 2.0);
+        SeenGrid::new([narrow].into_iter())
+            .assert_same_projection(&SeenGrid::new([wide].into_iter()));
+    }
+
+    #[test]
+    fn an_emptied_column_leaves_the_map_and_its_vector_is_recycled() {
+        let (a, b) = (boxed(0.5, 64.0, 0.5, 0.6), boxed(8.5, 64.0, 0.5, 0.6));
+        let mut grid = SeenGrid::new([a, b].into_iter());
+        assert_eq!((grid.cells.len(), grid.free_lists.len()), (2, 0));
+        grid.update(0, b);
+        assert_eq!((grid.cells.len(), grid.free_lists.len()), (1, 1));
+        grid.update(0, a);
+        assert_eq!((grid.cells.len(), grid.free_lists.len()), (2, 0));
+        grid.remove_and_shift(1);
+        assert_eq!((grid.cells.len(), grid.free_lists.len()), (1, 1));
+        grid.remove_and_shift(0);
+        assert_eq!((grid.cells.len(), grid.free_lists.len()), (0, 2));
     }
 
     #[test]

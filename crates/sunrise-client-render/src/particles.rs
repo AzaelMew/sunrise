@@ -1017,6 +1017,8 @@ pub struct ParticleEngine {
     polytone_gpu: polytone_gpu::GpuParticles,
     /// The last frame's additively blended quads (`take_additive`).
     additive: std::sync::Mutex<Vec<Vertex>>,
+    /// A drawn `additive` buffer given back (`return_additive`), refilled by the next render.
+    additive_spare: std::sync::Mutex<Vec<Vertex>>,
     emitters: Vec<TrackingEmitter>,
     /// Camera position for the 32-block spawn limiter.
     pub camera: [f64; 3],
@@ -1185,6 +1187,7 @@ impl ParticleEngine {
             polytone_overrides: HashMap::new(),
             polytone_gpu: Default::default(),
             additive: std::sync::Mutex::default(),
+            additive_spare: std::sync::Mutex::default(),
             emitters: Vec::new(),
             starters: Vec::new(),
             elder_guardians: Vec::new(),
@@ -1534,6 +1537,15 @@ impl ParticleEngine {
     /// one), for the frame's additive pass.
     pub fn take_additive(&self) -> Vec<Vertex> {
         std::mem::take(&mut *self.additive.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Give a drawn [`Self::take_additive`] buffer back so the next render reuses its capacity.
+    pub fn return_additive(&self, mut buf: Vec<Vertex>) {
+        buf.clear();
+        *self
+            .additive_spare
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = buf;
     }
     /// Live GPU particle records (spawns, before `area` spreads them), for tests and status.
     pub fn polytone_gpu_records(&self) -> usize {
@@ -4600,6 +4612,15 @@ impl ParticleEngine {
     ) {
         let mut light_cache = ParticleLightCache::default();
         let mut additive = self.additive.lock().unwrap_or_else(|e| e.into_inner());
+        if additive.capacity() == 0 {
+            std::mem::swap(
+                &mut *additive,
+                &mut *self
+                    .additive_spare
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
         additive.clear();
         let mut quads = ParticleQuadFrame {
             engine: self,

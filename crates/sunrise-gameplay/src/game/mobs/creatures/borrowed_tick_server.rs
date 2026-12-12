@@ -814,6 +814,29 @@ fn mob_bounds_needs_sync(
     Some((width as f32, height as f32, eye as f32, bounds))
 }
 
+fn vec3_bits_eq(a: Vec3, b: Vec3) -> bool {
+    a.components().map(f64::to_bits) == b.components().map(f64::to_bits)
+}
+
+/// Whether `a` and `b` hold the same bits in every field, so a `+0.0` to `-0.0` change counts as one.
+fn base_bits_eq(a: &EntityBase, b: &EntityBase) -> bool {
+    vec3_bits_eq(a.position(), b.position())
+        && vec3_bits_eq(a.velocity, b.velocity)
+        && a.yaw.to_bits() == b.yaw.to_bits()
+        && a.pitch.to_bits() == b.pitch.to_bits()
+        && a.fall_distance.to_bits() == b.fall_distance.to_bits()
+        && a.id == b.id
+        && a.kind == b.kind
+        && a.key() == b.key()
+        && a.uuid == b.uuid
+        && a.fire_ticks == b.fire_ticks
+        && a.portal_cooldown == b.portal_cooldown
+        && a.tick_count == b.tick_count
+        && a.synced() == b.synced()
+        && a.flags == b.flags
+        && a.removal() == b.removal()
+}
+
 /// Writes a turn's working `base` over mob `key`'s stored one: its position, then the base fields a turn moves.
 pub(in crate::game) fn write_turn_base(
     edit: &mut ServerEdit<'_>,
@@ -1499,7 +1522,7 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// Settles mob `key` in one pinned edit: a turn's `base` where it differs from the stored one, then the row's base fields, box, `work`'s slots, species mux and latches.
-    pub(in crate::game) fn settle_mob_row(
+    pub fn settle_mob_row(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         key: EntityKey,
@@ -1510,7 +1533,7 @@ impl crate::game::ServerGame<'_> {
         let Some(stored) = lv.store.base(key) else {
             return;
         };
-        let commit = base.filter(|base| *base != stored);
+        let commit = base.filter(|base| !base_bits_eq(base, stored));
         let plan = MobSyncPlan::of(
             &lv.store,
             key,
@@ -1794,6 +1817,9 @@ impl crate::game::ServerGame<'_> {
             self.server.ordered.guests_dirty = false;
         }
         let mut guest_events = std::mem::take(&mut self.server.ordered.turn_guest_events);
+        if guest_events.capacity() == 0 {
+            guest_events = self.common.creatures.take_guest_buf();
+        }
         let mut moves = std::mem::take(&mut self.server.ordered.turn_moves);
         let mut restocks = std::mem::take(&mut self.server.ordered.turn_restocks);
         let mut pending_effects = std::mem::take(&mut self.server.ordered.turn_pending_effects);
@@ -1805,7 +1831,7 @@ impl crate::game::ServerGame<'_> {
             id,
             level_id,
             capture,
-            events: std::mem::take(&mut self.common.creatures.event_buf),
+            events: self.common.creatures.take_event_buf(),
             guest_events,
             guest_slots,
             guest_ids,
@@ -1838,8 +1864,7 @@ impl crate::game::ServerGame<'_> {
             };
         }
         if st.events.is_empty() && st.guest_events.is_empty() {
-            st.events.clear();
-            self.common.creatures.event_buf = st.events;
+            self.common.creatures.recycle_event_buf(st.events);
         } else {
             self.common
                 .creatures
@@ -3615,6 +3640,43 @@ mod turn_tests {
         let ages: Vec<u32> = mobs.iter().map(|(_, m)| m.age).collect();
         assert_eq!(ages, [age + 1, age, age + 1, age]);
         assert_eq!(working.len(), keys.len());
+    }
+}
+
+#[cfg(test)]
+mod base_bits_tests {
+    use super::*;
+    use sunrise_sim::store::base::DEFAULT_MAX_AIR;
+
+    fn base() -> EntityBase {
+        EntityBase::new(
+            mod_api::EntityId::new(7).unwrap(),
+            mod_api::__private::entity_types::COW,
+            [0; 4],
+            Vec3::new(1.0, 64.0, 1.0),
+            DEFAULT_MAX_AIR,
+        )
+    }
+
+    #[test]
+    fn signed_zero_changes_are_detected() {
+        let stored = base();
+        assert!(base_bits_eq(&stored, &stored));
+        let mut velocity = stored;
+        velocity.velocity = Vec3::new(-0.0, 0.0, 0.0);
+        assert!(!base_bits_eq(&velocity, &stored));
+        let negative = stored.with_position(Vec3::new(-0.0, 64.0, 1.0));
+        let positive = stored.with_position(Vec3::new(0.0, 64.0, 1.0));
+        assert!(!base_bits_eq(&negative, &positive));
+        let mut yaw = stored;
+        yaw.yaw = -0.0;
+        assert!(!base_bits_eq(&yaw, &stored));
+        let mut pitch = stored;
+        pitch.pitch = -0.0;
+        assert!(!base_bits_eq(&pitch, &stored));
+        let mut fall = stored;
+        fall.fall_distance = -0.0;
+        assert!(!base_bits_eq(&fall, &stored));
     }
 }
 

@@ -22,7 +22,7 @@ impl crate::game::ServerGame<'_> {
             && lp.lv.streaming.is_lit(x, z)
             // Streaming queues the saved tags before making the column resident;
             // spawn_loaded_entities applies them before this chunk's entities run.
-            && !lp.common.lv.world.loaded_entities.iter().any(|(key, _)| *key == (x, z))
+            && !lp.common.lv.world.loaded_entities.iter().any(|chunk| chunk.key == (x, z))
     }
     pub(in crate::game::server_side) fn condition_matches(
         &mut self,

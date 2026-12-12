@@ -679,7 +679,11 @@ fn a_removed_or_unloaded_entity_is_stale_and_a_reloaded_one_reads_its_saved_valu
                 .lv
                 .world
                 .loaded_entities
-                .push(((0, 0), vec![saved.into()]));
+                .push(sunrise_level::world::LoadedEntityChunk {
+                    key: (0, 0),
+                    read_gen: sunrise_level::world::EntityReadGen::NonDisk,
+                    entities: vec![saved.into()],
+                });
             game.spawn_loaded_entities(lp);
             assert_eq!(
                 lp.common.lv.bodies.mobs.iter().len(),

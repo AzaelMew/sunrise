@@ -19,7 +19,7 @@ mod extra_models;
 pub mod loan;
 mod path_type_cache;
 mod pending_entity;
-pub use pending_entity::{EntityLoadReason, PendingEntity};
+pub use pending_entity::{EntityLoadReason, EntityReadGen, LoadedEntityChunk, PendingEntity};
 
 mod modified;
 pub use modified::{ChunkMark, ModifiedChunks};
@@ -320,7 +320,7 @@ pub struct World {
     /// set. An index that no longer holds its position (drained, rolled back) is ignored.
     pub light_checks: crate::fast_hash::FxHashMap<(i32, i32, i32), usize>, // LOOKUP
     /// Saved entities of chunks that just loaded, spawned by the game.
-    pub loaded_entities: Vec<((i32, i32), Vec<PendingEntity>)>,
+    pub loaded_entities: Vec<LoadedEntityChunk>,
     /// Chunks loaded since the level's last pass, their entity sections not
     /// ready yet (`PersistentEntitySectionManager`'s PENDING), empty ones too:
     /// the pass ends by readying them (`processPendingLoads`).
@@ -540,8 +540,11 @@ impl World {
     }
     /// Queue ordinary NBT; transient transfer state is never decoded from it.
     pub fn queue_entity_nbt(&mut self, key: (i32, i32), tags: Vec<sunrise_core::nbt::Tag>) {
-        self.loaded_entities
-            .push((key, tags.into_iter().map(PendingEntity::from).collect()));
+        self.loaded_entities.push(LoadedEntityChunk {
+            key,
+            read_gen: EntityReadGen::NonDisk,
+            entities: tags.into_iter().map(PendingEntity::from).collect(),
+        });
     }
 
     pub fn new(air: BlockStateId, seed: i64) -> Self {

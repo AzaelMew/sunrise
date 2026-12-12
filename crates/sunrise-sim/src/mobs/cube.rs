@@ -781,7 +781,6 @@ mod golem_touch_tests {
                 hero: false,
                 effects: Vec::new(),
                 uuid: [0; 4],
-                allies: Default::default(),
                 remote: false,
                 sleeping: false,
                 sleep_timer: 0,

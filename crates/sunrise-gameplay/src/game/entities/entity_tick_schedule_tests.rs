@@ -513,9 +513,9 @@ fn level_batches_keep_their_ordered_cuts_and_resume_interleaved_mobs() {
             "postprocess_chunks",
             "tick_blocks",
             "mods_joins_flush",
+            "tick_thunder",
             "tick_chunk_map",
             "tick_block_events",
-            "tick_thunder",
             "tick_lecterns",
             "tick_maps",
             "marker_before_fishing",
@@ -1069,7 +1069,7 @@ impl ProjectionOutcome {
                     let synced = synced_of(lp, key);
                     let mut seen = mob.seen(base, synced, &rides, None, items);
                     // Absolute section serials are allocated process-wide.
-                    seen.section.1 = 0;
+                    seen.section.at = 0;
                     let mut saved = mob_to_nbt(mob, base, synced, None, None, |_| None, items);
                     // Each spawn draws a fresh random UUID.
                     if let Tag::Compound(compound) = &mut saved {
@@ -1371,9 +1371,8 @@ fn check_parked_guest_view(
         motion.dimensions = motion.pose.dimensions(motion.scale);
     }
     let n = GUEST_VIEW_LOANS.get();
-    let gliding = game.resume_guest_views(lp);
+    let _ = game.resume_guest_views(lp);
     assert_eq!(GUEST_VIEW_LOANS.get(), n);
-    assert!(gliding[0].1.allies.is_empty());
     for (item, gold) in [
         ("minecraft:golden_helmet", true),
         ("minecraft:iron_helmet", false),

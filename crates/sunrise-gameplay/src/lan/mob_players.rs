@@ -126,7 +126,6 @@ macro_rules! player_view_from_motion {
         sprinting: $sprinting:expr,
         hero: $hero:expr,
         uuid: $uuid:expr,
-        allies: $allies:expr,
         remote: $remote:expr,
         sleeping: $sleeping:expr,
         sleep_timer: $sleep_timer:expr,
@@ -164,7 +163,6 @@ macro_rules! player_view_from_motion {
             hero: $hero,
             effects: ($effects).list.iter().map(|e| e.id).collect(),
             uuid: $uuid,
-            allies: $allies,
             remote: $remote,
             sleeping: $sleeping,
             sleep_timer: $sleep_timer,
@@ -185,7 +183,6 @@ pub fn guest_view(mut v: PlayerView, uuid: u128, moved: [f64; 3]) -> PlayerView 
     v.hero = false;
     v.velocity = Vec3::new(moved[0], moved[1], moved[2]);
     v.uuid = sunrise_sim::lan::playerdata::uuid_ints(uuid);
-    v.allies = Default::default();
     v.remote = true;
     v
 }

@@ -1050,8 +1050,7 @@ impl crate::game::ServerGame<'_> {
                                     aim,
                                     [vel.x, vel.z],
                                 );
-                                self.commit_base(lp, mob_key, &base);
-                                self.write_back_mob(lp, mob_key, Some(&synced));
+                                self.settle_mob_row(lp, mob_key, Some(&base), Some(&synced));
                                 if let Some((mob_key, hurt)) =
                                     self.complete_mob_hurt(lp, mob_key, hurt)
                                 {

@@ -899,7 +899,7 @@ pub(crate) mod combat_query_tests {
         game.entity(lp, id).unwrap()
     }
 
-    /// The stored `Entity.random` of entity `id` in the level in place.
+    /// The stored `Entity.random` of non-mob entity `id` in the level in place; a mob's is `Mob.random`.
     fn knockback_random(
         lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
         id: u32,
@@ -1272,7 +1272,7 @@ pub(crate) mod combat_query_tests {
                         let gated = resource(&gated_stack);
                         for (level_seed, passes) in [(0i64, false), (4096i64, true)] {
                             let victim_seed = 1234i64;
-                            knockback_random(lp, 5000).set_seed(victim_seed);
+                            knockback_mob(game, lp, 5000).random.set_seed(victim_seed);
                             lp.common.lv.world.random.get_mut().set_seed(level_seed);
                             assert_eq!(
                                 LegacyRandom::new(level_seed).next_float() < 0.5,
@@ -1291,7 +1291,7 @@ pub(crate) mod combat_query_tests {
                                 "level seed {level_seed}"
                             );
                             // Both live streams stay where they were: the read runs on copies.
-                            let mut victim_after = knockback_random(lp, 5000).clone();
+                            let mut victim_after = knockback_mob(game, lp, 5000).random.clone();
                             assert_eq!(
                                 victim_after.next_long(),
                                 LegacyRandom::new(victim_seed).next_long()

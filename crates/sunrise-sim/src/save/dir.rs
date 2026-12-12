@@ -1,5 +1,17 @@
 use super::writes::{Captured, Snapshot};
 use super::*;
+use sunrise_level::world::EntityReadGen;
+
+/// An entity chunk record's `Entities` roots, moved out of the decoded record.
+pub(super) fn entity_roots(root: NamedTag) -> Vec<Tag> {
+    match root.tag {
+        Tag::Compound(mut fields) => match fields.remove_str("Entities") {
+            Some(Tag::List(list)) => list,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
 
 /// Encodes a captured queued record or decodes the captured saved bytes; it runs after every lock is released.
 fn decode_snapshot(
@@ -684,7 +696,7 @@ impl SaveDir {
     ) -> Result<Option<NamedTag>> {
         self.read_current(Folder::of(folder), x, z, true, read_pending)
     }
-    /// A record's current snapshot, the queued write else the saved one: a bound folder captures either under one admission (fence settled, region admitted), and the record is decoded after it.
+    /// `read_current` without the generation.
     fn read_current(
         &self,
         kind: Folder,
@@ -693,6 +705,18 @@ impl SaveDir {
         open: bool,
         read_pending: fn(&Record) -> Option<Arc<NamedTag>>,
     ) -> Result<Option<NamedTag>> {
+        self.read_current_with_gen(kind, x, z, open, read_pending)
+            .map(|(_, record)| record)
+    }
+    /// A record's current snapshot, the queued write else the saved one, and its generation: a bound folder captures both under one admission (fence settled, region admitted) and the record is decoded after it; an unbound folder has no generation.
+    fn read_current_with_gen(
+        &self,
+        kind: Folder,
+        x: i32,
+        z: i32,
+        open: bool,
+        read_pending: fn(&Record) -> Option<Arc<NamedTag>>,
+    ) -> Result<(EntityReadGen, Option<NamedTag>)> {
         let storage = self.region_storage(kind);
         let Some(binding) = self.outstanding.binding() else {
             let queued = self
@@ -701,14 +725,16 @@ impl SaveDir {
                 .map_err(|_| "pending writes poisoned")?
                 .get(&(kind, x, z))
                 .map(|(_, record)| record.clone());
-            return match queued {
+            let record = match queued {
                 Some(record) => decode_snapshot(Snapshot::Queued(record), read_pending),
                 None if open => region::read_region_record_bound(storage, None, x, z),
                 None => region::read_region_record_readonly(storage, None, x, z),
-            };
+            }?;
+            return Ok((EntityReadGen::NonDisk, record));
         };
-        let snapshot = binding.admitted_snapshot(storage, &self.pending, (x, z), open)?;
-        decode_snapshot(snapshot, read_pending)
+        let (read_gen, snapshot) =
+            binding.admitted_snapshot(storage, &self.pending, &self.outstanding, (x, z), open)?;
+        Ok((read_gen, decode_snapshot(snapshot, read_pending)?))
     }
     /// A record brought to the current version (`upgrade_record`); `Err` when that failed.
     fn try_read_record(
@@ -718,11 +744,24 @@ impl SaveDir {
         z: i32,
         read_pending: fn(&Record) -> Option<Arc<NamedTag>>,
     ) -> Result<Option<NamedTag>> {
-        let Some(mut record) = self.try_read_record_raw(folder, x, z, read_pending)? else {
-            return Ok(None);
+        self.try_read_record_with_gen(folder, x, z, read_pending)
+            .map(|(_, record)| record)
+    }
+    /// `try_read_record` with the generation `read_current_with_gen` captured.
+    fn try_read_record_with_gen(
+        &self,
+        folder: &str,
+        x: i32,
+        z: i32,
+        read_pending: fn(&Record) -> Option<Arc<NamedTag>>,
+    ) -> Result<(EntityReadGen, Option<NamedTag>)> {
+        let (read_gen, record) =
+            self.read_current_with_gen(Folder::of(folder), x, z, true, read_pending)?;
+        let Some(mut record) = record else {
+            return Ok((read_gen, None));
         };
         self.upgrade_record(Folder::of(folder), &mut record)?;
-        Ok(Some(record))
+        Ok((read_gen, Some(record)))
     }
     /// A record brought to the current version (`upgrade_record`).
     pub(super) fn read_record(&self, folder: &str, x: i32, z: i32) -> Option<NamedTag> {
@@ -882,27 +921,27 @@ impl SaveDir {
     pub fn is_entity_read_failed(&self, x: i32, z: i32) -> bool {
         self.failed_entity_reads.lock().unwrap().contains(&(x, z))
     }
+    /// Leaves entity chunk `(x, z)` pending until the level closes and reports why its read failed.
+    pub fn mark_entity_read_failed(&self, x: i32, z: i32, error: &str) {
+        self.failed_entity_reads.lock().unwrap().insert((x, z));
+        log::error!("Failed to load entity chunk {x},{z}: {error}");
+        self.chunk_reports()
+            .report_load_failure(&self.root, x, z, &error);
+    }
     /// `EntityStorage.loadEntities`: read `entities/` separately from the terrain.
     /// An absent record is empty; a failed read leaves the entity chunk pending until the level closes.
     pub fn load_entities(&self, x: i32, z: i32) -> Result<Vec<Tag>> {
-        if self.failed_entity_reads.lock().unwrap().contains(&(x, z)) {
+        self.load_entities_with_gen(x, z).map(|(_, tags)| tags)
+    }
+    /// `load_entities` with the generation of the snapshot it read: the queued write's reserved target, the decided generation of the saved record, or `NonDisk` for a folder no ownership log binds.
+    pub fn load_entities_with_gen(&self, x: i32, z: i32) -> Result<(EntityReadGen, Vec<Tag>)> {
+        if self.is_entity_read_failed(x, z) {
             return Err("an earlier entity chunk read failed".into());
         }
-        let record = self
-            .try_read_record("entities", x, z, Record::tag_for_metadata)
-            .inspect_err(|e| {
-                self.failed_entity_reads.lock().unwrap().insert((x, z));
-                log::error!("Failed to load entity chunk {x},{z}: {e}");
-                self.chunk_reports()
-                    .report_load_failure(&self.root, x, z, e);
-            })?;
-        let mut out = Vec::new();
-        if let Some(root) = record
-            && let Some(Tag::List(list)) = root.tag.get("Entities")
-        {
-            out.extend(list.iter().cloned());
-        }
-        Ok(out)
+        let (read_gen, record) = self
+            .try_read_record_with_gen("entities", x, z, Record::tag_for_metadata)
+            .inspect_err(|e| self.mark_entity_read_failed(x, z, &e.to_string()))?;
+        Ok((read_gen, record.map_or_else(Vec::new, entity_roots)))
     }
     /// Write `chunks` into their region files and wait until they are on disk.
     pub fn save(

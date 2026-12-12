@@ -307,17 +307,7 @@ impl crate::game::ServerGame<'_> {
         key: EntityKey,
         base: &EntityBase,
     ) {
-        let mut edit = self.edit_server(lp);
-        let _ = edit.set_position(ServerOccupant::Entity(key), base.position());
-        if let Some((mut actor, _)) = edit.turn_view(key) {
-            actor.set_velocity(base.velocity);
-            actor.set_rotation(base.yaw, base.pitch);
-            actor.set_fall_distance(base.fall_distance);
-            actor.set_fire_ticks(base.fire_ticks);
-            actor.set_portal_cooldown(base.portal_cooldown);
-            *actor.flags_mut() = base.flags;
-            *actor.tick_count_mut() = base.tick_count;
-        }
+        borrowed_tick::write_turn_base(&mut self.edit_server(lp), key, base);
     }
 
     /// Sets `key`'s velocity to what `edit` makes of its current one.
@@ -2920,7 +2910,7 @@ impl crate::game::ServerGame<'_> {
                     projectile,
                     velocity,
                     random,
-                } => self.launch_mob_projectile(lp, projectile, velocity, random),
+                } => self.launch_mob_projectile(lp, *projectile, velocity, random),
                 MobEvent::BowShot {
                     mob,
                     weapon,
@@ -2928,7 +2918,7 @@ impl crate::game::ServerGame<'_> {
                     velocity,
                     random,
                 } => {
-                    let mut arrow = self.mob_bow_ammo(lp, mob, &weapon, arrow);
+                    let mut arrow = self.mob_bow_ammo(lp, mob, &weapon, *arrow);
                     if let Some(state) = arrow.arrow.as_mut() {
                         state.fired_from_weapon = Some(weapon);
                         arrow.bonus.damage = 0.0;
@@ -2968,7 +2958,7 @@ impl crate::game::ServerGame<'_> {
                         at.y -= f64::from(0.15f32) - 0.1;
                         self.launch_angled_rocket(lp, at, &ammo, arrow.owner, |_| velocity);
                     } else {
-                        let arrow = Self::arrow_from_ammo(&ammo, arrow);
+                        let arrow = Self::arrow_from_ammo(&ammo, *arrow);
                         self.launch_mob_projectile(lp, arrow, velocity, random);
                     }
                 }
@@ -4811,10 +4801,7 @@ impl crate::game::ServerGame<'_> {
         if !handled {
             return Ok(false);
         }
-        if base_dirty {
-            self.commit_base(lp, key, &base);
-        }
-        self.write_back_mob(lp, key, Some(&synced));
+        self.settle_mob_row(lp, key, base_dirty.then_some(&base), Some(&synced));
         if clear_wolf_target {
             self.set_event_ai_target(lp, mob.0, None, self.server.players.actor_conn());
         }
@@ -5721,12 +5708,6 @@ impl crate::game::ServerGame<'_> {
                 p.position.z + w,
             ),
         );
-        let allies = self.player_allies(lp);
-        let shared_allies = if allies.is_empty() {
-            crate::game::server_side::lan_mobs::empty_allies()
-        } else {
-            std::sync::Arc::new(allies)
-        };
         Some(
             sunrise_gameplay::lan::mob_players::player_view_from_motion!(
                 p,
@@ -5757,7 +5738,6 @@ impl crate::game::ServerGame<'_> {
                     .get("hero_of_the_village")
                     .is_some(),
                 uuid: self.acting_uuid(lp),
-                allies: shared_allies,
                 remote: false,
                 sleeping: lp.common.pl.sleeping.is_some(),
                 sleep_timer: lp.common.pl.sleep_timer,
@@ -7216,8 +7196,6 @@ impl crate::game::ServerGame<'_> {
         lp.pl.attack_ticks = lp.pl.attack_ticks.wrapping_add(1);
         self.refresh_gear_knockback_resistance(lp);
         self.tick_lead_sweeps(lp);
-        // Vanilla's spawning and raids run before ChunkMap.tick.
-        self.tick_spawners(lp);
         let ticked = sunrise_level::spans::time("tick_creature_entities", || {
             crate::rng_count::in_consumer(crate::rng_count::Consumer::MobBatch, || {
                 self.tick_creature_entities(lp)
@@ -8226,14 +8204,11 @@ impl crate::game::ServerGame<'_> {
                 self.common.creatures.deferred_hits = false;
                 result?;
                 self.lan_guest_mob_events(lp, &mut batch.guests);
-                self.common.creatures.event_buf = pending
-                    .batches
-                    .pop_front()
-                    .unwrap()
-                    .normal
-                    .root
-                    .events
-                    .into();
+                let MobOutputBatch { normal, guests } = pending.batches.pop_front().unwrap();
+                self.common
+                    .creatures
+                    .recycle_event_buf(normal.root.events.into());
+                self.common.creatures.recycle_guest_buf(guests);
             }
             if !pending.pushes.is_empty() {
                 let mut keys = std::mem::take(&mut self.server.ordered.mob_keys_scratch);

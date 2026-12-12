@@ -208,12 +208,17 @@ pub(crate) mod tests {
             let mut transfer = game.tnt_nbt(lp, key);
             sunrise_gameplay::game::server_side::persist::mark_fresh(&mut transfer);
             discard_tnts(game, lp);
-            lp.common.lv.world.loaded_entities.push((
-                (0, 0),
-                vec![sunrise_level::world::PendingEntity::after_tnt_portal(
-                    transfer,
-                )],
-            ));
+            lp.common
+                .lv
+                .world
+                .loaded_entities
+                .push(sunrise_level::world::LoadedEntityChunk {
+                    key: (0, 0),
+                    read_gen: sunrise_level::world::EntityReadGen::NonDisk,
+                    entities: vec![sunrise_level::world::PendingEntity::after_tnt_portal(
+                        transfer,
+                    )],
+                });
             game.spawn_loaded_entities(lp);
             let key = sole_tnt(lp);
             assert!(lp.common.lv.bodies.tnts.get(key).unwrap().used_portal);

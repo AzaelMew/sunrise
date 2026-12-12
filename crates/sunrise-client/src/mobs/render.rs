@@ -2388,37 +2388,43 @@ fn posed_body(
     synced: MobSyncedRef<'_>,
     alpha: f32,
     data: &dyn RenderDataSource,
-) -> Option<(std::sync::Arc<Part>, Poses, Vec<(String, String, [f32; 3])>)> {
+    poses: &mut Poses,
+) -> Option<PosedBody> {
     let tables = data.mob_tables();
     let visuals = tables.models.get(&m.kind.id)?;
     let s = drawn_state(m, base, synced, alpha, data).drawn_from(m, base, synced, &data);
     let (model_key, _) = body_with_variants(m, synced, visuals, data.variants());
-    let cem = tables
+    let custom = tables
         .data
         .cem
         .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let custom = cem.layer(cem_key(&model_key));
-    let model = match custom {
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .layer_ref(cem_key(&model_key))
+        .cloned();
+    let model = match &custom {
         Some(c) => c.model.clone(),
         None => visuals.layer(&model_key).unwrap_or(&visuals.model).clone(),
     };
-    let mut poses = Poses::new(&model);
-    anim::setup(m, base, synced, &s, &mut poses, &tables.data.animations);
-    if let Some(c) = custom
+    poses.reset(&model);
+    anim::setup(m, base, synced, &s, poses, &tables.data.animations);
+    if let Some(c) = &custom
         && let Some(animation) = &c.animation
     {
-        animation.run(
-            m,
-            base,
-            synced,
-            &s,
-            &mut poses,
-            data.synced_flags(base.id.get()),
-        );
+        animation.run(m, base, synced, &s, poses, data.synced_flags(base.id.get()));
     }
-    let anchors = custom.map_or(Vec::new(), |c| c.anchors.clone());
-    Some((model, poses, anchors))
+    Some(PosedBody { model, custom })
+}
+/// A mob's body as [`posed_body`] selected it, borrowing its pack layer's anchors, not copying.
+struct PosedBody {
+    model: std::sync::Arc<Part>,
+    custom: Option<std::sync::Arc<super::cem::CemLayer>>,
+}
+impl PosedBody {
+    fn anchors(&self) -> &[(String, String, [f32; 3])] {
+        self.custom
+            .as_deref()
+            .map_or(&[][..], |c| c.anchors.as_slice())
+    }
 }
 
 /// Stock item-layer attachments for `m`'s vanilla body model: `(custom_head, main_hand, off_hand)`.
@@ -3533,13 +3539,14 @@ pub fn part_transforms_at(
     part: &str,
     out: &mut [glam::Mat4],
 ) -> usize {
-    let Some((model, poses, _)) = posed_body(m, base, synced, alpha, data) else {
+    let mut poses = Poses::pooled();
+    let Some(body) = posed_body(m, base, synced, alpha, data, &mut poses) else {
         return 0;
     };
     let mut written = 0;
     for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
         let root = base_transform_at(m, base, synced, data.riding(base.id.get()), alpha, origin);
-        let Some(t) = part_matrix(&model, root, &poses, part, 0.0) else {
+        let Some(t) = part_matrix(&body.model, root, &poses, part, 0.0) else {
             return 0;
         };
         *dst = t;
@@ -3578,11 +3585,12 @@ pub fn held_to_eye_matrix(
 ) -> Option<glam::Mat4> {
     use glam::{Mat4, Vec3};
     let root = base_transform(m, base, synced, data.riding(base.id.get()), alpha, camera);
-    let (model, mut poses, _) = posed_body(m, base, synced, alpha, data)?;
+    let mut poses = Poses::pooled();
+    let body = posed_body(m, base, synced, alpha, data, &mut poses)?;
     let pitch =
         poses.get("head")[3].clamp(-std::f32::consts::FRAC_PI_6, std::f32::consts::FRAC_PI_2);
     poses.xrot("head", pitch);
-    let head = part_matrix(&model, root, &poses, "head", 0.0)?;
+    let head = part_matrix(&body.model, root, &poses, "head", 0.0)?;
     let side = if left { -2.5 / 16.0 } else { 2.5 / 16.0 };
     Some(
         head * Mat4::from_translation(Vec3::new(0.0, -0.25, 0.0))
@@ -3601,10 +3609,11 @@ fn fox_item_transform_at(
     alpha: f32,
     origin: glam::Mat4,
     data: &dyn RenderDataSource,
+    poses: &mut Poses,
 ) -> Option<glam::Mat4> {
     use glam::{Mat4, Vec3};
     let s = drawn_state(m, base, synced, alpha, data).drawn_from(m, base, synced, &data);
-    let (model, mut poses, anchors) = posed_body(m, base, synced, alpha, data)?;
+    let body = posed_body(m, base, synced, alpha, data, poses)?;
     let head = *poses.get("head");
     let fox = super::fox::pose(m, alpha);
     let baby = m.is_baby();
@@ -3621,7 +3630,7 @@ fn fox_item_transform_at(
     // offset, as EMF's fox offset injects the positioner in place of the layer's first
     // translate. The layer's own rotations (the item's upright) keep applying after
     // either way.
-    if let Some(anchor) = attachment_matrix(&model, t, &poses, &anchors, "fox_item") {
+    if let Some(anchor) = attachment_matrix(&body.model, t, poses, body.anchors(), "fox_item") {
         t = anchor;
     } else {
         let (x, y, z) = match (baby, fox.sleeping) {
@@ -3685,6 +3694,7 @@ pub fn held_item_transforms_at(
     origins: &[glam::Mat4],
     data: &dyn RenderDataSource,
     left: bool,
+    poses: &mut Poses,
     out: &mut [glam::Mat4],
 ) -> usize {
     let anchor = held_item_anchor(m);
@@ -3708,7 +3718,7 @@ pub fn held_item_transforms_at(
         }
         let mut written = 0;
         for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-            let Some(t) = fox_item_transform_at(m, base, synced, alpha, origin, data) else {
+            let Some(t) = fox_item_transform_at(m, base, synced, alpha, origin, data, poses) else {
                 return 0;
             };
             *dst = t;
@@ -3744,7 +3754,7 @@ pub fn held_item_transforms_at(
         return 0;
     }
     let s = drawn_state(m, base, synced, alpha, data).drawn_from(m, base, synced, &data);
-    let Some((model, poses, anchors)) = posed_body(m, base, synced, alpha, data) else {
+    let Some(body) = posed_body(m, base, synced, alpha, data, poses) else {
         return 0;
     };
     // WitchItemLayer.applyTranslation: a potion is held at the nose, any other
@@ -3762,7 +3772,7 @@ pub fn held_item_transforms_at(
             let root =
                 base_transform_at(m, base, synced, data.riding(base.id.get()), alpha, origin);
             let t = if potion {
-                let Some(nose) = part_matrix(&model, root, &poses, "nose", 0.0) else {
+                let Some(nose) = part_matrix(&body.model, root, poses, "nose", 0.0) else {
                     return 0;
                 };
                 nose * glam::Mat4::from_translation(glam::Vec3::new(0.0625, 0.25, 0.0))
@@ -3771,7 +3781,7 @@ pub fn held_item_transforms_at(
                     * glam::Mat4::from_rotation_z(10.0f32.to_radians())
                     * glam::Mat4::from_rotation_x(180.0f32.to_radians())
             } else {
-                let Some(t) = crossed_arms_matrix(&model, root, &poses) else {
+                let Some(t) = crossed_arms_matrix(&body.model, root, poses) else {
                     return 0;
                 };
                 t
@@ -3791,7 +3801,7 @@ pub fn held_item_transforms_at(
         for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
             let root =
                 base_transform_at(m, base, synced, data.riding(base.id.get()), alpha, origin);
-            let Some(t) = crossed_arms_matrix(&model, root, &poses) else {
+            let Some(t) = crossed_arms_matrix(&body.model, root, poses) else {
                 return 0;
             };
             *dst = t;
@@ -3833,7 +3843,7 @@ pub fn held_item_transforms_at(
     let mut written = 0;
     for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
         let root = base_transform_at(m, base, synced, data.riding(base.id.get()), alpha, origin);
-        let Some(mut t) = hand_base(m, &model, root, &poses, &anchors, left) else {
+        let Some(mut t) = hand_base(m, &body.model, root, poses, body.anchors(), left) else {
             return 0;
         };
         if let Some(stab) = stab {
@@ -3862,18 +3872,20 @@ pub fn held_item_transform(
 ) -> Option<glam::Mat4> {
     let mut out = [glam::Mat4::IDENTITY; 1];
     let origin = origin_transform(m, base, alpha, camera);
-    (held_item_transforms_at(m, base, synced, alpha, &[origin], data, left, &mut out) == 1)
+    let mut poses = Poses::pooled();
+    let origins = [origin];
+    (held_item_transforms_at(
+        m, base, synced, alpha, &origins, data, left, &mut poses, &mut out,
+    ) == 1)
         .then_some(out[0])
 }
 
 /// `ArmedEntityRenderState.extractArmedEntityRenderState`: each arm's item
 /// model reads the stack held by that arm: each hand has its own slot, so
 /// the off hand never inherits the main hand's item or components.
-pub fn held_item_stack(extra: &super::Extra, off_hand: bool) -> Option<crate::items::ItemStack> {
+pub fn held_item_stack(extra: &super::Extra, off_hand: bool) -> Option<&crate::items::ItemStack> {
     use sunrise_items::equipment::{MAINHAND, OFFHAND};
-    extra
-        .slot_stack(if off_hand { OFFHAND } else { MAINHAND })
-        .cloned()
+    extra.slot_stack(if off_hand { OFFHAND } else { MAINHAND })
 }
 
 #[cfg(test)]
@@ -5744,10 +5756,11 @@ mod translate_to_hand_tests {
         let (alpha, camera) = (0.5, glam::DVec3::new(-2.0, 1.0, 3.0));
         let mob_base = render_test_base(&m);
         let work = render_test_synced(&m);
-        let (posed, poses, _) = posed_body(&m, &mob_base, work.read(), alpha, &data).unwrap();
+        let mut poses = Poses::default();
+        let posed = posed_body(&m, &mob_base, work.read(), alpha, &data, &mut poses).unwrap();
         let base = base_transform(&m, &mob_base, work.read(), Riding::default(), alpha, camera);
         for left in [false, true] {
-            let hand = translate_to_hand(&m, &posed, base, &poses, left).unwrap();
+            let hand = translate_to_hand(&m, &posed.model, base, &poses, left).unwrap();
             assert_eq!(
                 held_item_transform(&m, &mob_base, work.read(), alpha, camera, &data, left)
                     .unwrap(),

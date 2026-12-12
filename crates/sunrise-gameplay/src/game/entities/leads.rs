@@ -13,7 +13,8 @@ use sunrise_gameplay_common::game::item_abilities::ability::SHEARS_HARVEST;
 use sunrise_gameplay_common::game::pick_entity_common::knot_bounds;
 #[allow(unused_imports)]
 pub(in crate::game) use sunrise_gameplay_common::leash_knot::{
-    Knot, held_by_acting_player, resolve_pending_leash, write_mob_leash_tag,
+    Knot, PendingLeash, held_by_acting_player, resolve_pending_leash, settle_pending_leash,
+    write_mob_leash_tag,
 };
 use sunrise_items::items::ItemStack;
 use sunrise_level::random_source;
@@ -780,15 +781,30 @@ impl crate::game::ServerGame<'_> {
             });
         }
     }
-    /// Resolves a mob's saved leash holder, dropping the lead after 100 ticks if missing.
+    /// Whether the hub guest `u` is placed in this level and loaded; `None` when `u` is no guest.
+    pub(in crate::game) fn leash_guest_here(&self, lp: &ServerTurn, u: [i32; 4]) -> Option<bool> {
+        let host = self.server.lan.as_ref()?;
+        let g = host
+            .hub
+            .guests
+            .iter()
+            .find(|g| sunrise_sim::lan::playerdata::uuid_ints(g.uuid) == u)?;
+        Some(host.hub.here(lp.lv.hub_level(), g) && g.loaded)
+    }
+    /// Whether the host `owner` is in this level: a guest row by its placement, else the local player by being here.
+    fn leash_owner_here(&self, lp: &ServerTurn, owner: [i32; 4]) -> bool {
+        self.leash_guest_here(lp, owner)
+            .unwrap_or_else(|| lp.common.pl.player.is_some())
+    }
+    /// `Leashable.restoreLeashFromSave`: `ServerLevel.getEntity` looks only in this level, so a holder elsewhere stays pending until the lead drops.
     pub(crate) fn restore_mob_leash(&mut self, lp: &mut ServerTurn, key: EntityKey) {
-        let Some(pending) = lp
+        let Some((pending, age)) = lp
             .common
             .lv
             .bodies
             .mobs
             .get(key)
-            .and_then(|m| m.extra.leash_pending)
+            .and_then(|m| Some((m.extra.leash_pending?, i64::from(m.age))))
         else {
             return;
         };
@@ -804,52 +820,45 @@ impl crate::game::ServerGame<'_> {
                     .as_ref()
                     .and_then(|h| h.hub.singleplayer_owner)
             })
-            .map(sunrise_sim::lan::playerdata::uuid_ints);
+            .map(sunrise_sim::lan::playerdata::uuid_ints)
+            .filter(|&owner| self.leash_owner_here(lp, owner));
         let holder = resolve_pending_leash(
             pending,
             player_uuid,
             owner_uuid,
-            |u| {
-                self.server.lan.as_ref().is_some_and(|h| {
-                    h.hub
-                        .guests
-                        .iter()
-                        .any(|g| sunrise_sim::lan::playerdata::uuid_ints(g.uuid) == u)
-                })
-            },
+            |u| self.leash_guest_here(lp, u) == Some(true),
             |u| self.mob_by_uuid(lp, u),
             |u| self.boat_by_uuid(lp, u),
             |u| self.knot_by_uuid(lp, u),
         );
-        if let Some((Holder::Knot(_), _)) = holder {
-            self.forget_untied_knots(lp);
-        }
-        if let Some((h, player)) = holder {
-            let knot_id = if let Holder::Knot(fence) = h {
-                Some(self.tie_knot(lp, fence))
-            } else {
-                None
-            };
-            if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
-                if h == Holder::Player {
-                    m.extra.leash_player = player;
+        match settle_pending_leash(holder, age) {
+            PendingLeash::Tie(h, player) => {
+                if let Holder::Knot(_) = h {
+                    self.forget_untied_knots(lp);
                 }
-                m.extra.leash = Some(h);
-                m.extra.leash_knot_id = knot_id;
-                m.extra.leash_pending = None;
+                let knot_id = if let Holder::Knot(fence) = h {
+                    Some(self.tie_knot(lp, fence))
+                } else {
+                    None
+                };
+                if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
+                    if h == Holder::Player {
+                        m.extra.leash_player = player;
+                    }
+                    m.extra.leash = Some(h);
+                    m.extra.leash_knot_id = knot_id;
+                    m.extra.leash_pending = None;
+                }
             }
-        } else if let Some(m) = lp
-            .common
-            .lv
-            .bodies
-            .mobs
-            .get_mut(key)
-            .filter(|m| m.age > 100)
-        {
-            m.extra.leash_pending = None;
-            if let Some(at) = lp.common.lv.store.base(key).map(|b| b.position()) {
-                self.drop_lead_item(lp, at.components());
+            PendingLeash::DropLead => {
+                if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
+                    m.extra.leash_pending = None;
+                }
+                if let Some(at) = lp.common.lv.store.base(key).map(|b| b.position()) {
+                    self.drop_lead_item(lp, at.components());
+                }
             }
+            PendingLeash::Wait => {}
         }
     }
     /// The `leash` tag of a mob about to be saved.

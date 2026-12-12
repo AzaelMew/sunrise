@@ -150,11 +150,13 @@ fn spawn_summon_and_disk_load_initialize_before_first_attachment_read() {
                 .enumerate()
                 {
                     let uuid = 101 + i as i32;
-                    lp.common
-                        .lv
-                        .world
-                        .loaded_entities
-                        .push(((0, 0), vec![tag(kind, uuid).into()]));
+                    lp.common.lv.world.loaded_entities.push(
+                        sunrise_level::world::LoadedEntityChunk {
+                            key: (0, 0),
+                            read_gen: sunrise_level::world::EntityReadGen::NonDisk,
+                            entities: vec![tag(kind, uuid).into()],
+                        },
+                    );
                     game.spawn_loaded_entities(lp);
                     let id = entity_id_with_uuid(lp, [uuid, 2, 3, 4]).unwrap();
                     let expected = Ok(41);
@@ -1039,7 +1041,11 @@ fn a_loaded_entity_reads_its_saved_attachments_over_the_listeners_and_is_named_b
                     .lv
                     .world
                     .loaded_entities
-                    .push(((0, 0), vec![pig.into()]));
+                    .push(sunrise_level::world::LoadedEntityChunk {
+                        key: (0, 0),
+                        read_gen: sunrise_level::world::EntityReadGen::NonDisk,
+                        entities: vec![pig.into()],
+                    });
                 game.spawn_loaded_entities(lp);
                 let id = entity_id_with_uuid(lp, [200, 2, 3, 4]).unwrap();
                 // `Entity.load` after `EntityConstructing`: the saved value wins, the unsaved one stays.

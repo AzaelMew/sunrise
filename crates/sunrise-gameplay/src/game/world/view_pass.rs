@@ -149,16 +149,13 @@ impl crate::game::ServerGame<'_> {
         {
             return (states, false);
         }
+        let console_rider = self.console_rider_body(lp);
         let Some(host) = self.server.lan.as_mut() else {
             return (states, false);
         };
-        let mut riding = std::mem::take(&mut host.hub.riding);
-        self.lan_riding(lp, &[], &mut riding);
-        if let Some(host) = self.server.lan.as_mut() {
-            host.hub.riding = riding;
-        }
+        host.hub.console_rider = console_rider;
         self.lan_entities(lp, &mut states, true, 0);
-        self.lan_entity_uuids(lp, &mut states);
+        self.lan_entity_sync_marks(lp, &mut states);
         (states, true)
     }
 }

@@ -259,7 +259,6 @@ pub struct ReplicaRegistry {
     pending_local_attributes: Option<(ReplicaId, PendingLocalAttributes)>,
     player_records_by_uuid: FxHashMap<u128, PlayerRecord>, // LOOKUP
     player_uuids_by_record: FxHashMap<PlayerRecord, u128>, // LOOKUP
-    added: Option<EntityKey>,
 }
 
 impl fmt::Debug for ReplicaRegistry {
@@ -276,7 +275,6 @@ impl fmt::Debug for ReplicaRegistry {
             .field("pending_local_attributes", &self.pending_local_attributes)
             .field("player_records_by_uuid", &self.player_records_by_uuid)
             .field("player_uuids_by_record", &self.player_uuids_by_record)
-            .field("added", &self.added)
             .finish()
     }
 }
@@ -295,18 +293,7 @@ impl ReplicaRegistry {
             pending_local_attributes: None,
             player_records_by_uuid: FxHashMap::default(),
             player_uuids_by_record: FxHashMap::default(),
-            added: None,
         }
-    }
-
-    /// Marks the replica `AddEntity` just admitted, which its family's placement adopts instead of retiring it and admitting another.
-    pub fn set_added(&mut self, key: Option<EntityKey>) {
-        self.added = key;
-    }
-
-    /// Whether `key` is the replica `AddEntity` is placing now, never a previous occupant of its wire id.
-    pub fn is_added(&self, key: EntityKey) -> bool {
-        self.added == Some(key)
     }
 
     pub const fn binding(&self) -> RoleBinding {
@@ -425,9 +412,6 @@ impl ReplicaRegistry {
     }
 
     fn forget_key(&mut self, key: EntityKey) {
-        if self.added == Some(key) {
-            self.added = None;
-        }
         self.by_key.remove(&key);
         self.live_poses.remove(key);
         self.present.remove(key);
@@ -532,7 +516,6 @@ impl ReplicaRegistry {
         self.cart_lerps = SlotColumn::new();
         self.hook_owners = SlotColumn::new();
         self.pending_local_attributes = None;
-        self.added = None;
     }
 
     /// Retires the replica holding `wire` from the registry, endpoint facts and store, detaching its riding there.

@@ -11,6 +11,7 @@ pub use sunrise_game_data::text::{self, Style, Text};
 pub use sunrise_items::items::ItemStack;
 
 pub use sunrise_level::containers::BlockEntity;
+use sunrise_sim::store::family::Family;
 pub use sunrise_sim::{lan::guest::Guest, save};
 
 pub type R<T> = Result<T, CommandError>;
@@ -117,37 +118,51 @@ impl Target {
     }
 }
 
+macro_rules! target_family {
+    (
+        ()
+        $($field:ident: $body:ty => $family:ident, $target:ident, $name:literal, $flags:tt,)*
+    ) => {
+        impl Target {
+            /// The target of the entity `id` held in `family`'s column.
+            pub const fn from_family(family: Family, id: u32) -> Self {
+                match family {
+                    $(Family::$family => Self::$target(id),)*
+                }
+            }
+
+            /// The family a target's body lives in; none for a player, a guest or a dragon part.
+            pub const fn family(self) -> Option<Family> {
+                match self {
+                    $(Self::$target(_) => Some(Family::$family),)*
+                    Self::Player | Self::Guest(_) | Self::DragonPart(_) => None,
+                }
+            }
+
+            /// The entity id a target names; none for a player or a guest.
+            pub const fn entity_id(self) -> Option<u32> {
+                match self {
+                    $(Self::$target(id) => Some(id),)*
+                    Self::DragonPart(id) => Some(id),
+                    Self::Player | Self::Guest(_) => None,
+                }
+            }
+        }
+    };
+}
+
+crate::level_family_table!({ target_family }());
+
+impl Target {
+    /// The network id of a target that is no player: its entity id, none past what the wire carries.
+    pub fn non_player_entity_id(self) -> Option<i32> {
+        i32::try_from(self.entity_id()?).ok()
+    }
+}
+
 /// The entity id a summoned stack's root is known by.
 pub fn target_id(t: Target) -> Option<u32> {
-    match t {
-        Target::Mob(id)
-        | Target::Item(id)
-        | Target::Orb(id)
-        | Target::Projectile(id)
-        | Target::Stand(id)
-        | Target::Frame(id)
-        | Target::Painting(id)
-        | Target::Boat(id)
-        | Target::Cart(id)
-        | Target::Other(id)
-        | Target::Fangs(id)
-        | Target::Crystal(id)
-        | Target::Dragon(id)
-        | Target::DragonPart(id)
-        | Target::Tnt(id)
-        | Target::Cushion(id)
-        | Target::Falling(id)
-        | Target::Rocket(id)
-        | Target::Trident(id)
-        | Target::Spawner(id)
-        | Target::Cloud(id)
-        | Target::Bolt(id)
-        | Target::Hook(id)
-        | Target::Knot(id)
-        | Target::Eye(id)
-        | Target::General(id) => Some(id),
-        Target::Player | Target::Guest(_) => None,
-    }
+    t.entity_id()
 }
 
 /// `Entity.setXRot`: wrap before clamping the pitch.
@@ -1177,3 +1192,72 @@ use crate::game::scoreboard_common::CommonGameExt1 as _;
 use crate::game::stack_names::StackNamesGameExt1 as _;
 
 use crate::game::side_ops::modapi_modding::ModapiModdingSideGameExt as _;
+
+#[cfg(test)]
+mod target_family_tests {
+    use super::*;
+
+    const PAIRS: [(Family, Target); 25] = [
+        (Family::Mob, Target::Mob(7)),
+        (Family::Item, Target::Item(7)),
+        (Family::Orb, Target::Orb(7)),
+        (Family::Projectile, Target::Projectile(7)),
+        (Family::Trident, Target::Trident(7)),
+        (Family::Rocket, Target::Rocket(7)),
+        (Family::Tnt, Target::Tnt(7)),
+        (Family::Falling, Target::Falling(7)),
+        (Family::Boat, Target::Boat(7)),
+        (Family::Cart, Target::Cart(7)),
+        (Family::ArmorStand, Target::Stand(7)),
+        (Family::ItemFrame, Target::Frame(7)),
+        (Family::Painting, Target::Painting(7)),
+        (Family::Cushion, Target::Cushion(7)),
+        (Family::Knot, Target::Knot(7)),
+        (Family::EyeOfEnder, Target::Eye(7)),
+        (Family::Hook, Target::Hook(7)),
+        (Family::Bolt, Target::Bolt(7)),
+        (Family::Crystal, Target::Crystal(7)),
+        (Family::Fangs, Target::Fangs(7)),
+        (Family::OminousSpawner, Target::Spawner(7)),
+        (Family::Cloud, Target::Cloud(7)),
+        (Family::Dragon, Target::Dragon(7)),
+        (Family::Other, Target::Other(7)),
+        (Family::General, Target::General(7)),
+    ];
+
+    #[test]
+    fn every_family_maps_to_its_target_and_back() {
+        for (family, target) in PAIRS {
+            assert_eq!(Target::from_family(family, 7), target, "{family:?}");
+            assert_eq!(target.family(), Some(family), "{target:?}");
+            assert_eq!(target.entity_id(), Some(7), "{target:?}");
+            assert_eq!(target_id(target), Some(7), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn players_and_dragon_parts_have_no_family() {
+        assert_eq!(Target::Player.family(), None);
+        assert_eq!(Target::Guest(3).family(), None);
+        assert_eq!(Target::DragonPart(7).family(), None);
+    }
+
+    #[test]
+    fn non_player_entity_id_names_entities_the_wire_can_carry() {
+        for (_, target) in PAIRS {
+            assert_eq!(target.non_player_entity_id(), Some(7), "{target:?}");
+        }
+        assert_eq!(Target::DragonPart(7).non_player_entity_id(), Some(7));
+        assert_eq!(Target::Player.non_player_entity_id(), None);
+        assert_eq!(Target::Guest(3).non_player_entity_id(), None);
+        assert_eq!(Target::Mob(u32::MAX - 4096).non_player_entity_id(), None);
+        assert_eq!(
+            Target::Mob(i32::MAX as u32).non_player_entity_id(),
+            Some(i32::MAX)
+        );
+        assert_eq!(
+            Target::Mob(i32::MAX as u32 + 1).non_player_entity_id(),
+            None
+        );
+    }
+}

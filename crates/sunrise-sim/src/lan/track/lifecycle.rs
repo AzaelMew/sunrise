@@ -231,8 +231,6 @@ pub struct TrackClock {
     pub update_interval: u32,
     pub tracking_range: u8,
     pub track_deltas: bool,
-    pub needs_sync: bool,
-    pub sync_velocity: bool,
 }
 
 impl TrackClock {
@@ -246,15 +244,11 @@ impl TrackClock {
         !self.is_never() && self.tick_count.is_multiple_of(self.update_interval)
     }
 
-    pub fn should_send(&self, data_dirty: bool) -> bool {
-        self.needs_sync || self.interval_due() || data_dirty
-    }
-
     pub fn step_tick(&mut self) {
         self.tick_count = self.tick_count.wrapping_add(1);
     }
 
-    // Vanilla `UpdateInterval.nextInterval`: NEVER resets `tick_count` to 0 and leaves `needs_sync` unchanged.
+    // Vanilla `UpdateInterval.nextInterval`: NEVER resets `tick_count` to 0.
     pub fn advance_sync_position(&mut self) {
         if self.is_never() {
             self.tick_count = 0;

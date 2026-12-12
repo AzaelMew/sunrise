@@ -280,8 +280,10 @@ pub struct Creatures {
     /// The guests (by connection) whose `ServerPlayer.tick` a mod's Pre canceled this tick:
     /// every part of it skips them (game/network/lan_actions/tick.rs).
     pub canceled_players: Vec<u32>,
-    /// Per-tick scratch retained between creature ticks.
-    pub event_buf: Vec<MobEvent>,
+    /// Emptied event buffers kept for the next mob turn.
+    pub event_buf_pool: Vec<Vec<MobEvent>>,
+    /// Emptied guest-event buffers kept for the next mob turn.
+    pub guest_buf_pool: Vec<Vec<(u32, u32, MobEvent)>>,
     pub arrow_hit_scratch: sunrise_sim::entities::arrows::ArrowHitScratch,
     pub pending: FxHashMap<&'static str, PendingMobBatch>, // LOOKUP
     /// The mobs whose own tick ran in the last `tick_creature_entities`:
@@ -306,6 +308,30 @@ pub struct Creatures {
 }
 
 impl Creatures {
+    const BUF_POOL_CAP: usize = 64;
+
+    pub fn take_event_buf(&mut self) -> Vec<MobEvent> {
+        self.event_buf_pool.pop().unwrap_or_default()
+    }
+
+    pub fn recycle_event_buf(&mut self, mut buf: Vec<MobEvent>) {
+        buf.clear();
+        if buf.capacity() != 0 && self.event_buf_pool.len() < Self::BUF_POOL_CAP {
+            self.event_buf_pool.push(buf);
+        }
+    }
+
+    pub fn take_guest_buf(&mut self) -> Vec<(u32, u32, MobEvent)> {
+        self.guest_buf_pool.pop().unwrap_or_default()
+    }
+
+    pub fn recycle_guest_buf(&mut self, mut buf: Vec<(u32, u32, MobEvent)>) {
+        buf.clear();
+        if buf.capacity() != 0 && self.guest_buf_pool.len() < Self::BUF_POOL_CAP {
+            self.guest_buf_pool.push(buf);
+        }
+    }
+
     /// Returns the cached raw mob-world hook mask, recomputing when the active hook tables change.
     pub fn mob_hook_mask(&self) -> MobHookMask {
         let key = mod_api::__private::hook_table_key();

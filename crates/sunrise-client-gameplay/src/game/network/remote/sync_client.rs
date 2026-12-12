@@ -695,9 +695,6 @@ impl crate::game::ClientGame<'_> {
                 pose.old_head_yaw = yaw;
                 pose.codec_base = position;
             }
-            if let Some(fact) = self.client.endpoint_facts.get_mut(local) {
-                fact.body = sunrise_sim::store::riding_authority::BodyAvailability::Body;
-            }
         }
         // handleMovePlayer does not change LocalPlayer.sendPosition's baseline:
         // the next tick must still report the corrected state.

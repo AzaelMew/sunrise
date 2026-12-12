@@ -835,11 +835,6 @@ pub struct Extra {
     pub lone: bool,
     /// The fish that follow this one (`AbstractSchoolingFish.schoolSize` - 1).
     pub followers: i32,
-    /// The entity section it is in and when it entered it (a global sequence):
-    /// vanilla's entity queries list the entities of a section in the order they
-    /// entered it, the sections by x, z, y.
-    pub section: [i32; 3],
-    pub section_seq: u64,
     /// A breeze's or creaking's brain (`monster_brain`).
     pub brain: Option<Box<monster_brain::Brain>>,
     /// A bee's nectar, anger, flower and hive state.
@@ -1717,7 +1712,7 @@ pub enum MobEvent {
     },
     /// `projectile` leaving its shooter at `velocity`, with the fresh entity random it was made with.
     Projectile {
-        projectile: crate::projectiles::Projectile,
+        projectile: Box<crate::projectiles::Projectile>,
         velocity: Vec3,
         random: sunrise_core::random::EntityRandom,
     },
@@ -1726,7 +1721,7 @@ pub enum MobEvent {
     BowShot {
         mob: u32,
         weapon: crate::items::ItemStack,
-        arrow: crate::projectiles::Projectile,
+        arrow: Box<crate::projectiles::Projectile>,
         velocity: Vec3,
         random: sunrise_core::random::EntityRandom,
     },
@@ -1751,7 +1746,7 @@ pub enum MobEvent {
     /// `arrow` shot from the `ammo` a mob's crossbow was charged with.
     CrossbowShot {
         ammo: crate::items::ItemStack,
-        arrow: crate::projectiles::Projectile,
+        arrow: Box<crate::projectiles::Projectile>,
         velocity: Vec3,
         random: sunrise_core::random::EntityRandom,
     },
@@ -2467,7 +2462,10 @@ impl Mob {
         row.leash = m.extra.leash;
         row.caravan = caravan::head_of(m);
         row.school = (m.extra.leader, m.extra.followers);
-        row.section = (m.extra.section, m.extra.section_seq);
+        row.section = crate::store::section_index::SectionSeat {
+            section: crate::store::section_index::section_for_position(base.position()),
+            at: 0,
+        };
         row.delay = m.extra.ints[5];
         row.hurt_by = m.ai.last_hurt_by.map(|w| (w, m.ai.last_hurt_by_time));
         row.cover = visibility::cover(m);
@@ -3168,8 +3166,6 @@ pub struct PlayerView {
     pub effects: Vec<&'static str>,
     /// The player's UUID (villagers' gossip is keyed by it).
     pub uuid: [i32; 4],
-    /// The mobs on the player's team (`isAlliedTo`): combat targeting leaves the player alone.
-    pub allies: std::sync::Arc<crate::fast_hash::FxHashSet<u32>>, // LOOKUP
     /// A LAN guest: its own client moves it, and touching mobs push it there
     /// (`EntitySelector.pushableBy` on the client).
     pub remote: bool,
@@ -4892,7 +4888,7 @@ impl Mob {
         level: &mut DamageLevel<'_>,
         events: &mut Vec<MobEvent>,
     ) -> bool {
-        self.prepare_tick(base, synced);
+        self.prepare_tick(synced);
         let mut turn = MobTurn {
             mob: self,
             base,
@@ -4911,7 +4907,7 @@ impl Mob {
         level: &mut DamageLevel<'_>,
         events: &mut Vec<MobEvent>,
     ) -> ai::UntilStab {
-        self.prepare_tick(base, synced);
+        self.prepare_tick(synced);
         neutral_anger::before_tick(self, w.game_time);
         let turn = &mut MobTurn {
             mob: self,
@@ -4952,7 +4948,7 @@ impl Mob {
         events: &mut Vec<MobEvent>,
         movement: &mut Option<ai::MobMovement>,
     ) -> ai::TickProgress {
-        self.prepare_tick(base, synced);
+        self.prepare_tick(synced);
         let turn = &mut MobTurn {
             mob: self,
             base,
@@ -4960,28 +4956,13 @@ impl Mob {
         };
         neutral_anger::tick_until_consumption(turn, w, level, events, movement)
     }
-    fn prepare_tick(&mut self, base: &EntityBase, synced: &mut MobSyncedWork) {
-        self.track_section(base);
+    fn prepare_tick(&mut self, synced: &mut MobSyncedWork) {
         // LivingEntity.tick: CombatTracker.recheckStatus.
         self.combat.recheck(synced.alive(), self.age);
         let (mut arrows, mut stingers) = (synced.arrows(), synced.stingers());
         if self.extra.stuck.tick(&mut arrows, &mut stingers) {
             synced.set_arrows(arrows);
             synced.set_stingers(stingers);
-        }
-    }
-    /// The section the mob is in, noted when it changes (`EntitySection` lists).
-    fn track_section(&mut self, base: &EntityBase) {
-        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let at = base.position();
-        let section = [
-            (at.x.floor() as i32) >> 4,
-            (at.y.floor() as i32) >> 4,
-            (at.z.floor() as i32) >> 4,
-        ];
-        if self.extra.section_seq == 0 || section != self.extra.section {
-            self.extra.section = section;
-            self.extra.section_seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
     pub(crate) fn distance_to(&self, base: &EntityBase, p: [f64; 3]) -> f64 {
@@ -9406,5 +9387,21 @@ mod seen_into_tests {
         reuse(&mut row, &villager, &none);
         assert_eq!(Arc::as_ptr(row.villager.as_ref().unwrap()), held);
         assert_eq!(row.effects.len(), 2);
+    }
+}
+#[cfg(test)]
+mod mob_event_size_tests {
+    use super::MobEvent;
+
+    #[test]
+    fn a_mob_event_does_not_embed_a_projectile_by_value() {
+        let (event, projectile) = (
+            std::mem::size_of::<MobEvent>(),
+            std::mem::size_of::<crate::projectiles::Projectile>(),
+        );
+        assert!(
+            event < projectile,
+            "MobEvent {event} B, Projectile {projectile} B"
+        );
     }
 }

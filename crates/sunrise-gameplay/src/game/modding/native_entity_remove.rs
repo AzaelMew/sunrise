@@ -548,14 +548,6 @@ impl crate::game::ServerGame<'_> {
                 | Target::Eye(id)
                 | Target::Orb(id)
                 | Target::Painting(id) => {
-                    let family = match t {
-                        Target::Falling(_) => Family::Falling,
-                        Target::Rocket(_) => Family::Rocket,
-                        Target::Fangs(_) => Family::Fangs,
-                        Target::Eye(_) => Family::EyeOfEnder,
-                        Target::Orb(_) => Family::Orb,
-                        _ => Family::Painting,
-                    };
                     #[cfg(feature = "state-digest")]
                     let kind = entity_key_of(&lp.common.lv.store, id)
                         .and_then(|key| lp.common.lv.store.base(key))
@@ -564,7 +556,9 @@ impl crate::game::ServerGame<'_> {
                                 base.kind,
                             )
                         });
-                    if self.remove_family_body(lp, id, family) {
+                    if t.family()
+                        .is_some_and(|family| self.remove_family_body(lp, id, family))
+                    {
                         #[cfg(feature = "state-digest")]
                         if let Some(kind) = kind {
                             crate::game::record_departure!(

@@ -95,21 +95,33 @@ impl crate::game::ClientGame<'_> {
         } else {
             Holder::Entity(p.id as u32)
         };
-        let replace = self.tracks_remote_entity(p.id);
-        self.spawn_entity_with_uuid(lp, p.id, uuid, kind, p.position, rotation);
-        let added = self.client.replicas.key_by_wire_i32(p.id);
-        if let Some(key) = added {
+        if let Some(key) = self.spawn_entity_with_uuid(lp, p.id, uuid, kind, p.position, rotation) {
             self.client.replicas.remove_cart_lerp(key);
             if let Some(pose) = self.client.replicas.live_pose_mut(key) {
                 pose.linear = None;
             }
+            // The object or projectile family places its body on this replica, never a second admission.
+            let slot = Slot::Added(key);
+            let placed = match self
+                .place_remote_object(lp, slot, p.id, uuid, kind, p.position, rotation, p.data)
+            {
+                Placement::NotFamily => {
+                    self.place_remote_projectile(lp, slot, kind, &p, (rotation[0], rotation[1]))
+                }
+                placed => placed,
+            };
+            if placed == Placement::Refused {
+                // The family discarded the entity in `recreateFromPacket`: no generic replica stays behind.
+                self.retire_replica(lp, p.id);
+                if let Some(r) = self.client.remote.as_mut()
+                    && r.level_entity_uuids.remove(&p.id) == Some(p.uuid)
+                    && r.level_uuids.get(&p.uuid) == Some(&p.id)
+                {
+                    r.level_uuids.remove(&p.uuid);
+                }
+                return;
+            }
         }
-        // The object or projectile adopts this replica rather than retiring it for a second admission.
-        self.client.replicas.set_added(added);
-        if !self.spawn_remote_object_with_uuid(lp, p.id, uuid, kind, p.position, rotation, p.data) {
-            self.spawn_added_projectile(lp, &p, kind, (rotation[0], rotation[1]), replace);
-        }
-        self.client.replicas.set_added(None);
         // The constructor's `EntityEvent.Size` comes after replica attach and before `EntityConstructing`.
         let constructed = self.native_constructing_size(lp, p.id as u32, kind);
         self.initialize_entity(lp, holder, kind);
@@ -147,7 +159,8 @@ impl crate::game::ClientGame<'_> {
             pose.codec_base = Vec3::new(x, y, z);
         }
         let authoritative = key.is_some_and(|key| {
-            let facts = ReplicaFacts::new(&self.client.replicas, &self.client.endpoint_facts);
+            let source = self.live_fact_source(false);
+            let facts = ReplicaFacts::new(&self.client.replicas, &source);
             is_local_instance_authoritative(
                 self.client.replica_store.view().riding(),
                 ClientOccupant(key),
@@ -597,6 +610,9 @@ use sunrise_sim::store::occupant::ClientOccupant;
 use sunrise_sim::store::riding_authority::{Side, is_local_instance_authoritative};
 
 use crate::game::client_side::replicas::HeadRotationStep;
+
+#[cfg(feature = "client")]
+use crate::game::client_side::remote_objects::{Placement, Slot};
 
 use sunrise_gameplay_common::game::side_ops::presentation::PresentationSideGameExt as _;
 

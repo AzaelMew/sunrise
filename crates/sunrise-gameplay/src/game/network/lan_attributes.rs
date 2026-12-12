@@ -8,13 +8,78 @@ use sunrise_items::items::ItemStack;
 use sunrise_items::items::Items;
 use sunrise_protocol::packets::play::{AttributeModifier, AttributeSnapshot};
 use sunrise_sim::{
-    lan::attributes::{add_modifier, instance, operation_id, operation_named, syncable_snapshots},
+    lan::attributes::{instance, operation_id, operation_named, syncable_snapshots},
+    living_attributes::LivingAttributes,
     mobs::{
         GearKnockback, Mob, MobSyncedRef, Species,
-        finalize::{self, Attr, Op},
+        finalize::{self, Attr, Op, equipment_attribute_seed},
         strider, witch,
     },
 };
+use sunrise_world::attribute_map::ValueKind;
+use sunrise_world::attributes::Modifier;
+
+/// The ids of the speed modifiers [`speed_transients`] reads, in its order.
+const SPEED_TRANSIENTS: [&str; 4] = [
+    "minecraft:baby",
+    "minecraft:drinking",
+    "minecraft:suffocating",
+    "minecraft:sprinting",
+];
+
+/// Each of [`SPEED_TRANSIENTS`]' amount and operation on the mob now, or None while its state is off.
+fn speed_transients(m: &Mob, mob_synced: MobSyncedRef<'_>) -> [Option<(f64, Op)>; 4] {
+    [
+        finalize::transient(m, Attr::MovementSpeed).filter(|(_, op)| *op == Op::AddMultipliedBase),
+        witch::drinking_modifier(m),
+        strider::suffocating_modifier(m),
+        mob_synced
+            .sprinting()
+            .then_some((f64::from(0.3f32), Op::AddMultipliedTotal)),
+    ]
+}
+
+/// A horse's rolled jump strength (`vector[0]`) when no stored base records it.
+fn rolled_jump_base(m: &Mob) -> Option<f64> {
+    let rolled = matches!(
+        m.species(),
+        Species::Horse | Species::SkeletonHorse | Species::ZombieHorse
+    );
+    let jump_base = m
+        .extra
+        .attributes
+        .as_deref()
+        .is_some_and(|s| s.bases.iter().any(|(a, _)| *a == Attr::JumpStrength));
+    (rolled && !jump_base && m.extra.vector[0] > 0.0).then_some(m.extra.vector[0])
+}
+
+/// Whether a held modifier is the wanted one, amount compared by bits.
+fn same_modifier(held: Option<(f64, Op)>, wanted: Option<(f64, Op)>) -> bool {
+    match (held, wanted) {
+        (Some((a, x)), Some((b, y))) => a.to_bits() == b.to_bits() && x == y,
+        (held, wanted) => held.is_none() && wanted.is_none(),
+    }
+}
+
+fn wire_modifier(id: &str, amount: f64, op: Op) -> AttributeModifier {
+    AttributeModifier {
+        id: id.into(),
+        amount,
+        operation: operation_id(op.into()),
+    }
+}
+
+/// The modifier at the end of `attribute`'s snapshot, moved there if it is already in it.
+fn add_last(
+    out: &mut Vec<AttributeSnapshot>,
+    attribute: i32,
+    base: f64,
+    modifier: AttributeModifier,
+) {
+    let snapshot = instance(out, attribute, base);
+    snapshot.modifiers.retain(|m| m.id != modifier.id);
+    snapshot.modifiers.push(modifier);
+}
 
 /// `EquipmentSlotGroup.test`: whether a modifier's slot group covers a slot.
 /// For one snapshot of the mobs, each type's movement speed: its synced
@@ -121,14 +186,7 @@ impl ServerGame<'_> {
             .unwrap_or(0.0)
     }
 
-    /// A mob's synced instances: the live attribute map's (#941) — what
-    /// finalizeSpawn set, `/attribute` changed, the save loaded and every
-    /// worn or held stack granted, its base and each modifier exactly once,
-    /// as the map holds them, the stored effect modifiers among them
-    /// (`Mob::set_effect_modifiers`: a mob has no instance of the attributes
-    /// of the other effects, Haste's and Luck's) — plus movement speed (its
-    /// first `aiStep` reads it, `LivingEntity.removeFrost`, and no stack
-    /// granted one) and the baby speed modifier, which no map holds.
+    /// A mob's pairing instances: its live map's syncable ones (#941) plus movement speed, which its first `aiStep` creates, each modifier once.
     pub fn mob_attributes(
         &self,
         m: &Mob,
@@ -185,76 +243,133 @@ impl ServerGame<'_> {
         // AbstractHorse.randomizeAttributes rolls a horse's jump strength as
         // its base (kept in `vector[0]`), so the instance is synced: its
         // rider's client jumps it (`getCustomJump`).
-        let rolled = matches!(
-            m.species(),
-            Species::Horse | Species::SkeletonHorse | Species::ZombieHorse
-        );
-        let jump_base = m
-            .extra
-            .attributes
-            .as_deref()
-            .is_some_and(|s| s.bases.iter().any(|(a, _)| *a == Attr::JumpStrength));
-        if rolled
-            && !jump_base
-            && m.extra.vector[0] > 0.0
+        if let Some(jump) = rolled_jump_base(m)
             && let Some(a) = self.synced_attribute(kind, Attr::JumpStrength.id())
         {
-            instance(out, a, m.extra.vector[0]).base = m.extra.vector[0];
+            instance(out, a, jump).base = jump;
         }
-        // The baby modifier goes before the effects' stored ones: `setBaby`
-        // runs at spawn and the effects come later, so that is the
-        // instance's insertion order in the common case (a loaded baby runs
-        // `setBaby` after its saved modifiers, which the store cannot tell
-        // apart).
-        if let (Some((a, base)), Some((amount, Op::AddMultipliedBase))) =
-            (speed, finalize::transient(m, Attr::MovementSpeed))
-        {
-            add_before_effects(
-                out,
-                a,
-                base,
-                AttributeModifier {
-                    id: "minecraft:baby".into(),
-                    amount,
-                    operation: 1,
-                },
-            );
+        let Some((a, base)) = speed else {
+            return;
+        };
+        let [baby, drinking, suffocating, sprinting] = speed_transients(m, mob_synced);
+        // `setBaby` runs at spawn, before any effect, so the baby modifier goes before the effects' ones.
+        if let Some((amount, op)) = baby {
+            add_before_effects(out, a, base, wire_modifier(SPEED_TRANSIENTS[0], amount, op));
         }
-        // Witch.setUsingItem / Strider.setSuffocating: their speed modifiers, added while the state lasts.
-        if let Some((a, base)) = speed {
-            let states = [
-                ("minecraft:drinking", witch::drinking_modifier(m)),
-                ("minecraft:suffocating", strider::suffocating_modifier(m)),
-            ];
-            for (id, state) in states {
-                if let Some((amount, op)) = state {
-                    add_modifier(
-                        out,
-                        a,
-                        base,
-                        AttributeModifier {
-                            id: id.into(),
-                            amount,
-                            operation: operation_id(op.into()),
-                        },
-                    );
+        // Witch.setUsingItem, Strider.setSuffocating and LivingEntity.setSprinting re-add theirs when the state starts.
+        let states = [drinking, suffocating, sprinting];
+        for (id, state) in SPEED_TRANSIENTS[1..].iter().zip(states) {
+            if let Some((amount, op)) = state {
+                add_last(out, a, base, wire_modifier(id, amount, op));
+            }
+        }
+    }
+
+    /// Keeps a mob's state speed modifiers and rolled jump base in its live map, dirtying the instance as `AttributeInstance` does on each change.
+    pub(in crate::game::server_side) fn sync_mob_transient_attributes(
+        &self,
+        m: &mut Mob,
+        mob_synced: MobSyncedRef<'_>,
+    ) {
+        let wanted = speed_transients(m, mob_synced);
+        let jump = rolled_jump_base(m);
+        let speed = Attr::MovementSpeed.id();
+        if m.extra.live.built().is_none() {
+            for (id, want) in SPEED_TRANSIENTS.into_iter().zip(wanted) {
+                if want.is_none() {
+                    m.extra.live.keep_transient(speed, id, None);
                 }
             }
         }
-        // LivingEntity.setSprinting: SPEED_MODIFIER_SPRINTING (a dashing cat or
-        // ocelot), removed and added again each time it starts, so it comes
-        // after an effect given before the dash.
-        if let (true, Some((a, base))) = (mob_synced.sprinting(), speed) {
-            add_modifier(
-                out,
-                a,
-                base,
-                AttributeModifier {
-                    id: "minecraft:sprinting".into(),
-                    amount: f64::from(0.3f32),
-                    operation: 2,
+        let held = |live: &LivingAttributes, id: &str| {
+            live.built()
+                .and_then(|map| map.modifiers(speed))
+                .and_then(|modifiers| modifiers.iter().find(|x| x.id() == id))
+                .map(|x| (x.amount(), Op::from(x.operation())))
+        };
+        let settled = wanted.iter().all(Option::is_none)
+            && jump.is_none()
+            && m.extra.live.built().is_none_or(|map| {
+                map.modifiers(speed)
+                    .is_none_or(|all| !all.iter().any(|x| SPEED_TRANSIENTS.contains(&x.id())))
+            });
+        if settled {
+            return;
+        }
+        let catalog = self.common.motion.attributes();
+        let mut live = std::mem::take(&mut m.extra.live);
+        for (id, want) in SPEED_TRANSIENTS.into_iter().zip(wanted) {
+            let now = held(&live, id);
+            if same_modifier(now, want) {
+                continue;
+            }
+            let Some((amount, op)) = want else {
+                live.edit(
+                    catalog,
+                    &m.kind.id,
+                    speed,
+                    false,
+                    || equipment_attribute_seed(m),
+                    |inst, obs| inst.remove(id, obs),
+                );
+                live.keep_transient(speed, id, None);
+                continue;
+            };
+            let modifier = Modifier::new(id, amount, op.into()).expect("vanilla speed modifier id");
+            let added = live.edit(
+                catalog,
+                &m.kind.id,
+                speed,
+                false,
+                || equipment_attribute_seed(m),
+                |inst, obs| {
+                    let kept = inst
+                        .modifier(id)
+                        .map(|x| (x.amount(), Op::from(x.operation())));
+                    if same_modifier(kept, want) {
+                        return Ok(());
+                    }
+                    inst.remove(id, obs)?;
+                    inst.add_transient(modifier.clone(), obs)
                 },
             );
+            if added.is_some() {
+                live.keep_transient(speed, id, Some(modifier));
+            }
+        }
+        if let Some(jump) = jump {
+            let name = Attr::JumpStrength.id();
+            let base = live
+                .built()
+                .and_then(|map| map.value(map.key(name), ValueKind::Base).ok());
+            if base != Some(jump) {
+                live.edit(
+                    catalog,
+                    &m.kind.id,
+                    name,
+                    false,
+                    || equipment_attribute_seed(m),
+                    |inst, obs| inst.set_base_value(jump, obs),
+                );
+            }
+        }
+        m.extra.live = live;
+    }
+
+    /// [`Self::sync_mob_transient_attributes`] for every live mob of the level, before its tracked states are read.
+    pub(in crate::game::server_side) fn sync_level_mob_transient_attributes(
+        &self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        let lv = &mut lp.common.lv;
+        for (key, m) in lv.bodies.mobs.iter_mut() {
+            if m.removed || lv.store.base(key).is_none_or(|base| base.is_removed()) {
+                continue;
+            }
+            let Some(synced) = sunrise_sim::mobs::mob_synced_ref(&lv.store, key) else {
+                continue;
+            };
+            self.sync_mob_transient_attributes(m, synced);
         }
     }
 
@@ -352,8 +467,7 @@ impl ServerGame<'_> {
     }
 }
 
-/// [`add_modifier`] placed before the instance's first effect modifier
-/// (`minecraft:effect.<name>`, stored when the effect was added).
+/// The modifier placed (or moved) before the instance's first `minecraft:effect.<name>` modifier.
 fn add_before_effects(
     out: &mut Vec<AttributeSnapshot>,
     attribute: i32,
@@ -361,10 +475,7 @@ fn add_before_effects(
     modifier: AttributeModifier,
 ) {
     let snapshot = instance(out, attribute, base);
-    if let Some(m) = snapshot.modifiers.iter_mut().find(|m| m.id == modifier.id) {
-        *m = modifier;
-        return;
-    }
+    snapshot.modifiers.retain(|m| m.id != modifier.id);
     let at = snapshot
         .modifiers
         .iter()

@@ -11,6 +11,11 @@ use sunrise_sim::store::{
     occupant::ServerOccupant,
 };
 
+/// `FallingBlockEntity.teleport`'s `fromOrToEnd`: the source and destination differ and one is the End.
+fn crosses_end(source: Dim, destination: Dim) -> bool {
+    source != destination && (source == Dim::End || destination == Dim::End)
+}
+
 impl crate::game::ServerGame<'_> {
     /// The end of a piston's `Entity.move(MoverType.PISTON, …)` for falling block `key` after a step of `moved`: `checkFallDamage`.
     pub(in crate::game) fn finish_falling_piston_move(
@@ -180,9 +185,16 @@ impl crate::game::ServerGame<'_> {
         let Some(base) = lp.common.lv.store.base(key) else {
             return Ok(FallStep::Gone);
         };
-        let (id, from) = (base.id.get(), base.position());
+        let (id, from, root) = (
+            base.id.get(),
+            base.position(),
+            crate::game::server_side::actors::ActorRef::Entity(base.id),
+        );
         if self.common.res.facts().is_air(f.state) {
             return Ok(FallStep::Gone);
+        }
+        if self.awaits_end_crossing(lp, root) {
+            return Ok(FallStep::Falling);
         }
         f.previous = from;
         f.age = f.age.wrapping_add(1);
@@ -389,9 +401,53 @@ impl crate::game::ServerGame<'_> {
         }
         self.entity_powder_snow_particles(lp, from, next, f.bounds_at(next), *velocity, false);
         // FallingBlockEntity.tick handles its portal after the move's block effects; a crossing it records keeps the block falling in its level until the transfer drains.
-        if self.falling_through_portal(lp, key, f).is_some() {
-            return Ok(FallStep::Falling);
+        let Some(destination) = self.falling_through_portal(lp, key, f) else {
+            return Ok(self.fall_landing(lp, f, velocity, next));
+        };
+        Ok(self.fall_crossing(lp, key, f, velocity, next, destination))
+    }
+
+    /// `FallingBlockEntity.teleport`: only a crossing into or out of the End keeps the source's landing tick (`forceTickAfterTeleportToDuplicate`), run on a copy so the traveller stays whole for the arrival copy.
+    fn fall_crossing(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        f: &FallingBlock,
+        velocity: &Vec3,
+        next: Vec3,
+        destination: Dim,
+    ) -> FallStep {
+        if crosses_end(lp.common.lv.dim(), destination) {
+            let (mut source, mut source_velocity) = (f.clone(), *velocity);
+            let step = self.fall_landing(lp, &mut source, &mut source_velocity, next);
+            if !matches!(step, FallStep::Falling) {
+                self.finish_falling_step(lp, key, step, source);
+            }
         }
+        FallStep::Falling
+    }
+
+    /// Whether the falling block `root` waits to cross into or out of the End: its source landing already ran, so it holds still until the transfer drains.
+    fn awaits_end_crossing(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        root: crate::game::server_side::actors::ActorRef,
+    ) -> bool {
+        let source = lp.common.lv.dim();
+        let pending = &self.server.portals.pending;
+        pending
+            .iter()
+            .any(|p| p.root == root && crosses_end(source, p.plan.dim))
+    }
+
+    /// The rest of `FallingBlockEntity.tick` after its portal: the drop out of the world, the landing decision and the air drag.
+    fn fall_landing(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        f: &mut FallingBlock,
+        velocity: &mut Vec3,
+        next: Vec3,
+    ) -> FallStep {
         let y = next.y.floor() as i32;
         let outside = y <= lp.common.lv.world.bottom_y() || y >= lp.common.lv.world.top_y();
         if !f.ground.on_ground && (f.age > 100 && outside || f.age > 600) {
@@ -400,11 +456,11 @@ impl crate::game::ServerGame<'_> {
                 .ui
                 .rules
                 .bool_at(sunrise_game_data::gamerules::vanilla::ENTITY_DROPS);
-            return Ok(if f.drop_item && entity_drops {
+            return if f.drop_item && entity_drops {
                 FallStep::Dropped(next)
             } else {
                 FallStep::Gone
-            });
+            };
         }
         if f.ground.on_ground {
             let pos = [
@@ -416,13 +472,14 @@ impl crate::game::ServerGame<'_> {
             *velocity = velocity.multiply(Vec3::new(0.7, -0.5, 0.7));
             let at = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
             if &*self.common.res.facts().get(at).name != "minecraft:moving_piston" {
-                return Ok(FallStep::Landed(pos));
+                return FallStep::Landed(pos);
             }
         }
         // Entity.scale(getAirDrag()): 0.98F, widened before it scales motion.
         *velocity = sunrise_sim::entity_rules::scale_air_drag(*velocity);
-        Ok(FallStep::Falling)
+        FallStep::Falling
     }
+
     /// `Entity.spawnAtLocation`: an item entity where the block was.
     pub(in crate::game::server_side) fn drop_falling_block(
         &mut self,
@@ -445,3 +502,130 @@ impl crate::game::ServerGame<'_> {
 }
 
 use sunrise_gameplay_common::game::entity_common::EntityCommonGameExt1 as _;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::server_side::{
+        actors::ActorRef,
+        nether_portal::{PendingPortal, Plan},
+        server_travel::TravelCause,
+    };
+    use sunrise_core::position::BlockPos;
+
+    fn resting_sand(state: BlockStateId, at: Vec3) -> FallingBlock {
+        let mut block = FallingBlock {
+            size_answer: None,
+            ground: Default::default(),
+            fire_ticks: 0,
+            sync_velocity: false,
+            attachment_lifetime: Default::default(),
+            rotation: [0.0; 2],
+            state,
+            blocks_building: true,
+            start_pos: BlockPos::new(0, 65, 0),
+            previous: at,
+            age: 0,
+            no_gravity: false,
+            portal: Default::default(),
+            drop_item: false,
+            fall_distance: 0.0,
+            stuck: Vec3::ZERO,
+            damage: Default::default(),
+            saved: None,
+        };
+        block.ground.on_ground = true;
+        block
+    }
+
+    /// A sand block at rest on the ground crossing towards `destination`: whether its source landing placed the block, and whether the traveller stayed live and whole.
+    fn crossing_lands(destination: Dim) -> (bool, bool) {
+        let mut outcome = (false, false);
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.with_turn(|game, lp| {
+                lp.common.lv.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+                );
+                let sand = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:sand")
+                    .unwrap();
+                let at = Vec3::new(0.5, 65.0, 0.5);
+                let base = EntityBase::new(
+                    mod_api::EntityId::new(71).unwrap(),
+                    mod_api::__private::entity_types::FALLING_BLOCK,
+                    [0, 0, 0, 71],
+                    at,
+                    sunrise_sim::store::base::DEFAULT_MAX_AIR,
+                );
+                let body = resting_sand(sand, at);
+                let key = game.admit_new_falling(lp, base, ColdBase::new(), body.clone());
+                let velocity = Vec3::new(0.0, -0.5, 0.0);
+                let step = game.fall_crossing(lp, key, &body, &velocity, at, destination);
+                let placed = lp.common.lv.world.block(0, 65, 0) == sand;
+                let live = lp
+                    .common
+                    .lv
+                    .store
+                    .base(key)
+                    .is_some_and(|base| !base.is_removed())
+                    && lp.common.lv.bodies.falling.contains(key);
+                outcome = (placed, live && matches!(step, FallStep::Falling));
+            });
+        });
+        outcome
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_block_crossing_into_the_end_lands_in_its_source_and_stays_for_its_copy() {
+        assert_eq!(crossing_lands(Dim::End), (true, true));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_block_crossing_through_a_nether_portal_does_not_land_in_its_source() {
+        assert_eq!(crossing_lands(Dim::Nether), (false, true));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn only_a_block_waiting_on_an_end_crossing_holds_still() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.with_turn(|game, lp| {
+                let root = ActorRef::Entity(mod_api::EntityId::new(71).unwrap());
+                let plan_to = |dim, end| Plan {
+                    dim,
+                    approximate: BlockPos::new(0, 64, 0),
+                    entry_x_axis: true,
+                    offset: Vec3::ZERO,
+                    width: 0.98,
+                    height: 0.98,
+                    end,
+                    from_end: false,
+                };
+                assert!(!game.awaits_end_crossing(lp, root));
+                let nether = plan_to(Dim::Nether, false);
+                let cause = TravelCause::of_plan(&nether);
+                game.server.portals.pending.push(PendingPortal {
+                    root,
+                    plan: nether,
+                    cause,
+                });
+                assert!(!game.awaits_end_crossing(lp, root));
+                let end = plan_to(Dim::End, true);
+                let cause = TravelCause::of_plan(&end);
+                game.server.portals.pending.clear();
+                game.server.portals.pending.push(PendingPortal {
+                    root,
+                    plan: end,
+                    cause,
+                });
+                assert!(game.awaits_end_crossing(lp, root));
+            });
+        });
+    }
+}

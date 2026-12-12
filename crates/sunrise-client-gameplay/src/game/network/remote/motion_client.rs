@@ -182,7 +182,8 @@ impl crate::game::ClientGame<'_> {
     /// The vehicle this client's player directly controls and moves.
     pub fn driven_mount_key(&self) -> Option<EntityKey> {
         let (local, _) = self.client.replicas.local()?;
-        let facts = ReplicaFacts::new(&self.client.replicas, &self.client.endpoint_facts);
+        let source = self.live_fact_source(false);
+        let facts = ReplicaFacts::new(&self.client.replicas, &source);
         self.client
             .replica_store
             .view()

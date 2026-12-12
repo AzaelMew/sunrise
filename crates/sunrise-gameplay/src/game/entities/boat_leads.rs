@@ -18,6 +18,7 @@ use sunrise_core::position::BlockPos;
 use sunrise_gameplay_common::game::GameGameExt3;
 use sunrise_gameplay_common::game::boats_common::Boat;
 use sunrise_gameplay_common::game::item_abilities::ability::SHEARS_HARVEST;
+use sunrise_gameplay_common::leash_knot::{PendingLeash, settle_pending_leash};
 use sunrise_sim::mobs::leash::{self, Holder, HolderState, Pending};
 use sunrise_sim::store::{base::EntityBase, key::EntityKey};
 
@@ -421,9 +422,7 @@ impl ServerGame<'_> {
         }
     }
 
-    /// `Leashable.restoreLeashFromSave`: a holder read from a save becomes
-    /// real once its entity is found; one that never shows up in 100 ticks
-    /// drops the lead.
+    /// `Leashable.restoreLeashFromSave` in the boat's own level: a player holder counts only while resident here.
     pub(in crate::game::server_side) fn restore_boat_leash(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -434,15 +433,10 @@ impl ServerGame<'_> {
         let found = match pending {
             Pending::Knot(p) => Some((Holder::Knot(p), None)),
             Pending::Uuid(u) => {
-                let guest = self.server.lan.as_ref().is_some_and(|h| {
-                    h.hub
-                        .guests
-                        .iter()
-                        .any(|g| sunrise_sim::lan::playerdata::uuid_ints(g.uuid) == u)
-                });
-                if guest
-                    || (self.common.level.player_uuid == Some(u) && lp.common.pl.player.is_some())
-                {
+                let player_here = self.leash_guest_here(lp, u).unwrap_or(
+                    self.common.level.player_uuid == Some(u) && lp.common.pl.player.is_some(),
+                );
+                if player_here {
                     Some((Holder::Player, Some(u)))
                 } else {
                     self.mob_by_uuid(lp, u)
@@ -452,21 +446,24 @@ impl ServerGame<'_> {
                 }
             }
         };
-        if let Some((holder, player)) = found {
-            // The boat is out of the list while it ticks: its own knot is
-            // made here, not found by `lead_fences`.
-            b.leash_knot_id = if let Holder::Knot(fence) = holder {
-                self.forget_untied_knots(lp);
-                Some(self.tie_knot(lp, fence))
-            } else {
-                None
-            };
-            b.leash = Some(holder);
-            b.leash_player = player;
-            b.leash_pending = None;
-        } else if b.age > 100 {
-            b.leash_pending = None;
-            self.drop_lead_item(lp, pos.components());
+        match settle_pending_leash(found, i64::from(b.age)) {
+            PendingLeash::Tie(holder, player) => {
+                // The boat is out of the list while it ticks: its own knot is made here, not found by `lead_fences`.
+                b.leash_knot_id = if let Holder::Knot(fence) = holder {
+                    self.forget_untied_knots(lp);
+                    Some(self.tie_knot(lp, fence))
+                } else {
+                    None
+                };
+                b.leash = Some(holder);
+                b.leash_player = player;
+                b.leash_pending = None;
+            }
+            PendingLeash::DropLead => {
+                b.leash_pending = None;
+                self.drop_lead_item(lp, pos.components());
+            }
+            PendingLeash::Wait => {}
         }
     }
 

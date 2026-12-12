@@ -8,6 +8,8 @@ use super::{
     player_parts::NO_RECORD,
 };
 use crate::fast_hash::FxHashSet;
+use crate::store::{entity_store::EntityStore, occupant::ServerOccupant};
+use mod_api::EntityId;
 use sunrise_protocol::{
     buf::Reader,
     ids::play::clientbound as ids,
@@ -33,24 +35,54 @@ impl Hub {
     ) {
         // LOOKUP
         let present: FxHashSet<i32> = if sounds.iter().any(|sound| sound.entity.is_some()) {
-            entities
-                .iter()
-                .map(|e| e.id)
-                .chain(
-                    self.guests
-                        .iter()
-                        .filter(|g| self.here(level, g))
-                        .map(|g| g.entity_id),
-                )
-                .collect()
+            entities.iter().map(|e| e.id).collect()
         } else {
             FxHashSet::default()
+        };
+        self.prepare_captured_sounds_with(level, sounds, players, |id| present.contains(&id));
+    }
+
+    /// [`Self::prepare_captured_sounds`] after the entity walk: emitters are looked up live in `store`.
+    pub fn prepare_captured_sounds_in_store(
+        &self,
+        level: HubLevelId,
+        sounds: &mut Vec<sunrise_game_data::sound_source::ServerSound>,
+        store: &EntityStore<ServerOccupant>,
+        players: &impl PlayerBodies,
+    ) {
+        self.prepare_captured_sounds_with(level, sounds, players, |id| {
+            let Some(id) = u32::try_from(id).ok().and_then(EntityId::new) else {
+                return false;
+            };
+            match store.by_id(id) {
+                Some(ServerOccupant::Entity(key)) => {
+                    store.base(key).is_some_and(|b| !b.is_removed())
+                }
+                Some(ServerOccupant::Player(body)) => store.player_body(body).is_some(),
+                None => false,
+            }
+        });
+    }
+
+    fn prepare_captured_sounds_with(
+        &self,
+        level: HubLevelId,
+        sounds: &mut Vec<sunrise_game_data::sound_source::ServerSound>,
+        players: &impl PlayerBodies,
+        in_level: impl Fn(i32) -> bool,
+    ) {
+        let present = |id: i32| {
+            in_level(id)
+                || self
+                    .guests
+                    .iter()
+                    .any(|g| g.entity_id == id && self.here(level, g))
         };
         let early = sounds
             .iter()
             .position(|sound| {
                 sound.entity.is_some_and(|id| {
-                    present.contains(&(id as i32))
+                    present(id as i32)
                         && self.guests.iter().any(|g| {
                             self.here(level, g)
                                 && g.entity_id as u32 != id

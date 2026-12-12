@@ -1,6 +1,6 @@
 use crate::game::commands_common::Target;
 use std::collections::{HashMap, HashSet};
-use sunrise_core::{geometry::Vec3, nbt::Tag};
+use sunrise_core::{fast_hash::FxHashSet, geometry::Vec3, nbt::Tag};
 
 /// What Sunrise remembers about loaded entities to save them faithfully.
 #[derive(Default)]
@@ -22,11 +22,11 @@ pub struct EntityMemory {
     /// Vehicle destruction is logically visible before its passenger callbacks.
     pub destroying_vehicles: HashSet<Target>,
     /// Bodies that set `Entity.syncPosition` this tick, cleared after tracking.
-    pub sync_body_position: HashSet<u32>,
+    pub sync_body_position: FxHashSet<u32>, // LOOKUP
     /// Entities that set `Entity.needsSync` this tick, cleared after tracking.
-    pub needs_sync_entities: HashSet<u32>,
+    pub needs_sync_entities: FxHashSet<u32>, // LOOKUP
     /// Entities that set `Entity.syncVelocity` this tick, cleared after tracking.
-    pub sync_velocity_entities: HashSet<u32>,
+    pub sync_velocity_entities: FxHashSet<u32>, // LOOKUP
     /// `Entity.pistonDeltas` and `pistonDeltasGameTime` for entities whose struct keeps no field for it.
     pub piston_movement: HashMap<u32, sunrise_world::piston_movement::PistonMovement>,
     /// Entities of types Sunrise does not simulate, kept per chunk and written back unchanged.

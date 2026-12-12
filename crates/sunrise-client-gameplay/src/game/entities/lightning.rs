@@ -7,7 +7,7 @@
 use crate::game::ClientGame;
 use mod_api::__private::entity_types as vt;
 use sunrise_core::geometry::{Aabb, Vec3};
-use sunrise_core::random::RandomSource;
+use sunrise_core::random::{EntityRandom, RandomSource};
 use sunrise_gameplay_common::game::lightning_common::Bolt;
 use sunrise_sim::store::key::EntityKey;
 
@@ -20,6 +20,20 @@ impl ClientGame<'_> {
         let at = Vec3::new(at[0], at[1], at[2]);
         let key =
             self.admit_object_replica(lp, id, vt::LIGHTNING_BOLT, at, [0.0; 2], Aabb::new(at, at));
+        self.put_bolt(lp, key, bolt, random);
+    }
+    /// `spawn_remote_bolt` on the replica `AddEntity` admitted at `key`.
+    pub fn place_remote_bolt(&mut self, lp: &mut crate::game::ClientTurn, key: EntityKey) {
+        let (bolt, random, _) = Bolt::new(true);
+        self.put_bolt(lp, key, bolt, random);
+    }
+    fn put_bolt(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: EntityKey,
+        bolt: Bolt,
+        random: EntityRandom,
+    ) {
         if let Some(own) = self.client.replica_store.random_mut(key) {
             *own = random;
         }
@@ -28,7 +42,6 @@ impl ClientGame<'_> {
     }
     /// Client-side `LightningBolt.tick`: thunder/impact sounds and sky flash.
     pub fn client_tick_bolts(&mut self, lp: &mut crate::game::ClientTurn) {
-        let _save_lease = sunrise_gameplay_common::game::transactions::SaveGateLease::enter();
         let keys: Vec<EntityKey> = lp.common.lv.bodies.bolts.iter().map(|(k, _)| k).collect();
         for key in keys {
             let Some(base) = self.client.replica_store.base(key) else {

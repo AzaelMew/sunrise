@@ -23,7 +23,6 @@ use sunrise_sim::{
     projectiles::{Hit, Projectile, ProjectileKind},
     store::{
         base::EntityBase,
-        family::Family,
         key::EntityKey,
         occupant::ServerOccupant,
         query::{QueryControl, QueryHit, QueryRoute},
@@ -546,8 +545,7 @@ impl ServerGame<'_> {
                     1.0,
                     source,
                 );
-                self.commit_base(lp, key, &base);
-                self.write_back_mob(lp, key, Some(&synced));
+                self.settle_mob_row(lp, key, Some(&base), Some(&synced));
                 let Some((key, hurt)) = self.complete_mob_hurt(lp, key, hurt) else {
                     return;
                 };
@@ -764,58 +762,15 @@ impl ServerGame<'_> {
                 continue;
             }
             let feet = base.position();
-            let bodies = &lp.common.lv.bodies;
-            let rule = match family {
-                Family::Mob => lp.common.lv.bodies.mobs.get_mut(key).and_then(|mob| {
+            let rule = sunrise_gameplay_common::level_body!(
+                wind, get, lp.common.lv.bodies, family, key,
+                mob = ref(lp.common.lv.bodies.mobs.get_mut(key).and_then(|mob| {
                     let synced = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)?;
-                    wind_rule(
-                        &sunrise_sim::mobs::turn::MobEntityMut { mob, synced },
-                        base,
-                        &burst,
-                    )
-                }),
-                Family::Item => bodies
-                    .items
-                    .get(key)
-                    .and_then(|e| wind_rule(e, base, &burst)),
-                Family::Orb => bodies
-                    .orbs
-                    .get(key)
-                    .and_then(|e| wind_rule(e, base, &burst)),
-                Family::Projectile => bodies
-                    .projectiles
-                    .get(key)
-                    .and_then(|e| wind_rule(e, base, &burst)),
-                Family::Trident => bodies
-                    .tridents
-                    .get(key)
-                    .and_then(|e| wind_rule(e, base, &burst)),
-                Family::Rocket => bodies
-                    .rockets
-                    .get(key)
-                    .and_then(|e| wind_rule(e, base, &burst)),
-                Family::Tnt => bodies
-                    .tnts
-                    .get(key)
-                    .and_then(|e| wind_rule(e, base, &burst)),
-                Family::Falling => bodies
-                    .falling
-                    .get(key)
-                    .and_then(|e| wind_rule(e, base, &burst)),
-                Family::Boat => bodies
-                    .boats
-                    .get(key)
-                    .and_then(|e| wind_rule(e, base, &burst)),
-                Family::Cart => bodies
-                    .carts
-                    .get(key)
-                    .and_then(|e| wind_rule(e, base, &burst)),
-                Family::ArmorStand => bodies
-                    .armor_stands
-                    .get(key)
-                    .and_then(|e| wind_rule(e, base, &burst)),
-                _ => None,
-            };
+                    Some(sunrise_sim::mobs::turn::MobEntityMut { mob, synced })
+                })),
+                e => wind_rule(e, base, &burst)
+            )
+            .flatten();
             let Some((eye_h, target)) = rule else {
                 continue;
             };
@@ -946,12 +901,15 @@ impl ServerGame<'_> {
         // host holds the other players (`as_player`): the burst waits for the
         // turn to end so that it reaches every player, the guest too.
         if self.server.players.actor_conn().is_some() && self.server.lan.is_none() {
-            self.server.wind_bursts.push(Burst {
-                center,
-                radius,
-                multiplier,
-                src,
-            });
+            self.server.wind_bursts.push((
+                lp.lv.hub_level(),
+                Burst {
+                    center,
+                    radius,
+                    multiplier,
+                    src,
+                },
+            ));
             return Ok(());
         }
         let cause = src.cause;
@@ -1050,13 +1008,18 @@ impl ServerGame<'_> {
         self.lan_wind_burst(center, radius, src.sound, block_count, &pushed, lp);
         Ok(())
     }
-    /// The bursts guests' turns put off.
+    /// The bursts guests' turns put off in this turn's level; other levels' bursts wait for their own.
     pub(in crate::game) fn flush_wind_bursts(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
     ) -> Result<()> {
         self.flush_smash_pushes(lp);
-        for b in std::mem::take(&mut self.server.wind_bursts) {
+        let level = lp.lv.hub_level();
+        let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.server.wind_bursts)
+            .into_iter()
+            .partition(|(origin, _)| *origin == level);
+        self.server.wind_bursts = kept;
+        for (_, b) in due {
             self.wind_burst(lp, b.center, b.radius, b.multiplier, b.src)?;
         }
         Ok(())

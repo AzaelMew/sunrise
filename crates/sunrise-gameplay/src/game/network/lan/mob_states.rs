@@ -21,6 +21,7 @@ impl crate::game::ServerGame<'_> {
         &self,
         m: &Mob,
         synced: sunrise_sim::mobs::MobSyncedRef<'_>,
+        tracked: bool,
         speeds: &mut super::super::lan_attributes::SpeedByType,
         e: &mut sunrise_sim::lan::entity::EntityState,
     ) {
@@ -28,6 +29,9 @@ impl crate::game::ServerGame<'_> {
         let ghast = m.species() == sunrise_sim::mobs::Species::HappyGhast;
         e.precise = ghast && sunrise_sim::mobs::happy_ghast::on_still_timeout(m);
         e.sync_when_precise = ghast;
-        self.mob_attributes(m, synced, speeds, &mut e.attributes);
+        // A tracked row merges `dirty_attributes` into the list it paired with.
+        if !tracked {
+            self.mob_attributes(m, synced, speeds, &mut e.attributes);
+        }
     }
 }

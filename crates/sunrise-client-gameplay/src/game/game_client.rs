@@ -1,5 +1,5 @@
 use crate::game::client_side::key_codes::{glfw_button, glfw_modifiers};
-use crate::game::client_side::{context_menu, input_trace};
+use crate::game::client_side::{FrameScratch, context_menu, input_trace};
 use crate::game::event_loop::EventLoopCtl;
 use crate::game::loading_window::{build_renderer, loading_frame};
 use crate::game::motion_ids::motion_block_entity;
@@ -727,7 +727,7 @@ impl crate::game::ClientGame<'_> {
         camera: glam::DVec3,
         alpha: f64,
         billboard_frustum: Option<sunrise_client::gfx::JoinedFrusta>,
-        mut out: Vec<Vertex>,
+        out: Vec<Vertex>,
         additive: &mut Vec<Vertex>,
     ) -> (
         Vec<Vertex>,
@@ -735,6 +735,35 @@ impl crate::game::ClientGame<'_> {
         Vec<[i32; 3]>,
         StaticCacheFrameStats,
     ) {
+        self.entity_geometry_into(
+            lp,
+            camera,
+            alpha,
+            billboard_frustum,
+            out,
+            additive,
+            &mut FrameScratch::default(),
+        )
+    }
+    /// [`Self::entity_geometry`] with the frame's reused shadow-caster and block-entity lists.
+    pub(in crate::game::client_side) fn entity_geometry_into(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        camera: glam::DVec3,
+        alpha: f64,
+        billboard_frustum: Option<sunrise_client::gfx::JoinedFrusta>,
+        mut out: Vec<Vertex>,
+        additive: &mut Vec<Vertex>,
+        scratch: &mut FrameScratch,
+    ) -> (
+        Vec<Vertex>,
+        Arc<[StaticSectionSnapshot]>,
+        Vec<[i32; 3]>,
+        StaticCacheFrameStats,
+    ) {
+        scratch.shadow_casters.clear();
+        scratch.block_entity_camera.clear();
+        scratch.block_entity_cache.clear();
         // Its steps as spans (SUNRISE_SPIKES): each lap names the step that just ended.
         let mut laps = sunrise_level::spans::laps();
         let mut static_block_entities = std::sync::Arc::from([]);
@@ -1101,7 +1130,8 @@ impl crate::game::ClientGame<'_> {
                 )
             };
             // Each caster carries (interpolated placement pos, current distance pos, radius, strength).
-            let mut casters: Vec<(glam::DVec3, glam::DVec3, f32, f32)> =
+            let casters = &mut scratch.shadow_casters;
+            casters.extend(
                 sunrise_client::shadows::mob_casters(
                     lp.common.lv.bodies.mobs.iter().filter_map(|(key, m)| {
                         let base = self.client.replica_store.base(key)?;
@@ -1113,8 +1143,8 @@ impl crate::game::ClientGame<'_> {
                     self.client_res().client_mob_models(),
                     a,
                 )
-                .map(|(pos, r, s)| (pos, pos, r, s))
-                .collect();
+                .map(|(pos, r, s)| (pos, pos, r, s)),
+            );
             let item = sunrise_client::shadows::shadow_params("minecraft:item");
             casters.extend(lp.common.lv.bodies.items.iter().filter_map(|(key, _)| {
                 let base = self.client.replica_store.base(key)?;
@@ -1163,7 +1193,7 @@ impl crate::game::ClientGame<'_> {
             let shadow_view = self.client.view_frustum.as_ref().filter(|_| {
                 self.client.pack_ids.is_none() && self.client.native_shaders.picked.is_empty()
             });
-            for (pos, dist_pos, radius, strength) in casters {
+            for &(pos, dist_pos, radius, strength) in casters.iter() {
                 if let Some(view) = shadow_view
                     && !sunrise_client::shadows::in_view_from(
                         view, camera, pos, dist_pos, radius, strength,
@@ -1218,8 +1248,8 @@ impl crate::game::ClientGame<'_> {
             // One walk of the uploaded sections' block entities feeds both lists below
             // (`Renderer::block_entities_in_range` prunes by range alone): the camera's list,
             // and the sections the GPU cache warms.
-            let mut camera_list: Vec<&([i32; 3], u32)> = Vec::new();
-            let mut cache_candidates: Vec<&([i32; 3], u32)> = Vec::new();
+            let camera_list = &mut scratch.block_entity_camera;
+            let cache_candidates = &mut scratch.block_entity_cache;
             // A shader pack keeps the cache off (`render_with_cache_options_and_callbacks`),
             // so nothing warms it.
             let warm_cache = self.client.pack_ids.is_none();
@@ -1236,10 +1266,10 @@ impl crate::game::ClientGame<'_> {
                     continue;
                 }
                 if off_screen(state) || entity.section_inside || in_view(&pos) {
-                    camera_list.push(entity.block);
+                    camera_list.push((pos, state));
                 }
                 if warm_cache && entity.near {
-                    cache_candidates.push(entity.block);
+                    cache_candidates.push((pos, state));
                 }
             }
             // A shader pack's shadow pass draws the block entities of every section it draws,
@@ -1287,7 +1317,7 @@ impl crate::game::ClientGame<'_> {
                 !self.block_entity_occluded(lp, bounds)
             };
             self.with_block_entity_scene(lp, camera, alpha as f32, &dynamic_visible, |scene| {
-                let visible = camera_list.into_iter().chain(shadow_only.iter().copied());
+                let visible = camera_list.iter().chain(shadow_only.iter().copied());
                 let block_entity_cache = CacheOptions {
                     shulker_boxes: self.client.settings.sunrise.cache_shulker_boxes,
                     signs: self.client.settings.sunrise.cache_signs,
@@ -1335,7 +1365,7 @@ impl crate::game::ClientGame<'_> {
                         .render_with_gpu_cache_options(
                             scene,
                             visible,
-                            cache_candidates.into_iter(),
+                            cache_candidates.iter(),
                             block_entity_cache,
                             r.block_entity_revision(),
                             |pos| r.block_entity_section_revision(pos),
@@ -1483,9 +1513,36 @@ impl crate::game::ClientGame<'_> {
         view_pitch: f32,
         fov_degrees: f32,
     ) -> HudBatch {
+        let mut batch = HudBatch::scratch([1, 1]);
+        self.extract_frame_hud_into(
+            lp,
+            size,
+            reload_overlay,
+            title,
+            camera,
+            view_yaw,
+            view_pitch,
+            fov_degrees,
+            &mut batch,
+        );
+        batch
+    }
+    /// [`Self::extract_frame_hud`] into a reused batch, which it resets first.
+    pub fn extract_frame_hud_into(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        size: [u32; 2],
+        reload_overlay: Option<(f32, sunrise_client::level_loading::OverlayFade)>,
+        title: bool,
+        camera: [f64; 3],
+        view_yaw: f32,
+        view_pitch: f32,
+        fov_degrees: f32,
+        batch: &mut HudBatch,
+    ) {
         self.client.locator_camera =
             (!title).then_some((camera, view_yaw, view_pitch, fov_degrees));
-        self.hud_with_reload(lp, size, reload_overlay)
+        self.hud_with_reload_into(lp, size, reload_overlay, batch);
     }
     pub(in crate::game::client_side) fn falling_setup(
         &self,
@@ -2551,25 +2608,39 @@ impl crate::game::ClientGame<'_> {
         lp: &mut crate::game::ClientTurn,
         frame: sunrise_client::window::GuiFrame,
     ) -> HudBatch {
-        let standalone = !sunrise_client::widgets::in_override_pass();
-        let mut batch = self.with_screen_widget_overrides(|this| this.hud_layers_body(lp, frame));
-        if standalone {
-            self.draw_pending_widget_tooltip(lp, &mut batch);
-        }
+        let mut batch = HudBatch::scratch([1, 1]);
+        self.hud_layers_for_frame_into(lp, frame, &mut batch);
         batch
+    }
+    /// [`Self::hud_layers_for_frame`] into a reused batch, which it resets first.
+    #[inline(always)]
+    pub fn hud_layers_for_frame_into(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        frame: sunrise_client::window::GuiFrame,
+        batch: &mut HudBatch,
+    ) {
+        let standalone = !sunrise_client::widgets::in_override_pass();
+        let recycled = std::mem::replace(batch, HudBatch::scratch([1, 1]));
+        *batch =
+            self.with_screen_widget_overrides(|this| this.hud_layers_body(lp, frame, recycled));
+        if standalone {
+            self.draw_pending_widget_tooltip(lp, batch);
+        }
     }
     #[inline(always)]
     fn hud_layers_body(
         &mut self,
         lp: &mut crate::game::ClientTurn,
         frame: sunrise_client::window::GuiFrame,
+        mut batch: HudBatch,
     ) -> HudBatch {
         use sunrise_client::gui_layers::VanillaGuiLayer;
 
         self.client.hud_status_heights = Default::default();
         self.client.hud_status_heights_set.set(None);
         self.client.subtitles.deferred.set(false);
-        let mut batch = HudBatch::for_frame(&frame);
+        batch.reset_for_frame(&frame);
         // GlobalSettingsUniform's GameTime, for a resource pack's text shader.
         batch.game_time = ((self.level_data.game_time.rem_euclid(24000)) as f32
             + self.common.clock.fraction() as f32)
@@ -3205,12 +3276,26 @@ impl crate::game::ClientGame<'_> {
         }
         batch
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub(in crate::game) fn hud_with_reload(
         &mut self,
         lp: &mut crate::game::ClientTurn,
         size: [u32; 2],
         reload_overlay: Option<(f32, sunrise_client::level_loading::OverlayFade)>,
     ) -> HudBatch {
+        let mut batch = HudBatch::scratch([1, 1]);
+        self.hud_with_reload_into(lp, size, reload_overlay, &mut batch);
+        batch
+    }
+    /// [`Self::hud_with_reload`] into a reused batch, which it resets first.
+    pub(in crate::game) fn hud_with_reload_into(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        size: [u32; 2],
+        reload_overlay: Option<(f32, sunrise_client::level_loading::OverlayFade)>,
+        out: &mut HudBatch,
+    ) {
+        let recycled = std::mem::replace(out, HudBatch::scratch([1, 1]));
         // Gui.extractRenderState passes integer coordinates to the HUD and screen. Keep
         // the projected fractions for input, but draw and hit-test hover at the frame's pixel.
         let frame = self.gui_frame_for(size);
@@ -3227,15 +3312,16 @@ impl crate::game::ClientGame<'_> {
         // in game it opens over the world.
         self.settle_title_toasts(lp);
         let mut batch = self.with_screen_widget_overrides(|this| {
-            let mut batch = if (this.client.server_packs.0.prompt.is_some()
+            let mut batch = recycled;
+            if (this.client.server_packs.0.prompt.is_some()
                 || this.client.code_of_conduct.is_some()
                 || this.dialog_open())
                 && lp.common.pl.player.is_none()
             {
-                HudBatch::for_frame(&frame)
+                batch.reset_for_frame(&frame);
             } else {
-                this.hud_layers_for_frame(lp, frame)
-            };
+                this.hud_layers_for_frame_into(lp, frame, &mut batch);
+            }
             // Vanilla's confirmation replaces the dialog as the screen.
             if this.client.command_prompt.0.is_none() {
                 this.draw_dialog(lp, &mut batch);
@@ -3274,7 +3360,7 @@ impl crate::game::ClientGame<'_> {
             self.client.cursor = pointer.subpixel();
         }
         self.client.client_pack.item_renderer.end_gui_frame();
-        batch
+        *out = batch;
     }
     /// `LeverBlock.makeParticle` at full scale: a powered lever puffs one red
     /// dust on the clicking client (`LeverBlock.useWithoutItem`).
@@ -4460,16 +4546,17 @@ impl crate::game::ClientGame<'_> {
                         .map_or(self.client.cursor, |pointer| frame.hover(pointer))
                 });
                 if let (Some(frame), Some(renderer)) = (frame, &mut self.client.renderer.0) {
-                    let mut hud = HudBatch::for_frame(&frame);
+                    let hud = &mut self.client.hud_batch;
+                    hud.reset_for_frame(&frame);
                     sunrise_client::level_loading::draw_file_fixer(
-                        &mut hud,
+                        hud,
                         &self.client.gui.atlas,
                         upgrade,
                         cursor,
                     );
                     pr.lap("pr_loading");
                     drop(prepare);
-                    return renderer.render(&loading_frame(&hud), None);
+                    return renderer.render(&loading_frame(hud), None);
                 }
                 return Ok(false);
             }
@@ -4481,15 +4568,10 @@ impl crate::game::ClientGame<'_> {
                 screen_info::level_loading(progress, &screen_info::tr)
             });
             if let (Some(renderer), Some(frame)) = (&mut self.client.renderer.0, loading_gui) {
-                let mut hud = HudBatch::for_frame(&frame);
+                let hud = &mut self.client.hud_batch;
+                hud.reset_for_frame(&frame);
                 let (w, h) = (hud.width, hud.height);
-                sunrise_client::ui::menu_background_full(
-                    &mut hud,
-                    &self.client.gui.atlas,
-                    w,
-                    h,
-                    false,
-                );
+                sunrise_client::ui::menu_background_full(hud, &self.client.gui.atlas, w, h, false);
                 // The chunk map and progress are the server thread's.
                 let view = self
                     .client
@@ -4502,14 +4584,14 @@ impl crate::game::ClientGame<'_> {
                     .is_some_and(|v| v.has_progress())
                     .then_some(self.client.loading_progress);
                 sunrise_client::level_loading::draw(
-                    &mut hud,
+                    hud,
                     &self.client.gui.atlas,
                     Some(&status),
                     progress,
                 );
                 pr.lap("pr_loading");
                 drop(prepare);
-                return renderer.render(&loading_frame(&hud), None);
+                return renderer.render(&loading_frame(hud), None);
             }
             return Ok(false);
         }
@@ -4522,16 +4604,17 @@ impl crate::game::ClientGame<'_> {
                 sunrise_client::widgets::begin_screen(|| {
                     screen_info::level_loading(Some(loader.progress.fraction()), &screen_info::tr)
                 });
-                let mut hud = HudBatch::for_frame(&frame);
+                let hud = &mut self.client.hud_batch;
+                hud.reset_for_frame(&frame);
                 sunrise_client::level_loading::draw_progress(
-                    &mut hud,
+                    hud,
                     &self.client.gui.atlas,
                     loader.progress.line(),
                     loader.progress.fraction(),
                 );
                 pr.lap("pr_loading");
                 drop(prepare);
-                return renderer.render(&loading_frame(&hud), None);
+                return renderer.render(&loading_frame(hud), None);
             }
             return Ok(false);
         }
@@ -4548,19 +4631,22 @@ impl crate::game::ClientGame<'_> {
         // ToastManager still draws in front of it.
         let reload_overlay = self.reload_overlay_frame();
         if let Some((bar, fade)) = reload_overlay.filter(|(_, fade)| fade.opaque()) {
-            let mut hud = HudBatch::for_frame(&self.gui_frame_for(size));
+            let mut hud = std::mem::replace(&mut self.client.hud_batch, HudBatch::scratch([1, 1]));
+            hud.reset_for_frame(&self.gui_frame_for(size));
             self.draw_reload_overlay(&mut hud, bar, fade);
             self.draw_every_toast(lp, &mut hud);
             self.client.client_pack.item_renderer.end_gui_frame();
             pr.lap("pr_loading");
             drop(prepare);
-            return self
+            let result = self
                 .client
                 .renderer
                 .0
                 .as_mut()
                 .expect("renderer sized above")
                 .render(&loading_frame(&hud), None);
+            self.client.hud_batch = hud;
+            return result;
         }
         pr.lap("pr_setup");
         let alpha = self.frame_world_partial_tick();
@@ -4832,35 +4918,36 @@ impl crate::game::ClientGame<'_> {
         // LevelExtractor.extractBlockOutline: model translucency controls draw order;
         // no outline when an entity is targeted (Minecraft.hitResult an EntityHitResult).
         let mut outline_after_terrain = false;
+        // Taken after the last early return; the frame's end gives it back with the other storage.
+        let mut scratch = std::mem::take(&mut self.client.frame_scratch);
+        let mut outline = std::mem::take(&mut scratch.outline);
+        outline.clear();
         // GameRenderer.shouldRenderBlockOutline: not with the HUD hidden (F1), and only for a
         // player who may build. Adventure players only get one with a CAN_BREAK or
         // CAN_PLACE_ON item matching the block, and spectators with a menu block; Sunrise
         // does not open menus for spectators, so those never show it. An open
         // screen does not hide it: vanilla checks the HUD and the game mode, not the screen.
-        let outline: Vec<_> = self
-            .block_outline_hit(lp)
-            .filter(|h| {
-                let state = lp.common.lv.world.block(h.pos[0], h.pos[1], h.pos[2]);
-                let mut canceled = false;
-                self.native_block_highlight(lp, h.pos, state, alpha as f32, &mut canceled);
-                !canceled
-            })
-            .map(|h| {
-                let state = lp.common.lv.world.block(h.pos[0], h.pos[1], h.pos[2]);
-                outline_after_terrain = self
-                    .client
-                    .client_pack
-                    .render
-                    .model_catalog
-                    .collect(state, BlockPos::new(h.pos[0], h.pos[1], h.pos[2]))
-                    .is_ok_and(|models| {
-                        models
-                            .iter()
-                            .any(|(_, model)| model.faces.iter().any(|f| f.translucent))
-                    });
-                self.outline_edges_iter(lp, state, h.pos).collect()
-            })
-            .unwrap_or_default();
+        let outline_hit = self.block_outline_hit(lp).filter(|h| {
+            let state = lp.common.lv.world.block(h.pos[0], h.pos[1], h.pos[2]);
+            let mut canceled = false;
+            self.native_block_highlight(lp, h.pos, state, alpha as f32, &mut canceled);
+            !canceled
+        });
+        if let Some(h) = outline_hit {
+            let state = lp.common.lv.world.block(h.pos[0], h.pos[1], h.pos[2]);
+            outline_after_terrain = self
+                .client
+                .client_pack
+                .render
+                .model_catalog
+                .collect(state, BlockPos::new(h.pos[0], h.pos[1], h.pos[2]))
+                .is_ok_and(|models| {
+                    models
+                        .iter()
+                        .any(|(_, model)| model.faces.iter().any(|f| f.translucent))
+                });
+            outline.extend(self.outline_edges_iter(lp, state, h.pos));
+        }
         pr.lap("pr_outline");
         let title = self.shows_panorama(lp);
         let (yaw, pitch, roll) = if title {
@@ -4965,8 +5052,9 @@ impl crate::game::ClientGame<'_> {
         pr.lap("pr_projection");
         let vanilla_skin = self.apply_player_skin_override(lp, title);
         // GUI hooks project against this frame's camera, including its bob/spin and FOV.
-        let mut hud = sunrise_level::spans::time("hud", || {
-            self.extract_frame_hud(
+        let mut hud = std::mem::replace(&mut self.client.hud_batch, HudBatch::scratch([1, 1]));
+        sunrise_level::spans::time("hud", || {
+            self.extract_frame_hud_into(
                 lp,
                 size,
                 reload_overlay,
@@ -4975,6 +5063,7 @@ impl crate::game::ClientGame<'_> {
                 view_yaw,
                 view_pitch,
                 fov_degrees,
+                &mut hud,
             )
         });
         if reload_overlay.is_none() {
@@ -5079,13 +5168,14 @@ impl crate::game::ClientGame<'_> {
                 .set(additive.len() / 4);
             let (built, static_sections, visible_static_sections, static_stats) =
                 spans::time("entity_geometry", || {
-                    self.entity_geometry(
+                    self.entity_geometry_into(
                         lp,
                         camera,
                         alpha,
                         billboard_frustum,
                         entities,
                         &mut additive,
+                        &mut scratch,
                     )
                 });
             entities = built;
@@ -5131,14 +5221,17 @@ impl crate::game::ClientGame<'_> {
             title,
         );
         pr.lap("pr_celestial");
-        let (mut hand, hand_items) = if title || self.scoping(lp) {
-            Default::default()
+        let mut hand = std::mem::take(&mut scratch.hand);
+        let mut hand_items = std::mem::take(&mut scratch.hand_items);
+        if title || self.scoping(lp) {
+            hand.clear();
+            hand_items.clear();
         } else {
             self.client
                 .frame_batch_reserved_quads
                 .set((additive.len() / 4).saturating_add(entities.len() / 4));
-            self.hand_geometry(lp, camera_alpha)
-        };
+            self.hand_geometry_into(lp, camera_alpha, &mut hand, &mut hand_items);
+        }
         // GameRenderer.render3dHud: the screen effects after the hand, in
         // its pass (the hand pass draws with `bob * view`).
         if !title {
@@ -5170,12 +5263,14 @@ impl crate::game::ClientGame<'_> {
             self.eye_geometry(lp, camera, &mut entities);
         }
         pr.lap("pr_screen_end");
-        let weather = if !title && self.can_have_weather(lp) && self.client.settings.sunrise.weather
-        {
-            sunrise_level::spans::time("weather", || self.weather_geometry(lp, camera, alpha))
+        let mut weather = std::mem::take(&mut scratch.weather);
+        if !title && self.can_have_weather(lp) && self.client.settings.sunrise.weather {
+            sunrise_level::spans::time("weather", || {
+                self.weather_geometry_into(lp, camera, alpha, &mut weather, &mut scratch.snow)
+            });
         } else {
-            Vec::new()
-        };
+            weather.clear();
+        }
         let border = (!title)
             .then(|| self.border_draw(lp, camera.to_array(), alpha as f32))
             .flatten();
@@ -5267,7 +5362,7 @@ impl crate::game::ClientGame<'_> {
         let boss_world_fog = self.client.boss_overlay.should_create_world_fog();
         let fast_clouds = self.effective_clouds() == "fast";
         let game_time = self.common.level_data.game_time;
-        let frame = Frame {
+        let mut frame = Frame {
             weather: &weather,
             weather_time: sunrise_client::weather::Time::new(game_time, alpha as f32),
             nether_lighting: self.nether_lighting(lp),
@@ -5500,6 +5595,7 @@ impl crate::game::ClientGame<'_> {
                 Err("renderer".into())
             }
         };
+        scratch.outline = std::mem::take(&mut frame.outline);
         drop(frame);
         self.client.renderer.0 = renderer_slot;
         self.apply_pending_present_mode();
@@ -5533,6 +5629,10 @@ impl crate::game::ClientGame<'_> {
         }
         *self.client.skin_frame.get_mut() = skin;
         self.client.see_through_vertices = see_through;
+        self.client.hud_batch = hud;
+        self.client.particles.0.return_additive(additive);
+        (scratch.hand, scratch.hand_items, scratch.weather) = (hand, hand_items, weather);
+        self.client.frame_scratch = scratch;
         result
     }
     pub(in crate::game::client_side) fn renderer_pointer_projection(

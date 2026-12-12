@@ -778,11 +778,12 @@ mod tests {
 
                         // Hold the worker's first snapshots while both sections are still hidden.
                         let old = [unloaded_chunk, discarded_chunk].map(|key| {
-                            let records = lp.lv.save.0.load_entities(key.0, key.1).unwrap();
-                            (key, records)
+                            let (read_gen, records) =
+                                lp.lv.save.0.load_entities_with_gen(key.0, key.1).unwrap();
+                            (key, read_gen, records)
                         });
-                        assert_eq!(old[0].1.len(), 2);
-                        assert_eq!(old[1].1.len(), 1);
+                        assert_eq!(old[0].2.len(), 2);
+                        assert_eq!(old[1].2.len(), 1);
                         assert!(game.entity_teleport_to(lp, hidden, moved_pos, None));
                         // Teleport follows /tp and can replace velocity; set the expected live
                         // motion through the same handle before saving the moved entity.
@@ -797,18 +798,21 @@ mod tests {
 
                         // Worker snapshots read before the second save must not re-admit
                         // the discarded block, move its neighbour back, or duplicate the pig.
-                        for (key, records) in old {
+                        for (key, read_gen, records) in old {
                             lp.common.lv.world.chunks.insert(
                                 key,
                                 Arc::new(sunrise_level::chunk::Chunk::empty(key.0, key.1)),
                             );
-                            lp.common.lv.world.loaded_entities.push((
-                                key,
-                                records
-                                    .into_iter()
-                                    .map(PendingEntity::from_disk_section)
-                                    .collect(),
-                            ));
+                            lp.common.lv.world.loaded_entities.push(
+                                sunrise_level::world::LoadedEntityChunk {
+                                    key,
+                                    read_gen,
+                                    entities: records
+                                        .into_iter()
+                                        .map(PendingEntity::from_disk_section)
+                                        .collect(),
+                                },
+                            );
                         }
                         game.spawn_loaded_entities(lp);
                         game.native_removals_flush(lp);

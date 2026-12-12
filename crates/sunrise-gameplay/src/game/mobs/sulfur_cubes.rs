@@ -63,9 +63,8 @@ impl ServerGame<'_> {
             {
                 // AgeableMob.ageUp: a grown cube is size 2 (SulfurCube.ageBoundaryReached).
                 sunrise_sim::mobs::ai::age_up(m, &mut base, &mut work, secs as i32, false);
-                self.write_back_mob(lp, key, Some(&work));
+                self.settle_mob_row(lp, key, Some(&base), Some(&work));
             }
-            self.commit_base(lp, key, &base);
             self.consume_held(lp);
             self.sulfur_sound(lp, key, "entity.small_sulfur_cube.eat");
             return true;

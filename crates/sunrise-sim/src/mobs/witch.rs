@@ -260,7 +260,7 @@ fn witch_attack(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
         8.0,
     );
     cx.events.push(MobEvent::Projectile {
-        projectile: proj,
+        projectile: Box::new(proj),
         velocity,
         random,
     });

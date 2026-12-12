@@ -713,6 +713,9 @@ impl Walk<'_, '_> {
     }
 
     fn random(&self, base: &StoreBase) -> Option<(u64, Option<f64>)> {
+        if let Some(d) = self.lp.common.lv.bodies.dragons.get(base.key()) {
+            return Some(random_pair(&d.random));
+        }
         let cold = self.lp.common.lv.store.cold(base.key())?;
         cold.random.as_ref().map(random_pair)
     }

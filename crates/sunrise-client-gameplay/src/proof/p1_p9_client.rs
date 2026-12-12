@@ -2,7 +2,7 @@
 #[cfg(test)]
 mod tests {
     use super::super::replica_facts::{
-        ClientStoreFactSource, EndpointFact, EndpointFactTable, ReplicaFacts,
+        ClientStoreFactSource, EndpointFact, EndpointFactTable, LiveReplicaFactSource, ReplicaFacts,
     };
     use super::super::replicas::{ReplicaRegistry, ReplicaSerials, TransitionRefused};
     use mod_api::__private::entity_types as vt;
@@ -12,7 +12,7 @@ mod tests {
     use sunrise_sim::lan::view_transition::{
         InvalidTransition, RoleBinding, RoleSet, ViewEpoch, ViewRole, ViewTransition,
     };
-    use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
+    use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase, RemovalReason};
     use sunrise_sim::store::classes_generated::{LivingEntityC, kind_spec};
     use sunrise_sim::store::cold::ColdBase;
     use sunrise_sim::store::entity_store::{EntityStore, FamilyBody};
@@ -105,6 +105,7 @@ mod tests {
         serials: ReplicaSerials,
         registry: ReplicaRegistry,
         table: EndpointFactTable,
+        store: Store,
     }
 
     impl Replicas {
@@ -113,11 +114,16 @@ mod tests {
                 serials: ReplicaSerials::default(),
                 registry: ReplicaRegistry::new(active_binding()),
                 table: EndpointFactTable::new(),
+                store: Store::new(LevelLives::default().open(LevelKey::OVERWORLD)),
             }
         }
 
+        fn source(&self) -> LiveReplicaFactSource<'_> {
+            LiveReplicaFactSource::new(self.store.view(), &self.table, false)
+        }
+
         fn admit(&mut self, slot: u32, fact: EndpointFact) -> EntityKey {
-            let replica_key = key(slot);
+            let replica_key = spawn_replica(&mut self.store, slot, fact.kind, false);
             let (id, retired) = self
                 .registry
                 .attach(&mut self.serials, wire(slot), replica_key);
@@ -127,7 +133,7 @@ mod tests {
         }
 
         fn admit_local(&mut self, slot: u32, fact: EndpointFact) -> EntityKey {
-            let replica_key = key(slot);
+            let replica_key = spawn_replica(&mut self.store, slot, fact.kind, false);
             let (id, retired) =
                 self.registry
                     .respawn_local(&mut self.serials, wire(slot), replica_key);
@@ -329,7 +335,8 @@ mod tests {
         let mut graph = RidingGraph::new();
         seat(&mut graph, me, boat);
         {
-            let facts = ReplicaFacts::new(&world.registry, &world.table);
+            let source = world.source();
+            let facts = ReplicaFacts::new(&world.registry, &source);
             assert!(facts.is_admitted(me) && facts.is_admitted(boat));
             assert_eq!(client_tick(&graph, me, &facts), TickEligibility::Passenger);
             assert_eq!(client_tick(&graph, boat, &facts), TickEligibility::Skip);
@@ -337,8 +344,11 @@ mod tests {
             assert!(is_local_client_authoritative(&graph, boat, &facts));
             assert!(can_simulate_movement(&graph, boat, Side::Client, &facts));
         }
-        world.table.get_mut(boat).unwrap().membership = Membership::Ticking;
-        let facts = ReplicaFacts::new(&world.registry, &world.table);
+        let mut edit = world.store.edit();
+        assert!(edit.set_ticking(ClientOccupant(boat), true));
+        edit.commit();
+        let source = world.source();
+        let facts = ReplicaFacts::new(&world.registry, &source);
         assert_eq!(client_tick(&graph, boat, &facts), TickEligibility::Root);
         assert_eq!(client_tick(&graph, me, &facts), TickEligibility::Passenger);
     }
@@ -356,7 +366,8 @@ mod tests {
         let mut graph = RidingGraph::new();
         seat(&mut graph, horse, zombie);
         seat(&mut graph, me, horse);
-        let facts = ReplicaFacts::new(&world.registry, &world.table);
+        let source = world.source();
+        let facts = ReplicaFacts::new(&world.registry, &source);
         assert_eq!(controlling(&graph, horse, &facts), Some(me));
         assert_eq!(controlling(&graph, zombie, &facts), Some(horse));
         assert_eq!(direct_controlled_vehicle(&graph, me, &facts), Some(horse));
@@ -380,7 +391,8 @@ mod tests {
         seat(&mut graph, chicken, boat);
         seat(&mut graph, me, boat);
         assert_eq!(graph.passengers_of(boat), [chicken, me]);
-        let facts = ReplicaFacts::new(&world.registry, &world.table);
+        let source = world.source();
+        let facts = ReplicaFacts::new(&world.registry, &source);
         assert_eq!(controlling(&graph, boat, &facts), None);
         assert_eq!(direct_controlled_vehicle(&graph, me, &facts), None);
         assert_eq!(controlled_root(&graph, me, &facts), None);
@@ -391,51 +403,48 @@ mod tests {
 
     #[test]
     fn a_viewed_level_never_ticks_a_replica_that_the_own_level_would() {
-        let (root, rider, frozen, removed, unknown) = (key(1), key(2), key(3), key(4), key(5));
-        let ticking = |kind| EndpointFact {
-            membership: Membership::Ticking,
-            ..EndpointFact::new(kind)
-        };
+        let mut store = Store::new(LevelLives::default().open(LevelKey::OVERWORLD));
+        let root = spawn_replica(&mut store, 1, vt::ZOMBIE, true);
+        let rider = spawn_replica(&mut store, 2, vt::CHICKEN, true);
+        let removed = spawn_replica(&mut store, 3, vt::ZOMBIE, true);
+        let unknown = key(900);
+        let mut edit = store.edit();
+        edit.remove(removed, RemovalReason::Discarded);
+        edit.commit();
         let entries = [
-            (root, ticking(vt::ZOMBIE)),
-            (rider, ticking(vt::CHICKEN)),
-            (
-                frozen,
-                EndpointFact {
-                    frozen: true,
-                    ..ticking(vt::ZOMBIE)
-                },
-            ),
-            (
-                removed,
-                EndpointFact {
-                    removed: true,
-                    ..ticking(vt::ZOMBIE)
-                },
-            ),
+            (1, root, EndpointFact::new(vt::ZOMBIE)),
+            (2, rider, EndpointFact::new(vt::CHICKEN)),
+            (3, removed, EndpointFact::new(vt::ZOMBIE)),
         ];
         let mut serials = ReplicaSerials::default();
         let mut active = ReplicaRegistry::new(active_binding());
         let mut viewed = ReplicaRegistry::new(binding(ViewRole::Viewed(0), 1, LevelKey::NETHER));
         let mut table = EndpointFactTable::new();
-        for (replica_key, fact) in entries {
-            let replica_wire = wire(replica_key.slot());
-            active.attach(&mut serials, replica_wire, replica_key);
-            viewed.attach(&mut serials, replica_wire, replica_key);
-            assert!(table.insert_wire(replica_wire, replica_key, fact).is_none());
+        for (raw, replica_key, fact) in entries {
+            active.attach(&mut serials, wire(raw), replica_key);
+            viewed.attach(&mut serials, wire(raw), replica_key);
+            assert!(table.insert_wire(wire(raw), replica_key, fact).is_none());
         }
         let mut graph = RidingGraph::new();
         seat(&mut graph, rider, root);
-        let own = ReplicaFacts::new(&active, &table);
-        let far = ReplicaFacts::new(&viewed, &table);
+        let source = LiveReplicaFactSource::new(store.view(), &table, false);
+        let frozen_source = LiveReplicaFactSource::new(store.view(), &table, true);
+        let own = ReplicaFacts::new(&active, &source);
+        let far = ReplicaFacts::new(&viewed, &source);
+        let frozen = ReplicaFacts::new(&active, &frozen_source);
         assert_eq!(client_tick(&graph, root, &own), TickEligibility::Root);
         assert_eq!(client_tick(&graph, rider, &own), TickEligibility::Passenger);
-        for skipped in [frozen, removed, unknown] {
+        for skipped in [removed, unknown] {
             assert_eq!(client_tick(&graph, skipped, &own), TickEligibility::Skip);
         }
+        assert_eq!(client_tick(&graph, root, &frozen), TickEligibility::Skip);
+        assert_eq!(
+            client_tick(&graph, rider, &frozen),
+            TickEligibility::Passenger
+        );
         assert!(far.is_admitted(root) && far.is_admitted(rider));
         assert_eq!(far.membership(root), Membership::Listed);
-        for every in [root, rider, frozen, removed, unknown] {
+        for every in [root, rider, removed, unknown] {
             assert_eq!(client_tick(&graph, every, &far), TickEligibility::Skip);
         }
     }
@@ -445,13 +454,14 @@ mod tests {
         let mut serials = ReplicaSerials::default();
         let mut registry = ReplicaRegistry::new(active_binding());
         let mut table = EndpointFactTable::new();
-        let dying = EndpointFact {
-            dead_or_dying: true,
-            membership: Membership::Ticking,
-            ..mob(vt::ZOMBIE)
-        };
-        let (never, detached, replaced, admitted, absent) =
-            (key(1), key(2), key(3), key(4), key(5));
+        let mut store = Store::new(LevelLives::default().open(LevelKey::OVERWORLD));
+        let dying = mob(vt::ZOMBIE);
+        let [never, detached, replaced, admitted] =
+            [1, 2, 3, 4].map(|raw| spawn_replica(&mut store, raw, vt::ZOMBIE, true));
+        for zombie in [never, detached, replaced, admitted] {
+            set_health(&mut store, zombie, 0.0);
+        }
+        let absent = key(900);
         assert!(table.insert_wire(wire(1), never, dying).is_none());
         let (id, _) = registry.attach(&mut serials, wire(2), detached);
         assert!(table.insert(id, detached, dying).is_none());
@@ -463,7 +473,8 @@ mod tests {
         let (id, _) = registry.attach(&mut serials, wire(4), admitted);
         assert!(table.insert(id, admitted, dying).is_none());
         let graph = RidingGraph::<EntityKey>::new();
-        let facts = ReplicaFacts::new(&registry, &table);
+        let source = LiveReplicaFactSource::new(store.view(), &table, false);
+        let facts = ReplicaFacts::new(&registry, &source);
         for unadmitted in [never, detached, replaced, absent] {
             assert!(!facts.is_admitted(unadmitted));
             assert_eq!(facts.membership(unadmitted), Membership::Gone);
@@ -480,13 +491,13 @@ mod tests {
         assert!(facts.dead_or_dying(admitted) && facts.is_mob(admitted));
     }
 
-    fn spawn_replica(store: &mut Store, raw: u32, kind: EntityTypeKey) -> EntityKey {
+    fn spawn_replica(store: &mut Store, raw: u32, kind: EntityTypeKey, ticking: bool) -> EntityKey {
         let pos = Vec3::new(0.0, 64.0, 0.0);
         let base = EntityBase::new(wire(raw), kind, [0, 0, 0, raw as i32], pos, DEFAULT_MAX_AIR);
         let bounds = Aabb::new(pos, pos.add_vector(Vec3::new(1.0, 1.0, 1.0)));
         store
             .edit()
-            .spawn(base, ColdBase::new(), bounds, false)
+            .spawn(base, ColdBase::new(), bounds, ticking)
             .expect("spawn")
     }
 
@@ -507,9 +518,9 @@ mod tests {
         let mut store = Store::new(LevelLives::default().open(LevelKey::END));
         let mut serials = ReplicaSerials::default();
         let mut registry = ReplicaRegistry::new(binding(ViewRole::Active, 1, LevelKey::END));
-        let dying = spawn_replica(&mut store, 1, vt::ENDER_DRAGON);
-        let alive = spawn_replica(&mut store, 2, vt::ENDER_DRAGON);
-        let unadmitted = spawn_replica(&mut store, 3, vt::ENDER_DRAGON);
+        let dying = spawn_replica(&mut store, 1, vt::ENDER_DRAGON, false);
+        let alive = spawn_replica(&mut store, 2, vt::ENDER_DRAGON, false);
+        let unadmitted = spawn_replica(&mut store, 3, vt::ENDER_DRAGON, false);
         for (raw, replica) in [(1, dying), (2, alive)] {
             let (_, retired) = registry.attach(&mut serials, wire(raw), replica);
             assert_eq!(retired, None);

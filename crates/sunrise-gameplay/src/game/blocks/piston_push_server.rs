@@ -69,18 +69,9 @@ fn made_a_move(wanted: Vec3, moved: Vec3) -> bool {
 /// Runs `$out` on the nonliving body `$key` holds in `$family`'s column, borrowed by `$get`; None for another family.
 macro_rules! nonliving_body {
     ($bodies:expr, $family:expr, $key:expr, $get:ident, $e:ident => $out:expr) => {
-        match $family {
-            Family::Item => $bodies.items.$get($key).map(|$e| $out),
-            Family::Orb => $bodies.orbs.$get($key).map(|$e| $out),
-            Family::Projectile => $bodies.projectiles.$get($key).map(|$e| $out),
-            Family::Trident => $bodies.tridents.$get($key).map(|$e| $out),
-            Family::Rocket => $bodies.rockets.$get($key).map(|$e| $out),
-            Family::Tnt => $bodies.tnts.$get($key).map(|$e| $out),
-            Family::Falling => $bodies.falling.$get($key).map(|$e| $out),
-            Family::Boat => $bodies.boats.$get($key).map(|$e| $out),
-            Family::Cart => $bodies.carts.$get($key).map(|$e| $out),
-            _ => None,
-        }
+        sunrise_gameplay_common::level_body!(
+            nonliving, $get, $bodies, $family, $key, mob = none, $e => $out
+        )
     };
 }
 
@@ -1742,7 +1733,22 @@ impl crate::game::ServerGame<'_> {
             Family::Tnt => "minecraft:tnt",
             Family::Rocket => "minecraft:firework_rocket",
             Family::Trident => "minecraft:trident",
-            _ => return Some(key),
+            Family::Mob
+            | Family::ArmorStand
+            | Family::ItemFrame
+            | Family::Painting
+            | Family::Cushion
+            | Family::Knot
+            | Family::EyeOfEnder
+            | Family::Hook
+            | Family::Bolt
+            | Family::Crystal
+            | Family::Fangs
+            | Family::OminousSpawner
+            | Family::Cloud
+            | Family::Dragon
+            | Family::Other
+            | Family::General => return Some(key),
         };
         let (gravity, body_fall) = nonliving_body!(lp.common.lv.bodies, family, key, get, body => {
             (body.get_gravity(), body.body_fall_distance())

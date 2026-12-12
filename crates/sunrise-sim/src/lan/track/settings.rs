@@ -66,8 +66,6 @@ pub fn clock_for_kind(kind: EntityTypeKey) -> TrackClock {
         update_interval,
         tracking_range,
         track_deltas,
-        needs_sync: false,
-        sync_velocity: false,
     }
 }
 

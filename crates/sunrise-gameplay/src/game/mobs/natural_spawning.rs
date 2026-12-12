@@ -216,12 +216,13 @@ impl DetachedNaturalCandidate {
 }
 
 /// A copy of a candidate's cold state taken before its removal; a fresh spawn has no retained save branches.
-fn candidate_cold(cold: &ColdBase) -> Option<ColdBase> {
+fn candidate_cold(cold: &ColdBase) -> ColdBase {
     debug_assert!(cold.retained.is_empty());
-    let mut copy = ColdBase::with_random_and_tags(cold.random.clone()?, cold.tags().clone());
+    let mut copy =
+        ColdBase::with_optional_random_and_tags(cold.random.clone(), cold.tags().clone());
     copy.custom_name.clone_from(&cold.custom_name);
     copy.unknown_nbt.clone_from(&cold.unknown_nbt);
-    Some(copy)
+    copy
 }
 
 /// A level's natural spawning policy, as mods set it through its `LevelRef`
@@ -2101,7 +2102,6 @@ impl<'a> crate::game::ServerGame<'a> {
         if self.entity_ids_exhausted() {
             return;
         }
-        let from = self.lan_synced_from(lp);
         sunrise_level::spans::time("spawn_raids", || {
             crate::rng_count::in_consumer(crate::rng_count::Consumer::Raids, || self.tick_raids(lp))
         });
@@ -2128,7 +2128,6 @@ impl<'a> crate::game::ServerGame<'a> {
                 });
             }
         }
-        self.lan_synced_since(lp, from);
     }
     /// `ServerChunkCache.tickChunks`: the spawn state over the loaded mobs,
     /// the categories under their global caps (creatures every 400 ticks),
@@ -2376,7 +2375,7 @@ impl<'a> crate::game::ServerGame<'a> {
         let Some(base) = lp.common.lv.store.base(key).copied() else {
             return false;
         };
-        let Some(cold) = lp.common.lv.store.cold(key).and_then(candidate_cold) else {
+        let Some(cold) = lp.common.lv.store.cold(key).map(candidate_cold) else {
             return false;
         };
         let Some(synced) = lp
@@ -2494,10 +2493,7 @@ impl<'a> crate::game::ServerGame<'a> {
                         }));
                     continue;
                 }
-                let spare = (turn == 0).then(|| {
-                    let cold = candidate_cold(&cold).expect("a natural mob carries its own random");
-                    (base, cold)
-                });
+                let spare = (turn == 0).then(|| (base, candidate_cold(&cold)));
                 let key = match self.spawn_natural_body(lp, base, cold, mob, &synced) {
                     Ok(key) => key,
                     Err((clash, refused)) => {
@@ -2825,12 +2821,9 @@ mod tests {
     /// the next draw of its own random (seeded from its id).
     type Snap = (u32, String, [f64; 3], f32, bool, i32);
     #[cfg(test)]
-    fn snap(base: &EntityBase, cold: &ColdBase, m: &Mob) -> Snap {
+    fn snap(base: &EntityBase, m: &Mob) -> Snap {
         let at = base.position();
-        let mut random = cold
-            .random
-            .clone()
-            .expect("a spawned mob carries its own random");
+        let mut random = m.random.clone();
         (
             base.id.get(),
             m.kind.id.clone(),
@@ -2867,7 +2860,7 @@ mod tests {
             .mobs
             .iter()
             .filter(|(key, _)| !before.contains(key))
-            .filter_map(|(key, mob)| Some(snap(lv.store.base(key)?, lv.store.cold(key)?, mob)))
+            .filter_map(|(key, mob)| Some(snap(lv.store.base(key)?, mob)))
             .collect();
         added.sort_by_key(|added| added.0);
         added
@@ -3769,7 +3762,7 @@ mod tests {
                         (
                             pending
                                 .iter()
-                                .map(|m| snap(&m.base, &m.cold, &m.mob))
+                                .map(|m| snap(&m.base, &m.mob))
                                 .collect::<Vec<_>>(),
                             used,
                             random.next_int(),
@@ -5418,10 +5411,10 @@ mod tests {
                             .mobs
                             .iter()
                             .filter(|(_, mob)| mob.kind.id == SILVERFISH)
-                            .filter_map(|(key, _)| {
-                                let (base, cold) = (lv.store.base(key)?, lv.store.cold(key)?);
+                            .filter_map(|(key, mob)| {
+                                let base = lv.store.base(key)?;
                                 let at = base.position();
-                                let state = cold.random.as_ref()?.state();
+                                let state = mob.random.state();
                                 Some((base.id.get(), [at.x, at.y, at.z], base.yaw.to_bits(), state))
                             })
                             .collect();

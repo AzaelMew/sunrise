@@ -727,7 +727,7 @@ fn shoot_crossbow(m: &mut Mob, who: Who, cx: &mut Cx) {
     );
     cx.events.push(MobEvent::CrossbowShot {
         ammo,
-        arrow: p,
+        arrow: Box::new(p),
         velocity,
         random,
     });

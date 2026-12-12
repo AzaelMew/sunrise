@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use sunrise_command::args::GameMode;
 use sunrise_core::{
     geometry::Vec3,
-    random::{LegacyRandom, RandomSource},
+    random::{EntityRandom, LegacyRandom, RandomSource},
 };
 use sunrise_sim::mobs::{Damage, DamageKind, Mob, Who};
 use sunrise_sim::motion::PlayerMotion;
@@ -211,15 +211,7 @@ fn check(
                         lp.common.pl.player.as_ref().unwrap().random.clone()
                     } else {
                         let key = entity_key(lp, attacker as u32).unwrap();
-                        lp.common
-                            .lv
-                            .store
-                            .cold(key)
-                            .unwrap()
-                            .random
-                            .as_ref()
-                            .unwrap()
-                            .clone()
+                        EntityRandom::own(lp.common.lv.bodies.mobs.get(key).unwrap().random.clone())
                     };
                     let expected_pitch = 0.8 + attacker_random.next_float() * 0.4;
                     let _ = attacker_random.next_double();
@@ -261,7 +253,14 @@ fn check(
                     lp.common.pl.player.as_mut().unwrap().random.next_int()
                 } else {
                     let key = entity_key(lp, attacker as u32).unwrap();
-                    lp.common.lv.store.random_mut(key).unwrap().next_int()
+                    lp.common
+                        .lv
+                        .bodies
+                        .mobs
+                        .get_mut(key)
+                        .unwrap()
+                        .random
+                        .next_int()
                 };
                 assert_eq!(after, attacker_random.next_int());
                 assert_eq!(

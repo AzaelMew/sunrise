@@ -295,8 +295,7 @@ impl crate::game::ServerGame<'_> {
             aim,
             [velocity.x, velocity.z],
         );
-        self.commit_base(lp, key, &base);
-        self.write_back_mob(lp, key, Some(&synced));
+        self.settle_mob_row(lp, key, Some(&base), Some(&synced));
         let Some((key, hurt)) = self.complete_mob_hurt(lp, key, hurt) else {
             return false;
         };

@@ -9,6 +9,7 @@ use super::{
     region::RegionWriteOutcome,
     root::LevelStorage,
 };
+use sunrise_level::world::EntityReadGen;
 use sunrise_world::region::ChunkRecord;
 mod saved_portals;
 
@@ -154,30 +155,55 @@ impl OwnershipBinding {
         )
     }
 
-    /// One record's current snapshot, the queued write else the saved bytes, captured in a single admission; callers encode and decode after it returns.
+    /// One record's current snapshot, the queued write else the saved bytes, and the generation it belongs to, captured in a single admission; callers encode and decode after it returns.
     pub(super) fn admitted_snapshot(
         &self,
         storage: RegionStorage<'_>,
         pending: &PendingWrites,
+        outstanding: &Outstanding,
         (x, z): (i32, i32),
         open: bool,
-    ) -> Result<Snapshot> {
-        let key = (storage.folder, x, z);
-        self.admitted_record(storage, x, z, open, |held| {
-            let queued = pending
-                .lock()
-                .map_err(|_| "pending writes poisoned")?
-                .get(&key)
-                .map(|(_, record)| record.clone());
-            if let Some(record) = queued {
-                return Ok(Snapshot::Queued(record));
-            }
-            let saved = match held {
-                Some(region) => region.read(ChunkPos::new(x, z))?,
-                None => saved_fresh(storage, x, z)?,
-            };
-            Ok(Snapshot::Saved(saved))
-        })
+    ) -> Result<(EntityReadGen, Snapshot)> {
+        let file = self.record(storage.folder, (x, z));
+        let physical = file.physical_file();
+        let mut decided = 0;
+        let (queued_seq, snapshot) = self.admitted(
+            storage,
+            (x >> 5, z >> 5),
+            open,
+            &physical,
+            |world| {
+                world.settle_readers(&file)?;
+                decided = world
+                    .state()
+                    .authority()
+                    .publications()
+                    .last_decided_seq(&file)
+                    .unwrap_or(0);
+                Ok(())
+            },
+            |held| {
+                let pending = pending.lock().map_err(|_| "pending writes poisoned")?;
+                if let Some((seq, record)) = pending.get(&(storage.folder, x, z)) {
+                    // Without a candidate the writer has already decided this write, or it never lands.
+                    let queued_seq = outstanding
+                        .candidates
+                        .lock()
+                        .map_err(|_| "writer poisoned")?
+                        .get(&(storage.folder, x, z, *seq))
+                        .map(|candidate| candidate.target().seq);
+                    return Ok((queued_seq, Snapshot::Queued(record.clone())));
+                }
+                drop(pending);
+                let saved = match held {
+                    Some(region) => region.read(ChunkPos::new(x, z))?,
+                    None => saved_fresh(storage, x, z)?,
+                };
+                Ok((None, Snapshot::Saved(saved)))
+            },
+        )?;
+        let read_gen = queued_seq.map_or(EntityReadGen::Decided(decided), EntityReadGen::Queued);
+        Ok((read_gen, snapshot))
     }
 
     /// One record's saved bytes and the generation last decided for it, captured in a single admission that never reads a queued write.
@@ -442,16 +468,19 @@ fn publish_region_batch(
     let compressed = compress_records(&records, timestamp);
     let mut outcome = RegionWriteOutcome::default();
     let mut writes = Vec::with_capacity(resolved.len());
-    let mut candidates = Vec::with_capacity(resolved.len());
+    let mut candidates: Vec<Option<PublicationCandidate>> =
+        (0..resolved.len()).map(|_| None).collect();
     let mut live = Vec::with_capacity(resolved.len());
     let mut creates = BTreeMap::<(i32, i32), bool>::new(); // LOOKUP
     for ((job, _), prepared) in resolved.iter().zip(compressed) {
-        let candidate = outstanding.take_candidate(folder, job.key, job.seq);
         match prepared {
             Ok(write) => {
                 let create = write.is_some()
-                    || candidate
-                        .as_ref()
+                    || outstanding
+                        .candidates
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&(folder, job.key.0, job.key.1, job.seq))
                         .is_some_and(|c| !c.obligations().is_empty());
                 *creates.entry((job.key.0 >> 5, job.key.1 >> 5)).or_default() |= create;
                 writes.push(write);
@@ -463,7 +492,6 @@ fn publish_region_batch(
                 live.push(false);
             }
         }
-        candidates.push(candidate);
     }
     let mut opened = Vec::new();
     let mut slots = BTreeMap::<(i32, i32), RegionSlot>::new(); // LOOKUP
@@ -540,21 +568,22 @@ fn publish_region_batch(
             if round_files.contains(&file) {
                 break;
             }
-            if !world.groups(&file, candidates[at].as_ref()) {
+            // Readers capture under this publisher: a candidate leaves the map only in the hold that publishes or fences it.
+            let seq = resolved[at].0.seq;
+            let candidate = outstanding.take_candidate(folder, key, seq);
+            if !world.groups(&file, candidate.as_ref()) {
                 if !round.is_empty() {
+                    outstanding.restore_candidate(folder, key, seq, candidate);
                     break;
                 }
                 let change = change_of(writes[at].as_ref(), timestamp);
-                let published = world.publish_region(
-                    &file,
-                    &mut *regions[region],
-                    change,
-                    candidates[at].take(),
-                );
+                let published =
+                    world.publish_region(&file, &mut *regions[region], change, candidate);
                 results[at] = Some(Ok(published));
                 next += 1;
                 continue;
             }
+            candidates[at] = candidate;
             round_files.insert(file.clone());
             round.push((at, file, region));
             next += 1;
@@ -600,6 +629,9 @@ fn publish_region_batch(
     drop(regions);
     drop(guards);
     drop(stamps);
+    for (job, _) in resolved {
+        let _ = outstanding.take_candidate(folder, job.key, job.seq);
+    }
     for (at, result) in results.into_iter().enumerate() {
         let Some(published) = result else {
             continue;
@@ -810,6 +842,21 @@ impl Outstanding {
             .remove(&(folder, key.0, key.1, seq))
     }
 
+    fn restore_candidate(
+        &self,
+        folder: Folder,
+        key: (i32, i32),
+        seq: u64,
+        candidate: Option<PublicationCandidate>,
+    ) {
+        if let Some(candidate) = candidate {
+            self.candidates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((folder, key.0, key.1, seq), candidate);
+        }
+    }
+
     fn fail(&self, message: String) {
         self.error
             .lock()
@@ -929,11 +976,7 @@ impl SaveDir {
         };
         let mut root = stored.nbt(Limits::saved())?;
         self.upgrade_record(Folder::Entities, &mut root)?;
-        let roots = match root.tag.get("Entities") {
-            Some(Tag::List(list)) => list.clone(),
-            _ => Vec::new(),
-        };
-        Ok((generation, roots))
+        Ok((generation, super::dir::entity_roots(root)))
     }
 
     /// Queue `records` for the writer thread. With `wait`, wait for these and all earlier
@@ -1869,7 +1912,7 @@ mod tests {
             OccurrenceOwner::Unmanaged
         );
 
-        // Failed sync, frame on disk: the update fails unapplied and a resync applies what replay keeps.
+        // Failed sync, frame on disk: the update fails unapplied and a resync forces its entries again and applies them.
         let dir = tempfile::tempdir().unwrap();
         let handoff = opened(dir.path(), std::slice::from_ref(&source))[0];
         let gate = IoGate::fail(GatePoint::LogSync, 1, std::io::ErrorKind::Other);
@@ -1882,7 +1925,7 @@ mod tests {
         assert_eq!(live, replayed_view(dir.path()));
         assert_eq!(live[0].1, HandoffPhase::Cancelled);
 
-        // Failed sync, second frame torn: only the intact first cancellation survives, live and on replay.
+        // Failed sync, second frame torn: the resync truncates the torn tail and forces both cancellations again, live and on replay.
         let dir = tempfile::tempdir().unwrap();
         let sources = [source.clone(), entity_occurrence(1, [5, 6, 7, 8])];
         let handoffs = opened(dir.path(), &sources);
@@ -1916,10 +1959,11 @@ mod tests {
             .unwrap();
         assert_eq!(cancelled(), [handoffs[0]]);
         ownership.lock().unwrap().ensure_synced().unwrap();
+        assert_eq!(cancelled(), handoffs);
         let live = tree_view(ownership.state().unwrap().authority());
         assert_eq!(live, replayed_view(dir.path()));
         let phases: Vec<HandoffPhase> = live.iter().map(|view| view.1.clone()).collect();
-        assert_eq!(phases, [HandoffPhase::Cancelled, HandoffPhase::Open]);
+        assert_eq!(phases, [HandoffPhase::Cancelled, HandoffPhase::Cancelled]);
     }
 
     #[test]
@@ -2334,7 +2378,13 @@ mod tests {
         let reader = std::thread::spawn(move || {
             let storage = reader_save.region_storage(Folder::Region);
             reader_binding
-                .admitted_snapshot(storage, &reader_save.pending, (0, 0), true)
+                .admitted_snapshot(
+                    storage,
+                    &reader_save.pending,
+                    &reader_save.outstanding,
+                    (0, 0),
+                    true,
+                )
                 .map_err(|e| e.to_string())
         });
         while !save.regions.lock().unwrap().regions.contains_key(&(0, 0)) {
@@ -2352,10 +2402,19 @@ mod tests {
         drop(region);
         drop(world_guard);
 
-        let snapshot = reader.join().unwrap().unwrap();
+        let (read_gen, snapshot) = reader.join().unwrap().unwrap();
         let Snapshot::Saved(Some(stored)) = snapshot else {
             panic!("first region write disappeared from admitted snapshot");
         };
+        let decided = binding
+            .world
+            .state()
+            .unwrap()
+            .authority()
+            .publications()
+            .last_decided_seq(&file)
+            .expect("the first write was decided");
+        assert_eq!(read_gen, EntityReadGen::Decided(decided));
         let decoded = stored.nbt(Limits::saved()).unwrap();
         assert_eq!(decoded.tag.get("marker"), Some(&Tag::Int(99)));
         let storage = save.region_storage(Folder::Region);
@@ -2404,6 +2463,63 @@ mod tests {
         let (generation, roots) = save.durable_entities(0, 0).unwrap();
         assert_eq!(generation, RecordGen { file, seq: decided });
         assert_eq!(roots, vec![entity(1), entity(2)]);
+    }
+
+    #[test]
+    fn load_entities_with_gen_names_the_generation_of_the_snapshot_it_read() {
+        let entity = |n: i32| Tag::compound([("UUID", Tag::IntArray(vec![n, 0, 0, 0]))]);
+        let unbound_dir = tempfile::tempdir().unwrap();
+        let unbound = SaveDir::new(
+            unbound_dir.path().to_path_buf(),
+            LevelShape::OVERWORLD,
+            None,
+        );
+        unbound
+            .save_entities(vec![((0, 0), vec![entity(1)])])
+            .unwrap();
+        assert_eq!(
+            unbound.load_entities_with_gen(0, 0).unwrap(),
+            (EntityReadGen::NonDisk, vec![entity(1)])
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let ownership = WorldOwnership::open(dir.path()).unwrap().shared();
+        let root = root::RootHandle::bound(dir.path().to_path_buf(), ownership.clone());
+        let level_storage = root
+            .level_storage(sunrise_core::level_key::LevelKey::OVERWORLD)
+            .unwrap();
+        let save = SaveDir::new_bound(&level_storage, LevelShape::OVERWORLD, None);
+        save.save_entities(vec![((0, 0), vec![entity(1), entity(2)])])
+            .unwrap();
+        let file = save
+            .outstanding
+            .binding()
+            .unwrap()
+            .record(Folder::Entities, (0, 0));
+        let decided = ownership
+            .state()
+            .unwrap()
+            .authority()
+            .publications()
+            .last_decided_seq(&file)
+            .expect("the first save was decided");
+        assert_eq!(
+            save.load_entities_with_gen(0, 0).unwrap(),
+            (EntityReadGen::Decided(decided), vec![entity(1), entity(2)])
+        );
+
+        let (send, receive) = mpsc::channel();
+        *save.writer.lock().unwrap() = Some(Writer {
+            send,
+            thread: std::thread::spawn(|| {}),
+        });
+        save.save_entities_later(vec![((0, 0), vec![entity(2)])])
+            .unwrap();
+        assert_eq!(
+            save.load_entities_with_gen(0, 0).unwrap(),
+            (EntityReadGen::Queued(decided + 1), vec![entity(2)])
+        );
+        drop(receive);
     }
 
     #[test]

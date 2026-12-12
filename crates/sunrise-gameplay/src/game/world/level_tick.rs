@@ -84,13 +84,43 @@ impl crate::game::ServerGame<'_> {
                             self.tick_block_events(lp)
                         })?;
                     }
-                    Step::Thunder => {
+                    Step::Spawners => {
+                        let ids_open = !self.entity_ids_exhausted();
+                        if ids_open {
+                            sunrise_level::spans::time("spawn_raids", || {
+                                crate::rng_count::in_consumer(
+                                    crate::rng_count::Consumer::Raids,
+                                    || self.tick_raids(lp),
+                                )
+                            });
+                        }
                         sunrise_level::spans::time("tick_thunder", || {
                             crate::rng_count::in_consumer(
                                 crate::rng_count::Consumer::Thunder,
                                 || self.tick_thunder(lp),
                             )
                         });
+                        if ids_open && !self.server.world_debug {
+                            sunrise_level::spans::time("spawn_natural", || {
+                                crate::rng_count::in_consumer(
+                                    crate::rng_count::Consumer::NaturalSpawning,
+                                    || self.spawn_natural(lp),
+                                )
+                            });
+                            if self
+                                .common
+                                .ui
+                                .rules
+                                .bool_at(sunrise_game_data::gamerules::vanilla::SPAWN_MOBS)
+                            {
+                                sunrise_level::spans::time("spawn_custom", || {
+                                    crate::rng_count::in_consumer(
+                                        crate::rng_count::Consumer::CustomSpawners,
+                                        || self.tick_custom_spawners(lp),
+                                    )
+                                });
+                            }
+                        }
                     }
                     Step::Lecterns => {
                         sunrise_level::spans::time("tick_lecterns", || self.tick_lecterns(lp));
@@ -100,7 +130,6 @@ impl crate::game::ServerGame<'_> {
                         self.tick_lodestone_compasses(lp);
                     }
                     Step::Entities => {
-                        self.lan_mark_synced(lp);
                         self.begin_level_entity_walk(lp);
                         sunrise_level::spans::time("tick_entities", || {
                             self.tick_entities(lp, running)
@@ -231,7 +260,6 @@ impl crate::game::ServerGame<'_> {
             self.settle_hurt_teleports(lp)?;
             lp.pl.attack_ticks = lp.pl.attack_ticks.wrapping_add(1);
             self.refresh_gear_knockback_resistance(lp);
-            self.tick_spawners(lp);
             self.common.creatures.ticked.clear();
             if !lp.common.lv.bodies.mobs.is_empty() {
                 primable = self.sulfur_cubes_adopted_explosive(lp);
@@ -250,6 +278,7 @@ impl crate::game::ServerGame<'_> {
                 self.finish_walk_mob_systems(lp, &primable)?;
             }
             self.tick_vehicle_watch(lp);
+            self.broadcast_living_equipment_changes(lp);
             if self.common.is_logical_server() {
                 span("hoppers_catch_items", || self.hoppers_catch_items(lp));
             }

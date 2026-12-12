@@ -1,5 +1,4 @@
 use super::*;
-pub(in crate::game::server_side) use crate::game::commands::targets::non_player_entity_id;
 use sunrise_gameplay_common::game::entity::{
     DragonPartRef, EntityProjection, ProjectedBody, with_common_entity_projection,
 };

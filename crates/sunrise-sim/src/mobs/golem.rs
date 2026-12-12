@@ -624,7 +624,7 @@ fn snowball_attack(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
         12.0,
     );
     cx.events.push(MobEvent::Projectile {
-        projectile: p,
+        projectile: Box::new(p),
         velocity,
         random,
     });

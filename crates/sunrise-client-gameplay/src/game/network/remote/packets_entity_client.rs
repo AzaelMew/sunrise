@@ -12,8 +12,8 @@ use sunrise_sim::mobs::mob_synced_ref;
 #[cfg(feature = "client")]
 use sunrise_sim::store::{
     classes_generated::{
-        ClassId, CreeperC, EntityC, ExperienceOrbC, LivingEntityC, MobC, PlayerC, SlotSpec,
-        StriderC, kind_spec,
+        ClassId, CreeperC, EntityC, ExperienceOrbC, LivingEntityC, PlayerC, SlotSpec, StriderC,
+        kind_spec,
     },
     entity_store::EntityStore,
     key::EntityKey,
@@ -229,7 +229,7 @@ impl ClientEntityEffects<'_, '_> {
     }
 
     /// Slots no `onSyncedDataUpdated` reads: the legacy mirrors their readers still hold until they read the store.
-    fn mirror_entry(&mut self, slot: Option<&'static SlotSpec>) {
+    fn mirror_entry(&mut self) {
         let (index, _, value) = self.entry;
         let (index, id) = (*index, self.wire);
         if let Some(r) = self.game.client.remote.as_mut() {
@@ -285,7 +285,6 @@ impl ClientEntityEffects<'_, '_> {
             }
         }
         self.mirror_mob_entry(index, value);
-        self.mirror_facts(slot);
         if self.is_local() {
             self.mirror_local_entry(index, value);
         }
@@ -320,30 +319,6 @@ impl ClientEntityEffects<'_, '_> {
                     && index == StriderC::DATA_SUFFOCATING.index() =>
             {
                 m.extra.flag = *cold;
-            }
-            _ => {}
-        }
-    }
-
-    fn mirror_facts(&mut self, slot: Option<&'static SlotSpec>) {
-        let Some(declaring) = slot.map(|slot| slot.declaring) else {
-            return;
-        };
-        let (index, _, value) = self.entry;
-        let Some(fact) = self.game.client.endpoint_facts.get_mut(self.key) else {
-            return;
-        };
-        match value {
-            Value::Float(health)
-                if declaring == ClassId::LivingEntity
-                    && *index == LivingEntityC::DATA_HEALTH_ID.index() =>
-            {
-                fact.dead_or_dying = *health <= 0.0;
-            }
-            Value::Byte(flags)
-                if declaring == ClassId::Mob && *index == MobC::DATA_MOB_FLAGS_ID.index() =>
-            {
-                fact.no_ai = flags & 1 != 0;
             }
             _ => {}
         }
@@ -1106,7 +1081,7 @@ impl crate::game::ClientGame<'_> {
             run_on_assign(&mut ClientEffects(&mut host), ClientOccupant(key), slot);
         }
         host.forward();
-        host.mirror_entry(assigned.first().copied().flatten());
+        host.mirror_entry();
         if let Some(slot) = assigned.first().copied().flatten()
             && slot.declaring == ClassId::ItemEntity
             && let Value::Item(stack) = value

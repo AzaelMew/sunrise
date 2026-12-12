@@ -674,7 +674,7 @@ fn poisoned_ownership() -> std::io::Error {
 }
 
 /// The state lock with every forced tree entry applied: a failed tree update is first settled under the publisher lock, taken only then.
-fn synced_state(ownership: &SharedOwnership) -> std::io::Result<CoreGuard<'_>> {
+pub(in crate::game) fn synced_state(ownership: &SharedOwnership) -> std::io::Result<CoreGuard<'_>> {
     if !ownership.has_pending_repair() {
         let state = ownership.state().map_err(|_| poisoned_ownership())?;
         if !ownership.has_pending_repair() {
@@ -775,6 +775,29 @@ fn open_sources(
     open_sources
 }
 
+/// Logs why the snapshot of entity chunk `key` cannot publish and returns it as the save's error.
+fn refuse_publication(key: ChunkKey, why: std::fmt::Arguments<'_>) -> std::io::Error {
+    log::error!(
+        "Sunrise: entity chunk [{}, {}] publication refused: {why}",
+        key.0,
+        key.1
+    );
+    std::io::Error::other(format!(
+        "entity chunk [{}, {}] publication refused: {why}",
+        key.0, key.1
+    ))
+}
+
+/// The occurrence path rank of root `index` in chunk `key`'s snapshot; a rank past `u16::MAX` has no path, so the snapshot is refused.
+fn root_rank(key: ChunkKey, index: usize) -> std::io::Result<u16> {
+    u16::try_from(index).map_err(|_| {
+        refuse_publication(
+            key,
+            format_args!("root rank {index} exceeds the occurrence path limit"),
+        )
+    })
+}
+
 /// K11.O for entity chunk snapshots: moved roots receipt where they are, an open handoff's source writes its durable copy, trees a player file owns or a sole player rides (`ridden`) stay out; then the `PublicationCandidate`s. The publisher lock is taken only for moved roots or a pending log repair, and no digest runs under either lock; an error publishes nothing.
 pub(in crate::game) fn prepare_chunk_publications(
     dimension: &str,
@@ -797,32 +820,36 @@ pub(in crate::game) fn prepare_chunk_publications(
         }
     };
     for (idx, key, sources) in open_sources {
-        let Ok(stored) = save.load_entities(key.0, key.1) else {
-            continue;
-        };
+        let stored = save.load_entities(key.0, key.1).map_err(|error| {
+            refuse_publication(
+                key,
+                format_args!("its open handoff sources' durable copies are unreadable: {error}"),
+            )
+        })?;
         let tags = &mut chunks[idx].1;
         for source in sources {
+            // The rank names the source's generation; a later snapshot may hold the root at another rank.
             let by_rank = source
                 .path
                 .first()
                 .and_then(|&rank| stored.get(usize::from(rank)))
                 .filter(|t| entity_nbt::uuid(t) == Some(source.root_uuid));
-            let Some(durable) = by_rank
+            let durable = by_rank
                 .or_else(|| {
                     stored
                         .iter()
                         .find(|t| entity_nbt::uuid(t) == Some(source.root_uuid))
                 })
                 .cloned()
-            else {
-                log::warn!(
-                    "Sunrise: entity chunk [{}, {}] lacks the durable copy of handoff source {:?}",
-                    key.0,
-                    key.1,
-                    source.root_uuid
-                );
-                continue;
-            };
+                .ok_or_else(|| {
+                    refuse_publication(
+                        key,
+                        format_args!(
+                            "it lacks the durable copy of open handoff source {:?}",
+                            source.root_uuid
+                        ),
+                    )
+                })?;
             match tags
                 .iter_mut()
                 .find(|t| entity_nbt::uuid(t) == Some(source.root_uuid))
@@ -861,6 +888,7 @@ pub(in crate::game) fn prepare_chunk_publications(
                 .iter()
                 .map(|(_, _, occ)| occ.root_uuid)
                 .collect();
+            root_rank(*key, tags.len().saturating_sub(1))?;
             let mut rank = 0usize;
             tags.retain(|tag| {
                 let cur_rank = rank;
@@ -887,7 +915,9 @@ pub(in crate::game) fn prepare_chunk_publications(
                         file: file.clone(),
                         seq: current_seq,
                     },
-                    path: OccPath::from_slice(&[u16::try_from(cur_rank).unwrap_or(u16::MAX)]),
+                    path: OccPath::from_slice(&[
+                        u16::try_from(cur_rank).expect("root ranks were bounded before the retain")
+                    ]),
                     root_uuid: uuid,
                 };
                 let owner = authority.owner_of_occurrence(&occ);
@@ -923,12 +953,17 @@ pub(in crate::game) fn prepare_chunk_publications(
             if !seen.insert(uuid) {
                 continue;
             }
-            let path = OccPath::from_slice(&[u16::try_from(i).unwrap_or(u16::MAX)]);
+            let path = OccPath::from_slice(&[root_rank(*key, i)?]);
             let subtree = subtree_digest(tag);
             by_uuid.insert(uuid, (path.clone(), subtree));
             indexed_roots.push((uuid, IndexedOccurrence { path, subtree }));
         }
-        let occurrences = OccurrenceIndex::new(indexed_roots).unwrap_or_default();
+        let occurrences = OccurrenceIndex::new(indexed_roots).map_err(|why| {
+            refuse_publication(
+                *key,
+                format_args!("its occurrence index was refused: {why:?}"),
+            )
+        })?;
         let mut obligations = Obligations::default();
         for (handoff, assign, source) in obs.source_retires {
             obligations.retires.push((handoff, assign, source));
@@ -977,17 +1012,11 @@ pub(in crate::game) fn prepare_chunk_publications(
                 });
             }
         }
-        match PublicationCandidate::new(target.clone(), occurrences, obligations) {
-            Ok(candidate) => candidates.push((*key, candidate)),
-            Err(why) => {
-                log::warn!(
-                    "Sunrise: entity chunk [{}, {}] candidate refused: {why:?}",
-                    key.0,
-                    key.1
-                );
-                candidates.push((*key, PublicationCandidate::plain(target)));
-            }
-        }
+        let candidate =
+            PublicationCandidate::new(target, occurrences, obligations).map_err(|why| {
+                refuse_publication(*key, format_args!("its candidate was refused: {why:?}"))
+            })?;
+        candidates.push((*key, candidate));
     }
     Ok(candidates)
 }
@@ -1006,6 +1035,7 @@ pub(in crate::game) fn load_entity_tree(
 ) -> RecordPlan<EntityId> {
     let mut plan = Vec::with_capacity(roots.len());
     for (rank, tag) in roots.into_iter().enumerate() {
+        // A root saved without a UUID is valid (`Entity.load` keeps its fresh one), so its plan names none.
         let uuid = entity_nbt::uuid(&tag).unwrap_or_default();
         let outcome = match load(game, lp, rank, tag) {
             RootLoad::Accepted(id) => NodeOutcome::Accepted(id),
@@ -1037,7 +1067,7 @@ fn retain_root(
     tag: Tag,
 ) -> sunrise_sim::store::codec::BranchId {
     let id = ledger.next_branch_id();
-    let rank = u32::try_from(rank).unwrap_or(u32::MAX);
+    let rank = u32::try_from(rank).expect("an NBT list holds at most i32::MAX roots");
     ledger.insert_root(RetainedBranch {
         id,
         anchor: Anchor::Root { chunk, rank },
@@ -1045,6 +1075,7 @@ fn retain_root(
         ordinal: 0,
         tag: match tag {
             Tag::Compound(fields) => fields,
+            // Vanilla reads a non-compound root as empty (`ListTag.getCompoundOrEmpty`).
             _ => Compound::new(),
         },
         intake: source.clone(),
@@ -1650,5 +1681,26 @@ mod vehicle_owner_tests {
             candidates[0].1.target().file,
             entity_chunk_file(dimension, (0, 0))
         );
+    }
+
+    #[test]
+    fn a_snapshot_whose_root_ranks_overflow_publishes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ownership = WorldOwnership::open(dir.path()).unwrap().shared();
+        let session = RootHandle::bound(dir.path().to_path_buf(), ownership.clone());
+        let storage = session.level_storage(LevelKey::OVERWORLD).unwrap();
+        let save = SaveDir::new_bound(&storage, LevelShape::OVERWORLD, None);
+        let roots = vec![Tag::Compound(Compound::new()); usize::from(u16::MAX) + 2];
+        let mut chunks = vec![((0, 0), roots)];
+
+        let prepared = prepare_chunk_publications(
+            LevelKey::OVERWORLD.id(),
+            &save,
+            &ownership,
+            &FxHashSet::default(),
+            &mut chunks,
+        );
+
+        assert!(prepared.is_err(), "an overflowing rank was saturated");
     }
 }

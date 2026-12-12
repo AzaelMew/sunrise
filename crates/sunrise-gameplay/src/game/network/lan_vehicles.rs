@@ -830,8 +830,7 @@ impl crate::game::ServerGame<'_> {
                 break;
             };
             *slot = m;
-            self.commit_base(lp, key, &b);
-            self.write_back_mob(lp, key, Some(&synced));
+            self.settle_mob_row(lp, key, Some(&b), Some(&synced));
             self.server.paused_mob_hurt.0 = paused_hurt;
             // LivingEntity.checkFallDamage sends dust before Block.fallOn, to every nearby player including the driver.
             for event in events.extract_if(.., |e| {

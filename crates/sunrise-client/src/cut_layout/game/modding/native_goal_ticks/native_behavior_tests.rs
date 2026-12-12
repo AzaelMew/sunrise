@@ -183,8 +183,7 @@ fn with_mob_world(
         &mut level,
     );
     lp.common.lv.bodies.mobs = mobs;
-    game.commit_base(lp, key, &base);
-    game.write_back_mob(lp, key, Some(&synced));
+    game.settle_mob_row(lp, key, Some(&base), Some(&synced));
 }
 
 /// The level random's state, for the draw assertions.
@@ -504,7 +503,7 @@ fn with_brain_tick(
     game.level_data.game_time = game_time;
     game.set_day_time(&lp.common.lv, day_time);
     let key = key_of(lp, id);
-    // The base and synced slots run on copies, written back through `commit_base` and `write_back_mob`.
+    // The base and synced slots run on copies, written back through `settle_mob_row`.
     let mut base = *lp.common.lv.store.base(key).unwrap();
     let mut synced = lend_synced(lp, key, &base);
     let mut mobs = std::mem::take(&mut lp.common.lv.bodies.mobs);
@@ -537,8 +536,7 @@ fn with_brain_tick(
         &mut events,
     );
     lp.common.lv.bodies.mobs = mobs;
-    game.commit_base(lp, key, &base);
-    game.write_back_mob(lp, key, Some(&synced));
+    game.settle_mob_row(lp, key, Some(&base), Some(&synced));
     game.flush_resident_mob_parts(lp, id);
 }
 

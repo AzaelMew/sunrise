@@ -491,8 +491,13 @@ pub struct Hub {
     pub flat_world: bool,
     /// The world is the Debug preset (`CommonPlayerSpawnInfo.isDebug`).
     pub debug_world: bool,
-    /// Who rides what, set by the game before each tick.
+    /// Who rides what, set by the game before each tick, for `told_self` and the paths without a store.
     pub riding: super::entity::Riding,
+    /// The host's own player body and entity id (`PlayerKey::CONSOLE`) a store-backed pass reads as a rider or vehicle; None without one.
+    pub console_rider: Option<(super::player_record::PlayerBody, i32)>,
+    /// `LivingEntity.lastEquipmentItems`: each entity's equipment as last broadcast from its tick, by entity id.
+    pub equipment_sent:
+        crate::fast_hash::FxHashMap<u32, Box<[Option<sunrise_items::items::ItemStack>; 8]>>, // LOOKUP
     /// The scoreboard's teams, set by the game each tick, for players' display names.
     pub teams: Vec<crate::scoreboard::Team>,
     /// Names a server mod shows for players in chat and the Tab list
@@ -533,9 +538,8 @@ pub struct Hub {
     item_ids: crate::fast_hash::FxHashMap<Arc<str>, i32>,
     // LOOKUP
     entity_types: crate::fast_hash::FxHashMap<String, i32>,
-    /// The ranges of entity ids taken this tick in the phases vanilla runs
-    /// before the level's ChunkMap.tick (`Entities::synced`).
-    pub synced: Vec<(i32, i32)>,
+    /// Every player body with its entity id, the `RidingWire` of a store-backed pass reads, kept between ticks.
+    track_riders: Vec<(super::player_record::PlayerBody, i32)>,
     /// What one tick of entity tracking sends each guest, kept between ticks.
     entity_out: Vec<Vec<super::Body>>,
     /// Guest row indices placed in the level during entity tracking, kept between ticks.
@@ -1047,6 +1051,8 @@ impl Hub {
             flat_world: false,
             debug_world: false,
             riding: Default::default(),
+            console_rider: None,
+            equipment_sent: Default::default(),
             ticking: (20.0, false),
             stepping: 0,
             ops: Default::default(),
@@ -1062,7 +1068,7 @@ impl Hub {
             sync_generation: 0,
             item_ids: Default::default(),
             entity_types: Default::default(),
-            synced: Vec::new(),
+            track_riders: Vec::new(),
             entity_out: Vec::new(),
             track_placed: Vec::new(),
             track_guest_states: Default::default(),
@@ -3007,13 +3013,30 @@ impl Hub {
         self.levels[lvl].entities.take_drained_dirty()
     }
 
-    /// Prunes auxiliary tracker state for rows already retired from `order`.
+    /// Prunes auxiliary tracker state, and the equipment last broadcast, for rows already retired from `order`.
     pub fn prune_retired_aux(
         &mut self,
         level: HubLevelId,
         order: &super::track::TrackOrder<super::player_record::PlayerBody>,
     ) {
-        self.levels[level].entities.prune_retired_aux(order);
+        for id in self.levels[level].entities.prune_retired_aux(order) {
+            self.equipment_sent.remove(id);
+        }
+    }
+
+    /// Each guest's current player body with its entity id, then the host's (`console_rider`): the riders a `RidingWire` names.
+    pub fn fill_rider_wires(
+        &self,
+        players: &impl PlayerBodies,
+        out: &mut Vec<(super::player_record::PlayerBody, i32)>,
+    ) {
+        out.clear();
+        for g in self.guests.iter() {
+            if let Some(body) = players.current_player_body(g.player) {
+                out.push((body, g.entity_id));
+            }
+        }
+        out.extend(self.console_rider);
     }
 
     pub(in crate::lan) fn remove_viewer_from_all_k9(
@@ -3136,6 +3159,19 @@ impl Hub {
                 }
                 audience
             },
+            |id, out| {
+                let Some(&(body, _)) = player_rows.get(&id) else {
+                    return false;
+                };
+                let Some(view) = players.body_view(body.key) else {
+                    return false;
+                };
+                let Some(entity) = view.body.state().entity() else {
+                    return false;
+                };
+                crate::lan::track::pack_player_entity_non_default(entity, out);
+                true
+            },
         );
     }
 
@@ -3207,6 +3243,9 @@ impl Hub {
         players: &impl PlayerProgress,
     ) {
         let prepare_span = crate::spans::guard("lan_track_prepare");
+        let mut riders = std::mem::take(&mut self.track_riders);
+        self.fill_rider_wires(players, &mut riders);
+        let wire = store_read.map(|read| super::entity::RidingWire::new(read, riders.as_slice()));
         let store_backed = self.levels[lvl].store_backed;
         if store_read.is_some() || !store_backed {
             self.apply_pending_k9_removals(lvl, order, rest);
@@ -3244,7 +3283,12 @@ impl Hub {
         gone.clear();
         {
             let level = &mut self.levels[lvl].entities;
-            let (types, sync, riding) = (&mut self.entity_types, &self.sync, &self.riding);
+            let (types, sync, equipment_sent) =
+                (&mut self.entity_types, &self.sync, &mut self.equipment_sent);
+            let riding: &dyn super::entity::RidingLookup = match &wire {
+                Some(wire) => wire,
+                None => &self.riding,
+            };
             let mut view = super::track::TrackingView::at_rest(order, rest, stream);
             for (&i, state) in placed.iter().zip(guest_states.as_slice()) {
                 let id = state.id as u32;
@@ -3324,10 +3368,13 @@ impl Hub {
                 }
                 for &id in &gone {
                     level.retire_k9(&mut view, id);
+                    equipment_sent.remove(&id);
                 }
             }
             if store_read.is_some() || (!store_backed && !world_entities.is_empty()) {
-                level.prune_retired_aux(order);
+                for id in level.prune_retired_aux(order) {
+                    equipment_sent.remove(id);
+                }
             }
         }
         self.track_present = present;
@@ -3374,8 +3421,11 @@ impl Hub {
             self.sync_attachments.then_some(&attachment_lookup);
         let level = &mut self.levels[lvl].entities;
         level.range_percent = Some(self.entity_range_percent);
-        let (riding, synced, codec_context) =
-            (&self.riding, &self.synced, &self.attachment_codec_context);
+        let codec_context = &self.attachment_codec_context;
+        let riding: &dyn super::entity::RidingLookup = match &wire {
+            Some(wire) => wire,
+            None => &self.riding,
+        };
         drop(prepare_span);
         level.run_k9_pass(
             order,
@@ -3387,7 +3437,6 @@ impl Hub {
                 world: world_entities,
             },
             riding,
-            synced,
             codec_context,
             &mut viewers,
             &viewer_meta,
@@ -3395,6 +3444,7 @@ impl Hub {
         );
         drop(viewers);
         drop(player_attachments);
+        self.track_riders = riders;
         self.track_guest_states = guest_states;
         self.track_viewer_conns = viewer_meta;
         let send_span = crate::spans::guard("lan_track_send");

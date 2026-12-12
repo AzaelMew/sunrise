@@ -1751,7 +1751,7 @@ impl<'a> EquipmentRead<'a> {
     }
 
     /// `LivingEntity.equipmentHasChanged` negated, for a possibly empty slot.
-    pub(crate) fn matches_previous(now: Option<&Self>, previous: Option<&ItemStack>) -> bool {
+    pub fn matches_previous(now: Option<&Self>, previous: Option<&ItemStack>) -> bool {
         match (now, previous) {
             (Some(now), Some(previous)) => now.matches_stack(previous),
             (None, None) => true,

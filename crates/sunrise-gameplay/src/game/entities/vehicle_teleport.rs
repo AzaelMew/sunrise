@@ -44,30 +44,9 @@ fn cart_row(
 
 /// The entity id of a command target that is an entity of a level, not a player.
 fn entity_target_id(t: Target) -> Option<u32> {
-    match t {
-        Target::Boat(id)
-        | Target::Cart(id)
-        | Target::Mob(id)
-        | Target::General(id)
-        | Target::Stand(id)
-        | Target::Other(id)
-        | Target::Item(id)
-        | Target::Tnt(id)
-        | Target::Trident(id)
-        | Target::Rocket(id)
-        | Target::Orb(id)
-        | Target::Projectile(id)
-        | Target::Frame(id)
-        | Target::Painting(id)
-        | Target::Falling(id)
-        | Target::Cushion(id)
-        | Target::Fangs(id)
-        | Target::Crystal(id)
-        | Target::Dragon(id)
-        | Target::Spawner(id)
-        | Target::Cloud(id)
-        | Target::Bolt(id) => Some(id),
-        _ => None,
+    match t.family()? {
+        Family::Hook | Family::Knot | Family::EyeOfEnder => None,
+        _ => t.entity_id(),
     }
 }
 

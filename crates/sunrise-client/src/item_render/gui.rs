@@ -661,7 +661,7 @@ impl ResolvedKeyView for ResolvedKeyRef<'_> {
 
 /// Bundle selection index read by `Resolve::bundle_selected` (`StackData::hash` ignores it,
 /// so it is hashed and compared explicitly in [`ResolvedKey`]).
-fn bundle_selected_index(stack: &sunrise_items::items::ItemStack) -> i32 {
+pub(super) fn bundle_selected_index(stack: &sunrise_items::items::ItemStack) -> i32 {
     stack.extra.as_ref().map_or(-1, |e| e.bundle_selected.0)
 }
 
@@ -708,7 +708,8 @@ fn is_plain_gui_key(key: &GuiResolveKey<'_>) -> bool {
         && key.seed == 0
 }
 
-fn is_cacheable_static_state(state: &ItemRenderState) -> bool {
+/// Whether a resolved state is only baked quads with owned tints: no glint, animation or special.
+pub(super) fn is_cacheable_static_state(state: &ItemRenderState) -> bool {
     if state.is_empty() || state.animated || state.cit_glint.is_some() {
         return false;
     }

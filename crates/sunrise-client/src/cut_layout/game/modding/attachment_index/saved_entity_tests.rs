@@ -63,11 +63,13 @@ fn saved_spit_and_bullet_query_before_access_and_round_trip() {
                         ),
                         (ATTACHMENTS_KEY, contents.clone()),
                     ]);
-                    lp.common
-                        .lv
-                        .world
-                        .loaded_entities
-                        .push(((0, 0), vec![tag.into()]));
+                    lp.common.lv.world.loaded_entities.push(
+                        sunrise_level::world::LoadedEntityChunk {
+                            key: (0, 0),
+                            read_gen: sunrise_level::world::EntityReadGen::NonDisk,
+                            entities: vec![tag.into()],
+                        },
+                    );
                     game.spawn_loaded_entities(lp);
                     let index = game.attachment_indexes[&Dim::Overworld].clone();
                     let key = ("saved_projectile".into(), "value".into());
@@ -97,11 +99,13 @@ fn saved_spit_and_bullet_query_before_access_and_round_trip() {
                     assert!(index.lock().unwrap().snapshot(&key).is_empty());
                     // Reload from the serialized data, not a retained in-memory map.
                     game.entity_attachments.remove(&entity.id().get());
-                    lp.common
-                        .lv
-                        .world
-                        .loaded_entities
-                        .push(((0, 0), vec![saved.into()]));
+                    lp.common.lv.world.loaded_entities.push(
+                        sunrise_level::world::LoadedEntityChunk {
+                            key: (0, 0),
+                            read_gen: sunrise_level::world::EntityReadGen::NonDisk,
+                            entities: vec![saved.into()],
+                        },
+                    );
                     game.spawn_loaded_entities(lp);
                     let restored = index.lock().unwrap().snapshot(&key);
                     assert_eq!(restored.len(), 1, "{kind} after reload");

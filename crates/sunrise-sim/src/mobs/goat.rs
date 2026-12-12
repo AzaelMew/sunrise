@@ -271,7 +271,9 @@ fn nearest_target(m: &mut Mob, base: &EntityBase, w: &MobWorld) -> Option<Who> {
         && p.alive
         && !p.creative
         && !p.spectator
-        && !p.allies.contains(&base.id.get())
+        && !w
+            .selected_player_identity()
+            .is_some_and(|(_, pid)| w.teams.player_allied(base.id.get(), pid))
         && m.distance_sqr(base, p.position) <= SENSE_RANGE * SENSE_RANGE
         && m.sees(base, w, Who::Player)
     {
@@ -532,7 +534,9 @@ fn rammed(m: &Mob, base: &EntityBase, w: &MobWorld) -> Option<Who> {
         && p.alive
         && !p.creative
         && !p.spectator
-        && !p.allies.contains(&self_id)
+        && !w
+            .selected_player_identity()
+            .is_some_and(|(_, pid)| w.teams.player_allied(self_id, pid))
         && p.bounds.intersects(bounds)
     {
         return Some(Who::Player);

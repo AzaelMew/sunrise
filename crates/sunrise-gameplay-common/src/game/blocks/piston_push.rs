@@ -214,35 +214,20 @@ pub fn push_facts<O: OccupantKey>(
     key: EntityKey,
 ) -> Option<PushFacts> {
     use crate::game::entity::Entity;
-    macro_rules! facts {
-        ($column:ident) => {
-            bodies.$column.get(key).map(|row| PushFacts {
-                step_height: Entity::get_step_height(row),
-                piston_reaction: Entity::get_piston_push_reaction(row),
-                supporting_block: Entity::ground_state(row)
-                    .and_then(|ground| ground.supporting_block),
-            })
-        };
-    }
-    match body_family(bodies, key, view.base(key)?.kind)? {
-        Family::Mob => bodies.mobs.get(key).map(|row| PushFacts {
+    let family = body_family(bodies, key, view.base(key)?.kind)?;
+    crate::level_body!(
+        walked, get, bodies, family, key,
+        mob = with(bodies.mobs.get(key).map(|row| PushFacts {
             step_height: crate::game::entity::mob_step_height(row),
             piston_reaction: crate::game::entity::MOB_PISTON_PUSH_REACTION,
             supporting_block: row.ground.supporting_block,
-        }),
-        Family::Item => facts!(items),
-        Family::Orb => facts!(orbs),
-        Family::Projectile => facts!(projectiles),
-        Family::Trident => facts!(tridents),
-        Family::Rocket => facts!(rockets),
-        Family::Tnt => facts!(tnts),
-        Family::Falling => facts!(falling),
-        Family::Boat => facts!(boats),
-        Family::Cart => facts!(carts),
-        Family::ArmorStand => facts!(armor_stands),
-        Family::General => facts!(general),
-        _ => None,
-    }
+        })),
+        row => PushFacts {
+            step_height: Entity::get_step_height(row),
+            piston_reaction: Entity::get_piston_push_reaction(row),
+            supporting_block: Entity::ground_state(row).and_then(|ground| ground.supporting_block),
+        }
+    )
 }
 
 pub trait PistonPushGameExt1<'__sg>: crate::game::SideGame<'__sg> {

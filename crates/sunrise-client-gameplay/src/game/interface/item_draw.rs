@@ -574,7 +574,7 @@ impl<'g> crate::game::ClientGame<'g> {
     pub(in crate::game::client_side) fn item_level(
         &self,
         lp: &crate::game::ClientTurn,
-    ) -> LevelState {
+    ) -> std::cell::Ref<'_, LevelState> {
         let dimension = lp.common.lv.dim().id();
         let key = (
             self.client.frames,
@@ -582,15 +582,15 @@ impl<'g> crate::game::ClientGame<'g> {
             self.common.day_time(&lp.common.lv),
             dimension,
         );
-        let mut cached = self.client.item_level_cache.borrow_mut();
-        if let Some((at, level)) = cached.as_ref()
-            && *at == key
-        {
-            return level.clone();
+        let cache = &self.client.item_level_cache;
+        let fresh = matches!(&*cache.borrow(), Some((at, _)) if *at == key);
+        if !fresh {
+            let level = self.level_state_now(lp, dimension);
+            *cache.borrow_mut() = Some((key, level));
         }
-        let level = self.level_state_now(lp, dimension);
-        *cached = Some((key, level.clone()));
-        level
+        std::cell::Ref::map(cache.borrow(), |cached| {
+            &cached.as_ref().expect("item_level just filled its cache").1
+        })
     }
     pub fn level_state_now(
         &self,
@@ -711,7 +711,7 @@ impl<'g> crate::game::ClientGame<'g> {
             stack,
             display,
             owner,
-            Some(&self.item_level(lp)),
+            Some(&*self.item_level(lp)),
             seed,
             hand,
         )
@@ -726,17 +726,29 @@ impl<'g> crate::game::ClientGame<'g> {
         hand: mod_api::Hand,
         partial_tick: f32,
     ) {
+        if let Some(rgb) = self.held_item_tint(lp, state, stack, entity_id, hand, partial_tick) {
+            state.set_held_tint(rgb);
+        }
+    }
+    /// A mod's held-item tint, applied at draw time so a memoized state stays untinted.
+    pub(in crate::game::client_side) fn held_item_tint(
+        &self,
+        lp: &crate::game::ClientTurn,
+        state: &ItemRenderState,
+        stack: &ItemStack,
+        entity_id: u32,
+        hand: mod_api::Hand,
+        partial_tick: f32,
+    ) -> Option<u32> {
         // Resolving an empty stack produces no layers.
         if state.is_empty()
             || !mod_api::__private::item_listens(mod_api::HookId::HeldItemTint, &stack.item)
         {
-            return;
+            return None;
         }
         let mut tint = None;
         self.native_held_item_tint(lp, entity_id, hand, stack, partial_tick, &mut tint);
-        if let Some(rgb) = tint {
-            state.set_held_tint(rgb);
-        }
+        tint
     }
     /// [`Self::resolve_item_in_hand`] with the level the model reads given: `None` for a
     /// resolution that has no level, whose `context_dimension` selects take their fallback.
@@ -900,15 +912,53 @@ impl<'g> crate::game::ClientGame<'g> {
             gui_scale: batch.scale.max(1.0),
         }
     }
-    fn is_gui_memo_eligible(&self, stack: &ItemStack) -> bool {
+    fn is_memo_eligible(&self, stack: &ItemStack) -> bool {
         // Match `sunrise_sim::item_models::stack_view`'s `i32` count conversion so
         // nonpositive signed counts (e.g. `u32::MAX`) never hit the static cache.
         (stack.count as i32) > 0
             && &*stack.item != "minecraft:air"
             && self.client.client_pack.item_renderer.cit.is_none()
     }
-    fn is_gui_memo_recordable(&self, stack: &ItemStack) -> bool {
+    fn is_memo_recordable(&self, stack: &ItemStack) -> bool {
         !self.has_foil(stack) && self.client.client_pack.item_renderer.is_static_stack(stack)
+    }
+    /// The world memo key for `stack` in `display`, gated as the GUI memo; `None`: not memoized.
+    pub(in crate::game::client_side) fn world_item_key<'a>(
+        &self,
+        stack: &'a ItemStack,
+        display: DisplayContext,
+    ) -> Option<item_render::WorldResolveKey<'a>> {
+        self.is_memo_eligible(stack)
+            .then(|| item_render::WorldResolveKey {
+                stack,
+                display,
+                hdr_on: self.client.renderer.0.as_ref().is_some_and(|r| r.hdr_on()),
+            })
+    }
+    /// The memoized resolved state of a static world-drawn stack, skipping owner and level.
+    pub(in crate::game::client_side) fn cached_world_item(
+        &self,
+        key: Option<item_render::WorldResolveKey<'_>>,
+    ) -> Option<std::sync::Arc<ItemRenderState>> {
+        self.client
+            .client_pack
+            .item_renderer
+            .cached_world_resolved_state(key?)
+    }
+    /// Keeps a world-drawn stack's freshly resolved state when its stack and model are static.
+    pub(in crate::game::client_side) fn record_world_item(
+        &self,
+        key: Option<item_render::WorldResolveKey<'_>>,
+        state: &ItemRenderState,
+    ) {
+        if let Some(key) = key
+            && self.is_memo_recordable(key.stack)
+        {
+            self.client
+                .client_pack
+                .item_renderer
+                .record_world_resolved_state(key, state);
+        }
     }
     fn try_draw_cached_gui_item_model(
         &self,
@@ -918,7 +968,7 @@ impl<'g> crate::game::ClientGame<'g> {
         seed: i32,
         head_skins: Option<&HeadSkinJournal>,
     ) -> bool {
-        if !self.is_gui_memo_eligible(stack) {
+        if !self.is_memo_eligible(stack) {
             return false;
         }
         let renderer = &self.client.client_pack.item_renderer;
@@ -963,7 +1013,7 @@ impl<'g> crate::game::ClientGame<'g> {
             sprites: &self.client.gui.atlas.sprites,
             host: &host,
         };
-        if self.is_gui_memo_eligible(stack) {
+        if self.is_memo_eligible(stack) {
             let key = self.gui_resolve_key(batch, stack, seed);
             let cached = if !opts.skip_cache_lookup {
                 renderer.cached_gui_resolved_state(key)
@@ -982,7 +1032,7 @@ impl<'g> crate::game::ClientGame<'g> {
                 return;
             }
             let state = self.resolve_item(lp, stack, DisplayContext::Gui, opts.owner, seed);
-            if self.is_gui_memo_recordable(stack) {
+            if self.is_memo_recordable(stack) {
                 let cached = renderer.record_gui_resolved_state(key, state);
                 item_render::gui::draw_with_frame_and_slot(
                     &cached.state,
@@ -1440,6 +1490,8 @@ impl<'g> crate::game::ClientGame<'g> {
         // `ItemPickupParticleGroup` submits every live pickup without a distance cutoff.
         let skinning = self.skinning();
         let lights = diffuse_lights(lp.common.lv.dim() == Dim::Nether);
+        // A glowing item's silhouette vertices, reused across the items drawn.
+        let mut silhouette = Vec::new();
         for ItemEntityDraw {
             key,
             wire,
@@ -1475,24 +1527,31 @@ impl<'g> crate::game::ClientGame<'g> {
                 });
             }
             // Pickups replay their captured model for the current resource generation; live drops resolve each frame.
-            let live_state = match pickup {
-                Some(_) => None,
-                None => {
+            let memo_key = entity
+                .then(|| self.world_item_key(&item.stack, DisplayContext::Ground))
+                .flatten();
+            let cached = self.cached_world_item(memo_key);
+            let live_state = match (pickup, &cached) {
+                (None, None) => {
                     let mut owner =
                         owner_at([position.x, position.y, position.z], 0.0, "minecraft:item");
                     owner.entity_id = Some(wire);
-                    Some(self.resolve_item(
+                    let state = self.resolve_item(
                         lp,
                         &item.stack,
                         DisplayContext::Ground,
                         Some(&owner),
                         wire as i32,
-                    ))
+                    );
+                    self.record_world_item(memo_key, &state);
+                    Some(state)
                 }
+                _ => None,
             };
-            let state = match pickup {
-                Some(captured) => &captured.model,
-                None => live_state.as_ref().expect("a live item resolved its model"),
+            let state = match (pickup, &cached) {
+                (Some(captured), _) => &captured.model,
+                (None, Some(cached)) => &**cached,
+                (None, None) => live_state.as_ref().expect("a live item resolved its model"),
             };
             if !state.is_empty() {
                 let age = item.age as f32 + partial;
@@ -1581,7 +1640,7 @@ impl<'g> crate::game::ClientGame<'g> {
                     match state.outline_layers() {
                         None => self.mark_outline(&out[entity_start..], rgb),
                         Some(outlined) => {
-                            let mut silhouette = Vec::new();
+                            silhouette.clear();
                             for &copy in &copies {
                                 self.submit_item_world(
                                     lp,

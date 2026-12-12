@@ -1,9 +1,11 @@
 //! Save visibility while authoritative rows are lent out.
 use super::*;
+use sunrise_level::world::{EntityLoadReason, EntityReadGen, LoadedEntityChunk};
 use sunrise_sim::{
     save::{
         handoff::OccurrenceOwner,
         ownership::{OccPath, OccurrenceRef, RecordGen, RegionFolder, SaveFile},
+        ownership_log::SharedOwnership,
     },
     store::codec::{Provenance, RecordOrigin, SectionLedger},
 };
@@ -37,12 +39,149 @@ struct LoadedChunk {
     key: ChunkKey,
     chunk: ChunkPos,
     chunk_file: SaveFile,
+    read_gen: EntityReadGen,
     owns_disk_section: bool,
     count: usize,
     skipped: usize,
     roots: Vec<Tag>,
-    reasons: Vec<sunrise_level::world::EntityLoadReason>,
+    reasons: Vec<EntityLoadReason>,
     check_ranks: Vec<Option<usize>>,
+}
+
+impl LoadedChunk {
+    /// Whether a root was read from the entity region at a generation the ownership log can judge.
+    fn needs_ownership(&self) -> bool {
+        !self.roots.is_empty()
+            && self.read_gen != EntityReadGen::NonDisk
+            && self.check_ranks.iter().any(Option::is_some)
+    }
+
+    fn unchecked(&self) -> ChunkLookup {
+        ChunkLookup::Ready {
+            revision: 0,
+            stale_flags: vec![false; self.roots.len()],
+        }
+    }
+}
+
+/// How one loaded chunk's roots resolve against the ownership log.
+#[derive(Debug, PartialEq)]
+enum ChunkLookup {
+    Ready {
+        revision: u64,
+        stale_flags: Vec<bool>,
+    },
+    /// The roots cannot be judged, so the chunk stays pending like a failed entity read.
+    Failed(String),
+}
+
+/// One brief state lock for the whole pass; only a level without an ownership binding loads unchecked.
+fn chunk_lookups(ownership: Option<&SharedOwnership>, chunks: &[LoadedChunk]) -> Vec<ChunkLookup> {
+    let ownership = match ownership {
+        Some(ownership) if chunks.iter().any(LoadedChunk::needs_ownership) => ownership,
+        _ => return chunks.iter().map(LoadedChunk::unchecked).collect(),
+    };
+    let world = match entity_io::synced_state(ownership) {
+        Ok(world) => world,
+        Err(error) => {
+            let reason = error.to_string();
+            return chunks
+                .iter()
+                .map(|c| {
+                    if c.needs_ownership() {
+                        ChunkLookup::Failed(reason.clone())
+                    } else {
+                        c.unchecked()
+                    }
+                })
+                .collect();
+        }
+    };
+    let auth = world.authority();
+    chunks
+        .iter()
+        .map(|c| {
+            if !c.needs_ownership() {
+                return c.unchecked();
+            }
+            resolve_chunk(
+                c,
+                auth.publications().last_decided_seq(&c.chunk_file),
+                |occ| auth.owner_of_occurrence(occ),
+            )
+        })
+        .collect()
+}
+
+/// Judges each checked root at the generation it was read at; a queued read a later decision superseded is judged there.
+fn resolve_chunk(
+    c: &LoadedChunk,
+    last_decided: Option<u64>,
+    owner: impl Fn(&OccurrenceRef) -> OccurrenceOwner,
+) -> ChunkLookup {
+    let (seq, superseding) = match c.read_gen {
+        EntityReadGen::NonDisk => return c.unchecked(),
+        EntityReadGen::Decided(seq) => (seq, None),
+        EntityReadGen::Queued(seq) => (seq, last_decided.filter(|&decided| decided > seq)),
+    };
+    let mut stale_flags = Vec::with_capacity(c.roots.len());
+    for (tag, check_rank) in c.roots.iter().zip(&c.check_ranks) {
+        let Some(wide) = *check_rank else {
+            stale_flags.push(false);
+            continue;
+        };
+        let Ok(rank) = u16::try_from(wide) else {
+            return ChunkLookup::Failed(format!("entity root rank {wide} exceeds u16::MAX"));
+        };
+        let Some(root_uuid) = entity_nbt::uuid(tag) else {
+            stale_flags.push(false);
+            continue;
+        };
+        let mut occ = OccurrenceRef {
+            r#gen: RecordGen {
+                file: c.chunk_file.clone(),
+                seq,
+            },
+            path: OccPath::from_slice(&[rank]),
+            root_uuid,
+        };
+        let stale = match owner_at(&owner, &occ, rank) {
+            OccurrenceOwner::Stale => true,
+            OccurrenceOwner::Unmanaged => superseding.is_some_and(|decided| {
+                occ.r#gen.seq = decided;
+                matches!(owner_at(&owner, &occ, rank), OccurrenceOwner::Stale)
+            }),
+            _ => false,
+        };
+        stale_flags.push(stale);
+    }
+    ChunkLookup::Ready {
+        revision: superseding.unwrap_or(seq),
+        stale_flags,
+    }
+}
+
+/// The owner of `occ`; an unmanaged later rank is stale when its tree's rank 0 is.
+fn owner_at(
+    owner: &impl Fn(&OccurrenceRef) -> OccurrenceOwner,
+    occ: &OccurrenceRef,
+    rank: u16,
+) -> OccurrenceOwner {
+    match owner(occ) {
+        OccurrenceOwner::Unmanaged
+            if rank != 0
+                && matches!(
+                    owner(&OccurrenceRef {
+                        path: OccPath::from_slice(&[0]),
+                        ..occ.clone()
+                    }),
+                    OccurrenceOwner::Stale
+                ) =>
+        {
+            OccurrenceOwner::Stale
+        }
+        found => found,
+    }
 }
 
 impl crate::game::ServerGame<'_> {
@@ -84,7 +223,12 @@ impl crate::game::ServerGame<'_> {
         let _save_lease = sunrise_gameplay_common::game::transactions::SaveGateLease::enter();
         let loaded = std::mem::take(&mut lp.common.lv.world.loaded_entities);
         let mut chunks = Vec::new();
-        for (key, tags) in loaded {
+        for LoadedEntityChunk {
+            key,
+            read_gen,
+            entities: tags,
+        } in loaded
+        {
             let owns_disk_section = lp.common.lv.persist.hidden_entity_sections.contains(&key);
             let count = tags.len();
             let mut skipped = 0usize;
@@ -95,7 +239,7 @@ impl crate::game::ServerGame<'_> {
             let mut check_ranks = Vec::with_capacity(tags.len());
             for pending in tags {
                 let (tag, reason) = pending.into_parts();
-                if reason == sunrise_level::world::EntityLoadReason::DiskSection {
+                if reason == EntityLoadReason::DiskSection {
                     let rank = disk_rank;
                     disk_rank += 1;
                     // Skip worker snapshots once a save already admitted this disk section.
@@ -104,7 +248,7 @@ impl crate::game::ServerGame<'_> {
                         continue;
                     }
                     check_ranks.push(Some(rank));
-                } else if reason == sunrise_level::world::EntityLoadReason::Ordinary {
+                } else if reason == EntityLoadReason::Ordinary {
                     let rank = ordinary_rank;
                     ordinary_rank += 1;
                     let check = tag.get(FRESH_ADD).is_none()
@@ -118,6 +262,14 @@ impl crate::game::ServerGame<'_> {
                 roots.push(tag);
                 reasons.push(reason);
             }
+            // Terrain roots beside a disk section were not read from the entity region at `read_gen`.
+            if disk_rank > 0 {
+                for (check, reason) in check_ranks.iter_mut().zip(&reasons) {
+                    if *reason == EntityLoadReason::Ordinary {
+                        *check = None;
+                    }
+                }
+            }
             let chunk = ChunkPos::new(key.0, key.1);
             let chunk_file = SaveFile::Region {
                 dimension: lp.common.lv.dim().id().into(),
@@ -129,6 +281,7 @@ impl crate::game::ServerGame<'_> {
                 key,
                 chunk,
                 chunk_file,
+                read_gen,
                 owns_disk_section,
                 count,
                 skipped,
@@ -137,8 +290,15 @@ impl crate::game::ServerGame<'_> {
                 check_ranks,
             });
         }
-        let lookups = self.decided_lookups(&chunks);
-        for (loaded_chunk, (revision, stale_flags)) in chunks.into_iter().zip(lookups) {
+        let ownership = self
+            .server
+            .session
+            .0
+            .root()
+            .ok()
+            .and_then(|r| r.ownership());
+        let lookups = chunk_lookups(ownership, &chunks);
+        for (loaded_chunk, lookup) in chunks.into_iter().zip(lookups) {
             let LoadedChunk {
                 key,
                 chunk,
@@ -149,8 +309,18 @@ impl crate::game::ServerGame<'_> {
                 reasons,
                 ..
             } = loaded_chunk;
-            let has_disk_section =
-                reasons.contains(&sunrise_level::world::EntityLoadReason::DiskSection);
+            let (revision, stale_flags) = match lookup {
+                ChunkLookup::Ready {
+                    revision,
+                    stale_flags,
+                } => (revision, stale_flags),
+                ChunkLookup::Failed(reason) => {
+                    lp.lv.save.0.mark_entity_read_failed(key.0, key.1, &reason);
+                    lp.common.lv.world.entities_pending.insert(key);
+                    continue;
+                }
+            };
+            let has_disk_section = reasons.contains(&EntityLoadReason::DiskSection);
             let source = Provenance {
                 origin: if has_disk_section || owns_disk_section {
                     RecordOrigin::Region {
@@ -207,78 +377,6 @@ impl crate::game::ServerGame<'_> {
                 );
             }
         }
-    }
-
-    /// One brief state lock for the whole pass: the decided seq and stale flags of every chunk.
-    fn decided_lookups(&self, chunks: &[LoadedChunk]) -> Vec<(u64, Vec<bool>)> {
-        let unmanaged = || -> Vec<(u64, Vec<bool>)> {
-            chunks
-                .iter()
-                .map(|c| (0, vec![false; c.roots.len()]))
-                .collect()
-        };
-        if chunks.iter().all(|c| c.roots.is_empty()) {
-            return unmanaged();
-        }
-        let Some(ownership) = self
-            .server
-            .session
-            .0
-            .root()
-            .ok()
-            .and_then(|r| r.ownership())
-        else {
-            return unmanaged();
-        };
-        let Ok(world) = ownership.state() else {
-            return unmanaged();
-        };
-        let auth = world.authority();
-        chunks
-            .iter()
-            .map(|c| {
-                if c.roots.is_empty() {
-                    return (0, Vec::new());
-                }
-                let seq = auth
-                    .publications()
-                    .last_decided_seq(&c.chunk_file)
-                    .unwrap_or(0);
-                let flags = c
-                    .roots
-                    .iter()
-                    .zip(&c.check_ranks)
-                    .map(|(tag, check_rank)| {
-                        let Some(rank) = *check_rank else {
-                            return false;
-                        };
-                        let Some(uuid) = entity_nbt::uuid(tag) else {
-                            return false;
-                        };
-                        let occ = OccurrenceRef {
-                            r#gen: RecordGen {
-                                file: c.chunk_file.clone(),
-                                seq,
-                            },
-                            path: OccPath::from_slice(&[u16::try_from(rank).unwrap_or(u16::MAX)]),
-                            root_uuid: uuid,
-                        };
-                        let owner = auth.owner_of_occurrence(&occ);
-                        matches!(owner, OccurrenceOwner::Stale)
-                            || (rank != 0
-                                && matches!(owner, OccurrenceOwner::Unmanaged)
-                                && matches!(
-                                    auth.owner_of_occurrence(&OccurrenceRef {
-                                        path: OccPath::from_slice(&[0]),
-                                        ..occ
-                                    }),
-                                    OccurrenceOwner::Stale
-                                ))
-                    })
-                    .collect();
-                (seq, flags)
-            })
-            .collect()
     }
 
     /// Install one fixture record through the same metadata and join boundary.
@@ -470,3 +568,149 @@ impl crate::game::ServerGame<'_> {
 }
 
 use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2 as _;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use sunrise_sim::save::ownership_log::WorldOwnership;
+
+    fn root(uuid: [i32; 4]) -> Tag {
+        Tag::compound([("UUID", Tag::IntArray(uuid.to_vec()))])
+    }
+
+    fn disk_chunk(read_gen: EntityReadGen, roots: Vec<Tag>) -> LoadedChunk {
+        LoadedChunk {
+            key: (0, 0),
+            chunk: ChunkPos::new(0, 0),
+            chunk_file: SaveFile::Region {
+                dimension: "minecraft:overworld".into(),
+                folder: RegionFolder::Entities,
+                chunk_x: 0,
+                chunk_z: 0,
+            },
+            read_gen,
+            owns_disk_section: false,
+            count: roots.len(),
+            skipped: 0,
+            reasons: vec![EntityLoadReason::DiskSection; roots.len()],
+            check_ranks: (0..roots.len()).map(Some).collect(),
+            roots,
+        }
+    }
+
+    fn stale_only_at(seq: u64) -> impl Fn(&OccurrenceRef) -> OccurrenceOwner {
+        move |occ: &OccurrenceRef| {
+            if occ.r#gen.seq == seq {
+                OccurrenceOwner::Stale
+            } else {
+                OccurrenceOwner::Unmanaged
+            }
+        }
+    }
+
+    fn ready(revision: u64, stale_flags: Vec<bool>) -> ChunkLookup {
+        ChunkLookup::Ready {
+            revision,
+            stale_flags,
+        }
+    }
+
+    #[test]
+    fn a_decided_read_is_judged_at_its_own_generation_after_a_newer_decision() {
+        let chunk = disk_chunk(EntityReadGen::Decided(3), vec![root([1, 2, 3, 4])]);
+        assert_eq!(
+            resolve_chunk(&chunk, Some(7), stale_only_at(3)),
+            ready(3, vec![true])
+        );
+        assert_eq!(
+            resolve_chunk(&chunk, Some(7), stale_only_at(7)),
+            ready(3, vec![false])
+        );
+    }
+
+    #[test]
+    fn an_undecided_queued_read_is_judged_only_at_its_own_generation() {
+        let chunk = disk_chunk(EntityReadGen::Queued(8), vec![root([1, 2, 3, 4])]);
+        let asked = RefCell::new(Vec::new());
+        let lookup = resolve_chunk(&chunk, Some(7), |occ| {
+            asked.borrow_mut().push(occ.r#gen.seq);
+            stale_only_at(7)(occ)
+        });
+        assert_eq!(lookup, ready(8, vec![false]));
+        assert!(asked.borrow().iter().all(|&seq| seq == 8));
+        assert_eq!(
+            resolve_chunk(&chunk, None, stale_only_at(8)),
+            ready(8, vec![true])
+        );
+    }
+
+    #[test]
+    fn a_superseded_queued_read_resolves_at_the_decision_that_superseded_it() {
+        let chunk = disk_chunk(EntityReadGen::Queued(8), vec![root([1, 2, 3, 4])]);
+        assert_eq!(
+            resolve_chunk(&chunk, Some(9), stale_only_at(9)),
+            ready(9, vec![true])
+        );
+        let durable_at_read = |occ: &OccurrenceRef| match occ.r#gen.seq {
+            8 => OccurrenceOwner::Durable,
+            _ => OccurrenceOwner::Stale,
+        };
+        assert_eq!(
+            resolve_chunk(&chunk, Some(9), durable_at_read),
+            ready(9, vec![false])
+        );
+    }
+
+    #[test]
+    fn a_later_rank_is_stale_when_its_tree_root_rank_is() {
+        let chunk = disk_chunk(
+            EntityReadGen::Decided(4),
+            vec![root([1, 1, 1, 1]), root([2, 2, 2, 2])],
+        );
+        let rank_zero_stale = |occ: &OccurrenceRef| match occ.path[..] {
+            [0] if occ.root_uuid == [2, 2, 2, 2] => OccurrenceOwner::Stale,
+            _ => OccurrenceOwner::Unmanaged,
+        };
+        assert_eq!(
+            resolve_chunk(&chunk, Some(4), rank_zero_stale),
+            ready(4, vec![false, true])
+        );
+    }
+
+    #[test]
+    fn a_root_rank_past_u16_fails_the_chunk_instead_of_loading_unchecked() {
+        let mut chunk = disk_chunk(EntityReadGen::Decided(1), vec![root([1, 2, 3, 4])]);
+        let wide = usize::from(u16::MAX) + 1;
+        chunk.check_ranks = vec![Some(wide)];
+        assert_eq!(
+            resolve_chunk(&chunk, Some(1), |_| OccurrenceOwner::Unmanaged),
+            ChunkLookup::Failed(format!("entity root rank {wide} exceeds u16::MAX"))
+        );
+    }
+
+    #[test]
+    fn a_poisoned_ownership_lock_fails_only_the_chunks_it_must_judge() {
+        let dir = tempfile::tempdir().unwrap();
+        let ownership = WorldOwnership::open(dir.path()).unwrap().shared();
+        let held = ownership.clone();
+        std::thread::spawn(move || {
+            let _state = held.state().unwrap();
+            panic!("poison the ownership state lock");
+        })
+        .join()
+        .unwrap_err();
+        let chunks = [
+            disk_chunk(EntityReadGen::Decided(2), vec![root([1, 2, 3, 4])]),
+            disk_chunk(EntityReadGen::NonDisk, vec![root([5, 6, 7, 8])]),
+        ];
+
+        let lookups = chunk_lookups(Some(&ownership), &chunks);
+        assert!(matches!(lookups[0], ChunkLookup::Failed(_)));
+        assert_eq!(lookups[1], ready(0, vec![false]));
+        assert_eq!(
+            chunk_lookups(None, &chunks),
+            [ready(0, vec![false]), ready(0, vec![false])]
+        );
+    }
+}

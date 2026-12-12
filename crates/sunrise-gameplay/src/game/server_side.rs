@@ -1101,16 +1101,27 @@ impl LevelAccessScratch {
 }
 
 pub struct ServerState {
-    /// Wind bursts from a guest's turn, waiting for it to end (game/interface/wind.rs).
-    pub(in crate::game::server_side) wind_bursts: Vec<crate::game::wind::Burst>,
-    /// The pulls on fishing-hook targets waiting for the hub (game/items/fishing.rs).
-    pub(in crate::game::server_side) hook_pulls: Vec<(u32, sunrise_core::geometry::Vec3)>,
-    /// Mace smash knockback on the other players from a guest's turn, waiting
-    /// for it to end (game/items/mace.rs).
-    pub(in crate::game::server_side) smash_pushes: Vec<crate::game::mace::SmashPush>,
-    /// Sweep attacks from a guest's turn, waiting for it to end
-    /// (game/network/lan_pvp.rs).
-    pub(in crate::game::server_side) sweeps: Vec<crate::game::lan_pvp::Sweep>,
+    /// Wind bursts from a guest's turn per originating level, waiting for it to end (game/interface/wind.rs).
+    pub(in crate::game::server_side) wind_bursts: Vec<(
+        sunrise_sim::lan::hub::levels::HubLevelId,
+        crate::game::wind::Burst,
+    )>,
+    /// The pulls on fishing-hook targets per originating level, waiting for the hub (game/items/fishing.rs).
+    pub(in crate::game::server_side) hook_pulls: Vec<(
+        sunrise_sim::lan::hub::levels::HubLevelId,
+        u32,
+        sunrise_core::geometry::Vec3,
+    )>,
+    /// Mace smash knockback per originating level, waiting for the guest's turn to end (game/items/mace.rs).
+    pub(in crate::game::server_side) smash_pushes: Vec<(
+        sunrise_sim::lan::hub::levels::HubLevelId,
+        crate::game::mace::SmashPush,
+    )>,
+    /// Sweep attacks per originating level, waiting for the guest's turn to end (game/network/lan_pvp.rs).
+    pub(in crate::game::server_side) sweeps: Vec<(
+        sunrise_sim::lan::hub::levels::HubLevelId,
+        crate::game::lan_pvp::Sweep,
+    )>,
     /// The wandering trader spawner's clock.
     pub(in crate::game::server_side) trader: sunrise_gameplay::wandering_trader::Spawner,
     /// The cat spawner (`CatSpawner`): its countdown.

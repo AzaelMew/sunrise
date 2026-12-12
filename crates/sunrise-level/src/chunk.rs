@@ -841,6 +841,8 @@ pub struct Chunk {
     /// Independent entity-region snapshot read by the worker. The level may
     /// already own this section (for a save before terrain arrived).
     pub disk_entities: Vec<Tag>,
+    /// The entity-region generation `disk_entities` was read at.
+    pub disk_entities_gen: crate::world::EntityReadGen,
     /// Structure starts reaching into this chunk (`structures.References`):
     /// structure id and the start's chunk.
     pub structure_refs: Vec<(Arc<str>, (i32, i32))>,
@@ -902,6 +904,7 @@ impl Chunk {
             container_stack_limits: Default::default(),
             entities: Vec::new(),
             disk_entities: Vec::new(),
+            disk_entities_gen: crate::world::EntityReadGen::NonDisk,
             dynamic_emission: Default::default(),
             dynamic_pending: false,
             connection_groups: Default::default(),

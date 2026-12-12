@@ -3640,9 +3640,10 @@ mod tests {
         use crate::game::server_side::lan::tests::put_mob_key;
         use crate::game::world_loading::WorldRequest;
         use mod_api::__private::entity_types as vt;
+        use sunrise_gameplay_common::game::creatures::{MobOutputBatch, NormalMobActions};
         use sunrise_gameplay_common::game::native_lifecycle_common::NativeLifecycleCommonGameExt1 as _;
         use sunrise_sim::{
-            mobs::{Mob, sensor_scan_tests},
+            mobs::{Mob, MobEvent, sensor_scan_tests},
             motion::PlayerMotion,
             save::WorldPreset,
             world_options::{FlatSettings, WorldOptions},
@@ -3782,6 +3783,48 @@ mod tests {
                     walk_16, walk_8,
                     "warmed tick_entities_walk with LAN guests must add 0 allocations per mob"
                 );
+
+                let level_id = lp.common.lv.dim().id();
+                game.common
+                    .creatures
+                    .guest_buf_pool
+                    .push(Vec::with_capacity(4));
+                let cycle =
+                    |game: &mut ServerGame<'_>, lp: &mut crate::game::server_side::ServerTurn| {
+                        let creatures = &mut game.common.creatures;
+                        let mut events = creatures.take_event_buf();
+                        events.push(MobEvent::LocalSound(
+                            "entity.breeze.idle_ground",
+                            [0.0; 3],
+                            1.0,
+                            1.0,
+                        ));
+                        let guests = creatures.take_guest_buf();
+                        creatures
+                            .pending
+                            .entry(level_id)
+                            .or_default()
+                            .batches
+                            .push_back(MobOutputBatch {
+                                normal: NormalMobActions::new(events),
+                                guests,
+                            });
+                        game.deliver_pending_mob_actions(lp, level_id).unwrap();
+                    };
+                for _ in 0..3 {
+                    cycle(game, lp);
+                }
+                let ((), batch_allocs) = sunrise_threads::allocation_count::measure(|| {
+                    for _ in 0..8 {
+                        cycle(game, lp);
+                    }
+                });
+                assert_eq!(
+                    batch_allocs, 0,
+                    "warmed mob batch delivery must reuse the pooled event and guest buffers"
+                );
+                assert!(!game.common.creatures.event_buf_pool.is_empty());
+                assert!(!game.common.creatures.guest_buf_pool.is_empty());
             });
         });
     }

@@ -4,7 +4,7 @@ use super::replicas::ReplicaRegistry;
 #[cfg(feature = "client")]
 use super::{Keys, replica_facts::ReplicaFacts};
 #[cfg(feature = "client")]
-use mod_api::{__private::entity_types as vt, EntityId};
+use mod_api::{__private::entity_types as vt, EntityId, EntityTypeKey};
 #[cfg(feature = "client")]
 use sunrise_client::keybinds;
 use sunrise_core::geometry::Vec3;
@@ -85,27 +85,55 @@ pub(in crate::game) struct ObjectHit {
 
 /// `startRiding(vehicle, true)` of `handleSetEntityPassengersPacket`: always forced, still asking `couldAcceptPassenger`.
 #[cfg(feature = "client")]
-struct ClientRideRules<'f, 'r> {
-    facts: &'f ReplicaFacts<'r>,
+struct ClientRideRules {
+    seats: Vec<RideSeat>,
+}
+
+/// An admitted replica a `startRiding` names, read before the store edit that holds the store exclusively.
+#[cfg(feature = "client")]
+struct RideSeat {
+    key: EntityKey,
+    is_player: bool,
+    kind: EntityTypeKey,
 }
 
 #[cfg(feature = "client")]
-impl RideRules<ClientOccupant> for ClientRideRules<'_, '_> {
+impl ClientRideRules {
+    fn read(facts: &ReplicaFacts<'_>, keys: impl IntoIterator<Item = EntityKey>) -> Self {
+        let seats = keys
+            .into_iter()
+            .filter(|&key| facts.is_admitted(key))
+            .map(|key| RideSeat {
+                key,
+                is_player: facts.is_player(key),
+                kind: facts.kind(key),
+            })
+            .collect();
+        Self { seats }
+    }
+
+    fn seat(&self, o: ClientOccupant) -> Option<&RideSeat> {
+        self.seats.iter().find(|seat| seat.key == o.key())
+    }
+}
+
+#[cfg(feature = "client")]
+impl RideRules<ClientOccupant> for ClientRideRules {
     fn side(&self) -> Side {
         Side::Client
     }
 
     fn is_player(&self, o: ClientOccupant) -> bool {
-        self.facts.is_player(o.key())
+        self.seat(o).is_some_and(|seat| seat.is_player)
     }
 
     fn same_level(&self, rider: ClientOccupant, vehicle: ClientOccupant) -> bool {
-        self.facts.is_admitted(rider.key()) && self.facts.is_admitted(vehicle.key())
+        self.seat(rider).is_some() && self.seat(vehicle).is_some()
     }
 
     fn accepts_passengers(&self, vehicle: ClientOccupant) -> bool {
-        self.facts.is_admitted(vehicle.key())
-            && accepts_passenger_kind(self.facts.kind(vehicle.key()))
+        self.seat(vehicle)
+            .is_some_and(|seat| accepts_passenger_kind(seat.kind))
     }
 
     fn can_ride(&self, _rider: ClientOccupant, _vehicle: ClientOccupant) -> bool {
@@ -191,8 +219,11 @@ impl crate::game::ClientGame<'_> {
             return false;
         };
         let vehicle = ClientOccupant(vehicle);
-        let facts = ReplicaFacts::new(&self.client.replicas, &self.client.endpoint_facts);
-        let rules = ClientRideRules { facts: &facts };
+        let rules = {
+            let source = self.live_fact_source(false);
+            let facts = ReplicaFacts::new(&self.client.replicas, &source);
+            ClientRideRules::read(&facts, [local.key(), vehicle.key()])
+        };
         match self
             .client
             .replica_store
@@ -326,7 +357,8 @@ impl crate::game::ClientGame<'_> {
         };
         let local = self.local_key();
         let kind = {
-            let facts = ReplicaFacts::new(&self.client.replicas, &self.client.endpoint_facts);
+            let source = self.live_fact_source(false);
+            let facts = ReplicaFacts::new(&self.client.replicas, &source);
             if !facts.is_admitted(vehicle_key) {
                 log::warn!("Sunrise: ignoring passenger list for unadmitted vehicle {vehicle}");
                 return;
@@ -349,8 +381,14 @@ impl crate::game::ClientGame<'_> {
             .collect();
         let mut seated = Vec::with_capacity(passengers.len());
         {
-            let facts = ReplicaFacts::new(&self.client.replicas, &self.client.endpoint_facts);
-            let rules = ClientRideRules { facts: &facts };
+            let rules = {
+                let source = self.live_fact_source(false);
+                let facts = ReplicaFacts::new(&self.client.replicas, &source);
+                let riders = passengers
+                    .iter()
+                    .filter_map(|&wire| resolve_wire(&self.client.replicas, wire));
+                ClientRideRules::read(&facts, std::iter::once(vehicle_key).chain(riders))
+            };
             let mobs = &lp.common.lv.bodies.mobs;
             let on_hoglin = mobs
                 .get(vehicle_key)
@@ -651,7 +689,8 @@ impl crate::game::ClientGame<'_> {
 
     /// Whether this client moves `vehicle` (`isLocalInstanceAuthoritative` on the client side).
     pub fn controls_vehicle(&self, vehicle: EntityKey) -> bool {
-        let facts = ReplicaFacts::new(&self.client.replicas, &self.client.endpoint_facts);
+        let source = self.live_fact_source(false);
+        let facts = ReplicaFacts::new(&self.client.replicas, &source);
         facts.is_admitted(vehicle)
             && is_local_instance_authoritative(
                 self.client.replica_store.view().riding(),
@@ -675,7 +714,8 @@ impl crate::game::ClientGame<'_> {
     /// The root vehicle the local player sends `MoveVehicle` for (`LocalPlayer.tick`).
     fn driven_root(&self) -> Option<EntityKey> {
         let local = self.local_key()?;
-        let facts = ReplicaFacts::new(&self.client.replicas, &self.client.endpoint_facts);
+        let source = self.live_fact_source(false);
+        let facts = ReplicaFacts::new(&self.client.replicas, &source);
         let riding = self.client.replica_store.view().riding();
         if !facts.is_admitted(riding.root_of(ClientOccupant(local)).key()) {
             return None;
@@ -689,7 +729,8 @@ impl crate::game::ClientGame<'_> {
             return 0.0;
         };
         let jump_vehicle = {
-            let facts = ReplicaFacts::new(&self.client.replicas, &self.client.endpoint_facts);
+            let source = self.live_fact_source(false);
+            let facts = ReplicaFacts::new(&self.client.replicas, &source);
             let riding = self.client.replica_store.view().riding();
             riding
                 .vehicle_of(ClientOccupant(local))
@@ -1228,7 +1269,8 @@ impl crate::game::ClientGame<'_> {
         window: i32,
     ) -> sunrise_game_data::Result<()> {
         let mount = self.local_key().and_then(|local| {
-            let facts = ReplicaFacts::new(&self.client.replicas, &self.client.endpoint_facts);
+            let source = self.live_fact_source(false);
+            let facts = ReplicaFacts::new(&self.client.replicas, &source);
             let riding = self.client.replica_store.view().riding();
             riding
                 .vehicle_of(ClientOccupant(local))

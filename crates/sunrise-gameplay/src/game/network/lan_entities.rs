@@ -3,10 +3,11 @@ use crate::game::ServerGame;
 use crate::game::server_side::players::ServerPlayersRef;
 use mod_api::EntityId;
 use sunrise_gameplay_common::game::minecarts::MinecartRailGameExt as _;
+use sunrise_protocol::packets::play;
 use sunrise_sim::{
     lan::{
         PlayerBodies as _, PlayerKey,
-        entity::{EntityState, Riding, States},
+        entity::{EntityState, Riding, RidingWire, States},
         player_record::PlayerBody,
         track::{entity_has_dirty_data, entity_pairing_snapshot, pack_entity_dirty},
     },
@@ -186,71 +187,47 @@ impl ServerGame<'_> {
         }
     }
 
-    /// Who rides what (`Entity.getPassengers`): the players in their vehicles, then the store's seats.
-    pub fn lan_riding(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-        guests: &[(u32, i32)],
-        riding: &mut Riding,
-    ) {
-        riding.clear();
-        // Players arrive in boarding order and take the leading seats.
-        for &(vehicle, guest) in guests {
-            riding.add(vehicle as i32, guest);
-        }
+    /// The host's own body in this level with its entity id, a rider or a carrier like any guest's.
+    pub(in crate::game::server_side) fn console_rider_body(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> Option<(PlayerBody, i32)> {
         let store = &lp.common.lv.store;
-        let graph = store.riding();
-        let wire = |rider: ServerOccupant| match rider {
-            ServerOccupant::Entity(key) => store.base(key).map(|base| base.id.get() as i32),
-            ServerOccupant::Player(_) => None,
-        };
-        for (key, base) in store.iter_live_bases() {
-            for &rider in graph.passengers_of(ServerOccupant::Entity(key)) {
-                if let Some(rider) = wire(rider) {
-                    riding.add(base.id.get() as i32, rider);
-                }
-            }
-        }
-        // Players carry passengers only when a mod seated a mob on one.
-        let players = ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl);
-        let mut add_player_passengers = |body: PlayerBody, id: i32| {
-            if store.player_body(body).is_none() {
-                return;
-            }
-            for &rider in graph.passengers_of(ServerOccupant::Player(body)) {
-                if let Some(rider) = wire(rider) {
-                    riding.add(id, rider);
-                }
-            }
-        };
-        if let Some(id) = self
+        let id = self
             .server
             .players
             .header(PlayerKey::CONSOLE)
             .map(|header| header.identity.entity_id)
-            .filter(|&id| id != 0)
-        {
-            let body = self
-                .server
-                .levels
-                .0
-                .player_homes()
-                .home(PlayerKey::CONSOLE)
-                .filter(|home| home.level == store.instance())
-                .map(|home| home.body)
-                .or_else(|| {
-                    (self.server.players.actor().is_none())
-                        .then(|| lp.common.pl.player.current_guard())
-                        .flatten()
-                        .map(|guard| PlayerBody {
-                            key: PlayerKey::CONSOLE,
-                            guard,
-                        })
-                });
-            if let Some(body) = body {
-                add_player_passengers(body, id);
-            }
-        }
+            .filter(|&id| id != 0)?;
+        let body = self
+            .server
+            .levels
+            .0
+            .player_homes()
+            .home(PlayerKey::CONSOLE)
+            .filter(|home| home.level == store.instance())
+            .map(|home| home.body)
+            .or_else(|| {
+                (self.server.players.actor().is_none())
+                    .then(|| lp.common.pl.player.current_guard())
+                    .flatten()
+                    .map(|guard| PlayerBody {
+                        key: PlayerKey::CONSOLE,
+                        guard,
+                    })
+            })?;
+        store.player_body(body).is_some().then_some((body, id))
+    }
+
+    /// Who rides what (`Entity.getPassengers`) in the store's seat order, for callers that keep a [`Riding`].
+    pub fn lan_riding(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        _guests: &[(u32, i32)],
+        riding: &mut Riding,
+    ) {
+        let players = ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl);
+        let mut riders: Vec<(PlayerBody, i32)> = Vec::new();
         for key in self
             .server
             .players
@@ -272,9 +249,57 @@ impl ServerGame<'_> {
             else {
                 continue;
             };
-            add_player_passengers(body, id);
+            riders.push((body, id));
         }
+        riders.extend(self.console_rider_body(lp));
+        RidingWire::new(&lp.common.lv.store, &riders).populate_riding(riding);
         self.tell_vehicle_players(riding);
+    }
+
+    /// The vehicle players' own `SetPassengers` read straight from the store's seats, nothing built when no player carries anything.
+    pub(in crate::game::server_side) fn tell_vehicle_players_wire(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        let console = self.console_rider_body(lp);
+        let Some(host) = self.server.lan.as_mut() else {
+            return;
+        };
+        host.hub.console_rider = console;
+        let store = &lp.common.lv.store;
+        let players = ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl);
+        let graph = store.riding();
+        let nothing_carried = host.hub.riding.told_self.is_empty()
+            && host.hub.guests.iter().all(|g| {
+                players
+                    .current_player_body(g.player)
+                    .is_none_or(|body| !graph.has_passengers(ServerOccupant::Player(body)))
+            });
+        if nothing_carried {
+            return;
+        }
+        let mut riders = Vec::new();
+        host.hub.fill_rider_wires(&players, &mut riders);
+        let wire = RidingWire::new(store, &riders);
+        let guests = &host.hub.guests;
+        let told_self = &mut host.hub.riding.told_self;
+        for g in guests {
+            let now = wire.passengers_of_wire(g.entity_id);
+            let told = told_self.get(&g.entity_id).map_or(&[][..], Vec::as_slice);
+            if now.as_slice() == told {
+                continue;
+            }
+            g.send(&play::Clientbound::SetPassengers(play::SetPassengers {
+                vehicle: g.entity_id,
+                passengers: now.to_vec(),
+            }));
+            if now.is_empty() {
+                told_self.remove(&g.entity_id);
+            } else {
+                told_self.insert(g.entity_id, now.to_vec());
+            }
+        }
+        told_self.retain(|id, _| guests.iter().any(|g| g.entity_id == *id));
     }
 
     /// The store's tracked entities beyond mobs, items and hooks, as guests track them.
@@ -317,7 +342,7 @@ impl ServerGame<'_> {
             },
         };
         let mut carts: Vec<(EntityKey, usize)> = Vec::new();
-        let mut stands: Vec<(EntityKey, usize)> = Vec::new();
+        let mut stands: Vec<(EntityKey, usize, bool)> = Vec::new();
         let lv = &lp.common.lv;
         for (key, base) in lv.store.iter_live_bases() {
             let id = base.id.get();
@@ -339,8 +364,9 @@ impl ServerGame<'_> {
                 _ => None,
             };
             let at = out.as_slice().len();
+            let is_tracked = tracked(id);
             let e = base_state(out, base, custom);
-            pack_synced(&lv.store, key, tracked(id), e);
+            pack_synced(&lv.store, key, is_tracked, e);
             match family {
                 Family::Boat => {
                     e.leash = lv
@@ -358,7 +384,8 @@ impl ServerGame<'_> {
                 Family::ArmorStand => {
                     if let Some(a) = lv.bodies.armor_stands.get(key) {
                         e.head_yaw = a.head_yaw;
-                        stands.push((key, at));
+                        e.equipment_managed = is_tracked;
+                        stands.push((key, at, is_tracked));
                     }
                 }
                 Family::ItemFrame => {
@@ -415,6 +442,7 @@ impl ServerGame<'_> {
                     e.pitch = 0.0;
                     e.head_yaw = base.yaw;
                     e.stepped = true;
+                    e.equipment_managed = is_tracked;
                 }
                 Family::Other => e.head_yaw = base.yaw,
                 _ => {}
@@ -430,7 +458,7 @@ impl ServerGame<'_> {
                 }
             }
         }
-        for (key, at) in stands {
+        for (key, at, is_tracked) in stands {
             let Some(a) = lv.bodies.armor_stands.get_mut(key) else {
                 continue;
             };
@@ -438,6 +466,9 @@ impl ServerGame<'_> {
             self.stand_attributes(&a.live, &mut e.attributes);
             if let Some(live) = a.live.built_mut() {
                 e.dirty_attributes = sunrise_sim::lan::attributes::take_dirty(live);
+            }
+            if is_tracked {
+                continue;
             }
             let Some(host) = self.server.lan.as_mut() else {
                 continue;
@@ -453,23 +484,21 @@ impl ServerGame<'_> {
 }
 
 impl ServerGame<'_> {
-    /// `ClientboundAddEntityPacket`'s UUID and the level's pending sync marks, put on each state.
-    pub fn lan_entity_uuids(
+    /// The level's pending sync marks, put on each state that is not bare.
+    pub fn lan_entity_sync_marks(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         states: &mut States,
     ) {
         let lv = &lp.common.lv;
-        // A bare state is never paired: its UUID is never read.
+        if lv.persist.sync_body_position.is_empty()
+            && lv.persist.needs_sync_entities.is_empty()
+            && lv.persist.sync_velocity_entities.is_empty()
+        {
+            return;
+        }
         for e in states.as_mut_slice().iter_mut().filter(|e| !e.bare) {
             let id = e.id as u32;
-            let stored = EntityId::new(id)
-                .and_then(|id| lv.store.by_id(id))
-                .and_then(ServerOccupant::entity_key)
-                .and_then(|key| lv.store.base(key));
-            if let Some(base) = stored {
-                e.uuid = base.uuid_u128();
-            }
             if !lv.persist.sync_body_position.is_empty() {
                 e.sync_position |= lv.persist.sync_body_position.contains(&id);
             }
@@ -647,5 +676,167 @@ mod tests {
 
         let e = base_state(&mut states, &base, Some("mod:thing"));
         assert_eq!(e.custom_kind.as_deref(), Some("mod:thing"));
+    }
+
+    fn last_projectile(lp: &crate::game::server_side::ServerTurn) -> (EntityKey, u32) {
+        let key = lp
+            .common
+            .lv
+            .bodies
+            .projectiles
+            .iter()
+            .map(|(key, _)| key)
+            .last()
+            .expect("one was admitted");
+        (key, lp.common.lv.store.base(key).unwrap().id.get())
+    }
+
+    /// #6916: non-default throwable items sync on entry 8 and reset to default when cleared.
+    #[test]
+    #[ignore = "daily"]
+    fn a_throwables_own_item_is_sent_to_guests() {
+        if crate::game::native_entity_refs::tests::run_fresh_cases(
+            concat!(module_path!(), "::a_throwables_own_item_is_sent_to_guests")
+                .split_once("::")
+                .unwrap()
+                .1,
+            "SUNRISE_THROWN_ITEM_SYNC_SERVER_CHILD",
+            &["thrown-item"],
+        ) {
+            return;
+        }
+        use sunrise_items::items::ItemStack;
+        use sunrise_protocol::{
+            buf::Reader,
+            entity_data::{Value, serializer},
+            packets::play::Clientbound,
+        };
+        use sunrise_sim::lan::entity::{Entities, Tracker, Viewer};
+        let root = crate::prepared_test_root::prepared_root(&[
+            sunrise_core::prepared_test_support::SERVER_INPUTS,
+            &["gameplay-facts.json"],
+        ]);
+        crate::game::native_guest_turn_tests::with_guests_at(root, |game| {
+            game.options.dedicated = Some(Vec::new());
+            game.with_turn(|game, lp| {
+                crate::game::native_entity_refs::tests::prepare_entity_ticking_neighborhood(
+                    game,
+                    lp,
+                    sunrise_core::position::ChunkPos::new(0, 0),
+                );
+                for kind in ["ender_pearl", "snowball", "egg"] {
+                    for (nbt, sent) in [
+                        (r#"{Item:{id:"minecraft:diamond",count:1}}"#, true),
+                        ("{}", false),
+                    ] {
+                        game.summon_with_nbt(lp, &format!("minecraft:{kind}"), [3.0, 64.0, 5.0], nbt)
+                            .unwrap();
+                        let (_, id) = last_projectile(lp);
+                        let mut rows = States::default();
+                        game.lan_object_states(lp, &mut rows, false, 0);
+                        let diamond = game
+                            .server
+                            .lan
+                            .as_mut()
+                            .unwrap()
+                            .hub
+                            .stack(&Some(ItemStack::new("minecraft:diamond", 1)));
+                        let item = rows
+                            .as_slice()
+                            .iter()
+                            .find(|e| e.id == id as i32)
+                            .unwrap()
+                            .pairing_meta
+                            .as_ref()
+                            .and_then(|meta| meta.as_slice().iter().find(|entry| entry.index == 8))
+                            .map(|entry| entry.to_wire());
+                        let expected =
+                            sent.then(|| (8, serializer::ITEM_STACK, Value::Item(diamond)));
+                        assert_eq!(item, expected, "{kind} {nbt}");
+                    }
+                }
+                // Returning a tracked diamond pearl to a plain ender pearl emits a field-8 reset packet.
+                game.summon_with_nbt(
+                    lp,
+                    "minecraft:ender_pearl",
+                    [3.0, 64.0, 5.0],
+                    r#"{Item:{id:"minecraft:diamond",count:1}}"#,
+                )
+                .unwrap();
+                let (key, id) = last_projectile(lp);
+                let pearl = game
+                    .server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .stack(&Some(ItemStack::new("minecraft:ender_pearl", 1)));
+                let mut level = Entities::default();
+                let mut tracker = Tracker::default();
+                let chunks = [(0, 0)].into_iter().collect();
+                let riding = Riding::default();
+                let tick_once = |game: &mut crate::game::ServerGame<'_>,
+                                 lp: &mut crate::game::server_side::ServerTurn,
+                                 level: &mut Entities,
+                                 tracker: &mut Tracker| {
+                    let mut rows = States::default();
+                    game.lan_object_states(lp, &mut rows, false, 0);
+                    game.lan_entity_sync_marks(lp, &mut rows);
+                    let mut out = Vec::new();
+                    let mut viewers = [Viewer {
+                        entity_id: 12,
+                        spectator: false,
+                        permission: 0,
+                        sunrise: false,
+                        general_entity: false,
+                        attachment_sender: None,
+                        moved: false,
+                        position: [3.0, 64.0, 5.0],
+                        view_distance: 2,
+                        chunks: &chunks,
+                        sources: None,
+                        far: &[],
+                        tracker,
+                        out: &mut out,
+                    }];
+                    level.tick(rows.as_slice(), &riding, &mut viewers, None, |_, _| {
+                        Some(100)
+                    });
+                    out.iter()
+                        .map(|body| {
+                            let mut reader = Reader::new(body);
+                            Clientbound::decode(reader.varint().unwrap(), reader.rest()).unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let _ = tick_once(game, lp, &mut level, &mut tracker);
+                let rest = lp.common.lv.store.level_at_rest().expect("no open edit");
+                lp.common
+                    .lv
+                    .store
+                    .clear_synced_dirty_at_rest(ServerOccupant::Entity(key), &rest);
+                lp.common
+                    .lv
+                    .bodies
+                    .projectiles
+                    .get_mut(key)
+                    .unwrap()
+                    .set_thrown_item(Some(ItemStack::new("minecraft:ender_pearl", 1)));
+                game.sync_projectile_slots(lp, key);
+                let packets = tick_once(game, lp, &mut level, &mut tracker);
+                let reset_sent = packets.iter().any(|pkt| {
+                    matches!(
+                        pkt,
+                        Clientbound::SetEntityData(data)
+                            if data.id == id as i32
+                                && data.values.contains(&(8, serializer::ITEM_STACK, Value::Item(pearl.clone())))
+                    )
+                });
+                assert!(
+                    reset_sent,
+                    "tracked pearl must broadcast field-8 reset to default"
+                );
+            });
+        });
     }
 }

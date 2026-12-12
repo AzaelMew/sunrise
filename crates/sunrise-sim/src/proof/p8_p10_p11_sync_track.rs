@@ -3,9 +3,9 @@
 mod tests {
     use crate::lan::player_record::PlayerBody;
     use crate::lan::track::{
-        Audience, ConnIncarnation, DataEntry, Delivery, LevelAtRest, PairingInputs,
-        PairingSnapshot, ScopeSegment, SentState, TrackClock, TrackKey, TrackOrder, TrackOutput,
-        TrackTag, TrackedRow, TrackerMap, TrackerMapUndo, TrackerUndo, TrackingView, ViewerCaps,
+        Audience, ConnIncarnation, DataEntry, Delivery, PairingInputs, PairingSnapshot,
+        ScopeSegment, SentState, TrackClock, TrackKey, TrackOrder, TrackOutput, TrackTag,
+        TrackedRow, TrackerMap, TrackerMapUndo, TrackerUndo, TrackingView, ViewerCaps,
         data_needs_split, project_data_entries,
     };
     use crate::store::base::{DEFAULT_MAX_AIR, EntityBase};
@@ -1298,45 +1298,6 @@ mod tests {
         current.refresh(|entries| entries.push(byte_entry(1, 3)));
         assert_eq!(current.as_slice(), [byte_entry(1, 3)]);
         assert_eq!(in_flight.as_slice(), [byte_entry(0, 1)]);
-    }
-
-    #[test]
-    fn a_sync_position_advance_lands_on_the_next_interval_and_leaves_needs_sync_alone() {
-        let mut clock = TrackClock {
-            tick_count: 4,
-            update_interval: 3,
-            ..TrackClock::default()
-        };
-        assert!(!clock.interval_due());
-        clock.advance_sync_position();
-        assert_eq!(
-            (clock.tick_count, clock.needs_sync, clock.interval_due()),
-            (6, false, true)
-        );
-        clock.advance_sync_position();
-        assert_eq!(clock.tick_count, 9);
-        assert!(LevelAtRest::assert_at_rest(0).is_some());
-        assert!(LevelAtRest::assert_at_rest(1).is_none());
-    }
-
-    #[test]
-    fn a_never_updating_row_resets_its_clock_and_keeps_needs_sync_as_it_was() {
-        for interval in [TrackClock::NEVER_INTERVAL, 0] {
-            for needs_sync in [false, true] {
-                let mut clock = TrackClock {
-                    tick_count: 17,
-                    update_interval: interval,
-                    needs_sync,
-                    ..TrackClock::default()
-                };
-                assert!(clock.is_never() && !clock.interval_due());
-                clock.advance_sync_position();
-                assert_eq!(clock.tick_count, 0);
-                assert_eq!(clock.needs_sync, needs_sync);
-                assert!(!clock.interval_due());
-                assert_eq!(clock.should_send(false), needs_sync);
-            }
-        }
     }
 
     fn mix(key: u32) -> usize {

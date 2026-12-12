@@ -735,7 +735,7 @@ impl crate::game::ServerGame<'_> {
         if let Some(collect) = lp.pl.combat.0.sweeps.as_mut() {
             collect.push(sweep);
         } else if self.server.players.actor_conn().is_some() {
-            self.server.sweeps.push(sweep);
+            self.server.sweeps.push((lp.lv.hub_level(), sweep));
         } else {
             self.sweep_players(lp, &sweep);
         }
@@ -746,7 +746,12 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
     ) {
-        for sweep in std::mem::take(&mut self.server.sweeps) {
+        let level = lp.lv.hub_level();
+        let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.server.sweeps)
+            .into_iter()
+            .partition(|(origin, _)| *origin == level);
+        self.server.sweeps = kept;
+        for (_, sweep) in due {
             self.sweep_other_players(lp, sweep);
         }
     }

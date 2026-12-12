@@ -572,12 +572,12 @@ impl ClientGame<'_> {
             && let Some(b) = lp.common.lv.bodies.boats.get(k)
         {
             let base = self.client_replica_base(k)?;
-            let count = self.client_passenger_order(vehicle).len().max(1);
+            let (seat, count) = passenger_place(&self.client_passenger_order(vehicle), rider);
             let at = crate::game::client_side::boats_client::boat_seat_at(
                 b,
                 base.position(),
                 base.yaw,
-                0,
+                seat,
                 count,
                 false,
                 0.0,

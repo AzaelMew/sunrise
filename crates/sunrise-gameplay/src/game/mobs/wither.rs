@@ -363,8 +363,12 @@ impl ServerGame<'_> {
                             amount,
                             source,
                         );
-                        self.commit_base(lp, victim_key, &victim_base);
-                        self.write_back_mob(lp, victim_key, Some(&victim_synced));
+                        self.settle_mob_row(
+                            lp,
+                            victim_key,
+                            Some(&victim_base),
+                            Some(&victim_synced),
+                        );
                         let Some((victim_key, hit)) = self.complete_mob_hurt(lp, victim_key, hit)
                         else {
                             return Ok(());

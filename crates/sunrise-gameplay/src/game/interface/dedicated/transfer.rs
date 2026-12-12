@@ -1043,20 +1043,23 @@ mod tests {
             with_game_at(root, |game| {
                 game.with_turn(|game, lp| {
                     write_saved_player(game, lp, player);
-                    lp.common.lv.world.loaded_entities.push((
-                        (0, 0),
-                        vec![
-                            Tag::compound([
-                                ("id", string("minecraft:marker")),
-                                ("UUID", Tag::IntArray(vec![100, 2, 3, 4])),
-                                (
-                                    "Pos",
-                                    Tag::List(SAVED.map(|v| Tag::Double(v.to_bits())).to_vec()),
-                                ),
-                            ])
-                            .into(),
-                        ],
-                    ));
+                    lp.common.lv.world.loaded_entities.push(
+                        sunrise_level::world::LoadedEntityChunk {
+                            key: (0, 0),
+                            read_gen: sunrise_level::world::EntityReadGen::NonDisk,
+                            entities: vec![
+                                Tag::compound([
+                                    ("id", string("minecraft:marker")),
+                                    ("UUID", Tag::IntArray(vec![100, 2, 3, 4])),
+                                    (
+                                        "Pos",
+                                        Tag::List(SAVED.map(|v| Tag::Double(v.to_bits())).to_vec()),
+                                    ),
+                                ])
+                                .into(),
+                            ],
+                        },
+                    );
                     open_fixture_hub(game, lp);
                     let mut client = Connection::local(
                         game.server

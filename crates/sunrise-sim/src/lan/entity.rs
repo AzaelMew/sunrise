@@ -7,8 +7,15 @@ use super::track::{
 #[cfg(test)]
 use super::track::{data_needs_split, project_data_entries};
 use crate::lan::player_record::PlayerBody;
-use crate::store::{entity_store::StoreTrackRead, section_index::section_for_position};
-use mod_api::{__private::entity_types, EntityTypeKey};
+use crate::store::{
+    base::EntityBase,
+    entity_store::{EntityStore, StoreTrackRead},
+    key::EntityKey,
+    occupant::ServerOccupant,
+    riding::RidingGraph,
+    section_index::section_for_position,
+};
+use mod_api::{__private::entity_types, EntityId, EntityTypeKey};
 use smallvec::SmallVec;
 use std::sync::Arc;
 use sunrise_mod_runtime::attachments::{AttachmentSyncInput, Holder as AttachmentHolder};
@@ -52,6 +59,10 @@ pub struct EntityState {
     pub equipment: Vec<(u8, Option<Stack>)>,
     /// A living entity's client-syncable attribute instances, by registry id.
     pub attributes: Vec<AttributeSnapshot>,
+    /// The game broadcasts equipment changes from the entity tick (`Hub::broadcast_equipment`): the tracker never diffs `equipment`.
+    pub equipment_managed: bool,
+    /// The game reports every attribute change in `dirty_attributes`: the tracker never diffs `attributes`.
+    pub attributes_managed: bool,
     /// `Entity.getRequiresPrecisePosition`: moves are sent as full position syncs.
     pub precise: bool,
     /// `HappyGhast.setServerStillTimeout`: `precise` turning on sends a position sync at once.
@@ -106,6 +117,8 @@ impl Default for EntityState {
             dirty_attributes: Vec::new(),
             equipment: Vec::new(),
             attributes: Vec::new(),
+            equipment_managed: false,
+            attributes_managed: false,
             precise: false,
             sync_when_precise: false,
             acceleration: None,
@@ -144,6 +157,8 @@ impl EntityState {
         self.dirty_attributes.clear();
         self.equipment.clear();
         self.attributes.clear();
+        self.equipment_managed = false;
+        self.attributes_managed = false;
         self.precise = false;
         self.sync_when_precise = false;
         self.acceleration = None;
@@ -289,6 +304,154 @@ impl Riding {
     }
 }
 
+/// The tracker's reads of who rides what, by wire id (`Entity.getPassengers`, `getVehicle`).
+pub trait RidingLookup {
+    /// Replaces `out` with `vehicle`'s passengers in seat order.
+    fn passengers(&self, vehicle: i32, out: &mut SmallVec<[i32; 4]>);
+    fn vehicle_of(&self, passenger: i32) -> Option<i32>;
+    fn is_passenger(&self, id: i32) -> bool {
+        self.vehicle_of(id).is_some()
+    }
+}
+
+impl RidingLookup for Riding {
+    fn passengers(&self, vehicle: i32, out: &mut SmallVec<[i32; 4]>) {
+        out.clear();
+        out.extend_from_slice(Riding::passengers(self, vehicle));
+    }
+    fn vehicle_of(&self, passenger: i32) -> Option<i32> {
+        self.vehicle.get(&passenger).copied()
+    }
+}
+
+/// What [`RidingWire`] reads of a level's store: its riding graph, occupants by wire id and entity bases.
+pub trait RidingStore {
+    fn riding_graph(&self) -> &RidingGraph<ServerOccupant>;
+    fn occupant(&self, id: EntityId) -> Option<ServerOccupant>;
+    fn entity_base(&self, key: EntityKey) -> Option<&EntityBase>;
+}
+
+impl RidingStore for EntityStore<ServerOccupant> {
+    fn riding_graph(&self) -> &RidingGraph<ServerOccupant> {
+        self.riding()
+    }
+    fn occupant(&self, id: EntityId) -> Option<ServerOccupant> {
+        self.by_id(id)
+    }
+    fn entity_base(&self, key: EntityKey) -> Option<&EntityBase> {
+        self.base(key)
+    }
+}
+
+impl RidingStore for StoreTrackRead<'_> {
+    fn riding_graph(&self) -> &RidingGraph<ServerOccupant> {
+        self.riding()
+    }
+    fn occupant(&self, id: EntityId) -> Option<ServerOccupant> {
+        self.by_id(id)
+    }
+    fn entity_base(&self, key: EntityKey) -> Option<&EntityBase> {
+        self.base(key)
+    }
+}
+
+/// A level's `RidingGraph` read by wire id in seat order (`Entity.java` `passengers`), with the players' wire ids beside it.
+pub struct RidingWire<'a, S: RidingStore + ?Sized = EntityStore<ServerOccupant>> {
+    store: &'a S,
+    players: &'a [(PlayerBody, i32)],
+}
+
+impl<'a, S: RidingStore + ?Sized> RidingWire<'a, S> {
+    /// `players` holds every player body that may ride or carry here with its entity id (`Hub::fill_rider_wires`).
+    pub fn new(store: &'a S, players: &'a [(PlayerBody, i32)]) -> Self {
+        Self { store, players }
+    }
+
+    fn occupant_of(&self, id: i32) -> Option<ServerOccupant> {
+        if let Some(&(body, _)) = self.players.iter().find(|&&(_, wire)| wire == id) {
+            return Some(ServerOccupant::Player(body));
+        }
+        match self
+            .store
+            .occupant(EntityId::new(u32::try_from(id).ok()?)?)?
+        {
+            ServerOccupant::Entity(key) => Some(ServerOccupant::Entity(key)),
+            ServerOccupant::Player(_) => None,
+        }
+    }
+
+    fn wire_of(&self, occupant: ServerOccupant) -> Option<i32> {
+        match occupant {
+            ServerOccupant::Entity(key) => {
+                self.store.entity_base(key).map(|base| base.id.get() as i32)
+            }
+            ServerOccupant::Player(body) => self
+                .players
+                .iter()
+                .find(|&&(b, _)| b == body)
+                .map(|&(_, wire)| wire),
+        }
+    }
+
+    fn push_passengers_of(&self, vehicle: ServerOccupant, out: &mut SmallVec<[i32; 4]>) {
+        // ORDER-FREE: passengers_of returns a Vec slice in Entity.passengers order.
+        for &rider in self.store.riding_graph().passengers_of(vehicle) {
+            if let Some(wire) = self.wire_of(rider) {
+                out.push(wire);
+            }
+        }
+    }
+
+    pub fn passengers_of_wire(&self, vehicle: i32) -> SmallVec<[i32; 4]> {
+        let mut out = SmallVec::new();
+        RidingLookup::passengers(self, vehicle, &mut out);
+        out
+    }
+}
+
+impl RidingWire<'_, EntityStore<ServerOccupant>> {
+    /// Fills `out` (keeping `told_self`) with every vehicle's seats, for callers that keep a `Riding`.
+    pub fn populate_riding(&self, out: &mut Riding) {
+        out.clear();
+        let mut seats = SmallVec::new();
+        let vehicles = self
+            .store
+            .iter_live_bases()
+            .map(|(key, _)| ServerOccupant::Entity(key))
+            .chain(
+                self.players
+                    .iter()
+                    .map(|&(body, _)| ServerOccupant::Player(body)),
+            );
+        for vehicle in vehicles {
+            if !self.store.riding().has_passengers(vehicle) {
+                continue;
+            }
+            let Some(vehicle_wire) = self.wire_of(vehicle) else {
+                continue;
+            };
+            seats.clear();
+            self.push_passengers_of(vehicle, &mut seats);
+            for &passenger in &seats {
+                out.add(vehicle_wire, passenger);
+            }
+        }
+    }
+}
+
+impl<S: RidingStore + ?Sized> RidingLookup for RidingWire<'_, S> {
+    fn passengers(&self, vehicle: i32, out: &mut SmallVec<[i32; 4]>) {
+        out.clear();
+        if let Some(vehicle) = self.occupant_of(vehicle) {
+            self.push_passengers_of(vehicle, out);
+        }
+    }
+    fn vehicle_of(&self, passenger: i32) -> Option<i32> {
+        let passenger = self.occupant_of(passenger)?;
+        self.wire_of(self.store.riding_graph().vehicle_of(passenger)?)
+    }
+}
+
 /// How pairing introduces an entity to a client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -356,7 +519,7 @@ struct ServerEntity {
     seen: u32,
     /// Its place in that tick's list.
     index: usize,
-    /// Whether it was added in that tick (its first update is the next tick's, but for one in `Entities::synced`).
+    /// Admitted since the last pass: it is paired first, then its first changes go to every tracker (`ChunkMap.addEntity`).
     added: bool,
     /// TrackedEntity.lastSectionPos: its pairs are checked again when it moves to another section.
     section: [i32; 3],
@@ -505,7 +668,7 @@ impl ServerEntity {
     fn new(
         e: &EntityState,
         kind: &mut impl FnMut(EntityTypeKey, Option<&str>) -> Option<i32>,
-        riding: &Riding,
+        riding: &dyn RidingLookup,
     ) -> Option<Self> {
         let (range, clock) = if let Some(general) = e.general {
             let clock = TrackClock {
@@ -527,6 +690,8 @@ impl ServerEntity {
         } else {
             kind(e.kind, e.custom_kind.as_deref()).map(Kind::Type)
         };
+        let mut passengers = SmallVec::new();
+        riding.passengers(e.id, &mut passengers);
         Some(Self {
             tracked: Arc::new(Tracked {
                 uuid: e.uuid,
@@ -552,7 +717,7 @@ impl ServerEntity {
             equipment: e.equipment.clone(),
             was_on_ground: e.on_ground,
             teleport_delay: 0,
-            passengers: riding.passengers(e.id).to_vec(),
+            passengers: passengers.to_vec(),
             was_riding: false,
             leash: e.leash,
             seen: 0,
@@ -637,23 +802,25 @@ impl ServerEntity {
         true
     }
 
+    /// `ClientboundAddEntityPacket(Entity, ServerEntity)` and `sendPairingData`: the spawn carries what the trackers were last sent.
     fn pairing_inputs(
         &self,
         e: &EntityState,
         kind: Kind,
-        riding: &Riding,
+        riding: &dyn RidingLookup,
         pairing: &PairingSnapshot,
     ) -> Option<Arc<PairingInputs>> {
+        let (pitch, yaw) = self.rotation;
         let add = match kind {
             Kind::Type(registry_id) => AddEntity {
                 id: e.id,
                 uuid: e.uuid,
                 kind: registry_id,
-                position: e.position,
-                velocity: e.velocity,
-                pitch: pack_degrees(e.pitch),
-                yaw: pack_degrees(e.yaw),
-                head_yaw: pack_degrees(e.head_yaw),
+                position: self.base,
+                velocity: self.velocity,
+                pitch,
+                yaw,
+                head_yaw: self.head,
                 data: e.data,
             },
             Kind::General => {
@@ -668,7 +835,7 @@ impl ServerEntity {
                     type_key,
                     position: self.base,
                     rotation: self.general_rotation,
-                    velocity: e.velocity,
+                    velocity: self.velocity,
                 };
                 if let Err(error) = general_entity::encode(&spawn) {
                     log::warn!("Sunrise: general entity {} not paired: {error}", e.id);
@@ -679,10 +846,10 @@ impl ServerEntity {
                     uuid: e.uuid,
                     kind: -1,
                     position: self.base,
-                    velocity: e.velocity,
-                    pitch: pack_degrees(e.pitch),
-                    yaw: pack_degrees(e.yaw),
-                    head_yaw: pack_degrees(e.head_yaw),
+                    velocity: self.velocity,
+                    pitch,
+                    yaw,
+                    head_yaw: self.head,
                     data: 0,
                 }
             }
@@ -692,15 +859,22 @@ impl ServerEntity {
             equipment.extend(self.equipment.iter().cloned());
             equipment.sort_by_key(|&(slot, _)| slot);
         }
-        let passengers = SmallVec::from_slice(riding.passengers(e.id));
-        let vehicle = riding
-            .vehicle
-            .get(&e.id)
-            .map(|&v| (v, SmallVec::from_slice(riding.passengers(v))));
+        let mut passengers = SmallVec::new();
+        riding.passengers(e.id, &mut passengers);
+        let vehicle = riding.vehicle_of(e.id).map(|v| {
+            let mut seats = SmallVec::new();
+            riding.passengers(v, &mut seats);
+            (v, seats)
+        });
+        let attributes = if e.attributes_managed {
+            self.attributes.clone()
+        } else {
+            e.attributes.clone()
+        };
         Some(Arc::new(PairingInputs {
             add,
             data: pairing.clone(),
-            attributes: e.attributes.clone(),
+            attributes,
             equipment,
             passengers,
             vehicle,
@@ -809,23 +983,19 @@ impl ServerEntity {
         view.emit(TrackOutput::Broadcast { id, to, packet });
     }
 
-    fn has_idle_bypass_dirty(
-        &self,
-        id: u32,
-        e: &EntityState,
-        store_read: Option<&StoreTrackRead<'_>>,
-    ) -> bool {
+    fn has_idle_bypass_dirty(&self, e: &EntityState) -> bool {
         !e.dirty_meta.is_empty()
             || !e.dirty_attributes.is_empty()
-            || (!e.bare && (e.equipment != self.equipment || e.attributes != self.attributes))
-            || store_read.is_some_and(|sr| sr.has_dirty(id))
+            || (!e.bare
+                && ((!e.equipment_managed && e.equipment != self.equipment)
+                    || (!e.attributes_managed && e.attributes != self.attributes)))
     }
 
     fn emit_k9_changes(
         &mut self,
         id: u32,
         e: &EntityState,
-        riding: &Riding,
+        riding: &dyn RidingLookup,
         view: &mut TrackingView<'_, PlayerBody>,
         self_caps: Option<ViewerCaps>,
         store_read: Option<&StoreTrackRead<'_>>,
@@ -851,15 +1021,23 @@ impl ServerEntity {
         &mut self,
         id: u32,
         e: &EntityState,
-        riding: &Riding,
+        riding: &dyn RidingLookup,
         view: &mut TrackingView<'_, PlayerBody>,
         self_caps: Option<ViewerCaps>,
         store_read: Option<&StoreTrackRead<'_>>,
     ) -> bool {
         for value in &e.dirty_attributes {
             self.queue_attribute(value);
+            match self
+                .attributes
+                .iter_mut()
+                .find(|kept| kept.attribute == value.attribute)
+            {
+                Some(kept) => kept.clone_from(value),
+                None => self.attributes.push(value.clone()),
+            }
         }
-        if !e.bare && e.attributes != self.attributes {
+        if !e.attributes_managed && !e.bare && e.attributes != self.attributes {
             for value in &e.attributes {
                 if !self.attributes.contains(value) {
                     self.queue_attribute(value);
@@ -881,8 +1059,11 @@ impl ServerEntity {
         } else {
             self.minecart_steps.clear();
         }
-        let passengers = riding.passengers(e.id);
-        if passengers != self.passengers.as_slice() {
+        let mut passengers: SmallVec<[i32; 4]> = SmallVec::new();
+        riding.passengers(e.id, &mut passengers);
+        if passengers.as_slice() != self.passengers.as_slice() {
+            self.passengers.clear();
+            self.passengers.extend_from_slice(&passengers);
             if let Some(row) = view.order().get(id)
                 && !row.seen_by().is_empty()
             {
@@ -890,11 +1071,9 @@ impl ServerEntity {
                 view.emit(TrackOutput::Passengers {
                     vehicle: id,
                     to,
-                    passengers: SmallVec::from_slice(passengers),
+                    passengers,
                 });
             }
-            self.passengers.clear();
-            self.passengers.extend_from_slice(passengers);
         }
         self.emit_k9_leash(id, e, view);
         let flushed = self.clock.tick_count.is_multiple_of(10)
@@ -919,7 +1098,7 @@ impl ServerEntity {
             let rotate = self.arrow
                 || turned(rotation.1, self.rotation.1)
                 || turned(rotation.0, self.rotation.0);
-            if riding.vehicle.contains_key(&e.id) {
+            if riding.is_passenger(e.id) {
                 if rotate {
                     Self::emit_k9_trackers(
                         view,
@@ -1198,7 +1377,7 @@ impl ServerEntity {
         e: &EntityState,
         view: &mut TrackingView<'_, PlayerBody>,
     ) {
-        if !e.bare && e.equipment != self.equipment {
+        if !e.equipment_managed && !e.bare && e.equipment != self.equipment {
             let mut slots: SmallVec<[(u8, Option<Stack>); 6]> = SmallVec::new();
             for m in &e.equipment {
                 if !self.equipment.contains(m) {
@@ -2286,7 +2465,7 @@ impl Entities {
         key: TrackKey<PlayerBody>,
         delivery: Delivery,
         e: &EntityState,
-        riding: &Riding,
+        riding: &dyn RidingLookup,
         initial_viewers: Audience,
         mut kind: impl FnMut(EntityTypeKey, Option<&str>) -> Option<i32>,
         mark_added: bool,
@@ -2335,7 +2514,7 @@ impl Entities {
         &mut self,
         order: &TrackOrder<PlayerBody>,
         e: &EntityState,
-        riding: &Riding,
+        riding: &dyn RidingLookup,
         mut kind: impl FnMut(EntityTypeKey, Option<&str>) -> Option<i32>,
     ) {
         let id = e.id as u32;
@@ -2365,9 +2544,11 @@ impl Entities {
         include_world: bool,
         mut key_and_delivery: impl FnMut(u32) -> Option<(TrackKey<PlayerBody>, Delivery)>,
         mut viewers_of: impl FnMut(u32) -> Audience,
+        mut pack_pairing: impl FnMut(u32, &mut Vec<DataEntry>) -> bool,
     ) {
         let mut drop_stream = Vec::new();
         let mut view = TrackingView::at_rest(order, rest, &mut drop_stream);
+        let mut packed = Vec::new();
         for (id, s) in self.states.iter() {
             let (key, delivery) = match key_and_delivery(id) {
                 Some(pair) => pair,
@@ -2387,7 +2568,12 @@ impl Entities {
                 },
                 s.clock,
                 delivery,
-                s.pairing.clone(),
+                if pack_pairing(id, &mut packed) {
+                    PairingSnapshot::new(std::mem::take(&mut packed))
+                } else {
+                    packed.clear();
+                    s.pairing.clone()
+                },
                 section_pack(s.base),
             );
             let viewers = viewers_of(id);
@@ -2405,7 +2591,8 @@ impl Entities {
         retired
     }
 
-    pub(in crate::lan) fn prune_retired_aux(&mut self, order: &TrackOrder<PlayerBody>) {
+    /// Drops the tracker state of rows `order` retired, giving back their ids.
+    pub(in crate::lan) fn prune_retired_aux(&mut self, order: &TrackOrder<PlayerBody>) -> &[u32] {
         self.gone.clear();
         for (id, _) in self.states.iter() {
             if !order.contains(id) {
@@ -2415,6 +2602,26 @@ impl Entities {
         for &id in &self.gone {
             self.states.remove(id);
         }
+        &self.gone
+    }
+
+    /// `LivingEntity.handleEquipmentChanges` already told the trackers: what pairing sends from now on.
+    pub(in crate::lan) fn note_sent_equipment(&mut self, id: u32, items: &[(u8, Option<Stack>)]) {
+        let Some(s) = self.states.get_mut(id) else {
+            return;
+        };
+        for (slot, stack) in items {
+            let at = s.equipment.iter().position(|(kept, _)| kept == slot);
+            match (at, stack) {
+                (Some(at), Some(_)) => s.equipment[at].1.clone_from(stack),
+                (None, Some(_)) => s.equipment.push((*slot, stack.clone())),
+                (Some(at), None) => {
+                    s.equipment.remove(at);
+                }
+                (None, None) => {}
+            }
+        }
+        s.equipment.sort_by_key(|(slot, _)| *slot);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2424,7 +2631,7 @@ impl Entities {
         stream: &mut Vec<TrackOutput>,
         rest: &LevelAtRest,
         entities: &[EntityState],
-        riding: &Riding,
+        riding: &dyn RidingLookup,
         codec_context: &sunrise_mod_runtime::attachments::SharedCodecContext,
         viewers: &mut [Viewer],
         viewer_meta: &[(ConnIncarnation, ViewerCaps)],
@@ -2444,14 +2651,17 @@ impl Entities {
                 continue;
             }
             let mut range = base_range;
-            let mut pending = riding.passengers(e.id).to_vec();
+            let mut seats = SmallVec::new();
+            riding.passengers(e.id, &mut seats);
+            let mut pending = seats.to_vec();
             while let Some(passenger_id) = pending.pop() {
                 if let Some(passenger) = self.states.get(passenger_id as u32) {
                     range = range.max(passenger.range);
                 } else if let Some(passenger) = entities.iter().find(|p| p.id == passenger_id) {
                     range = range.max(i32::from(track::settings_for_kind(passenger.kind).0));
                 }
-                pending.extend_from_slice(riding.passengers(passenger_id));
+                riding.passengers(passenger_id, &mut seats);
+                pending.extend_from_slice(&seats);
             }
             let probe = Probe {
                 x: e.position[0],
@@ -2519,7 +2729,7 @@ impl Entities {
     pub fn pair_after_tick(
         &mut self,
         entities: &[EntityState],
-        riding: &Riding,
+        riding: &dyn RidingLookup,
         codec_context: &sunrise_mod_runtime::attachments::SharedCodecContext,
         viewers: &mut [Viewer],
         attachments: Option<&InitialAttachmentLookup<'_>>,
@@ -2587,7 +2797,7 @@ impl Entities {
     pub fn tick(
         &mut self,
         entities: &[EntityState],
-        riding: &Riding,
+        riding: &dyn RidingLookup,
         viewers: &mut [Viewer],
         attachments: Option<&InitialAttachmentLookup<'_>>,
         kind: impl FnMut(EntityTypeKey, Option<&str>) -> Option<i32>,
@@ -2596,7 +2806,6 @@ impl Entities {
             &[],
             entities,
             riding,
-            &[],
             &sunrise_mod_runtime::attachments::SharedCodecContext::empty(),
             viewers,
             attachments,
@@ -2604,14 +2813,13 @@ impl Entities {
         );
     }
 
-    /// [`Self::tick`] with borrowed `synced` id ranges and `codec_context` for initial attachment sync.
+    /// [`Self::tick`] with the players' rows apart and `codec_context` for initial attachment sync.
     #[allow(clippy::too_many_arguments)]
     pub fn tick_with_context(
         &mut self,
         guests: &[EntityState],
         world_entities: &[EntityState],
-        riding: &Riding,
-        synced: &[(i32, i32)],
+        riding: &dyn RidingLookup,
         codec_context: &sunrise_mod_runtime::attachments::SharedCodecContext,
         viewers: &mut [Viewer],
         attachments: Option<&InitialAttachmentLookup<'_>>,
@@ -2643,7 +2851,6 @@ impl Entities {
             None,
             rows,
             riding,
-            synced,
             codec_context,
             viewers,
             &viewer_meta,
@@ -2661,7 +2868,7 @@ impl Entities {
         stream: &mut Vec<TrackOutput>,
         rest: &LevelAtRest,
         rows: Rows<'_>,
-        riding: &Riding,
+        riding: &dyn RidingLookup,
         viewers: &[Viewer],
         viewer_meta: &[(ConnIncarnation, ViewerCaps)],
         mut kind: impl FnMut(EntityTypeKey, Option<&str>) -> Option<i32>,
@@ -2718,8 +2925,7 @@ impl Entities {
         rest: &LevelAtRest,
         store_read: Option<&StoreTrackRead<'_>>,
         rows: Rows<'_>,
-        riding: &Riding,
-        synced: &[(i32, i32)],
+        riding: &dyn RidingLookup,
         codec_context: &sunrise_mod_runtime::attachments::SharedCodecContext,
         viewers: &mut [Viewer],
         viewer_meta: &[(ConnIncarnation, ViewerCaps)],
@@ -2798,7 +3004,7 @@ impl Entities {
                     && e.idle
                     && !e.needs_sync
                     && !e.sync_velocity
-                    && !s.has_idle_bypass_dirty(key, e, store_read)
+                    && !s.has_idle_bypass_dirty(e)
                     && e.leash == s.leash,
             );
             let at = (
@@ -2835,19 +3041,25 @@ impl Entities {
             });
         }
         let mut pending = std::mem::take(&mut self.pending_passengers);
-        // ORDER-FREE: a vehicle takes its widest indirect passenger's range into its own probe.
-        for (&vehicle, passengers) in &riding.passengers {
-            let Some(own) = self.states.get(vehicle as u32).filter(|s| s.seen == now) else {
+        let mut seats = SmallVec::new();
+        // Each vehicle takes its widest indirect passenger's range into its own probe.
+        for index in 0..self.probes.len() {
+            riding.passengers(self.probes[index].id, &mut seats);
+            if seats.is_empty() {
+                continue;
+            }
+            let Some(own) = self.states.get(self.probes[index].id as u32) else {
                 continue;
             };
-            let (index, mut range) = (own.index, own.range);
+            let mut range = own.range;
             pending.clear();
-            pending.extend_from_slice(passengers);
+            pending.extend_from_slice(&seats);
             while let Some(id) = pending.pop() {
                 if let Some(s) = self.states.get(id as u32).filter(|s| s.seen == now) {
                     range = range.max(s.range);
                 }
-                pending.extend_from_slice(riding.passengers(id));
+                riding.passengers(id, &mut seats);
+                pending.extend_from_slice(&seats);
             }
             self.probes[index].range = scaled_range(range, self.range_percent);
         }
@@ -3031,12 +3243,6 @@ impl Entities {
                 let e = rows.get(self.probes[index].input as usize);
                 let id = e.id as u32;
                 let s = self.states.get_mut(id).expect("an active row is tracked");
-                let synced_entity = s.added
-                    && e.kind != entity_types::PLAYER
-                    && !s.arrow
-                    && synced
-                        .iter()
-                        .any(|&(after, through)| e.id > after && e.id <= through);
                 let self_caps = if e.kind == entity_types::PLAYER {
                     viewers
                         .iter()
@@ -3101,20 +3307,18 @@ impl Entities {
                         && !is_moved
                         && !e.needs_sync
                         && !e.sync_velocity
-                        && !s.has_idle_bypass_dirty(id, e, store_read)
+                        && !s.has_idle_bypass_dirty(e)
                     {
                         s.emit_k9_leash(id, e, view);
                     } else if s.emit_k9_changes(id, e, riding, view, self_caps, store_read) {
                         drained_dirty.push(e.id);
                     }
                 };
-                if s.added && synced_entity {
+                if s.added {
                     pair_new_viewers(s, &mut view, self.pairs[index], &self.flags);
                     run_changes(s, &mut view, &mut self.drained_dirty);
-                } else if !s.added {
-                    run_changes(s, &mut view, &mut self.drained_dirty);
-                    pair_new_viewers(s, &mut view, self.pairs[index], &self.flags);
                 } else {
+                    run_changes(s, &mut view, &mut self.drained_dirty);
                     pair_new_viewers(s, &mut view, self.pairs[index], &self.flags);
                 }
                 s.added = false;
@@ -3311,7 +3515,6 @@ impl Entities {
         &mut self,
         rows: Rows,
         riding: &Riding,
-        synced_ranges: &[(i32, i32)],
         codec_context: &sunrise_mod_runtime::attachments::SharedCodecContext,
         viewers: &mut [Viewer],
         active: &[usize],
@@ -3328,28 +3531,14 @@ impl Entities {
                 .expect("an active row is tracked");
             self.packets.clear();
             self.self_packets.clear();
-            // Paired as it joined, then its first changes go to everyone
-            // tracking it, those just paired with it included. Arrows wait for the
-            // next tick's send_changes so impact updates (e.g. IN_GROUND) arrive after
-            // the client's first tick (#7461).
-            let synced = s.added
-                && e.kind != entity_types::PLAYER
-                && !s.arrow
-                && synced_ranges
-                    .iter()
-                    .any(|&(after, through)| e.id > after && e.id <= through);
-            if !s.added || synced {
-                // ChunkMap.tick: sendChanges for an entity that changed
-                // section, needs sync or is in entity-ticking range. An idle
-                // one's update clock stands still and its changes wait.
-                if e.idle && !self.is_moved[index] && !e.needs_sync && !e.sync_velocity {
-                    s.send_leash(e, &mut self.packets);
-                } else {
-                    let self_out =
-                        (e.kind == entity_types::PLAYER).then_some(&mut self.self_packets);
-                    if s.send_changes(e, riding, &mut self.packets, self_out) {
-                        self.drained_dirty.push(e.id);
-                    }
+            // Paired as it joined, then its first changes go to every tracker, those just paired included.
+            let synced = s.added;
+            if e.idle && !self.is_moved[index] && !e.needs_sync && !e.sync_velocity {
+                s.send_leash(e, &mut self.packets);
+            } else {
+                let self_out = (e.kind == entity_types::PLAYER).then_some(&mut self.self_packets);
+                if s.send_changes(e, riding, &mut self.packets, self_out) {
+                    self.drained_dirty.push(e.id);
                 }
             }
             s.added = false;
@@ -3429,7 +3618,6 @@ impl Entities {
         &mut self,
         rows: Rows,
         riding: &Riding,
-        synced_ranges: &[(i32, i32)],
         codec_context: &sunrise_mod_runtime::attachments::SharedCodecContext,
         viewers: &mut [Viewer],
         now: u32,
@@ -3477,22 +3665,13 @@ impl Entities {
                 let (s, e) = (&mut *m.state, rows.get(probes[m.index].input as usize));
                 packets.clear();
                 self_packets.clear();
-                // As in `send_in_order`: paired as it joined, its first changes go out with
-                // the pairing; an idle one sends only its leash.
-                m.synced = s.added
-                    && e.kind != entity_types::PLAYER
-                    && !s.arrow
-                    && synced_ranges
-                        .iter()
-                        .any(|&(after, through)| e.id > after && e.id <= through);
-                if !s.added || m.synced {
-                    if e.idle && !is_moved[m.index] && !e.needs_sync && !e.sync_velocity {
-                        s.send_leash(e, &mut packets);
-                    } else {
-                        let self_out =
-                            (e.kind == entity_types::PLAYER).then_some(&mut self_packets);
-                        m.drained_dirty = s.send_changes(e, riding, &mut packets, self_out);
-                    }
+                // As in `send_in_order`: a fresh entity's first changes go out with its pairing.
+                m.synced = s.added;
+                if e.idle && !is_moved[m.index] && !e.needs_sync && !e.sync_velocity {
+                    s.send_leash(e, &mut packets);
+                } else {
+                    let self_out = (e.kind == entity_types::PLAYER).then_some(&mut self_packets);
+                    m.drained_dirty = s.send_changes(e, riding, &mut packets, self_out);
                 }
                 s.added = false;
                 m.changes.encode(&packets);
@@ -4477,7 +4656,6 @@ mod tests {
                     world: std::slice::from_ref(&zombie),
                 },
                 &riding,
-                &[],
                 &codec_context,
                 &mut viewers,
                 &viewer_meta,
@@ -4548,7 +4726,6 @@ mod tests {
                     world: std::slice::from_ref(&zombie),
                 },
                 &riding,
-                &[],
                 &codec_context,
                 &mut viewers,
                 &viewer_meta,

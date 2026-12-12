@@ -1385,7 +1385,7 @@ fn shoot_tick(m: &mut Mob, cx: &mut Bx) {
         5.0 - f32::from(cx.w.difficulty.id) * 4.0,
     );
     cx.events.push(MobEvent::Projectile {
-        projectile: p,
+        projectile: Box::new(p),
         velocity,
         random,
     });

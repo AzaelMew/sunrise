@@ -760,8 +760,7 @@ impl crate::game::ServerGame<'_> {
                     amount,
                     Damage::fireworks(attacker, at),
                 );
-                self.commit_base(lp, key, &base);
-                self.write_back_mob(lp, key, Some(&synced));
+                self.settle_mob_row(lp, key, Some(&base), Some(&synced));
                 let Some((key, hurt)) = self.complete_mob_hurt(lp, key, hurt) else {
                     continue;
                 };

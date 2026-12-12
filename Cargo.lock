@@ -4703,6 +4703,7 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "smallvec",
  "sunrise-assets",
  "sunrise-bench",
  "sunrise-client-input",

@@ -143,6 +143,15 @@ impl crate::game::ServerGame<'_> {
                 return (None, None);
             };
             host = back;
+            // Nothing a turn queued in this level may be flushed in another's scope.
+            if self.has_pending_guest_effects() {
+                self.server.lan = Some(host);
+                self.flush_guest_connection_effects(lp);
+                let Some(back) = self.server.lan.take() else {
+                    return (None, None);
+                };
+                host = back;
+            }
             let next = match host.hub.packet_resume_dimension() {
                 None => source,
                 Some(id) => match Dim::try_from_id(id) {

@@ -7,11 +7,12 @@ use crate::game::server_side::creatures_server::borrowed_tick::lend_mob_synced;
 use std::convert::Infallible;
 use std::sync::Arc;
 use sunrise_core::equipment_slot::EquipmentSlot;
-use sunrise_items::items::Items;
+use sunrise_items::items::{ItemStack, Items};
+use sunrise_sim::lan::hub::{Hub, levels::HubLevelId};
 use sunrise_sim::living_attributes::{ModifierChanges, ModifierSnapshot};
 use sunrise_sim::mobs::{
     Mob, MobSyncedWork,
-    finalize::{self, Attr, Op, equipment_attribute_seed as equipment_seed},
+    finalize::{self, Attr, EquipmentRead, Op, equipment_attribute_seed as equipment_seed},
 };
 use sunrise_world::attributes::{
     AttributeError, Instance, Modifier, Observer, Operation,
@@ -210,6 +211,67 @@ impl ServerGame<'_> {
         }
     }
 
+    /// The broadcast half of `LivingEntity.detectEquipmentUpdates` for the mobs, stands and dragon that ticked this walk.
+    pub(in crate::game::server_side) fn broadcast_living_equipment_changes(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        if self.server.lan.is_none() {
+            return;
+        }
+        let ticking = self.entity_ticking_area(lp);
+        let ticked = &self.common.creatures.ticked;
+        let Some(host) = self.server.lan.as_mut() else {
+            return;
+        };
+        let level = lp.lv.hub_level();
+        let lv = &lp.common.lv;
+        for (key, m) in lv.bodies.mobs.iter() {
+            let Some(base) = lv.store.base(key).filter(|b| !b.is_removed()) else {
+                continue;
+            };
+            let id = base.id.get();
+            if m.removed || !ticked.contains(&id) {
+                continue;
+            }
+            send_living_equipment(
+                &mut host.hub,
+                level,
+                id,
+                m.extra.equipment.is_empty(),
+                |slot| finalize::equipment_slot(m, slot),
+            );
+        }
+        let ticks_at = |base: &sunrise_sim::store::base::EntityBase| {
+            let pos = base.position();
+            !base.is_removed() && ticking(pos.x.floor() as i32, pos.z.floor() as i32)
+        };
+        for (key, a) in lv.bodies.armor_stands.iter() {
+            let Some(base) = lv.store.base(key).filter(|b| ticks_at(b)) else {
+                continue;
+            };
+            send_living_equipment(
+                &mut host.hub,
+                level,
+                base.id.get(),
+                a.equipment.is_empty(),
+                |slot| a.equipment.get(slot as usize).map(EquipmentRead::resident),
+            );
+        }
+        for (key, d) in lv.bodies.dragons.iter() {
+            let Some(base) = lv.store.base(key).filter(|b| ticks_at(b)) else {
+                continue;
+            };
+            send_living_equipment(
+                &mut host.hub,
+                level,
+                base.id.get(),
+                d.equipment.is_empty(),
+                |slot| d.equipment.get(slot as usize).map(EquipmentRead::resident),
+            );
+        }
+    }
+
     /// Snapshot before any write that can refresh or invalidate the live map.
     /// The non-transactional paths never read or allocate a modifier snapshot.
     pub(in crate::game::server_side) fn snapshot_mob_modifiers(
@@ -271,6 +333,102 @@ fn snapshot(catalog: &Arc<Catalog>, id: u32, mob: &Mob) -> Option<ModifierSnapsh
             None
         }
     }
+}
+
+/// Each slot `collectEquipmentChanges` found changed, by ordinal: its `lastEquipmentItems` stack and its current one.
+#[derive(Default)]
+pub(in crate::game::server_side) struct EquipmentChanges(
+    [Option<(Option<ItemStack>, Option<ItemStack>)>; EquipmentSlot::ALL.len()],
+);
+
+impl EquipmentChanges {
+    pub(in crate::game::server_side) fn record(
+        &mut self,
+        slot: EquipmentSlot,
+        previous: Option<ItemStack>,
+        current: Option<ItemStack>,
+    ) {
+        self.0[slot as usize] = Some((previous, current));
+    }
+
+    pub(in crate::game::server_side) fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+
+    /// `handleHandSwap` (traded hands send entity event 55), then `handleEquipmentChanges`, to the trackers only.
+    pub(in crate::game::server_side) fn send(mut self, hub: &mut Hub, level: HubLevelId, id: i32) {
+        const MAIN: usize = EquipmentSlot::MainHand as usize;
+        const OFF: usize = EquipmentSlot::OffHand as usize;
+        if let (Some((previous_main, main)), Some((previous_off, off))) =
+            (&self.0[MAIN], &self.0[OFF])
+            && stacks_match(main.as_ref(), previous_off.as_ref())
+            && stacks_match(off.as_ref(), previous_main.as_ref())
+        {
+            hub.entity_event_to_trackers(level, id, 55);
+            let swapped = [
+                (EquipmentSlot::MainHand as u8, hub.stack(main)),
+                (EquipmentSlot::OffHand as u8, hub.stack(off)),
+            ];
+            hub.note_sent_equipment(level, id, &swapped);
+            self.0[MAIN] = None;
+            self.0[OFF] = None;
+        }
+        let items: Vec<_> = EquipmentSlot::ALL
+            .into_iter()
+            .zip(&self.0)
+            .filter_map(|(slot, change)| {
+                let (_, current) = change.as_ref()?;
+                Some((slot as u8, hub.stack(current)))
+            })
+            .collect();
+        if !items.is_empty() {
+            hub.broadcast_equipment(level, id, items);
+        }
+    }
+}
+
+/// `ItemStack.matches` over possibly empty slots.
+fn stacks_match(a: Option<&ItemStack>, b: Option<&ItemStack>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.matches(b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
+/// One entity's slots against what its trackers were last sent (`equipmentHasChanged`), cloning nothing while they match.
+fn send_living_equipment<'a>(
+    hub: &mut Hub,
+    level: HubLevelId,
+    id: u32,
+    bare: bool,
+    read: impl Fn(EquipmentSlot) -> Option<EquipmentRead<'a>>,
+) {
+    let sent = hub.equipment_sent.get(&id);
+    if bare && sent.is_none() {
+        return;
+    }
+    let changed = EquipmentSlot::ALL.map(|slot| {
+        let previous = sent.and_then(|sent| sent[slot as usize].as_ref());
+        let now = read(slot);
+        (!EquipmentRead::matches_previous(now.as_ref(), previous)).then_some(now)
+    });
+    if changed.iter().all(Option::is_none) {
+        return;
+    }
+    let mut changes = EquipmentChanges::default();
+    let sent = hub.equipment_sent.entry(id).or_default();
+    for (slot, now) in EquipmentSlot::ALL.into_iter().zip(changed) {
+        let Some(now) = now else {
+            continue;
+        };
+        let current = now.map(|read| read.project().into_owned());
+        let previous = std::mem::replace(&mut sent[slot as usize], current.clone());
+        changes.record(slot, previous, current);
+    }
+    if sent.iter().all(Option::is_none) {
+        hub.equipment_sent.remove(&id);
+    }
+    changes.send(hub, level, id as i32);
 }
 
 /// An item modifier the map refused (a bad modifier id) is logged, not lost.

@@ -1478,7 +1478,6 @@ pub fn main() -> sunrise_client::Result<()> {
                 hero: false,
                 effects: Vec::new(),
                 uuid: PLAYER_UUID,
-                allies: Default::default(),
                 remote: false,
                 sleeping: false,
                 sleep_timer: 0,

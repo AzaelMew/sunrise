@@ -2,12 +2,15 @@
 use super::{Hub, entity_type, levels::HubLevelId, take_tracking, tracking_pass};
 use crate::lan::{
     PlayerBodies,
-    entity::EntityState,
+    entity::{EntityState, RidingLookup, RidingWire},
     guest::Guest,
     player_record::PlayerBody,
     track::{LevelAtRest, TrackOrder, TrackOutput, ViewerCaps},
 };
-use crate::store::{entity_store::EntityStore, occupant::ServerOccupant};
+use crate::store::{
+    entity_store::{EntityStore, StoreTrackRead},
+    occupant::ServerOccupant,
+};
 
 impl Hub {
     /// `ChunkMap.addEntity` for late arrivals against `store`'s K9 tracker at rest.
@@ -26,13 +29,13 @@ impl Hub {
         if entities.is_empty() {
             return;
         }
-        let (order, stream) = store.split_tracker_at_rest(rest);
+        let (order, stream, store_read) = store.split_for_k9_pass(rest);
         self.note_joined_with_order(
             level,
             order,
             stream,
             rest,
-            true,
+            Some(&store_read),
             entities,
             entity_attachments,
             players,
@@ -62,7 +65,7 @@ impl Hub {
             &mut order,
             &mut stream,
             &rest,
-            false,
+            None,
             entities,
             entity_attachments,
             players,
@@ -76,16 +79,19 @@ impl Hub {
         order: &mut TrackOrder<PlayerBody>,
         stream: &mut Vec<TrackOutput>,
         rest: &LevelAtRest,
-        is_store: bool,
+        store_read: Option<&StoreTrackRead<'_>>,
         entities: &[EntityState],
         entity_attachments: Option<
             &crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
         >,
         players: &mut impl PlayerBodies,
     ) {
-        if is_store || !self.levels[level].store_backed {
+        if store_read.is_some() || !self.levels[level].store_backed {
             self.apply_pending_k9_removals(level, order, rest);
         }
+        let mut riders = std::mem::take(&mut self.track_riders);
+        self.fill_rider_wires(&*players, &mut riders);
+        let wire = store_read.map(|read| RidingWire::new(read, riders.as_slice()));
         let dimension = self.row(level).key.id();
         let watches = |g: &Guest| g.watches_level(dimension);
         let mut viewer_meta = std::mem::take(&mut self.track_viewer_conns);
@@ -135,12 +141,16 @@ impl Hub {
             &self.sync,
             &self.attachment_codec_context,
         );
+        let riding: &dyn RidingLookup = match &wire {
+            Some(wire) => wire,
+            None => &self.riding,
+        };
         row.admit_k9_batch(
             order,
             stream,
             rest,
             entities,
-            &self.riding,
+            riding,
             codec_context,
             &mut viewers,
             &viewer_meta,
@@ -149,6 +159,7 @@ impl Hub {
         );
         drop(viewers);
         drop(player_attachments);
+        self.track_riders = riders;
         self.track_viewer_conns = viewer_meta;
         let hold = tracking_pass::tracking_listened();
         let mut rows = outs.iter_mut();

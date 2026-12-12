@@ -1,4 +1,5 @@
 use super::billboard_axes;
+use crate::game::client_side::remote_objects::{Placement, Slot};
 use mod_api::__private::entity_types as vt;
 use sunrise_client::{gizmos::Line, mesher::Vertex};
 use sunrise_core::geometry::{Vec3, trig};
@@ -404,50 +405,47 @@ impl crate::game::ClientGame<'_> {
             )
         }
     }
-    /// `handleAddEntity` for a fishing bobber: admits both own and remote hooks as replicas.
-    pub(in crate::game::client_side) fn spawn_remote_hook(
+    /// `FishingHook.recreateFromPacket` on `slot`'s replica, own and remote hooks alike; `Refused` when the owner is neither this player nor a loaded one.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::game::client_side) fn place_remote_hook(
         &mut self,
         lp: &mut crate::game::ClientTurn,
+        slot: Slot,
         id: u32,
         uuid: [i32; 4],
         at: Vec3,
         velocity: Vec3,
         owner: i32,
-    ) {
-        let own = self.client.remote.as_ref().map(|r| r.entity_id);
-        if own == Some(owner) {
-            if let Some((_, old)) = self.own_hook_entry(lp) {
-                self.retire_replica(lp, old as i32);
-            }
-            let key = self.admit_object_replica_with_uuid(
-                lp,
-                id,
-                uuid,
-                vt::FISHING_BOBBER,
-                at,
-                [0.0, 0.0],
-                bounds(at),
-            );
-            self.set_hook_velocity(key, velocity);
-            let mut hook = Hook::remote(at);
+    ) -> Placement {
+        let own = self.client.remote.as_ref().map(|r| r.entity_id) == Some(owner);
+        if !own && !self.is_loaded_player(owner) {
+            return Placement::Refused;
+        }
+        if own && let Some((_, old)) = self.own_hook_entry(lp) {
+            self.retire_replica(lp, old as i32);
+        }
+        let key = self.slot_replica_with_uuid(
+            lp,
+            slot,
+            id,
+            uuid,
+            vt::FISHING_BOBBER,
+            at,
+            [0.0, 0.0],
+            bounds(at),
+        );
+        self.set_hook_velocity(key, velocity);
+        let mut hook = Hook::remote(at);
+        if own {
             hook.owner_ref = self.client_own_profile_uuid().map(EntityOwner::new);
-            lp.common.lv.bodies.hooks.insert(key, hook);
-        } else if self.is_loaded_player(owner) {
-            let key = self.admit_object_replica_with_uuid(
-                lp,
-                id,
-                uuid,
-                vt::FISHING_BOBBER,
-                at,
-                [0.0, 0.0],
-                bounds(at),
-            );
-            self.set_hook_velocity(key, velocity);
-            lp.common.lv.bodies.hooks.insert(key, Hook::remote(at));
+        }
+        lp.common.lv.bodies.hooks.insert(key, hook);
+        if !own {
             self.client
                 .replicas
                 .register_remote_hook_owner(key, owner as u32);
         }
+        Placement::Placed
     }
     /// `FishingHook.getPlayerOwner`: the owner `wire` is a loaded player.
     fn is_loaded_player(&self, wire: i32) -> bool {

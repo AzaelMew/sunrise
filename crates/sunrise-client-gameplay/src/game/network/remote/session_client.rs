@@ -21,7 +21,6 @@ use sunrise_sim::{
         key::EntityKey,
         level_lifetime::LevelLives,
         occupant::ClientOccupant,
-        riding_authority::Membership,
     },
 };
 
@@ -664,7 +663,6 @@ impl crate::game::ClientGame<'_> {
             key,
             EndpointFact {
                 is_player: true,
-                membership: Membership::Ticking,
                 ..EndpointFact::new(vt::PLAYER)
             },
         );

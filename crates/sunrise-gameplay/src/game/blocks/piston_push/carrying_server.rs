@@ -11,9 +11,7 @@ use sunrise_gameplay_common::game::{
     },
 };
 use sunrise_level::collisions::{EntityCollisions, SceneCollisions};
-use sunrise_sim::store::{
-    classes_generated::kind_spec, family::Family, key::EntityKey, occupant::ServerOccupant,
-};
+use sunrise_sim::store::{classes_generated::kind_spec, key::EntityKey, occupant::ServerOccupant};
 use sunrise_world::{
     collision_context::CollisionContext,
     entity_move::MoverType,
@@ -36,31 +34,6 @@ struct Scratch {
 
 thread_local! {
     static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
-}
-
-/// Runs `$out` on the body `$key` holds in `$family`'s column, borrowed mutably; None for a family a collider never carries.
-macro_rules! carried_body_mut {
-    ($bodies:expr, $store:expr, $family:expr, $key:expr, $e:ident => $out:expr) => {
-        match $family {
-            Family::Mob => $bodies.mobs.get_mut($key).and_then(|mob| {
-                let synced = sunrise_sim::mobs::mob_synced_ref(&$store, $key)?;
-                let mut $e = sunrise_sim::mobs::MobEntityMut { mob, synced };
-                Some($out)
-            }),
-            Family::Item => $bodies.items.get_mut($key).map(|$e| $out),
-            Family::Orb => $bodies.orbs.get_mut($key).map(|$e| $out),
-            Family::Projectile => $bodies.projectiles.get_mut($key).map(|$e| $out),
-            Family::Trident => $bodies.tridents.get_mut($key).map(|$e| $out),
-            Family::Rocket => $bodies.rockets.get_mut($key).map(|$e| $out),
-            Family::Tnt => $bodies.tnts.get_mut($key).map(|$e| $out),
-            Family::Falling => $bodies.falling.get_mut($key).map(|$e| $out),
-            Family::Boat => $bodies.boats.get_mut($key).map(|$e| $out),
-            Family::Cart => $bodies.carts.get_mut($key).map(|$e| $out),
-            Family::ArmorStand => $bodies.armor_stands.get_mut($key).map(|$e| $out),
-            Family::General => $bodies.general.get_mut($key).map(|$e| $out),
-            _ => None,
-        }
-    };
 }
 
 impl crate::game::ServerGame<'_> {
@@ -321,9 +294,14 @@ impl crate::game::ServerGame<'_> {
         else {
             return;
         };
-        carried_body_mut!(lp.common.lv.bodies, lp.common.lv.store, family, key, body => {
-            body.set_piston_on_ground(grounded)
-        });
+        sunrise_gameplay_common::level_body!(
+            walked, get_mut, lp.common.lv.bodies, family, key,
+            mob = mut(lp.common.lv.bodies.mobs.get_mut(key).and_then(|mob| {
+                let synced = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)?;
+                Some(sunrise_sim::mobs::MobEntityMut { mob, synced })
+            })),
+            body => body.set_piston_on_ground(grounded)
+        );
         if let Some((mut actor, _)) = self.edit_server(lp).turn_view(key) {
             actor.set_on_ground(grounded);
         }

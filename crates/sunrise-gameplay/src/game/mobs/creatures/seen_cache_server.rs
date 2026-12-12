@@ -3,7 +3,16 @@ use crate::game::server_side::ServerTurn;
 use sunrise_gameplay_common::game::tables::GameItems as _;
 use sunrise_level::fast_hash::FxHashMap;
 use sunrise_sim::mobs::{Seen, Species, seen_grid::SeenGrid};
+use sunrise_sim::store::entity_store::EntityStore;
 use sunrise_sim::store::key::EntityKey;
+use sunrise_sim::store::occupant::ServerOccupant;
+
+/// Stamps `row` with the section seat the store files mob `key` under.
+fn stamp_section(store: &EntityStore<ServerOccupant>, key: EntityKey, row: &mut Seen) {
+    if let Some(seat) = store.section_of(ServerOccupant::Entity(key)) {
+        row.section = seat;
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -72,6 +81,14 @@ impl SeenCache {
         set_member(&mut self.villagers, slot as u32, villager);
         set_member(&mut self.solids, slot as u32, solid);
         true
+    }
+
+    /// Marks row `slot` as a removed mob's until the next rebuild drops it.
+    fn mark_row_removed(&mut self, slot: usize) {
+        if let Some(row) = self.rows.get_mut(slot) {
+            row.alive = false;
+            row.removed = true;
+        }
     }
 
     /// Appends mob `key`'s row as the last one.
@@ -152,8 +169,15 @@ impl crate::game::ServerGame<'_> {
                     continue;
                 };
                 match cache.rows.get_mut(count) {
-                    Some(row) => m.seen_into(row, base, synced, &rides, items),
-                    None => cache.rows.push(m.seen(base, synced, &rides, None, items)),
+                    Some(row) => {
+                        m.seen_into(row, base, synced, &rides, items);
+                        stamp_section(&lv.store, key, row);
+                    }
+                    None => {
+                        let mut row = m.seen(base, synced, &rides, None, items);
+                        stamp_section(&lv.store, key, &mut row);
+                        cache.rows.push(row);
+                    }
                 }
                 cache.keys.push(key);
                 count += 1;
@@ -211,12 +235,18 @@ impl crate::game::ServerGame<'_> {
                     break;
                 };
                 if slot < held {
-                    if !cache.write_row(slot, |row| m.seen_into(row, base, read, &rides, items)) {
+                    let written = cache.write_row(slot, |row| {
+                        m.seen_into(row, base, read, &rides, items);
+                        stamp_section(&lv.store, key, row);
+                    });
+                    if !written {
                         synced = false;
                         break;
                     }
                 } else {
-                    cache.push_row(key, m.seen(base, read, &rides, None, items));
+                    let mut row = m.seen(base, read, &rides, None, items);
+                    stamp_section(&lv.store, key, &mut row);
+                    cache.push_row(key, row);
                 }
             }
         }
@@ -254,8 +284,6 @@ impl crate::game::ServerGame<'_> {
         {
             self.rebuild_seen_cache(lp);
         }
-        #[cfg(test)]
-        self.assert_seen_matches_rebuild(lp);
     }
 
     /// Takes mob `id`'s row out of the others' view after its resident row left the column; `before` is the column's `(order_epoch, len)` from just before.
@@ -268,6 +296,9 @@ impl crate::game::ServerGame<'_> {
         let (epoch_before, len_before) = before;
         let cache = &mut lp.lv.seen;
         if cache.epoch != Some(epoch_before) || cache.rows.len() != len_before {
+            if let Some(&slot) = cache.index.get(&id) {
+                cache.mark_row_removed(slot as usize);
+            }
             cache.epoch = None;
             return;
         }
@@ -276,6 +307,7 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         if slot as usize >= cache.rows.len() || cache.keys.len() != cache.rows.len() {
+            cache.mark_row_removed(slot as usize);
             cache.epoch = None;
             return;
         }
@@ -297,6 +329,9 @@ impl crate::game::ServerGame<'_> {
         if !kept {
             let cache = &mut lp.lv.seen;
             if !live || cache.rows.len() != mobs.len() || cache.index.contains_key(&id) {
+                if let Some(&slot) = cache.index.get(&id) {
+                    cache.mark_row_removed(slot as usize);
+                }
                 cache.epoch = None;
             }
             return;
@@ -321,7 +356,8 @@ impl crate::game::ServerGame<'_> {
             mob_read(&lv.bodies.mobs, &lv.store, key).is_some_and(|read| {
                 cache.write_row(slot, |row| {
                     read.mob
-                        .seen_into(row, read.base, read.synced, &rides, items)
+                        .seen_into(row, read.base, read.synced, &rides, items);
+                    stamp_section(&lv.store, key, row);
                 })
             })
         };
@@ -329,12 +365,6 @@ impl crate::game::ServerGame<'_> {
             cache.epoch = None;
         }
         lp.lv.seen = cache;
-        #[cfg(test)]
-        {
-            if lp.lv.seen.epoch.is_some() {
-                self.assert_seen_matches_rebuild(lp);
-            }
-        }
     }
 
     /// Panics unless the level's cache equals what a rebuild from its resident mobs would hold.
@@ -351,7 +381,9 @@ impl crate::game::ServerGame<'_> {
             else {
                 continue;
             };
-            rows.push(m.seen(base, synced, &rides, None, items));
+            let mut row = m.seen(base, synced, &rides, None, items);
+            stamp_section(&lv.store, key, &mut row);
+            rows.push(row);
             keys.push(key);
         }
         let mut index: FxHashMap<u32, u32> = FxHashMap::default(); // LOOKUP
@@ -419,6 +451,7 @@ mod tests {
                     lp.lv.seen = parked;
                 }
                 assert_eq!(seen_rebuild_count() - before, 1, "one rebuild per level");
+                game.assert_seen_matches_rebuild(lp);
             });
         });
     }

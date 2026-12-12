@@ -667,8 +667,7 @@ impl ServerGame<'_> {
             4.0,
             Damage::of(DamageKind::Magic),
         );
-        self.commit_base(lp, key, &base);
-        self.write_back_mob(lp, key, Some(&synced));
+        self.settle_mob_row(lp, key, Some(&base), Some(&synced));
         self.finish_mob_damage_at(lp, key);
         self.server_play_sound("minecraft:block.conduit.attack.target", at, 1.0, 1.0);
     }

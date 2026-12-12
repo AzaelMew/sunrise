@@ -747,7 +747,6 @@ fn view_player(at: [f64; 3]) -> sunrise_sim::mobs::PlayerView {
         hero: false,
         effects: Vec::new(),
         uuid: [1, 2, 3, 4],
-        allies: Default::default(),
         remote: false,
         sleeping: false,
         sleep_timer: 0,

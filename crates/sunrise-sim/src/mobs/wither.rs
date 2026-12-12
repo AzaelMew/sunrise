@@ -130,7 +130,7 @@ fn shoot(
     )
     .facing_shooter(m.yaw, m.head_pitch);
     events.push(MobEvent::Projectile {
-        projectile,
+        projectile: Box::new(projectile),
         velocity,
         random: crate::random_source::fresh_entity_random(),
     });

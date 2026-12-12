@@ -200,8 +200,7 @@ impl ServerGame<'_> {
                         1.0,
                         source,
                     );
-                    self.commit_base(lp, key, &hurt_base);
-                    self.write_back_mob(lp, key, Some(&synced));
+                    self.settle_mob_row(lp, key, Some(&hurt_base), Some(&synced));
                     self.complete_mob_hurt(lp, key, false);
                     let passenger = lp
                         .common

@@ -22,6 +22,7 @@ use sunrise_gameplay_common::game::block_props::BlockPropsGameExt2 as _;
 use sunrise_gameplay_common::game::entity::Entity as _;
 use sunrise_gameplay_common::game::native_entity_refs_common::store_family;
 use sunrise_level::fast_hash::{FxHashMap, FxHashSet};
+use sunrise_level::world::{EntityReadGen, LoadedEntityChunk};
 use sunrise_sim::mobs::{Species, spawn_rules};
 use sunrise_sim::nether_portal::{ENTITY_DELAY, PLAYER_DELAY, PortalState};
 use sunrise_sim::store::{
@@ -38,24 +39,19 @@ use {
 
 /// Maps `$f` over the live body of `$key` when its family is one the portal passes read through `ServerEntity`.
 macro_rules! server_entity {
-    ($bodies:expr, $store:expr, $family:expr, $key:expr, $f:expr) => {{
+    ($bodies:expr, $store:expr, $family:expr, $key:expr, |$e:ident| $out:expr) => {{
         let bodies = $bodies;
+        let store = $store;
         let key = $key;
-        match $family {
-            Family::Mob => sunrise_sim::mobs::mob_read(&bodies.mobs, $store, key).map($f),
-            Family::Item => bodies.items.get(key).map($f),
-            Family::Orb => bodies.orbs.get(key).map($f),
-            Family::Projectile => bodies.projectiles.get(key).map($f),
-            Family::Trident => bodies.tridents.get(key).map($f),
-            Family::Rocket => bodies.rockets.get(key).map($f),
-            Family::Tnt => bodies.tnts.get(key).map($f),
-            Family::Falling => bodies.falling.get(key).map($f),
-            Family::Boat => bodies.boats.get(key).map($f),
-            Family::Cart => bodies.carts.get(key).map($f),
-            Family::ArmorStand => bodies.armor_stands.get(key).map($f),
-            Family::General => bodies.general.get(key).map($f),
-            _ => None,
-        }
+        sunrise_gameplay_common::level_body!(
+            walked,
+            get,
+            bodies,
+            $family,
+            key,
+            mob = own(sunrise_sim::mobs::mob_read(&bodies.mobs, store, key)),
+            $e => $out
+        )
     }};
 }
 
@@ -2392,11 +2388,11 @@ impl crate::game::ServerGame<'_> {
             }
             super::persist::mark_fresh(&mut tag);
             let mut waiting = std::mem::take(&mut lp.common.lv.world.loaded_entities);
-            lp.common
-                .lv
-                .world
-                .loaded_entities
-                .push((chunk, vec![sunrise_level::world::PendingEntity::from(tag)]));
+            lp.common.lv.world.loaded_entities.push(LoadedEntityChunk {
+                key: chunk,
+                read_gen: EntityReadGen::NonDisk,
+                entities: vec![sunrise_level::world::PendingEntity::from(tag)],
+            });
             sunrise_level::spans::time("spawn_legacy_arrivals", || self.spawn_loaded_entities(lp));
             waiting.append(&mut lp.common.lv.world.loaded_entities);
             lp.common.lv.world.loaded_entities = waiting;
@@ -2416,10 +2412,10 @@ impl crate::game::ServerGame<'_> {
         }
         // The chunk's own queued records join first, or its record would be written without them.
         let queued = &mut lp.common.lv.world.loaded_entities;
-        if queued.iter().any(|(key, _)| *key == chunk) {
+        if queued.iter().any(|queued| queued.key == chunk) {
             let (mine, mut waiting): (Vec<_>, Vec<_>) = std::mem::take(queued)
                 .into_iter()
-                .partition(|(key, _)| *key == chunk);
+                .partition(|queued| queued.key == chunk);
             lp.common.lv.world.loaded_entities = mine;
             self.spawn_loaded_entities(lp);
             waiting.append(&mut lp.common.lv.world.loaded_entities);
@@ -3170,12 +3166,14 @@ pub mod tests {
     #[cfg(test)]
     fn queue_landing_load(lp: &mut crate::game::server_side::ServerTurn) {
         let tags = lp.lv.save.0.load_entities(LANDING.0, LANDING.1).unwrap();
-        lp.common.lv.world.loaded_entities.push((
-            LANDING,
-            tags.into_iter()
+        lp.common.lv.world.loaded_entities.push(LoadedEntityChunk {
+            key: LANDING,
+            read_gen: EntityReadGen::NonDisk,
+            entities: tags
+                .into_iter()
                 .map(sunrise_level::world::PendingEntity::from_disk_section)
                 .collect(),
-        ));
+        });
     }
 
     /// The landing chunk loads again through the chunk loader's admission.
@@ -3292,11 +3290,11 @@ pub mod tests {
                 assert_eq!(game.entity_ride_player(lp, rider, player, true), Ok(()));
                 // Another column's load stays queued for its own step.
                 let elsewhere = (5, 5);
-                lp.common
-                    .lv
-                    .world
-                    .loaded_entities
-                    .push((elsewhere, Vec::new()));
+                lp.common.lv.world.loaded_entities.push(LoadedEntityChunk {
+                    key: elsewhere,
+                    read_gen: EntityReadGen::NonDisk,
+                    entities: Vec::new(),
+                });
                 if refused {
                     let unencodable = (0..=sunrise_core::nbt::DISK_WRITE_NESTING_GUARD)
                         .fold(Tag::Int(0), |nested, _| Tag::List(vec![nested]));
@@ -3325,7 +3323,7 @@ pub mod tests {
                         .world
                         .loaded_entities
                         .iter()
-                        .any(|(chunk, _)| *chunk == elsewhere)
+                        .any(|queued| queued.key == elsewhere)
                 );
                 if refused {
                     assert_eq!(file_entries(&root), Some(1));

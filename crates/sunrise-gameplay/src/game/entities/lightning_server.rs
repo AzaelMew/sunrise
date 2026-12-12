@@ -850,8 +850,7 @@ impl crate::game::ServerGame<'_> {
                         f32::MAX,
                         damage,
                     );
-                    self.commit_base(lp, key, &base);
-                    self.write_back_mob(lp, key, Some(&synced));
+                    self.settle_mob_row(lp, key, Some(&base), Some(&synced));
                     self.finish_mob_damage_at(lp, key);
                     continue;
                 }
@@ -890,8 +889,7 @@ impl crate::game::ServerGame<'_> {
                 5.0,
                 damage,
             );
-            self.commit_base(lp, key, &base);
-            self.write_back_mob(lp, key, Some(&synced));
+            self.settle_mob_row(lp, key, Some(&base), Some(&synced));
             self.finish_mob_damage_at(lp, key);
         }
         for entity in powered {

@@ -2,7 +2,8 @@
 use crate::game::ServerGame;
 use mod_api::EntityId;
 use sunrise_gameplay_common::game::native_entity_refs_common::store_family;
-use sunrise_sim::store::{family::Family, key::EntityKey};
+use sunrise_gameplay_common::game::resident_state::walks;
+use sunrise_sim::store::key::EntityKey;
 
 impl ServerGame<'_> {
     /// `ServerExplosion.explode` posting `onExplosionDetonate`: the entities `level.getEntities(source, box)` lists, which the listeners edit.
@@ -47,22 +48,7 @@ impl ServerGame<'_> {
         let store = &lp.common.lv.store;
         let key = store.by_id(EntityId::new(id)?)?.entity_key()?;
         let family = store_family(store.base(key)?.kind)?;
-        matches!(
-            family,
-            Family::Mob
-                | Family::Item
-                | Family::Boat
-                | Family::Cart
-                | Family::ArmorStand
-                | Family::Tnt
-                | Family::Falling
-                | Family::Orb
-                | Family::Projectile
-                | Family::Rocket
-                | Family::Trident
-                | Family::General
-        )
-        .then_some(key)
+        walks(family).then_some(key)
     }
 }
 

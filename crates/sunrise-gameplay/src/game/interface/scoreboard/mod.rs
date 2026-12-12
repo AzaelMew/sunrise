@@ -708,25 +708,6 @@ impl crate::game::ServerGame<'_> {
             .board
             .players_team(self.acting_player_name(lp))
     }
-    /// The mobs on the player's team (`isAlliedTo`).
-    pub(in crate::game::server_side) fn player_allies(
-        &self,
-        lp: &crate::game::server_side::ServerTurn,
-    ) -> sunrise_core::fast_hash::FxHashSet<u32> {
-        let Some(team) = self.player_team(lp) else {
-            return sunrise_core::fast_hash::FxHashSet::default();
-        };
-        lp.common
-            .lv
-            .store
-            .iter_live_bases()
-            .filter(|(_, base)| {
-                team.players
-                    .contains(&self.scoreboard_name(base.id.get(), base.uuid))
-            })
-            .map(|(_, base)| base.id.get())
-            .collect()
-    }
     /// `Player.getDisplayName`: the name with the team's prefix, suffix and colour.
     pub(in crate::game::server_side) fn player_display_comp(
         &self,
@@ -872,10 +853,15 @@ impl sunrise_sim::mobs::teams::ActorTeams for crate::game::server_side::ServerAt
     }
 
     fn player_name(&self, id: u32) -> Option<&str> {
-        if self
-            .g
-            .player_identity(self.lp)
-            .is_some_and(|(_, host)| host == id)
+        if !self.g.server.players.actor_fake()
+            && self
+                .lp
+                .common
+                .pl
+                .player
+                .as_ref()
+                .and_then(|p| u32::try_from(p.entity_id).ok())
+                == Some(id)
         {
             return Some(self.g.acting_player_name(self.lp));
         }

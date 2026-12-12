@@ -5448,6 +5448,7 @@ mod removal {
     include!("tests/removal.rs");
 }
 mod fluid_tick;
+mod iconic_quirks;
 mod interact;
 mod pistons;
 mod portals;

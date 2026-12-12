@@ -346,8 +346,7 @@ impl crate::game::ServerGame<'_> {
                     );
                     mob.attacker_aim = None;
                 }
-                self.commit_base(lp, key, &base);
-                self.write_back_mob(lp, key, Some(&synced));
+                self.settle_mob_row(lp, key, Some(&base), Some(&synced));
             }
             let (strength, _) = self.extra_knockback(lp, &kind, id, 0.0, Some("minecraft:spear"));
             if strength > 0.0 {
@@ -379,8 +378,7 @@ impl crate::game::ServerGame<'_> {
                         );
                         mob.attacker_aim = None;
                     }
-                    self.commit_base(lp, key, &base);
-                    self.write_back_mob(lp, key, Some(&synced));
+                    self.settle_mob_row(lp, key, Some(&base), Some(&synced));
                 }
             }
             // ...and the attacker stops sprinting.

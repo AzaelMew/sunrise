@@ -130,8 +130,7 @@ impl crate::game::ServerGame<'_> {
                             source,
                         );
                     }
-                    self.commit_base(lp, mob, &base);
-                    self.write_back_mob(lp, mob, Some(&synced));
+                    self.settle_mob_row(lp, mob, Some(&base), Some(&synced));
                     self.finish_mob_damage_at(lp, mob);
                 }
                 // Enderman.hurtServer: a falling block is no living attacker.

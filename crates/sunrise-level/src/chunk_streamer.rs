@@ -1418,11 +1418,18 @@ impl ChunkState {
         world
             .block_names
             .extend(std::mem::take(&mut chunk.block_names));
-        use crate::world::PendingEntity;
+        use crate::world::{EntityReadGen, LoadedEntityChunk, PendingEntity};
         let entities = std::mem::take(&mut chunk.entities);
         let disk_entities = std::mem::take(&mut chunk.disk_entities);
+        let disk_entities_gen =
+            std::mem::replace(&mut chunk.disk_entities_gen, EntityReadGen::NonDisk);
         world.entities_pending.insert(key);
         if !entities.is_empty() || !disk_entities.is_empty() {
+            let read_gen = if disk_entities.is_empty() {
+                EntityReadGen::NonDisk
+            } else {
+                disk_entities_gen
+            };
             let pending = entities
                 .into_iter()
                 .map(PendingEntity::from)
@@ -1432,7 +1439,11 @@ impl ChunkState {
                         .map(PendingEntity::from_disk_section),
                 )
                 .collect();
-            world.loaded_entities.push((key, pending));
+            world.loaded_entities.push(LoadedEntityChunk {
+                key,
+                read_gen,
+                entities: pending,
+            });
         }
         self.generated_total += 1;
         // A chunk saved with its light needs no light job; its unlit

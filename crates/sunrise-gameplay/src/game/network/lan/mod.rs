@@ -136,6 +136,9 @@ pub struct LanHost {
     /// The entity id counter when this tick's states were taken for guests
     /// (`lan_note_joined`), None when no guest tracked them.
     pub(in crate::game) states_next_entity: Option<u32>,
+    /// The level whose `ChunkMap.tick` entity pass ran this tick and whether its K9 pass ran, taken by its `tick_lan`.
+    pub(in crate::game) chunk_map_tracked:
+        Option<(sunrise_sim::lan::hub::levels::HubLevelId, bool)>,
     /// Per-snapshot movement-speed lookup scratch, reused across ticks.
     pub(in crate::game) speeds: super::lan_attributes::SpeedByType,
     /// The idle mobs and items the last tracking passes noted, which stay bare while no client could pair with them.
@@ -272,18 +275,6 @@ pub(in crate::game::server_side) fn mob_equipment(
             out.push((slot as u8, hub.stack(&stack)));
         }
     }
-}
-
-fn mob_equipment_dirty(m: &Mob) -> bool {
-    if m.extra.live.has_pending_equipment() {
-        return true;
-    }
-    if m.extra.equipment.is_empty() && !m.extra.live.has_worn() {
-        return false;
-    }
-    sunrise_core::equipment_slot::EquipmentSlot::ALL
-        .into_iter()
-        .any(|slot| sunrise_sim::mobs::finalize::changed_equipment_slot(m, slot).is_some())
 }
 
 fn apply_modified_effect_particles(
@@ -607,6 +598,7 @@ impl crate::game::ServerGame<'_> {
             native_commands_sent: None,
             sleep_ignored: Default::default(),
             states_next_entity: None,
+            chunk_map_tracked: None,
             speeds: Default::default(),
             idle_states: Default::default(),
         });
@@ -1756,11 +1748,14 @@ impl crate::game::ServerGame<'_> {
                 && kept
                     .as_deref_mut()
                     .is_some_and(|k| k.bare(hub, key, id as i32, base.kind, &place))
+                && store
+                    .riding()
+                    .passengers_of(ServerOccupant::Entity(key))
+                    .is_empty()
                 && !m.needs_sync
                 && !persist.needs_sync_entities.contains(&id)
                 && !persist.sync_velocity_entities.contains(&id)
                 && !lan::track::entity_has_dirty_data(store, key)
-                && !mob_equipment_dirty(m)
                 && m.extra.live.built().is_none_or(|l| l.sync().is_empty());
             let index = out.as_slice().len();
             let e = out.add(id as i32, base.uuid_u128(), base.kind);
@@ -1778,9 +1773,14 @@ impl crate::game::ServerGame<'_> {
             }
             let tracked = hub.tracks(lp.lv.hub_level(), e.id);
             super::lan_entities::pack_synced(store, key, tracked, e);
-            self.fill_mob_state(m, synced, &mut speeds, e);
+            self.fill_mob_state(m, synced, tracked, &mut speeds, e);
             if m.extra.live.built().is_some_and(|l| !l.sync().is_empty()) {
                 dirty_mobs.push((key, index));
+            }
+            if tracked {
+                // The walk's `broadcast_living_equipment_changes` and the dirty attributes keep a tracked row current.
+                (e.equipment_managed, e.attributes_managed) = (true, true);
+                continue;
             }
             let Some(host) = self.server.lan.as_mut() else {
                 return;
@@ -1819,6 +1819,10 @@ impl crate::game::ServerGame<'_> {
                     .zip(kept.as_deref_mut())
                     .is_some_and(|(hub, k)| k.bare(hub, key, id as i32, base.kind, &place));
             let bare = unchanged
+                && store
+                    .riding()
+                    .passengers_of(ServerOccupant::Entity(key))
+                    .is_empty()
                 && !d.needs_sync
                 && !persist.needs_sync_entities.contains(&id)
                 && !persist.sync_velocity_entities.contains(&id)
@@ -2135,6 +2139,7 @@ impl crate::game::ServerGame<'_> {
         let mut category_spans = EventCategorySpans::default();
         let mut prev_category: Option<EventCategory> = None;
         while let Some(event) = events.pop_front() {
+            self.flush_turn_effects(lp);
             if timed && let Some(host) = self.server.lan.as_ref() {
                 let elapsed = note_event(host, previous.take(), &mut timings);
                 category_spans.add(prev_category.take(), elapsed);
@@ -2591,6 +2596,7 @@ impl crate::game::ServerGame<'_> {
                 }
             }
         }
+        self.flush_turn_effects(lp);
         if timed && let Some(host) = self.server.lan.as_ref() {
             let elapsed = note_event(host, previous, &mut timings);
             category_spans.add(prev_category.take(), elapsed);
@@ -2815,22 +2821,6 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    /// The entity id counter while guests track the level (None otherwise).
-    pub(in crate::game::server_side) fn lan_ids_so_far(
-        &self,
-        _lp: &crate::game::server_side::ServerTurn,
-    ) -> Option<i32> {
-        if self
-            .server
-            .lan
-            .as_ref()
-            .is_none_or(|h| h.hub.guests.is_empty())
-        {
-            return None;
-        }
-        Some(self.server.next_entity as i32)
-    }
-
     /// `ServerChunkCache.tick`'s broadcast, where ServerLevel.tick runs it:
     /// after the scheduled and random ticks, before the block events, so the
     /// players get the blocks as they are then. What the tick writes from
@@ -2848,8 +2838,11 @@ impl crate::game::ServerGame<'_> {
         sent
     }
 
-    /// `ChunkMap.tick`: update views and prune retired K9 aux state; the entity pass runs once the entities moved (`tick_lan`).
+    /// `ChunkMap.tick`: update views, prune retired K9 aux state, then the entity pass before the entities tick.
     pub(crate) fn tick_chunk_map(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        if let Some(host) = self.server.lan.as_mut() {
+            host.chunk_map_tracked = None;
+        }
         let Some(host) = self.server.lan.as_mut() else {
             lp.common.lv.store.drain_tracker_stream().for_each(drop);
             lp.common
@@ -2895,6 +2888,78 @@ impl crate::game::ServerGame<'_> {
             .notices_mut()
             .drain_released()
             .for_each(drop);
+        self.lan_chunk_map_entities(lp);
+    }
+
+    /// `ChunkMap.tick`'s entity pass, its packets in the viewers' outboxes before `Step::Entities`; `tick_lan` then skips it.
+    fn lan_chunk_map_entities(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        let level = lp.lv.hub_level();
+        let ran = self.with_lan_states(lp, |this, lp, states| {
+            let has_guests = this.lan_take_tracked_states(lp, states, true);
+            this.lan_flush_gone_entity_events(lp);
+            let tracked = has_guests && this.lan_track_entities(lp, states);
+            this.lan_finish_track_pass(lp);
+            tracked
+        });
+        if let (Some(tracked), Some(host)) = (ran, self.server.lan.as_mut()) {
+            host.chunk_map_tracked = Some((level, tracked));
+        }
+    }
+
+    /// The level's tracked states while guests are there (true); without them the tracker's stream and the carts' steps are dropped.
+    fn lan_take_tracked_states(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        states: &mut States,
+        drain_minecart_steps: bool,
+    ) -> bool {
+        let Some(host) = self.server.lan.as_mut() else {
+            return false;
+        };
+        if !host.hub.guests.is_empty() {
+            self.lan_tracked_states(lp, states, drain_minecart_steps);
+            return true;
+        }
+        lp.common.lv.store.drain_tracker_stream().for_each(drop);
+        host.states_next_entity = None;
+        states.clear();
+        for (_, cart) in lp.common.lv.bodies.carts.iter_mut() {
+            cart.lerp_steps.clear();
+        }
+        false
+    }
+
+    /// An entity that left the level since the last pass (a snowball that hit) is dropped by the tracker: its event goes out first, as `Level.broadcastEntityEvent` precedes the discard.
+    fn lan_flush_gone_entity_events(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        let level = lp.lv.hub_level();
+        let Some(host) = self.server.lan.as_mut() else {
+            return;
+        };
+        let (gone, later) = partition_lan_entity_events(
+            std::mem::take(&mut lp.lv.lan_queues.entity_events),
+            lp.common
+                .lv
+                .store
+                .iter_live_bases()
+                .map(|(_, base)| base.id.get() as i32),
+        );
+        lp.lv.lan_queues.entity_events = later;
+        for (id, event) in gone {
+            host.hub.entity_event(level, id, event);
+        }
+    }
+
+    /// After a K9 pass: its sync marks cleared, the mods told of its starts and stops of tracking at each one's packet (#4522), then what it still kept sent.
+    fn lan_finish_track_pass(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        self.lan_syncs_looked(lp);
+        self.run_native_tracking(lp);
+        let level = lp.lv.hub_level();
+        if let Some(host) = self.server.lan.as_mut() {
+            host.hub.finish_tracking_pass(
+                level,
+                &mut ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl),
+            );
+        }
     }
 
     /// Take the states of the level's entities as the tracker reads them: who rides what, the range scale and the idle rows left bare.
@@ -2905,38 +2970,15 @@ impl crate::game::ServerGame<'_> {
         drain_minecart_steps: bool,
     ) {
         let level = lp.lv.hub_level();
+        self.sync_level_mob_transient_attributes(lp);
+        let console_rider = self.console_rider_body(lp);
+        if let Some(host) = self.server.lan.as_mut() {
+            host.hub.console_rider = console_rider;
+        }
+        self.tell_vehicle_players_wire(lp);
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
-        let store = &lp.common.lv.store;
-        let graph = store.riding();
-        let players = ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl);
-        let mut guests: Vec<(u16, u32, i32)> = host
-            .hub
-            .guests
-            .iter()
-            .filter_map(|g| {
-                let rider = ServerOccupant::Player(players.current_player_body(g.player)?);
-                let vehicle = graph.vehicle_of(rider)?;
-                let seat = graph.seat_of(rider)?;
-                let vehicle_id = match vehicle {
-                    ServerOccupant::Entity(key) => store.base(key)?.id.get(),
-                    ServerOccupant::Player(other) => players.identity(other.key)?.entity_id as u32,
-                };
-                Some((seat, vehicle_id, g.entity_id))
-            })
-            .collect();
-        guests.sort_by_key(|&(seat, ..)| seat);
-        let guests: Vec<(u32, i32)> = guests
-            .into_iter()
-            .map(|(_, vehicle, id)| (vehicle, id))
-            .collect();
-        let mut riding = std::mem::take(&mut host.hub.riding);
-        self.lan_riding(lp, &guests, &mut riding);
-        let Some(host) = self.server.lan.as_mut() else {
-            return;
-        };
-        host.hub.riding = riding;
         // IntegratedServer.getScaledTrackingDistance scales an integrated host's range; a dedicated one keeps its percentage.
         if host.hub.config.integrated {
             let scale = self.server.serving.as_ref().map_or(
@@ -2957,7 +2999,7 @@ impl crate::game::ServerGame<'_> {
             if let Some(kept) = kept {
                 kept.finish();
             }
-            self.lan_entity_uuids(lp, states);
+            self.lan_entity_sync_marks(lp, states);
         });
         let Some(host) = self.server.lan.as_mut() else {
             return;
@@ -2992,36 +3034,6 @@ impl crate::game::ServerGame<'_> {
             &ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl),
         );
         true
-    }
-
-    /// Open the tick's synced ranges: what exists before the entities tick is first updated in this tick's pass, as `ChunkMap.tick` precedes them in vanilla.
-    pub(in crate::game::server_side) fn lan_mark_synced(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-    ) {
-        let next = self.lan_ids_so_far(lp);
-        if let Some(host) = self.server.lan.as_mut() {
-            host.hub.synced.clear();
-            if let Some(next) = next {
-                host.hub.synced.push((i32::MIN, next));
-            }
-        }
-    }
-
-    /// The end of such a phase: what joined during it is first updated in
-    /// this tick's pass too.
-    pub(in crate::game::server_side) fn lan_synced_since(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-        from: Option<i32>,
-    ) {
-        if let Some(from) = from
-            && let Some(next) = self.lan_ids_so_far(lp)
-            && next > from
-            && let Some(host) = self.server.lan.as_mut()
-        {
-            host.hub.synced.push((from, next));
-        }
     }
 
     /// The end of the level's tick: the entities added since its states were
@@ -3084,10 +3096,12 @@ impl crate::game::ServerGame<'_> {
         if self.server.next_entity != next {
             let mut states = States::default();
             self.lan_entities(lp, &mut states, false, next);
-            self.lan_entity_uuids(lp, &mut states);
+            self.lan_entity_sync_marks(lp, &mut states);
+            let console_rider = self.console_rider_body(lp);
             if let Some(host) = self.server.lan.as_mut()
                 && let Some(rest) = lp.common.lv.store.level_at_rest()
             {
+                host.hub.console_rider = console_rider;
                 host.hub.note_joined_in_store(
                     level,
                     &mut lp.common.lv.store,
@@ -3228,39 +3242,17 @@ impl crate::game::ServerGame<'_> {
                 for (pos, b0, b1, state) in std::mem::take(&mut lp.lv.lan_queues.block_events) {
                     host.hub.block_event(level, pos, b0, b1, state, &players);
                 }
-                // ChunkMap.tick's states, taken once the entities moved so a knockback goes out with its motion.
-                let has_guests = !host.hub.guests.is_empty();
-                if has_guests {
-                    this.lan_tracked_states(lp, states, !paused);
-                } else if let Some(host) = this.server.lan.as_mut() {
-                    lp.common.lv.store.drain_tracker_stream().for_each(drop);
-                    host.states_next_entity = None;
-                    states.clear();
-                    for (_, cart) in lp.common.lv.bodies.carts.iter_mut() {
-                        cart.lerp_steps.clear();
-                    }
-                }
-                let entities = states.as_slice();
-                this.lan_prepare_captured_sounds(level, entities);
-                let Some(host) = this.server.lan.as_mut() else {
-                    return false;
+                // `tick_chunk_map` ran the level's entity pass unless a standalone call bypassed it.
+                let chunk_map = host.chunk_map_tracked.take().filter(|&(at, _)| at == level);
+                let has_guests =
+                    chunk_map.is_none() && this.lan_take_tracked_states(lp, states, !paused);
+                this.lan_prepare_captured_sounds(lp);
+                this.lan_flush_gone_entity_events(lp);
+                let tracked = match chunk_map {
+                    Some((_, tracked)) => tracked,
+                    None => has_guests && this.lan_track_entities(lp, states),
                 };
-                // An entity that left the level since the last tick (a snowball
-                // that hit) is dropped by the tracker below: its event goes out
-                // first, as `Level.broadcastEntityEvent` precedes the discard.
-                let (gone, later) = partition_lan_entity_events(
-                    std::mem::take(&mut lp.lv.lan_queues.entity_events),
-                    lp.common
-                        .lv
-                        .store
-                        .iter_live_bases()
-                        .map(|(_, base)| base.id.get() as i32),
-                );
-                lp.lv.lan_queues.entity_events = later;
-                for (id, event) in gone {
-                    host.hub.entity_event(level, id, event);
-                }
-                let tracked = has_guests && this.lan_track_entities(lp, states);
+                let entities = states.as_slice();
                 let spawn = this.world_spawn_position();
                 let mut solids = this
                     .server
@@ -3374,22 +3366,11 @@ impl crate::game::ServerGame<'_> {
                     }));
                     (events, pass.last && !defer_connections)
                 };
-                this.lan_syncs_looked(lp);
-                // The mods hear the pass's starts and stops of tracking at each one's packet, before
-                // the players' own state and the end of the tick (#4522).
-                this.run_native_tracking(lp);
-                if let Some(host) = this.server.lan.as_mut() {
-                    host.hub.finish_tracking_pass(
-                        level,
-                        &mut ServerPlayers::new(
-                            &mut this.server.players,
-                            &mut lp.common.pl,
-                            &mut lp.pl,
-                        ),
-                    );
-                    if last {
-                        sunrise_level::spans::time("lan_end_tick", || host.hub.end_tick());
-                    }
+                if chunk_map.is_none() {
+                    this.lan_finish_track_pass(lp);
+                }
+                if last && let Some(host) = this.server.lan.as_mut() {
+                    sunrise_level::spans::time("lan_end_tick", || host.hub.end_tick());
                 }
                 this.wake_woken_guests(lp);
                 let Some(host) = this.server.lan.take() else {
@@ -3459,6 +3440,24 @@ impl crate::game::ServerGame<'_> {
         });
         self.flush_attachment_sync(lp);
         self.flush_native_sounds(lp);
+    }
+
+    /// Whether a guest turn queued a wind burst, smash push, sweep or hook pull not yet flushed.
+    pub(in crate::game::server_side) fn has_pending_guest_effects(&self) -> bool {
+        !self.server.wind_bursts.is_empty()
+            || !self.server.smash_pushes.is_empty()
+            || !self.server.sweeps.is_empty()
+            || !self.server.hook_pulls.is_empty()
+    }
+
+    /// The previous guest turn's queued effects, flushed in its level before the next turn runs, in arrival order.
+    fn flush_turn_effects(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        if self.server.lan.is_some()
+            && self.server.players.actor_conn().is_none()
+            && self.has_pending_guest_effects()
+        {
+            self.flush_guest_connection_effects(lp);
+        }
     }
 
     /// Flush actions made by guest turns while their level is still in place.
@@ -3840,7 +3839,7 @@ impl crate::game::ServerGame<'_> {
                 let entities = if elsewhere {
                     // A dedicated server has no host player.
                     game.lan_entities(lp, &mut theirs, false, 0);
-                    game.lan_entity_uuids(lp, &mut theirs);
+                    game.lan_entity_sync_marks(lp, &mut theirs);
                     theirs.as_slice()
                 } else {
                     entities
@@ -4576,6 +4575,7 @@ impl LanHost {
             native_commands_sent: None,
             sleep_ignored: Default::default(),
             states_next_entity: None,
+            chunk_map_tracked: None,
             speeds: Default::default(),
             idle_states: Default::default(),
         }
@@ -6707,6 +6707,7 @@ pub(in crate::game) mod merchant_packet_tests {
                     native_commands_sent: None,
                     sleep_ignored: Default::default(),
                     states_next_entity: None,
+                    chunk_map_tracked: None,
                     speeds: Default::default(),
                     idle_states: Default::default(),
                 });

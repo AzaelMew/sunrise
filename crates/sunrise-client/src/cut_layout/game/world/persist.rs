@@ -3046,7 +3046,11 @@ mod camel_pose_saved_tests {
         lp.common.lv
             .world
             .loaded_entities
-            .push(((0, 0), written.into_iter().map(Into::into).collect()));
+            .push(sunrise_level::world::LoadedEntityChunk {
+                key: (0, 0),
+                read_gen: sunrise_level::world::EntityReadGen::NonDisk,
+                entities: written.into_iter().map(Into::into).collect(),
+            });
         game.spawn_loaded_entities(lp);
         for step in 0..8 {
             for number in 1..=cases.len() as i32 {

@@ -1,6 +1,4 @@
-//! Geometry the frame builds on the CPU each time it draws: the breaking cracks (`cracks`), the sun,
-//! moon and stars (`celestial_geometry`), the first-person hand and arm (`hand_geometry`,
-//! `first_person_arm`) and the rain and snow around the camera (`weather_geometry`).
+//! Per-frame CPU geometry: breaking cracks, celestial bodies, first-person hand/arm, and weather.
 use super::{weather::precipitation_at, *};
 use crate::game::client_side::item_use_client::use_pose;
 use sunrise_client::{gfx::CelestialBody, mobs::ModelNormals};
@@ -212,8 +210,20 @@ impl crate::game::ClientGame<'_> {
         lp: &mut crate::game::ClientTurn,
         alpha: f64,
     ) -> (Vec<Vertex>, Vec<(u32, i32)>) {
-        let mut out = Vec::new();
-        let mut runs = Vec::new();
+        let (mut out, mut runs) = (Vec::new(), Vec::new());
+        self.hand_geometry_into(lp, alpha, &mut out, &mut runs);
+        (out, runs)
+    }
+    /// [`Self::hand_geometry`] into reused buffers, which it clears first.
+    pub(in crate::game::client_side) fn hand_geometry_into(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        alpha: f64,
+        out: &mut Vec<Vertex>,
+        runs: &mut Vec<(u32, i32)>,
+    ) {
+        out.clear();
+        runs.clear();
         // F1 hides both; a native HUD mode may keep the hands visible.
         if !self.client.chat_ui.hands_drawn(
             self.common.spectator(&lp.common),
@@ -226,7 +236,7 @@ impl crate::game::ClientGame<'_> {
                 .is_some_and(|p| !p.health.dead_or_dying()),
             self.client.screen == Screen::Dead,
         ) {
-            return (out, runs);
+            return;
         }
         let a = alpha as f32;
         let interpolated_pitch =
@@ -306,14 +316,7 @@ impl crate::game::ClientGame<'_> {
             };
             // RenderHandEvent: the mods pose the hand, draw in it or leave vanilla's out.
             if snapshot.is_some()
-                && self.render_hand_cancelled(
-                    lp,
-                    &mut render,
-                    to_world,
-                    packed,
-                    &mut out,
-                    &mut runs,
-                )
+                && self.render_hand_cancelled(lp, &mut render, to_world, packed, out, runs)
             {
                 continue;
             }
@@ -339,7 +342,7 @@ impl crate::game::ClientGame<'_> {
                 let m = to_world
                     * sunrise_client::first_person::player_arm_pose(left, inverse_height, attack);
                 runs.push((out.len() as u32, 0));
-                self.first_person_arm(lp, left, m, packed, a, &mut out);
+                self.first_person_arm(lp, left, m, packed, a, out);
                 continue;
             };
             let item_id = self.rendered_item_id(&stack.item);
@@ -353,7 +356,7 @@ impl crate::game::ClientGame<'_> {
                     for (arm, pose) in
                         map_arm_poses(hold, left, lp.common.pl.pitch, inverse_height, attack)
                     {
-                        self.first_person_arm(lp, arm, to_world * pose, packed, a, &mut out);
+                        self.first_person_arm(lp, arm, to_world * pose, packed, a, out);
                     }
                 }
                 runs.push((out.len() as u32, item_id));
@@ -365,14 +368,14 @@ impl crate::game::ClientGame<'_> {
                         inverse_height,
                         id,
                         packed,
-                        &mut out,
+                        out,
                     ),
                     MapHold::OneHanded => self.held_map(
                         lp,
                         to_world * one_handed_map_pose(left, inverse_height, attack),
                         id,
                         packed,
-                        &mut out,
+                        out,
                     ),
                 }
                 continue;
@@ -469,40 +472,37 @@ impl crate::game::ClientGame<'_> {
                 eye[1].floor() as i32,
                 eye[2].floor() as i32,
             );
-            self.submit_item_world(
-                lp,
-                &state,
-                m,
-                block_entity_render::vertex_light(light),
-                &mut out,
-            );
+            self.submit_item_world(lp, &state, m, block_entity_render::vertex_light(light), out);
         }
         // The hand has its own submit storage, which never uses improved
         // transparency (`LevelRenderer` alone calls `setUseImprovedTransparency`):
         // a held player head stays classic.
-        for vertex in &mut out {
+        for vertex in out.iter_mut() {
             vertex.layer &= !sunrise_client::gfx::OIT_ENTITY;
         }
-        (out, runs)
     }
-    /// WeatherEffectRenderer: rain and snow columns within the weather radius.
-    pub(in crate::game::client_side) fn weather_geometry(
+    /// WeatherEffectRenderer: rain then snow columns into `rain`, both buffers cleared first.
+    pub(in crate::game::client_side) fn weather_geometry_into(
         &mut self,
         lp: &mut crate::game::ClientTurn,
         camera: glam::DVec3,
         alpha: f64,
-    ) -> Vec<sunrise_client::weather::Vertex> {
+        rain: &mut Vec<sunrise_client::weather::Vertex>,
+        snow_vertices: &mut Vec<sunrise_client::weather::Vertex>,
+    ) {
         use sunrise_client::weather;
+        rain.clear();
+        snow_vertices.clear();
         let (intensity, _) = self.weather_levels(lp, alpha as f32);
         if intensity <= 0.0 {
-            return Vec::new();
+            return;
         }
         let atlas = &self.client.gui.atlas;
         let (Some(rain_tex), Some(snow_tex)) = (
             atlas.sprites.get("environment/rain").copied(),
             atlas.sprites.get("environment/snow").copied(),
         ) else {
-            return Vec::new();
+            return;
         };
         let (cx, cy, cz) = (
             camera.x.floor() as i32,
@@ -515,8 +515,6 @@ impl crate::game::ClientGame<'_> {
         let sea_level = self.weather_sea_level(lp);
         let biome_zoom = self.client.streaming.biome_zoom;
         let biomes = world_biomes!(self.common);
-        let mut rain = Vec::new();
-        let mut snow_vertices = Vec::new();
         // Saturation keeps extreme camera coordinates from overflowing the loop.
         for z in cz.saturating_sub(radius)..=cz.saturating_add(radius) {
             for x in cx.saturating_sub(radius)..=cx.saturating_add(radius) {
@@ -572,8 +570,7 @@ impl crate::game::ClientGame<'_> {
             }
         }
         // Vanilla draws every rain column before the snow ones.
-        rain.extend(snow_vertices);
-        rain
+        rain.append(snow_vertices);
     }
 }
 

@@ -43,12 +43,6 @@ impl crate::game::CommonGame<'_> {
                 _ => own,
             }
         };
-        let random = m.random.clone();
-        if let Some(slot) = lp.lv.store.random_mut(parent)
-            && (slot.state(), slot.cached_gaussian()) != (random.state(), random.cached_gaussian())
-        {
-            *slot = sunrise_core::random::EntityRandom::own(random);
-        }
         Some(chosen)
     }
 }

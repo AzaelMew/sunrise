@@ -16,6 +16,8 @@ use sunrise_sim::thrown_trident::ThrownTrident;
 use sunrise_world::registry::BlockStateId;
 
 #[cfg(feature = "client")]
+use super::remote_objects::{Placement, Slot};
+#[cfg(feature = "client")]
 use super::replicas::{ClientRetire, LivePose};
 #[cfg(feature = "client")]
 use mod_api::{__private::entity_types as vt, EntityId};
@@ -255,9 +257,6 @@ impl crate::game::ClientGame<'_> {
         let Some(key) = self.projectile_key(id) else {
             return false;
         };
-        if self.client.replicas.is_added(key) {
-            return false;
-        }
         let held = self
             .client
             .replica_store
@@ -398,32 +397,9 @@ impl crate::game::ClientGame<'_> {
         packet: &sunrise_protocol::packets::play::AddEntity,
         rotation: (f32, f32),
     ) -> bool {
-        let id = packet.id;
-        self.remove_remote_projectile(lp, id as u32);
-        self.spawn_remote_projectile_inner(lp, kind, packet, rotation)
-    }
-
-    /// Whether the client tracks `id` already: asked by `AddEntity` before it tracks the new one.
-    pub(in crate::game::client_side) fn tracks_remote_entity(&self, id: i32) -> bool {
-        self.client.remote.is_some() && self.client.tracked_entity(id).is_some()
-    }
-
-    /// `AddEntity`'s `spawn_remote_projectile`: a new id can only collide with a crystal or a small body.
-    pub(in crate::game::client_side) fn spawn_added_projectile(
-        &mut self,
-        lp: &mut crate::game::ClientTurn,
-        p: &sunrise_protocol::packets::play::AddEntity,
-        kind: &str,
-        rotation: (f32, f32),
-        replace: bool,
-    ) {
-        if replace {
-            self.spawn_remote_projectile(lp, kind, p, rotation);
-        } else {
-            self.retire_replica_in(lp, p.id as u32, &[Family::Crystal]);
-            self.remove_remote_small_projectiles(lp, p.id as u32);
-            self.spawn_remote_projectile_inner(lp, kind, p, rotation);
-        }
+        self.remove_remote_projectile(lp, packet.id as u32);
+        let placed = self.place_remote_projectile(lp, Slot::Fresh, kind, packet, rotation);
+        placed != Placement::NotFamily
     }
 
     /// `handleSetEntityData` for these types: what changes how they look.
@@ -1489,14 +1465,15 @@ impl crate::game::ClientGame<'_> {
                 .add(&smoke, [p.x, p.y + 0.5, p.z], [0.0; 3]);
         }
     }
-    /// `spawn_remote_projectile` without first removing an entity under the same id.
-    pub(in crate::game::client_side) fn spawn_remote_projectile_inner(
+    /// `recreateFromPacket` for these types on `slot`'s replica; `NotFamily` when `kind` isn't one of them.
+    pub(in crate::game::client_side) fn place_remote_projectile(
         &mut self,
         lp: &mut crate::game::ClientTurn,
+        slot: Slot,
         kind: &str,
         packet: &sunrise_protocol::packets::play::AddEntity,
         rotation: (f32, f32),
-    ) -> bool {
+    ) -> Placement {
         let id = packet.id as u32;
         let position = packet.position;
         let velocity = packet.velocity;
@@ -1506,8 +1483,9 @@ impl crate::game::ClientGame<'_> {
         let (yaw, pitch) = rotation;
         match kind {
             "minecraft:evoker_fangs" => {
-                let key = self.admit_object_replica(
+                let key = self.slot_replica(
                     lp,
+                    slot,
                     id,
                     vt::EVOKER_FANGS,
                     at,
@@ -1536,7 +1514,7 @@ impl crate::game::ClientGame<'_> {
                     block_state: None,
                 };
                 let key =
-                    self.admit_object_replica(lp, id, vt::TNT, at, [yaw, pitch], tnt.bounds_at(at));
+                    self.slot_replica(lp, slot, id, vt::TNT, at, [yaw, pitch], tnt.bounds_at(at));
                 self.set_replica_velocity(key, velocity);
                 lp.common.lv.bodies.tnts.insert(key, tnt);
             }
@@ -1563,8 +1541,7 @@ impl crate::game::ClientGame<'_> {
                     saved: None,
                 };
                 let bounds = sunrise_sim::falling_block::bounds(at);
-                let key =
-                    self.admit_object_replica(lp, id, vt::FALLING_BLOCK, at, [0.0; 2], bounds);
+                let key = self.slot_replica(lp, slot, id, vt::FALLING_BLOCK, at, [0.0; 2], bounds);
                 self.set_replica_velocity(key, velocity);
                 lp.common.lv.bodies.falling.insert(key, falling);
             }
@@ -1572,8 +1549,9 @@ impl crate::game::ClientGame<'_> {
                 let mut t = ThrownTrident::remote(at, yaw, pitch);
                 // Projectile.getAddEntityPacket: the owner's id is the data.
                 t.owner = data as u32;
-                let key = self.admit_object_replica(
+                let key = self.slot_replica(
                     lp,
+                    slot,
                     id,
                     vt::TRIDENT,
                     at,
@@ -1587,7 +1565,7 @@ impl crate::game::ClientGame<'_> {
                 let rocket = Rocket::remote(at);
                 let bounds = Rocket::bounds_at(at);
                 let key =
-                    self.admit_object_replica(lp, id, vt::FIREWORK_ROCKET, at, [0.0; 2], bounds);
+                    self.slot_replica(lp, slot, id, vt::FIREWORK_ROCKET, at, [0.0; 2], bounds);
                 self.set_replica_velocity(key, velocity);
                 lp.common.lv.bodies.rockets.insert(key, rocket);
             }
@@ -1603,7 +1581,7 @@ impl crate::game::ClientGame<'_> {
             "minecraft:eye_of_ender" => {
                 let bounds = crate::game::client_side::end_client::eye_bounds(at);
                 let key =
-                    self.admit_object_replica(lp, id, vt::EYE_OF_ENDER, at, [yaw, pitch], bounds);
+                    self.slot_replica(lp, slot, id, vt::EYE_OF_ENDER, at, [yaw, pitch], bounds);
                 self.set_replica_velocity(key, velocity);
                 lp.common.lv.bodies.eyes.insert(
                     key,
@@ -1617,14 +1595,10 @@ impl crate::game::ClientGame<'_> {
                 );
             }
             // FishingHook.recreateFromPacket: the owner's id is the data.
-            "minecraft:fishing_bobber" => self.spawn_remote_hook(
-                lp,
-                id,
-                sunrise_sim::lan::playerdata::uuid_ints(packet.uuid),
-                at,
-                velocity,
-                data,
-            ),
+            "minecraft:fishing_bobber" => {
+                let uuid = sunrise_sim::lan::playerdata::uuid_ints(packet.uuid);
+                return self.place_remote_hook(lp, slot, id, uuid, at, velocity, data);
+            }
             "minecraft:end_crystal" => {
                 // EndCrystal's constructor starts `time` from its own random: under `SUNRISE_STILL` the position seeds it.
                 let drawn = sunrise_sim::mobs::entity_random(id, at)
@@ -1638,12 +1612,12 @@ impl crate::game::ClientGame<'_> {
                 let crystal =
                     sunrise_gameplay_common::game::dragon_common::Crystal::new(id, at, true, time);
                 let bounds = crystal.bounds();
-                let key = self.admit_object_replica(lp, id, vt::END_CRYSTAL, at, [0.0; 2], bounds);
+                let key = self.slot_replica(lp, slot, id, vt::END_CRYSTAL, at, [0.0; 2], bounds);
                 lp.common.lv.bodies.crystals.insert(key, crystal);
             }
             _ => {
                 let Some(k) = thrown_item_kind(kind).or_else(|| projectile_kind(kind)) else {
-                    return false;
+                    return Placement::NotFamily;
                 };
                 if k == ProjectileKind::LlamaSpit {
                     self.client
@@ -1675,12 +1649,12 @@ impl crate::game::ClientGame<'_> {
                 }
                 let bounds = p.bounds_at(at);
                 let key =
-                    self.admit_object_replica(lp, id, p.kind.type_key(), at, [yaw, pitch], bounds);
+                    self.slot_replica(lp, slot, id, p.kind.type_key(), at, [yaw, pitch], bounds);
                 self.set_replica_velocity(key, velocity);
                 lp.common.lv.bodies.projectiles.insert(key, p);
             }
         }
-        true
+        Placement::Placed
     }
     pub(in crate::game::client_side) fn throwable_bubbles(
         &mut self,

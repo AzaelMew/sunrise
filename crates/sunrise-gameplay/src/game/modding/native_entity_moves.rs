@@ -15,7 +15,7 @@ use mod_api::{EntityRef, MoveCause, MoveWriteError};
 use sunrise_core::geometry::Vec3;
 use sunrise_gameplay_common::game::{
     collision_source::Mover, entity_sections::EntitySectionsGameExt1 as _, move_gate::MoveWho,
-    native_entity_refs_common::store_family,
+    native_entity_refs_common::store_family, resident_state::walks,
 };
 use sunrise_sim::store::{family::Family, key::EntityKey, occupant::ServerOccupant};
 use sunrise_world::entity_move::MoverType;
@@ -374,22 +374,7 @@ impl crate::game::ServerGame<'_> {
     ) -> Option<(EntityKey, Family)> {
         let key = self.server_entity_key(lp, entity)?;
         let family = store_family(lp.common.lv.store.base(key)?.kind)?;
-        matches!(
-            family,
-            Family::Mob
-                | Family::Item
-                | Family::Orb
-                | Family::Projectile
-                | Family::Trident
-                | Family::Rocket
-                | Family::Tnt
-                | Family::Falling
-                | Family::Boat
-                | Family::Cart
-                | Family::ArmorStand
-                | Family::General
-        )
-        .then_some((key, family))
+        walks(family).then_some((key, family))
     }
 
     /// Places the stored entity `key` at `to` through one journaled server edit.

@@ -6,7 +6,7 @@ use sunrise_protocol::{
     packets::play::Clientbound,
 };
 use sunrise_sim::lan::{
-    entity::{Entities, EntityState, Viewer},
+    entity::{Entities, EntityState, Riding, Viewer},
     track::{DataEntry, PairingSnapshot},
 };
 use {
@@ -60,7 +60,7 @@ fn a_client_receives_a_mannequins_main_hand() {
                         let mut out = Vec::new();
                         entities.tick(
                             &[state],
-                            &Default::default(),
+                            &Riding::default(),
                             &mut [Viewer {
                                 entity_id: 1,
                                 spectator: false,

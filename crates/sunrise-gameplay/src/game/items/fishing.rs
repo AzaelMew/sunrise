@@ -773,9 +773,11 @@ impl crate::game::ServerGame<'_> {
                 } else {
                     // A guest: their server copy moves when the tick ends.
                     let d = Vec3::new(owner.x - hook.x, owner.y - hook.y, owner.z - hook.z);
-                    self.server
-                        .hook_pulls
-                        .push((id, Vec3::new(d.x * 0.1, d.y * 0.1, d.z * 0.1)));
+                    self.server.hook_pulls.push((
+                        lp.lv.hub_level(),
+                        id,
+                        Vec3::new(d.x * 0.1, d.y * 0.1, d.z * 0.1),
+                    ));
                 }
                 false
             }
@@ -1605,8 +1607,12 @@ impl crate::game::ServerGame<'_> {
     }
     /// `FishingHook.pullEntity` on the guests the hooks reeled in this tick pulled: the server's copy of their velocity moves and no motion is sent, their client pulls itself on event 31.
     pub(in crate::game::server_side) fn flush_hook_pulls(&mut self, lp: &mut ServerTurn) {
-        let pulls = std::mem::take(&mut self.server.hook_pulls);
-        for (id, delta) in pulls {
+        let level = lp.lv.hub_level();
+        let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.server.hook_pulls)
+            .into_iter()
+            .partition(|(origin, ..)| *origin == level);
+        self.server.hook_pulls = kept;
+        for (_, id, delta) in due {
             let push = |_g: &mut Self, lp: &mut ServerTurn| {
                 if let Some(p) = lp.common.pl.player.as_mut() {
                     p.velocity = p.velocity.add_vector(delta);

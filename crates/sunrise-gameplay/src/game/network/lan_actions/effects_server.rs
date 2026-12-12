@@ -163,8 +163,7 @@ impl crate::game::ServerGame<'_> {
     /// sounds needing a new pairing queued, with their later removals held.
     pub(in crate::game) fn lan_prepare_captured_sounds(
         &mut self,
-        level: sunrise_sim::lan::hub::levels::HubLevelId,
-        entities: &[sunrise_sim::lan::entity::EntityState],
+        lp: &mut crate::game::server_side::ServerTurn,
     ) {
         if !self.server.audio_capture_active {
             return;
@@ -172,11 +171,11 @@ impl crate::game::ServerGame<'_> {
         let Some(host) = self.server.lan.as_ref() else {
             return;
         };
-        host.hub.prepare_captured_sounds(
-            level,
+        host.hub.prepare_captured_sounds_in_store(
+            lp.lv.hub_level(),
             &mut self.server.pending_sounds,
-            entities,
-            &self.server.players,
+            &lp.common.lv.store,
+            &ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl),
         );
     }
     /// `LivingEntity.tick`'s arrows and bee stingers falling out of the

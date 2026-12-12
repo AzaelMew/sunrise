@@ -2,64 +2,11 @@ use super::mod_api_host::world_attachments;
 use crate::game::ServerGame;
 use mod_api::AttachmentAccess;
 use sunrise_gameplay_common::game::native_entity_refs_common::store_family;
+use sunrise_gameplay_common::game::resident_state::{has_saved_binding, holder_family_name};
 use sunrise_mod_runtime::attachments::{ATTACHMENTS_KEY, AttachmentLevel, attachment_compound};
 use sunrise_sim::store::{
     family::Family, key::EntityKey, occupant::ServerOccupant, owner::ServerTarget,
 };
-
-/// The entity families whose saved maps bind an owning lifetime
-/// (`bind_saved_entity_attachments`), so a first store publishes index rows for them.
-///
-/// Every other family stays unindexed on a first store until its saved binding lands: the value
-/// is kept and saved, but no query visits it. Cushions, hooks, TNT, fangs, crystals, falling
-/// blocks, rockets, tridents, spawners, area-effect clouds, fence knots, the dragon itself and
-/// `Other` (markers, displays) are unindexed today (#995).
-fn saved_binding_family(family: Family) -> bool {
-    matches!(
-        family,
-        Family::Mob
-            | Family::Item
-            | Family::Orb
-            | Family::Projectile
-            | Family::ArmorStand
-            | Family::ItemFrame
-            | Family::Painting
-            | Family::Boat
-            | Family::Cart
-            | Family::General
-    )
-}
-
-/// The holder name `AttachmentError::UnsupportedHolder` reports for `family`.
-fn holder_family_name(family: Family) -> &'static str {
-    match family {
-        Family::Mob => "mob",
-        Family::Item => "item",
-        Family::Orb => "orb",
-        Family::Projectile => "projectile",
-        Family::Trident => "trident",
-        Family::Rocket => "rocket",
-        Family::Tnt => "tnt",
-        Family::Falling => "falling",
-        Family::Boat => "boat",
-        Family::Cart => "minecart",
-        Family::ArmorStand => "armorstand",
-        Family::ItemFrame => "itemframe",
-        Family::Painting => "painting",
-        Family::Cushion => "cushion",
-        Family::Knot => "knot",
-        Family::EyeOfEnder => "eye",
-        Family::Hook => "hook",
-        Family::Bolt => "bolt",
-        Family::Crystal => "crystal",
-        Family::Fangs => "fangs",
-        Family::OminousSpawner => "spawner",
-        Family::Cloud => "cloud",
-        Family::Dragon => "dragon",
-        Family::Other => "other",
-        Family::General => "general",
-    }
-}
 
 /// The key and family of the entity wire id `id` names in the acting level, removed or not.
 fn level_entity_family(
@@ -220,7 +167,7 @@ impl ServerGame<'_> {
         let part = self.level_dragon_part(lp, id.get()).is_some();
         let slot = level_entity_family(lp, id.get())
             .filter(|&(key, family)| {
-                saved_binding_family(family)
+                has_saved_binding(family)
                     && lp
                         .common
                         .lv

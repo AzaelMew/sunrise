@@ -11,6 +11,8 @@ mod entity_tick_families_tests;
 #[path = "game/entities/entity_tick_schedule_tests.rs"]
 mod entity_tick_schedule_tests;
 #[cfg(test)]
+mod iconic_quirks_tests;
+#[cfg(test)]
 #[path = "game/entities/lava_cauldron_contact_tests.rs"]
 mod lava_cauldron_contact_tests;
 #[path = "game/state_seam.rs"]

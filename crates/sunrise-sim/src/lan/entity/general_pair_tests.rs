@@ -163,7 +163,6 @@ fn pass(level: &mut Entities, clients: &mut [Client], at: &[[f64; 3]], states: &
         &[],
         states,
         &Riding::default(),
-        &[],
         &sunrise_mod_runtime::attachments::SharedCodecContext::empty(),
         &mut viewers,
         None,

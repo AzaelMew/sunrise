@@ -521,6 +521,9 @@ fn cold_random(
     lp: &crate::game::server_side::ServerTurn,
     base: &StoreBase,
 ) -> Option<(u64, Option<u64>)> {
+    if let Some(d) = lp.common.lv.bodies.dragons.get(base.key()) {
+        return Some(random_words(&d.random));
+    }
     let cold = lp.common.lv.store.cold(base.key())?;
     cold.random.as_ref().map(random_words)
 }
@@ -1041,7 +1044,7 @@ fn end_entities(
     crystals.append(out, "end_crystals");
 
     let mut dragon = Group::default();
-    for (id, base, e) in rows(lp, &lp.common.lv.bodies.dragons) {
+    for (id, _base, e) in rows(lp, &lp.common.lv.bodies.dragons) {
         let h = dragon.row(id);
         vec3(h, e.position);
         vec3(h, e.velocity);
@@ -1057,7 +1060,7 @@ fn end_entities(
             e.in_wall,
             e.ticks,
             e.no_ai,
-            cold_random(lp, base).unwrap_or_else(|| random_words(&e.random)),
+            random_words(&e.random),
         )
             .hash(h);
         (

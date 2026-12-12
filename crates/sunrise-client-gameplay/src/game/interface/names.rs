@@ -7,9 +7,11 @@
 //! or a server) show whenever `LivingEntityRenderer.shouldShowName` allows,
 //! and the player's own in third person with the `ownNameTag` extra.
 use super::billboard_axes;
+use smallvec::{SmallVec, smallvec};
 use sunrise_client::{
     block_entity_render::vertex_light,
-    hud::{HudAtlas, HudBatch, HudVertex},
+    font::Patch,
+    hud::{GuiScale, HudAtlas, HudBatch, HudVertex},
     mesher::Vertex,
 };
 use sunrise_core::geometry::Vec3;
@@ -33,6 +35,35 @@ pub(in crate::game) struct NameTagLayouts {
     pub(in crate::game) epoch: (u64, u64, bool),
     pub(in crate::game) next: usize,
     pub(in crate::game) lines: Vec<Option<NameTagLine>>,
+    scratch: NameTagScratch,
+    patches: Vec<Patch>,
+    tags: Vec<NameTag>,
+    content: String,
+}
+
+/// The buffers `styled_name_tag_quads` fills on each call, kept so a frame allocates none of them.
+#[derive(Default)]
+pub(in crate::game) struct NameTagScratch {
+    batch: Option<HudBatch>,
+    plain: String,
+}
+
+impl NameTagScratch {
+    /// A name tag's glyph batch, one GUI pixel per text pixel, in the kept buffers when there are any.
+    fn batch(&mut self) -> HudBatch {
+        const WINDOW: [u32; 2] = [1, 1];
+        let inputs = GuiScale {
+            requested: 1,
+            unicode: false,
+        };
+        match self.batch.take() {
+            Some(mut batch) => {
+                batch.reset_new(WINDOW, inputs);
+                batch
+            }
+            None => HudBatch::new(WINDOW, inputs),
+        }
+    }
 }
 
 pub(in crate::game) struct NameTagLine {
@@ -245,6 +276,20 @@ impl crate::game::ClientGame<'_> {
         hooks: bool,
         frustum: Option<&sunrise_client::gfx::JoinedFrusta>,
     ) -> Vec<NameTag> {
+        let mut tags = Vec::new();
+        self.collect_name_tags_into(lp, camera, alpha, hooks, frustum, &mut tags);
+        tags
+    }
+    /// [`Self::collect_name_tags`] appended to `tags`, so a caller reusing one buffer allocates none.
+    pub(in crate::game::client_side) fn collect_name_tags_into(
+        &self,
+        lp: &mut crate::game::ClientTurn,
+        camera: glam::DVec3,
+        alpha: f64,
+        hooks: bool,
+        frustum: Option<&sunrise_client::gfx::JoinedFrusta>,
+        tags: &mut Vec<NameTag>,
+    ) {
         let target = self
             .mob_hit(lp)
             .and_then(|(key, _, _)| self.client.replicas.wire_of_key(key))
@@ -252,7 +297,6 @@ impl crate::game::ClientGame<'_> {
         // Asked once a frame: a mod loaded without this hook costs the tags nothing.
         let name_format = hooks && mod_api::__private::listened(mod_api::HookId::PlayerNameFormat);
         let viewer = self.client_player_team();
-        let mut tags = Vec::new();
         let players = self.other_players(lp);
         let player_ids = named_by_player_list(&players);
         let named = lp.common.lv.bodies.mobs.iter().filter_map(|(key, m)| {
@@ -394,7 +438,7 @@ impl crate::game::ClientGame<'_> {
                     );
                     tags.push(NameTag {
                         at: p,
-                        lines: vec![(text, 0.0)],
+                        lines: smallvec![(text, 0.0)],
                         light: l,
                         discrete,
                         entity_id: wire,
@@ -431,7 +475,7 @@ impl crate::game::ClientGame<'_> {
             let shown = text
                 .map(|text| Text::untrusted(text).resolve_legacy())
                 .unwrap_or(shown);
-            let mut lines = Vec::new();
+            let mut lines = SmallVec::new();
             // EntityRenderer.extractNameTags: the score shows within the
             // per-entity below-name distance (10 by default), under the name.
             let mut lift = 0.0;
@@ -541,7 +585,7 @@ impl crate::game::ClientGame<'_> {
             let shown = text
                 .map(|text| Text::untrusted(text).resolve_legacy())
                 .unwrap_or(shown);
-            let mut lines = Vec::new();
+            let mut lines = SmallVec::new();
             let mut lift = 0.0;
             let holder = self.client_entity_uuid(wire).map(uuid_text);
             if distance_sqr < a.below_name_distance().powi(2)
@@ -630,7 +674,7 @@ impl crate::game::ClientGame<'_> {
                     entity_id: wire,
                     kind: TagKind::Fixed(frame.kind()),
                     score: false,
-                    lines: vec![(
+                    lines: smallvec![(
                         Text::untrusted(text.or(name).unwrap_or_default()).resolve_legacy(),
                         0.0,
                     )],
@@ -701,7 +745,7 @@ impl crate::game::ClientGame<'_> {
             // Display is sized (0, 0): NAME_TAG attachment is (0, 0, 0), lifted 0.5 by submitNameTag.
             tags.push(NameTag {
                 at: glam::DVec3::new(at.x, at.y + 0.5, at.z),
-                lines: vec![(shown, 0.0)],
+                lines: smallvec![(shown, 0.0)],
                 light,
                 discrete: display.is_discrete(),
                 entity_id: id as u32,
@@ -710,7 +754,6 @@ impl crate::game::ClientGame<'_> {
                 score: false,
             });
         }
-        tags
     }
     /// `SubmitNodeCollection.submitNameTag`: a discrete name is drawn once,
     /// faded, on its background; any other in full over the world, its faded
@@ -723,9 +766,14 @@ impl crate::game::ClientGame<'_> {
         out: &mut Vec<Vertex>,
         see_through: &mut super::text_displays::SeeThroughCollector,
     ) {
-        let mut patches = Vec::new();
         let mut layouts = std::mem::take(&mut self.client.name_tag_layouts);
         layouts.begin_frame(&self.client.gui.atlas);
+        let mut patches = std::mem::take(&mut layouts.patches);
+        let mut tags = std::mem::take(&mut layouts.tags);
+        let mut content = std::mem::take(&mut layouts.content);
+        patches.clear();
+        tags.clear();
+        content.clear();
         let background = self.client.settings.text_background(0.25);
         let faded = self.client.settings.faded_text_alpha(0.25);
         let pack_text =
@@ -734,10 +782,15 @@ impl crate::game::ClientGame<'_> {
         // Asked once a frame: with no listener, no line is posed or copied.
         let do_render =
             hooks && mod_api::__private::listened(mod_api::HookId::RenderNameTagDoRender);
-        let mut content = String::new();
-        for mut tag in
-            self.collect_name_tags(lp, camera, alpha, hooks, self.client.view_frustum.as_ref())
-        {
+        self.collect_name_tags_into(
+            lp,
+            camera,
+            alpha,
+            hooks,
+            self.client.view_frustum.as_ref(),
+            &mut tags,
+        );
+        for mut tag in tags.drain(..) {
             if do_render {
                 self.name_tag_do_render(lp, &mut tag, camera, alpha, out, &mut content);
                 if tag.lines.is_empty() {
@@ -750,7 +803,7 @@ impl crate::game::ClientGame<'_> {
             if tag.discrete {
                 self.mark_translucent_entity(out.len(), "minecraft:name_tag");
                 let light = vertex_light(tag.light);
-                patches.extend(self.styled_name_tag_quads(
+                self.styled_name_tag_quads_into(
                     lp,
                     o,
                     &tag.lines,
@@ -761,14 +814,15 @@ impl crate::game::ClientGame<'_> {
                     NAME_TAG_UNIT,
                     out,
                     Some(&mut layouts),
-                ));
+                    &mut patches,
+                );
                 continue;
             }
             // LightCoordsUtil.lightCoordsWithEmission(lightCoords, 2).
             let lit = (tag.light >> 4).max(2) << 4 | (tag.light & 15).max(2);
             self.mark_entity(out.len(), "minecraft:name_tag");
             let light = vertex_light(lit);
-            patches.extend(self.styled_name_tag_quads(
+            self.styled_name_tag_quads_into(
                 lp,
                 o,
                 &tag.lines,
@@ -779,11 +833,12 @@ impl crate::game::ClientGame<'_> {
                 NAME_TAG_UNIT,
                 out,
                 Some(&mut layouts),
-            ));
+                &mut patches,
+            );
             // RenderPipelines.TEXT_SEE_THROUGH: no depth test, no lightmap; sorted with all
             // see-through text submits by camera-relative pose distance.
             let st_start = see_through.start();
-            patches.extend(self.styled_name_tag_quads(
+            self.styled_name_tag_quads_into(
                 lp,
                 o,
                 &tag.lines,
@@ -794,14 +849,18 @@ impl crate::game::ClientGame<'_> {
                 NAME_TAG_UNIT,
                 see_through.buffer_mut(),
                 Some(&mut layouts),
-            ));
+                &mut patches,
+            );
             let dist_sq =
                 super::text_displays::submit_distance_sq(o.x as f32, o.y as f32, o.z as f32);
             see_through.finish(st_start, dist_sq);
         }
         layouts.end_frame();
+        self.client.map_patches.append(&mut patches);
+        layouts.patches = patches;
+        layouts.tags = tags;
+        layouts.content = content;
         self.client.name_tag_layouts = layouts;
-        self.client.map_patches.extend(patches);
     }
     /// `render_name_tag_do_render` for each line of `tag`, in vanilla's order (score, then name),
     /// keeping what the listeners draw and dropping the lines they cancel. The name keeps its lift
@@ -891,8 +950,41 @@ impl crate::game::ClientGame<'_> {
         light: u32,
         unit: f32,
         out: &mut Vec<Vertex>,
+        layouts: Option<&mut NameTagLayouts>,
+    ) -> Vec<Patch> {
+        let mut patches = Vec::new();
+        self.styled_name_tag_quads_into(
+            lp,
+            o,
+            lines,
+            text_alpha,
+            background,
+            text_layer,
+            light,
+            unit,
+            out,
+            layouts,
+            &mut patches,
+        );
+        patches
+    }
+
+    /// [`Self::styled_name_tag_quads`] with the glyph pixels the atlas still needs appended to `patches`.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::game::client_side) fn styled_name_tag_quads_into(
+        &self,
+        lp: &crate::game::ClientTurn,
+        o: glam::DVec3,
+        lines: &[(Text, f64)],
+        text_alpha: u32,
+        background: u32,
+        text_layer: u32,
+        light: u32,
+        unit: f32,
+        out: &mut Vec<Vertex>,
         mut layouts: Option<&mut NameTagLayouts>,
-    ) -> Vec<sunrise_client::font::Patch> {
+        patches: &mut Vec<Patch>,
+    ) {
         // SubmitNodeCollection.submitNameTag turns the tag by the camera's orientation
         // (Camera.rotation()), turned round in third-person front view, so the text reads the
         // right way from where it is seen.
@@ -901,19 +993,19 @@ impl crate::game::ClientGame<'_> {
         // The backdrop's layer gap is in text space, so it scales with the text: a name tag's
         // 0.002 at its own unit (a ratio of exactly 1).
         let away = orientation * glam::Vec3::NEG_Z * (0.002 * (unit / NAME_TAG_UNIT));
-        let mut batch = HudBatch::new(
-            [1, 1],
-            sunrise_client::hud::GuiScale {
-                requested: 1,
-                unicode: false,
-            },
-        );
+        let mut scratch = layouts
+            .as_deref_mut()
+            .map(|layouts| std::mem::take(&mut layouts.scratch))
+            .unwrap_or_default();
+        let mut batch = scratch.batch();
         for (text, lift) in lines {
             let o = (o + glam::DVec3::new(0.0, *lift, 0.0)).as_vec3();
             let (r, u) = (right.as_vec3() * unit, up.as_vec3() * unit);
             // Text space: x right, y down (scale 0.025, -0.025).
             let at = |x: f32, y: f32| o + r * x - u * y;
-            let y0 = if text.plain() == "deadmau5" {
+            scratch.plain.clear();
+            text.write_plain(&mut scratch.plain);
+            let y0 = if scratch.plain == "deadmau5" {
                 -10.0
             } else {
                 0.0
@@ -959,7 +1051,11 @@ impl crate::game::ClientGame<'_> {
             }
         }
         // Glyphs rasterized on first use (Unifont's) upload with the frame.
-        batch.patches
+        patches.append(&mut batch.patches);
+        scratch.batch = Some(batch);
+        if let Some(layouts) = layouts {
+            layouts.scratch = scratch;
+        }
     }
 }
 
@@ -1058,7 +1154,7 @@ pub(in crate::game::client_side) struct TagMob<'a> {
 /// the entity and whether it is discrete.
 pub(in crate::game) struct NameTag {
     pub(in crate::game) at: glam::DVec3,
-    pub(in crate::game) lines: Vec<(Text, f64)>,
+    pub(in crate::game) lines: SmallVec<[(Text, f64); 2]>,
     pub(in crate::game) light: u8,
     pub(in crate::game) discrete: bool,
     pub(in crate::game) entity_id: u32,

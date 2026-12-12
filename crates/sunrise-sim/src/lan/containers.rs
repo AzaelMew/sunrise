@@ -380,6 +380,43 @@ impl Hub {
         self.send_to_tracking_and_self(level, id, &C::EntityEvent(play::EntityEvent { id, event }));
     }
 
+    /// `ServerLevel.broadcastEntityEvent` through `sendToTrackingPlayers` alone, as `LivingEntity.handleHandSwap` sends event 55.
+    pub fn entity_event_to_trackers(&self, level: HubLevelId, id: i32, event: i8) {
+        self.send_to_tracking(level, id, &C::EntityEvent(play::EntityEvent { id, event }));
+    }
+
+    /// `LivingEntity.handleEquipmentChanges`: the changed slots go to the entity's trackers now, and later pairings carry them.
+    pub fn broadcast_equipment(
+        &mut self,
+        level: HubLevelId,
+        id: i32,
+        items: Vec<(u8, Option<sunrise_protocol::item::Stack>)>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        self.levels[level]
+            .entities
+            .note_sent_equipment(id as u32, &items);
+        self.send_to_tracking(
+            level,
+            id,
+            &C::SetEquipment(play::SetEquipment { id, slots: items }),
+        );
+    }
+
+    /// Records changed equipment slots on the tracker without sending `SetEquipment` (e.g. after event 55 hand swap).
+    pub fn note_sent_equipment(
+        &mut self,
+        level: HubLevelId,
+        id: i32,
+        items: &[(u8, Option<sunrise_protocol::item::Stack>)],
+    ) {
+        self.levels[level]
+            .entities
+            .note_sent_equipment(id as u32, items);
+    }
+
     /// `ServerPlayer.crit` (`magicCrit` when `magic`): send the victim's
     /// animation to the players tracking the attacker and the attacker
     /// themselves (`sendToTrackingPlayersAndSelf`).

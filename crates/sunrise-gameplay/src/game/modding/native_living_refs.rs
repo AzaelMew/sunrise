@@ -187,33 +187,27 @@ impl ServerGame<'_> {
                 let Some(knocked) = knocked else {
                     return false;
                 };
-                self.commit_base(lp, key, &base);
-                self.write_back_mob(lp, key, Some(&synced));
+                self.settle_mob_row(lp, key, Some(&base), Some(&synced));
                 knocked
             }
             Target::Stand(id) => self.knock_back_armor_stand(lp, id, knock, SOURCE, &NO_ATTACK),
             Target::Dragon(dragon_id) => {
-                self.pull_dragon_random(lp);
                 let resistance = self.dragon_knockback_resistance(lp);
-                let knocked = {
-                    let plan = self.prepare_knockback_credit(lp, id.get() as i32, None, &NO_ATTACK);
-                    let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
-                    crate::game::server_side::entity_server::damage_level_of!(lp;
-                        self,
-                        &NO_ATTACK,
-                        &mut credit,
-                        None => level
-                    );
-                    let key = entity_key_of(&lp.common.lv.store, dragon_id);
-                    key.and_then(|key| lp.common.lv.bodies.dragons.get_mut(key))
-                        .is_some_and(|d| {
-                            crate::game::server_side::dragon::knockback(
-                                d, level, knock, SOURCE, resistance,
-                            )
-                        })
-                };
-                self.push_dragon_random(lp);
-                knocked
+                let plan = self.prepare_knockback_credit(lp, id.get() as i32, None, &NO_ATTACK);
+                let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
+                crate::game::server_side::entity_server::damage_level_of!(lp;
+                    self,
+                    &NO_ATTACK,
+                    &mut credit,
+                    None => level
+                );
+                let key = entity_key_of(&lp.common.lv.store, dragon_id);
+                key.and_then(|key| lp.common.lv.bodies.dragons.get_mut(key))
+                    .is_some_and(|d| {
+                        crate::game::server_side::dragon::knockback(
+                            d, level, knock, SOURCE, resistance,
+                        )
+                    })
             }
             _ => false,
         }

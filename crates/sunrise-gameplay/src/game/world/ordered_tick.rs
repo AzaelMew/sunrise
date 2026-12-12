@@ -175,6 +175,49 @@ fn family_of(kind: EntityTypeKey) -> Family {
     store_family(kind).unwrap_or(Family::Other)
 }
 
+/// A body of the `ride` family set zeroes the fall distance it keeps itself when its entity mounts a vehicle.
+trait ResetRideFall {
+    fn reset_ride_fall(&mut self);
+}
+
+macro_rules! ride_fall_distance {
+    ($($body:ty),+ $(,)?) => {$(
+        impl ResetRideFall for $body {
+            fn reset_ride_fall(&mut self) {
+                self.fall_distance = 0.0;
+            }
+        }
+    )+};
+}
+
+ride_fall_distance!(
+    sunrise_sim::mobs::Mob,
+    sunrise_sim::thrown_trident::ThrownTrident,
+    sunrise_gameplay_common::game::minecarts::Minecart,
+    sunrise_gameplay_common::game::boats_common::Boat,
+    sunrise_gameplay_common::game::fireworks::Rocket,
+    sunrise_gameplay_common::game::FallingBlock,
+    sunrise_gameplay_common::game::tnt_common::PrimedTnt,
+    sunrise_gameplay_common::game::general::GeneralRow,
+    sunrise_gameplay_common::game::fishing_common::Hook,
+    sunrise_gameplay_common::game::dragon_common::Breath,
+);
+
+impl ResetRideFall for sunrise_sim::projectiles::Projectile {
+    fn reset_ride_fall(&mut self) {
+        self.fall_distance = 0.0;
+        if let Some(arrow) = self.arrow.as_deref_mut() {
+            arrow.fall_distance = 0.0;
+        }
+    }
+}
+
+impl ResetRideFall for sunrise_gameplay_common::game::dragon_common::Crystal {
+    fn reset_ride_fall(&mut self) {
+        self.fall.1 = 0.0;
+    }
+}
+
 /// Whether the entity is gone to simulation: removed, or discarded by a handle and waiting for the level's removal sweep.
 pub(in crate::game) fn entity_removed(
     lp: &crate::game::server_side::ServerTurn,
@@ -406,72 +449,11 @@ impl crate::game::ServerGame<'_> {
             }
         }
         let bodies = &mut lp.common.lv.bodies;
-        match family {
-            Family::Mob => {
-                if let Some(m) = bodies.mobs.get_mut(key) {
-                    m.fall_distance = 0.0;
-                }
-            }
-            Family::Cart => {
-                if let Some(c) = bodies.carts.get_mut(key) {
-                    c.fall_distance = 0.0;
-                }
-            }
-            Family::Boat => {
-                if let Some(b) = bodies.boats.get_mut(key) {
-                    b.fall_distance = 0.0;
-                }
-            }
-            Family::Projectile => {
-                if let Some(p) = bodies.projectiles.get_mut(key) {
-                    p.fall_distance = 0.0;
-                    if let Some(arrow) = p.arrow.as_deref_mut() {
-                        arrow.fall_distance = 0.0;
-                    }
-                }
-            }
-            Family::Trident => {
-                if let Some(t) = bodies.tridents.get_mut(key) {
-                    t.fall_distance = 0.0;
-                }
-            }
-            Family::Rocket => {
-                if let Some(r) = bodies.rockets.get_mut(key) {
-                    r.fall_distance = 0.0;
-                }
-            }
-            Family::Falling => {
-                if let Some(f) = bodies.falling.get_mut(key) {
-                    f.fall_distance = 0.0;
-                }
-            }
-            Family::Tnt => {
-                if let Some(t) = bodies.tnts.get_mut(key) {
-                    t.fall_distance = 0.0;
-                }
-            }
-            Family::General => {
-                if let Some(g) = bodies.general.get_mut(key) {
-                    g.fall_distance = 0.0;
-                }
-            }
-            Family::Hook => {
-                if let Some(h) = bodies.hooks.get_mut(key) {
-                    h.fall_distance = 0.0;
-                }
-            }
-            Family::Crystal => {
-                if let Some(c) = bodies.crystals.get_mut(key) {
-                    c.fall.1 = 0.0;
-                }
-            }
-            Family::Cloud => {
-                if let Some(c) = bodies.clouds.get_mut(key) {
-                    c.fall_distance = 0.0;
-                }
-            }
-            _ => {}
-        }
+        sunrise_gameplay_common::level_body!(
+            ride, get_mut, bodies, family, key,
+            mob = own(bodies.mobs.get_mut(key)),
+            e => e.reset_ride_fall()
+        );
     }
 
     /// `rideTick`'s end: the vehicle positions the passenger it just ticked.

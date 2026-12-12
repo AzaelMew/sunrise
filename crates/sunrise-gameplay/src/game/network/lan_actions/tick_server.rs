@@ -456,13 +456,7 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    /// `LivingEntity.detectEquipmentUpdates` / `collectEquipmentChanges` for a
-    /// server guest inside its body tick, after `tick_using` and before
-    /// `guest_server_tick`: compares all eight `EquipmentSlot`s by borrow
-    /// against `play.last_equipment`, posts `living_equipment_change` per
-    /// changed slot before updating attributes (matching NeoForge), updates
-    /// `last_equipment` once per changed slot, and refreshes equipment
-    /// attribute modifiers when any slot changed.
+    /// `LivingEntity.detectEquipmentUpdates` for a guest's body tick: per changed slot the hook and `last_equipment`, then attributes, then the trackers' hand swap or `SetEquipment`.
     fn detect_guest_equipment_updates(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -490,7 +484,7 @@ impl crate::game::ServerGame<'_> {
         if !changed {
             return;
         }
-        let mut any_changed = false;
+        let mut changes = crate::game::server_side::living_attributes::EquipmentChanges::default();
         for slot in sunrise_core::equipment_slot::EquipmentSlot::ALL {
             let living = self
                 .living_equipment_notify_epoch()
@@ -524,21 +518,22 @@ impl crate::game::ServerGame<'_> {
                 if equipment_stack_matches(current, prev) {
                     continue;
                 }
-                any_changed = true;
                 let to = current.cloned();
-                if living.is_none() {
-                    store_equipment_history(&mut play.server.last_equipment, index, to);
-                    continue;
-                }
                 let from = play
                     .server
                     .last_equipment
                     .as_deref_mut()
                     .and_then(|last| last[index].take());
+                if living.is_none() {
+                    changes.record(slot, from, to.clone());
+                    store_equipment_history(&mut play.server.last_equipment, index, to);
+                    continue;
+                }
                 (from, to)
             };
             if let Some(living) = living {
                 self.dispatch_living_equipment_change(lp, living, slot, from.as_ref(), to.as_ref());
+                changes.record(slot, from, to.clone());
                 if let Some(host) = self.server.lan.as_ref()
                     && let Some(play) = self.server.players.by_conn_mut(host, conn)
                 {
@@ -546,15 +541,26 @@ impl crate::game::ServerGame<'_> {
                 }
             }
         }
-        if any_changed
-            && let Some(gi) = self.server.lan.as_ref().and_then(|host| {
-                let gi = host.hub.guests.connection_index(conn)?;
-                host.hub
-                    .here(lp.lv.hub_level(), &host.hub.guests[gi])
-                    .then_some(gi)
-            })
-        {
+        if changes.is_empty() {
+            return;
+        }
+        if let Some(gi) = self.server.lan.as_ref().and_then(|host| {
+            let gi = host.hub.guests.connection_index(conn)?;
+            host.hub
+                .here(lp.lv.hub_level(), &host.hub.guests[gi])
+                .then_some(gi)
+        }) {
             let _ = self.as_player_at(lp, gi, conn, |g, lp| g.put_equipment_modifiers(lp));
+        }
+        let Some(host) = self.server.lan.as_mut() else {
+            return;
+        };
+        let level = lp.lv.hub_level();
+        if let Some(id) = guest_by_hint(&host.hub.guests, gi, conn)
+            .filter(|g| host.hub.here(level, g))
+            .map(|g| g.entity_id)
+        {
+            changes.send(&mut host.hub, level, id);
         }
     }
     /// Tick each connection once, in hub order. Resolve its level at dispatch

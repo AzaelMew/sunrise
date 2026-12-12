@@ -3,7 +3,7 @@ use super::*;
 impl crate::game::ServerGame<'_> {
     pub fn server_update_world(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         if let Err(error) = self.server_update_world_with_eviction(lp, false) {
-            log::warn!("Sunrise: failed to save unloaded chunks or entities: {error}");
+            log::error!("Sunrise: failed to save unloaded chunks or entities: {error}");
         }
     }
 

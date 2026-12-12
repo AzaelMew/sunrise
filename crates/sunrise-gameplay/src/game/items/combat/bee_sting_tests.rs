@@ -59,8 +59,7 @@ pub fn sting(
         do_hurt_target(&mut bee, who, &mut cx);
     }
     lp.common.lv.bodies.mobs.insert(key, bee);
-    game.commit_base(lp, key, &base);
-    game.write_back_mob(lp, key, Some(&synced));
+    game.settle_mob_row(lp, key, Some(&base), Some(&synced));
     game.handle_mob_events(lp, events).unwrap();
 }
 

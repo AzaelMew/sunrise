@@ -19,47 +19,47 @@ pub enum ReplicaWitness {
     Wire(EntityId),
 }
 
-/// Everything the resolvers ask of one replica, fed by packets so it exists before a motion body does.
+/// What only packets tell the resolvers about one replica; everything the store holds is read from it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct EndpointFact {
     pub kind: EntityTypeKey,
     pub is_player: bool,
     pub is_mob: bool,
     pub saddled: bool,
-    pub no_ai: bool,
-    pub dead_or_dying: bool,
     pub can_control_vehicle: bool,
     pub holding_carrot_on_a_stick: bool,
     pub holding_warped_fungus_on_a_stick: bool,
     pub wearing_body_armor: bool,
     pub on_still_timeout: bool,
-    pub membership: Membership,
-    pub body: BodyAvailability,
-    pub removed: bool,
-    pub frozen: bool,
 }
 
 impl EndpointFact {
-    /// A listed, body-less, non-player replica of `kind` with every control fact off.
+    /// A non-player replica of `kind` with every control hint off.
     pub const fn new(kind: EntityTypeKey) -> Self {
         Self {
             kind,
             is_player: false,
             is_mob: false,
             saddled: false,
-            no_ai: false,
-            dead_or_dying: false,
             can_control_vehicle: true,
             holding_carrot_on_a_stick: false,
             holding_warped_fungus_on_a_stick: false,
             wearing_body_armor: false,
             on_still_timeout: false,
-            membership: Membership::Listed,
-            body: BodyAvailability::Endpoint,
-            removed: false,
-            frozen: false,
         }
     }
+}
+
+/// Everything the resolvers ask of one replica: its packet hints and the live store row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ReplicaFact {
+    pub hints: EndpointFact,
+    pub no_ai: bool,
+    pub dead_or_dying: bool,
+    pub membership: Membership,
+    pub body: BodyAvailability,
+    pub removed: bool,
+    pub frozen: bool,
 }
 
 /// The per-replica facts behind `ReplicaFacts`; the registry's identity half holds none of them.
@@ -67,10 +67,10 @@ pub trait ReplicaFactSource {
     /// The registry witness proving `key` is admitted; `None` when unadmitted.
     fn witness(&self, key: EntityKey) -> Option<ReplicaWitness>;
     /// `None` for a key no replica holds now.
-    fn endpoint(&self, key: EntityKey) -> Option<EndpointFact>;
+    fn resolve(&self, key: EntityKey) -> Option<ReplicaFact>;
 }
 
-/// A packet-fed table of endpoint facts keyed by replica storage key and bound to a registry witness.
+/// A packet-fed table of endpoint hints keyed by replica storage key and bound to a registry witness.
 #[derive(Default)]
 pub struct EndpointFactTable {
     by_key: FxHashMap<EntityKey, (ReplicaWitness, EndpointFact)>, // LOOKUP
@@ -126,15 +126,9 @@ impl EndpointFactTable {
     pub fn is_empty(&self) -> bool {
         self.by_key.is_empty()
     }
-}
 
-impl ReplicaFactSource for EndpointFactTable {
-    fn witness(&self, key: EntityKey) -> Option<ReplicaWitness> {
+    pub fn witness(&self, key: EntityKey) -> Option<ReplicaWitness> {
         self.by_key.get(&key).map(|&(witness, _)| witness)
-    }
-
-    fn endpoint(&self, key: EntityKey) -> Option<EndpointFact> {
-        self.by_key.get(&key).map(|&(_, fact)| fact)
     }
 }
 
@@ -156,7 +150,7 @@ impl ReplicaFactSource for ClientStoreFactSource<'_> {
             .map(|base| ReplicaWitness::Wire(base.id))
     }
 
-    fn endpoint(&self, key: EntityKey) -> Option<EndpointFact> {
+    fn resolve(&self, key: EntityKey) -> Option<ReplicaFact> {
         let base = self.store.base(key)?;
         let spec = kind_spec(base.kind);
         let body = self.store.body(key);
@@ -167,18 +161,14 @@ impl ReplicaFactSource for ClientStoreFactSource<'_> {
         } else {
             Membership::Listed
         };
-        Some(EndpointFact {
-            kind: base.kind,
-            is_player: base.kind == vt::PLAYER,
-            is_mob: spec.is_some_and(|s| s.traits.is_mob),
-            saddled: false,
+        Some(ReplicaFact {
+            hints: EndpointFact {
+                is_player: base.kind == vt::PLAYER,
+                is_mob: spec.is_some_and(|s| s.traits.is_mob),
+                ..EndpointFact::new(base.kind)
+            },
             no_ai: body.is_some_and(FamilyBody::no_ai),
             dead_or_dying: body.is_some_and(FamilyBody::is_dead_or_dying),
-            can_control_vehicle: true,
-            holding_carrot_on_a_stick: false,
-            holding_warped_fungus_on_a_stick: false,
-            wearing_body_armor: false,
-            on_still_timeout: false,
             membership,
             body: BodyAvailability::Body,
             removed: base.is_removed(),
@@ -187,7 +177,7 @@ impl ReplicaFactSource for ClientStoreFactSource<'_> {
     }
 }
 
-/// Packet-fed endpoint facts overlaid with the live store row, the one source the client's resolvers read.
+/// Packet hints overlaid on the live store row, the one source the client's resolvers read; a key with no store row is unadmitted.
 pub struct LiveReplicaFactSource<'a> {
     store: StoreView<'a, ClientOccupant>,
     endpoints: &'a EndpointFactTable,
@@ -210,31 +200,17 @@ impl<'a> LiveReplicaFactSource<'a> {
 
 impl ReplicaFactSource for LiveReplicaFactSource<'_> {
     fn witness(&self, key: EntityKey) -> Option<ReplicaWitness> {
-        self.endpoints
-            .witness(key)
-            .or_else(|| ClientStoreFactSource::new(self.store).witness(key))
+        let in_store = ClientStoreFactSource::new(self.store).witness(key)?;
+        Some(self.endpoints.witness(key).unwrap_or(in_store))
     }
 
-    fn endpoint(&self, key: EntityKey) -> Option<EndpointFact> {
-        let live = ClientStoreFactSource::new(self.store).endpoint(key);
-        let fact = match (self.endpoints.endpoint(key), live) {
-            (None, live) => live?,
-            (Some(packet), None) => packet,
-            (Some(packet), Some(live)) => EndpointFact {
-                no_ai: self.store.body(key).map_or(packet.no_ai, FamilyBody::no_ai),
-                dead_or_dying: self
-                    .store
-                    .body(key)
-                    .map_or(packet.dead_or_dying, FamilyBody::is_dead_or_dying),
-                membership: live.membership,
-                body: live.body,
-                removed: live.removed,
-                ..packet
-            },
-        };
-        Some(EndpointFact {
-            frozen: fact.frozen || (self.frozen_ticks && !fact.is_player),
-            ..fact
+    fn resolve(&self, key: EntityKey) -> Option<ReplicaFact> {
+        let live = ClientStoreFactSource::new(self.store).resolve(key)?;
+        let hints = self.endpoints.get(key).copied().unwrap_or(live.hints);
+        Some(ReplicaFact {
+            hints,
+            frozen: self.frozen_ticks && !hints.is_player,
+            ..live
         })
     }
 }
@@ -277,15 +253,15 @@ impl<'a> ReplicaFacts<'a> {
         self.is_admitted(o.key())
     }
 
-    fn fact(&self, o: EntityKey) -> Option<EndpointFact> {
+    fn fact(&self, o: EntityKey) -> Option<ReplicaFact> {
         let witness = self.source.witness(o)?;
         if !self.check_admitted(o, witness) {
             return None;
         }
-        self.source.endpoint(o)
+        self.source.resolve(o)
     }
 
-    fn flag(&self, o: EntityKey, read: impl FnOnce(EndpointFact) -> bool) -> bool {
+    fn flag(&self, o: EntityKey, read: impl FnOnce(ReplicaFact) -> bool) -> bool {
         self.fact(o).is_some_and(read)
     }
 }
@@ -294,11 +270,12 @@ impl ControlFacts<EntityKey> for ReplicaFacts<'_> {
     fn kind(&self, o: EntityKey) -> EntityTypeKey {
         self.fact(o)
             .expect("kind is asked only about a replica admitted in the registry")
+            .hints
             .kind
     }
 
     fn is_player(&self, o: EntityKey) -> bool {
-        self.flag(o, |f| f.is_player)
+        self.flag(o, |f| f.hints.is_player)
     }
 
     fn is_local_player(&self, o: EntityKey) -> bool {
@@ -306,11 +283,11 @@ impl ControlFacts<EntityKey> for ReplicaFacts<'_> {
     }
 
     fn is_mob(&self, o: EntityKey) -> bool {
-        self.flag(o, |f| f.is_mob)
+        self.flag(o, |f| f.hints.is_mob)
     }
 
     fn saddled(&self, o: EntityKey) -> bool {
-        self.flag(o, |f| f.saddled)
+        self.flag(o, |f| f.hints.saddled)
     }
 
     fn no_ai(&self, o: EntityKey) -> bool {
@@ -318,23 +295,23 @@ impl ControlFacts<EntityKey> for ReplicaFacts<'_> {
     }
 
     fn can_control_vehicle(&self, o: EntityKey) -> bool {
-        self.flag(o, |f| f.can_control_vehicle)
+        self.flag(o, |f| f.hints.can_control_vehicle)
     }
 
     fn holding_carrot_on_a_stick(&self, o: EntityKey) -> bool {
-        self.flag(o, |f| f.holding_carrot_on_a_stick)
+        self.flag(o, |f| f.hints.holding_carrot_on_a_stick)
     }
 
     fn holding_warped_fungus_on_a_stick(&self, o: EntityKey) -> bool {
-        self.flag(o, |f| f.holding_warped_fungus_on_a_stick)
+        self.flag(o, |f| f.hints.holding_warped_fungus_on_a_stick)
     }
 
     fn wearing_body_armor(&self, o: EntityKey) -> bool {
-        self.flag(o, |f| f.wearing_body_armor)
+        self.flag(o, |f| f.hints.wearing_body_armor)
     }
 
     fn on_still_timeout(&self, o: EntityKey) -> bool {
-        self.flag(o, |f| f.on_still_timeout)
+        self.flag(o, |f| f.hints.on_still_timeout)
     }
 }
 

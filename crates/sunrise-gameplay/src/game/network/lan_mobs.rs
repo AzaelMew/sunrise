@@ -60,13 +60,6 @@ fn publish_view_counts(counts: impl IntoIterator<Item = u64>) {
     }
 }
 
-pub(in crate::game) fn empty_allies() -> std::sync::Arc<sunrise_sim::fast_hash::FxHashSet<u32>> {
-    // LOOKUP
-    static EMPTY: std::sync::LazyLock<std::sync::Arc<sunrise_sim::fast_hash::FxHashSet<u32>>> =
-        std::sync::LazyLock::new(Default::default);
-    std::sync::Arc::clone(&EMPTY)
-}
-
 #[inline]
 pub(in crate::game) fn guest_views_must_refresh() -> bool {
     #[cfg(feature = "state-digest")]
@@ -223,7 +216,6 @@ impl ServerGame<'_> {
                 v.hero = false;
                 v.velocity = Vec3::new(moved[0], moved[1], moved[2]);
                 v.uuid = sunrise_sim::lan::playerdata::uuid_ints(uuid);
-                v.allies = empty_allies();
                 v.remote = true;
                 out.push((conn, v));
             }
@@ -450,7 +442,6 @@ impl ServerGame<'_> {
                 sprinting: body.body.sprinting(),
                 hero: false,
                 uuid: sunrise_sim::lan::playerdata::uuid_ints(uuid),
-                allies: empty_allies(),
                 remote: true,
                 sleeping: mode.is_sleeping(),
                 sleep_timer: mode.sleep_timer,
@@ -874,7 +865,6 @@ mod tests {
             hero: false,
             effects: Vec::new(),
             uuid: [0; 4],
-            allies: Default::default(),
             remote: false,
             sleeping: false,
             sleep_timer: 0,

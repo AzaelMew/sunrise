@@ -80,7 +80,7 @@ impl crate::game::ServerGame<'_> {
         base.pitch = dragon.pitch;
         base.velocity = dragon.velocity;
         let bounds = dragon_box(dragon.position);
-        let cold = ColdBase::with_random(dragon.random.clone());
+        let cold = ColdBase::with_optional_random_and_tags(None, Default::default());
         let parts: Vec<EntityId> = (1..=8).filter_map(|n| EntityId::new(id + n)).collect();
         let key = crate::game::server_side::entity_io::admit_loaded_body(
             self,
@@ -99,39 +99,7 @@ impl crate::game::ServerGame<'_> {
         Some(key)
     }
 
-    /// Pulls `ColdBase.random` into `Dragon.random` before dragon draws.
-    pub(in crate::game) fn pull_dragon_random(
-        &self,
-        lp: &mut crate::game::server_side::ServerTurn,
-    ) {
-        let Some(key) = dragon_key(lp) else {
-            return;
-        };
-        let Some(random) = lp.common.lv.store.cold(key).and_then(|c| c.random.clone()) else {
-            return;
-        };
-        if let Some(d) = dragon_mut(lp) {
-            d.random = random;
-        }
-    }
-
-    /// Writes `Dragon.random` back into `ColdBase.random` after dragon draws.
-    pub(in crate::game) fn push_dragon_random(
-        &self,
-        lp: &mut crate::game::server_side::ServerTurn,
-    ) {
-        let Some(key) = dragon_key(lp) else {
-            return;
-        };
-        let Some(random) = dragon_ref(lp).map(|d| d.random.clone()) else {
-            return;
-        };
-        if let Some(slot) = lp.common.lv.store.random_mut(key) {
-            *slot = random;
-        }
-    }
-
-    /// Publishes the dragon's pose, velocity, random state, and eight part boxes to the store.
+    /// Publishes the dragon's pose, velocity and eight part boxes to the store.
     pub(in crate::game) fn sync_dragon_pose(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -154,7 +122,6 @@ impl crate::game::ServerGame<'_> {
             edit.set_dragon_part_bounds(key, part as u8, bounds);
         }
         drop(edit);
-        self.push_dragon_random(lp);
         self.sync_dragon_synced(lp);
     }
 

@@ -315,50 +315,28 @@ fn blast_walk(lp: &crate::game::server_side::ServerTurn) -> Vec<(EntityKey, Fami
 /// Runs `$out` on the body of the walked family at `$key`, or answers None when it has none; a mob's body is its row beside its stored synced slots, so the level is borrowed mutably.
 macro_rules! with_body {
     ($lv:expr, $family:expr, $key:expr, $e:ident => $out:expr) => {
-        match $family {
-            Family::Mob => $lv.bodies.mobs.get_mut($key).and_then(|mob| {
+        sunrise_gameplay_common::level_body!(
+            walked, get, $lv.bodies, $family, $key,
+            mob = ref($lv.bodies.mobs.get_mut($key).and_then(|mob| {
                 let synced = sunrise_sim::mobs::mob_synced_ref(&$lv.store, $key)?;
-                let $e = &sunrise_sim::mobs::MobEntityMut { mob, synced };
-                Some($out)
-            }),
-            Family::Item => $lv.bodies.items.get($key).map(|$e| $out),
-            Family::Boat => $lv.bodies.boats.get($key).map(|$e| $out),
-            Family::Cart => $lv.bodies.carts.get($key).map(|$e| $out),
-            Family::ArmorStand => $lv.bodies.armor_stands.get($key).map(|$e| $out),
-            Family::Tnt => $lv.bodies.tnts.get($key).map(|$e| $out),
-            Family::Falling => $lv.bodies.falling.get($key).map(|$e| $out),
-            Family::Orb => $lv.bodies.orbs.get($key).map(|$e| $out),
-            Family::Projectile => $lv.bodies.projectiles.get($key).map(|$e| $out),
-            Family::Rocket => $lv.bodies.rockets.get($key).map(|$e| $out),
-            Family::Trident => $lv.bodies.tridents.get($key).map(|$e| $out),
-            Family::General => $lv.bodies.general.get($key).map(|$e| $out),
-            _ => None,
-        }
+                Some(sunrise_sim::mobs::MobEntityMut { mob, synced })
+            })),
+            $e => $out
+        )
     };
 }
 
 /// [`with_body`] with the body borrowed mutably.
 macro_rules! with_body_mut {
     ($lv:expr, $family:expr, $key:expr, $e:ident => $out:expr) => {
-        match $family {
-            Family::Mob => $lv.bodies.mobs.get_mut($key).and_then(|mob| {
+        sunrise_gameplay_common::level_body!(
+            walked, get_mut, $lv.bodies, $family, $key,
+            mob = mut($lv.bodies.mobs.get_mut($key).and_then(|mob| {
                 let synced = sunrise_sim::mobs::mob_synced_ref(&$lv.store, $key)?;
-                let $e = &mut sunrise_sim::mobs::MobEntityMut { mob, synced };
-                Some($out)
-            }),
-            Family::Item => $lv.bodies.items.get_mut($key).map(|$e| $out),
-            Family::Boat => $lv.bodies.boats.get_mut($key).map(|$e| $out),
-            Family::Cart => $lv.bodies.carts.get_mut($key).map(|$e| $out),
-            Family::ArmorStand => $lv.bodies.armor_stands.get_mut($key).map(|$e| $out),
-            Family::Tnt => $lv.bodies.tnts.get_mut($key).map(|$e| $out),
-            Family::Falling => $lv.bodies.falling.get_mut($key).map(|$e| $out),
-            Family::Orb => $lv.bodies.orbs.get_mut($key).map(|$e| $out),
-            Family::Projectile => $lv.bodies.projectiles.get_mut($key).map(|$e| $out),
-            Family::Rocket => $lv.bodies.rockets.get_mut($key).map(|$e| $out),
-            Family::Trident => $lv.bodies.tridents.get_mut($key).map(|$e| $out),
-            Family::General => $lv.bodies.general.get_mut($key).map(|$e| $out),
-            _ => None,
-        }
+                Some(sunrise_sim::mobs::MobEntityMut { mob, synced })
+            })),
+            $e => $out
+        )
     };
 }
 
@@ -1493,8 +1471,7 @@ impl crate::game::ServerGame<'_> {
                             cause,
                             (amount, source),
                         );
-                        self.commit_base(lp, key, &base);
-                        self.write_back_mob(lp, key, Some(&victim_synced));
+                        self.settle_mob_row(lp, key, Some(&base), Some(&victim_synced));
                         let hurt = self
                             .complete_mob_hurt(lp, key, hurt)
                             .is_some_and(|(_, hurt)| hurt);

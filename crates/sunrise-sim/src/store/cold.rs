@@ -13,11 +13,11 @@ use super::codec::RetainedBranch;
 pub type CustomName = Tag;
 
 pub struct ColdBase {
-    tags: JavaHashSet<JavaString>,
+    tags: JavaHashSet<JavaString>, // ORDER: Entity.tags
     pub custom_name: Option<Arc<CustomName>>,
     pub unknown_nbt: Vec<(String, Tag)>,
     pub retained: Vec<RetainedBranch<EntityId>>,
-    /// None on a player body, whose one random is `PlayerMotion.random`.
+    /// None where the body owns the one random: a player (`PlayerMotion.random`) or a server mob, mannequin or dragon.
     pub random: Option<EntityRandom>,
 }
 
@@ -49,6 +49,13 @@ impl ColdBase {
         Self::build(Some(random), tags)
     }
 
+    pub fn with_optional_random_and_tags(
+        random: Option<EntityRandom>,
+        tags: JavaHashSet<JavaString>, // ORDER: Entity.tags
+    ) -> Self {
+        Self::build(random, tags)
+    }
+
     fn build(random: Option<EntityRandom>, tags: JavaHashSet<JavaString>) -> Self {
         Self {
             tags,
@@ -61,7 +68,7 @@ impl ColdBase {
 
     /// Builds an unpublished cold body loading tags into a fresh 16-bucket set in NBT order.
     pub fn load_fresh(nbt_order: impl IntoIterator<Item = JavaString>) -> Self {
-        let mut tags = JavaHashSet::default();
+        let mut tags = JavaHashSet::default(); // ORDER: Entity.tags
         tags.extend(nbt_order);
         Self::with_tags(tags)
     }
