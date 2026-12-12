@@ -84,7 +84,8 @@ fn base_state<'a>(
     e
 }
 
-fn pack_synced(
+/// The dirty synced data, and the pairing snapshot when untracked or dirty outside a store pass (whose tracker repacks it from the store).
+pub(in crate::game::server_side) fn pack_synced(
     store: &EntityStore<ServerOccupant>,
     key: EntityKey,
     tracked: bool,
@@ -94,7 +95,7 @@ fn pack_synced(
     if dirty {
         pack_entity_dirty(store, key, &mut e.dirty_meta);
     }
-    if !tracked || dirty {
+    if !tracked || (dirty && store.level_at_rest().is_none()) {
         e.pairing_meta = Some(entity_pairing_snapshot(store, key));
     }
 }

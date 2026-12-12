@@ -1134,8 +1134,8 @@ impl crate::game::ClientGame<'_> {
             let Some(base) = self.client.replica_store.view().base(key) else {
                 return;
             };
-            let Some(kind) = sunrise_sim::store::classes_generated::kind_spec(base.kind)
-                .map(|spec| spec.id.to_owned())
+            let Some(kind) =
+                crate::game::client_side::replicas::replica_kind_name(base.kind).map(str::to_owned)
             else {
                 return;
             };

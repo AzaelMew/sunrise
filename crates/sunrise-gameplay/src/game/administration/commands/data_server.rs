@@ -95,7 +95,9 @@ impl crate::game::ServerGame<'_> {
         let visual_fire = loaded_base.flags.contains(BaseFlags::HAS_VISUAL_FIRE);
         let on_fire = loaded_base.fire_ticks > 0 || visual_fire;
         let glowing = synced_in.shared_flag(SHARED_FLAG_GLOWING);
-        let custom_name = loaded_cold.custom_name.map(|name| SlotComponent(*name));
+        let custom_name = loaded_cold
+            .custom_name
+            .map(|name| SlotComponent(std::sync::Arc::unwrap_or_clone(name)));
         let at = ServerOccupant::Entity(key);
         let mut edit = self.edit_server(lp);
         if let Some((mut actor, _)) = edit.turn_view(key) {
@@ -812,7 +814,7 @@ impl crate::game::ServerGame<'_> {
                     p.synced_fire = p.fire_ticks > 0 || p.has_visual_fire;
                     if let Some(a) = p.arrow.as_mut() {
                         a.fire_ticks = p.fire_ticks;
-                        a.synced_fire = p.synced_fire;
+                        a.synced_fire = false;
                     }
                 } else {
                     let thrown_item = shot.kind.is_throwable_item().then(|| {

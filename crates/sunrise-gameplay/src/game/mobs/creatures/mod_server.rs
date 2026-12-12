@@ -79,6 +79,9 @@ struct ProjectileFlight {
 #[path = "borrowed_tick_server.rs"]
 pub(in crate::game) mod borrowed_tick;
 
+#[path = "seen_cache_server.rs"]
+pub(in crate::game) mod seen_cache;
+
 #[path = "breeding_server.rs"]
 pub(in crate::game) mod breeding;
 
@@ -235,7 +238,11 @@ impl crate::game::ServerGame<'_> {
             base,
             sunrise_sim::store::cold::ColdBase::with_random(random),
             bounds,
-            sunrise_sim::store::entity_store::FamilyBody::for_kind(kind),
+            sunrise_sim::store::entity_store::FamilyBody::for_entity(
+                kind,
+                false,
+                sunrise_sim::projectiles::thrown_type(p.entity_type()).is_some(),
+            ),
             &[],
             true,
             move |bodies, key| {
@@ -392,7 +399,7 @@ impl crate::game::ServerGame<'_> {
         let bounds = mob.bounds_at(base.position());
         let kind = base.kind;
         let id = base.id.get();
-        let mut body = sunrise_sim::store::entity_store::FamilyBody::for_kind(kind);
+        let mut body = sunrise_sim::store::entity_store::FamilyBody::for_entity(kind, true, false);
         synced.install(&mob, &mut base, &mut cold, &mut body);
         let key = super::entity_io::admit_loaded_body(
             self,
@@ -1294,8 +1301,7 @@ impl crate::game::ServerGame<'_> {
                 weapon.map(|_| &mut breach as &mut _),
             );
             drop((credit, breach));
-            self.commit_base(lp, key, &base);
-            self.write_back_mob(lp, key, Some(&synced));
+            self.settle_mob_row(lp, key, Some(&base), Some(&synced));
             if let Some((other, other_base)) = lent_key.zip(lent_base).filter(|&(k, _)| k != key) {
                 self.commit_base(lp, other, &other_base);
             }
@@ -2875,8 +2881,7 @@ impl crate::game::ServerGame<'_> {
                             sunrise_sim::mobs::Damage::of(kind),
                         );
                         drop(credit);
-                        self.commit_base(lp, key, &base);
-                        self.write_back_mob(lp, key, Some(&synced));
+                        self.settle_mob_row(lp, key, Some(&base), Some(&synced));
                         self.finish_mob_damage_at(lp, key);
                     }
                 }
@@ -4661,8 +4666,7 @@ impl crate::game::ServerGame<'_> {
                         f32::MAX,
                         sunrise_sim::mobs::Damage::player(player_at.unwrap_or(center)),
                     );
-                    self.commit_base(lp, key, &base);
-                    self.write_back_mob(lp, key, Some(&hit_synced));
+                    self.settle_mob_row(lp, key, Some(&base), Some(&hit_synced));
                     if let Some((key, hurt)) = self.complete_mob_hurt(lp, key, hurt) {
                         // The feeder gets the kill, as for a normal player attack.
                         if hurt {
@@ -5485,8 +5489,7 @@ impl crate::game::ServerGame<'_> {
                     m.knockback(&mut base, &mut synced, level, power, x, z, &source, 0.0);
                     m.attacker_aim = None;
                     drop(credit);
-                    self.commit_base(lp, key, &base);
-                    self.write_back_mob(lp, key, Some(&synced));
+                    self.settle_mob_row(lp, key, Some(&base), Some(&synced));
                 }
             }
         }
@@ -5587,8 +5590,7 @@ impl crate::game::ServerGame<'_> {
                 aim,
             );
             drop(credit);
-            self.commit_base(lp, tk, &base);
-            self.write_back_mob(lp, tk, Some(&t_synced));
+            self.settle_mob_row(lp, tk, Some(&base), Some(&t_synced));
             if let Some((ak, a_base)) = attacker {
                 self.commit_base(lp, ak, &a_base);
             }
@@ -6941,7 +6943,6 @@ impl crate::game::ServerGame<'_> {
         }
         self.server.died.remove(&id);
         self.remove_mob_row(lp, key, sunrise_sim::store::base::RemovalReason::Discarded);
-        self.mark_seen_removed(id);
     }
     /// The listened `MobDespawn` path: the mob leaves its column so the hook and the check see the full world.
     fn mob_despawn_through_hook(
@@ -7748,21 +7749,16 @@ impl crate::game::ServerGame<'_> {
             return;
         }
         let at = base.position().components();
-        let Some((amount, synced)) = lp.common.lv.store.random_mut(key).map(|random| {
-            let amount = random.next_int_bound(2).unwrap_or(0) as u32;
-            (
-                amount,
-                sunrise_core::random::LegacyRandom::from((
-                    random.state(),
-                    random.cached_gaussian(),
-                )),
-            )
-        }) else {
+        let Some(amount) = lp
+            .common
+            .lv
+            .bodies
+            .mobs
+            .get_mut(key)
+            .map(|m| m.random.next_int_bound(2).unwrap_or(0) as u32)
+        else {
             return;
         };
-        if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
-            m.random = synced;
-        }
         if amount == 0 {
             return;
         }
@@ -10074,26 +10070,16 @@ impl crate::game::ServerGame<'_> {
         // flip, and every other roll spends the coin flip that can only pick
         // that same colour again. Both come from the parent's own random.
         let variant = if species == Species::Mooshroom {
-            let Some((flipped, synced)) = lp.common.lv.store.random_mut(key).map(|random| {
-                let flipped = if random.next_int_bound(1024).unwrap_or(1) == 0 {
+            let Some(flipped) = lp.common.lv.bodies.mobs.get_mut(key).map(|parent| {
+                if parent.random.next_int_bound(1024).unwrap_or(1) == 0 {
                     if variant == 1 { 0 } else { 1 }
                 } else {
-                    let _ = random.next_boolean();
+                    let _ = parent.random.next_boolean();
                     variant
-                };
-                (
-                    flipped,
-                    sunrise_core::random::LegacyRandom::from((
-                        random.state(),
-                        random.cached_gaussian(),
-                    )),
-                )
+                }
             }) else {
                 return false;
             };
-            if let Some(parent) = lp.common.lv.bodies.mobs.get_mut(key) {
-                parent.random = synced;
-            }
             flipped
         } else {
             variant
@@ -10403,3 +10389,52 @@ thread_local! {
 
 #[cfg(any(test, feature = "test-support"))]
 pub use borrowed_tick::BORROWED_MOB_YIELDS;
+
+#[cfg(test)]
+mod unregistered_kind_tests {
+    use super::*;
+    use crate::game::native_entity_refs::tests::with_resident_game;
+    use mod_api::__private::parts_installation::entity_type_key;
+    use sunrise_sim::mobs::sensor_scan_tests;
+    use sunrise_sim::store::base::{DEFAULT_MAX_AIR, u128_to_uuid};
+    use sunrise_sim::store::classes_generated::{KIND_COUNT, LivingEntityC};
+    use sunrise_sim::store::entity_store::FamilyBody;
+
+    #[test]
+    #[ignore = "daily"]
+    fn an_unregistered_mob_kind_is_admitted_as_a_mob_whose_synced_write_reaches_the_wire() {
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let modded = entity_type_key(KIND_COUNT as u32);
+                let mut mob = Mob::new(sensor_scan_tests::kind(), 0.0);
+                Arc::make_mut(&mut mob.kind).type_key = modded;
+                let base = EntityBase::new(
+                    mod_api::EntityId::new(1).expect("a non-zero id"),
+                    modded,
+                    u128_to_uuid(1),
+                    Vec3::new(0.5, 64.0, 0.5),
+                    DEFAULT_MAX_AIR,
+                );
+                let cold = sunrise_sim::store::cold::ColdBase::with_random(
+                    sunrise_level::random_source::fresh_entity_random(),
+                );
+                let key = game.admit_new_mob(lp, base, cold, mob);
+                assert!(matches!(
+                    lp.common.lv.store.body(key),
+                    Some(FamilyBody::Mob(_))
+                ));
+                let rest = lp.common.lv.store.level_at_rest().expect("no open edit");
+                lp.common
+                    .lv
+                    .store
+                    .clear_synced_dirty_at_rest(ServerOccupant::Entity(key), &rest);
+                game.with_mob_synced(lp, key, |w| w.set_health(5.0))
+                    .expect("the mob is live");
+                let mut entries = Vec::new();
+                sunrise_sim::lan::track::pack_entity_dirty(&lp.common.lv.store, key, &mut entries);
+                let dirty: Vec<u8> = entries.iter().map(|e| e.index).collect();
+                assert!(dirty.contains(&LivingEntityC::DATA_HEALTH_ID.index()));
+            });
+        });
+    }
+}

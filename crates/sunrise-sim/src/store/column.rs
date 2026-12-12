@@ -338,6 +338,54 @@ pub struct SlotColumn<T> {
     values: Vec<T>,
     dense_keys: Vec<EntityKey>,
     len: usize,
+    order_epoch: u64,
+}
+
+pub struct ColumnRest<'a, T> {
+    sparse_dense: &'a [u32],
+    sparse_gen: &'a [u32],
+    dense_keys: &'a [EntityKey],
+    segments: [(usize, &'a [T]); 3],
+}
+
+impl<'a, T> ColumnRest<'a, T> {
+    pub fn get(&self, key: EntityKey) -> Option<&'a T> {
+        let idx = key.slot() as usize;
+        if self.sparse_gen.get(idx) != Some(&key.r#gen()) {
+            return None;
+        }
+        let dense = *self.sparse_dense.get(idx)?;
+        if dense == NOT_DENSE {
+            return None;
+        }
+        let dense = dense as usize;
+        self.segments
+            .iter()
+            .find(|(start, values)| (*start..*start + values.len()).contains(&dense))
+            .map(|&(start, values)| &values[dense - start])
+    }
+
+    pub fn contains(&self, key: EntityKey) -> bool {
+        self.get(key).is_some()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (EntityKey, &'a T)> + use<'a, T> {
+        let keys = self.dense_keys;
+        self.segments.into_iter().flat_map(move |(start, values)| {
+            keys[start..start + values.len()]
+                .iter()
+                .copied()
+                .zip(values.iter())
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.segments.iter().map(|(_, values)| values.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 impl<T> Default for SlotColumn<T> {
@@ -354,6 +402,7 @@ impl<T> SlotColumn<T> {
             values: Vec::new(),
             dense_keys: Vec::new(),
             len: 0,
+            order_epoch: 0,
         }
     }
 
@@ -364,7 +413,13 @@ impl<T> SlotColumn<T> {
             values: Vec::with_capacity(capacity),
             dense_keys: Vec::with_capacity(capacity),
             len: 0,
+            order_epoch: 0,
         }
+    }
+
+    #[inline]
+    pub const fn order_epoch(&self) -> u64 {
+        self.order_epoch
     }
 
     #[inline]
@@ -470,6 +525,51 @@ impl<T> SlotColumn<T> {
         }
     }
 
+    pub fn split_out(
+        &mut self,
+        a: EntityKey,
+        b: Option<EntityKey>,
+    ) -> Option<(&mut T, Option<&mut T>, ColumnRest<'_, T>)> {
+        if b == Some(a) {
+            return None;
+        }
+        let da = self.dense_index(a)?;
+        let db = match b {
+            Some(key) => Some(self.dense_index(key)?),
+            None => None,
+        };
+        let len = self.values.len();
+        let (hole_a, hole_b, segments) = match db {
+            None => {
+                let (left, rest) = self.values.split_at_mut(da);
+                let (hole, right) = rest.split_first_mut()?;
+                let (left, right): (&[T], &[T]) = (&*left, &*right);
+                (hole, None, [(0, left), (da + 1, right), (len, &[][..])])
+            }
+            Some(db) => {
+                let (lo, hi) = (da.min(db), da.max(db));
+                let (left, rest) = self.values.split_at_mut(lo);
+                let (hole_lo, rest) = rest.split_first_mut()?;
+                let (mid, rest) = rest.split_at_mut(hi - lo - 1);
+                let (hole_hi, right) = rest.split_first_mut()?;
+                let (left, mid, right): (&[T], &[T], &[T]) = (&*left, &*mid, &*right);
+                let segments = [(0, left), (lo + 1, mid), (hi + 1, right)];
+                if da < db {
+                    (hole_lo, Some(hole_hi), segments)
+                } else {
+                    (hole_hi, Some(hole_lo), segments)
+                }
+            }
+        };
+        let rest = ColumnRest {
+            sparse_dense: &self.sparse_dense,
+            sparse_gen: &self.sparse_gen,
+            dense_keys: &self.dense_keys,
+            segments,
+        };
+        Some((hole_a, hole_b, rest))
+    }
+
     pub fn remove(&mut self, key: EntityKey) -> Option<T> {
         let idx = key.slot() as usize;
         if self.sparse_gen.get(idx) != Some(&key.r#gen()) {
@@ -488,6 +588,7 @@ impl<T> SlotColumn<T> {
         }
         self.sparse_dense[idx] = NOT_DENSE;
         self.len -= 1;
+        self.order_epoch = self.order_epoch.wrapping_add(1);
         Some(removed)
     }
 
@@ -515,5 +616,133 @@ impl<T> SlotColumn<T> {
 
     pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = (EntityKey, &mut T)> {
         self.dense_keys.iter().copied().zip(self.values.iter_mut())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(slot: u32) -> EntityKey {
+        EntityKey::from_parts(slot, 1)
+    }
+
+    fn column(count: u32) -> SlotColumn<u32> {
+        let mut col = SlotColumn::new();
+        for slot in 0..count {
+            col.insert(key(slot), slot * 10);
+        }
+        col
+    }
+
+    fn rest_items(rest: &ColumnRest<'_, u32>) -> Vec<(EntityKey, u32)> {
+        rest.iter().map(|(k, v)| (k, *v)).collect()
+    }
+
+    #[test]
+    fn split_out_one_hole_skips_it_and_keeps_order() {
+        let mut col = column(5);
+        let before: Vec<_> = col.iter().map(|(k, v)| (k, *v)).collect();
+        {
+            let (hole, none, rest) = col.split_out(key(2), None).unwrap();
+            assert!(none.is_none());
+            *hole += 1;
+            assert_eq!(rest.len(), 4);
+            assert!(!rest.is_empty());
+            assert!(!rest.contains(key(2)));
+            assert_eq!(rest.get(key(2)), None);
+            assert_eq!(rest.get(key(3)), Some(&30));
+            assert_eq!(
+                rest_items(&rest),
+                vec![(key(0), 0), (key(1), 10), (key(3), 30), (key(4), 40)]
+            );
+        }
+        let after: Vec<_> = col.iter().map(|(k, v)| (k, *v)).collect();
+        let mut expected = before;
+        expected[2].1 = 21;
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn split_out_two_holes_in_either_order() {
+        for (a, b) in [(1, 3), (3, 1), (0, 4), (4, 0), (0, 1), (3, 4)] {
+            let mut col = column(5);
+            {
+                let (ha, hb, rest) = col.split_out(key(a), Some(key(b))).unwrap();
+                let hb = hb.unwrap();
+                assert_eq!(*ha, a * 10);
+                assert_eq!(*hb, b * 10);
+                *ha += 1;
+                *hb += 2;
+                assert_eq!(rest.len(), 3);
+                assert!(!rest.contains(key(a)));
+                assert!(!rest.contains(key(b)));
+                let expected: Vec<_> = (0..5)
+                    .filter(|slot| *slot != a && *slot != b)
+                    .map(|slot| (key(slot), slot * 10))
+                    .collect();
+                assert_eq!(rest_items(&rest), expected);
+                for (k, v) in &expected {
+                    assert_eq!(rest.get(*k), Some(v));
+                    assert!(rest.contains(*k));
+                }
+            }
+            assert_eq!(col.get(key(a)), Some(&(a * 10 + 1)));
+            assert_eq!(col.get(key(b)), Some(&(b * 10 + 2)));
+            let order: Vec<_> = col.iter().map(|(k, _)| k).collect();
+            assert_eq!(order, (0..5).map(key).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn split_out_rest_is_empty_when_everything_is_a_hole() {
+        let mut col = column(2);
+        let (_, _, rest) = col.split_out(key(0), Some(key(1))).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(rest.iter().count(), 0);
+    }
+
+    #[test]
+    fn split_out_refuses_same_or_missing_keys() {
+        let mut col = column(3);
+        assert!(col.split_out(key(1), Some(key(1))).is_none());
+        assert!(col.split_out(key(9), None).is_none());
+        assert!(col.split_out(key(9), Some(key(1))).is_none());
+        assert!(col.split_out(key(1), Some(key(9))).is_none());
+        assert!(col.split_out(EntityKey::from_parts(1, 2), None).is_none());
+        col.remove(key(1));
+        assert!(col.split_out(key(1), None).is_none());
+        assert!(col.split_out(key(0), Some(key(1))).is_none());
+    }
+
+    #[test]
+    fn rest_get_ignores_stale_and_absent_keys() {
+        let mut col = column(3);
+        let (_, _, rest) = col.split_out(key(0), None).unwrap();
+        assert_eq!(rest.get(key(7)), None);
+        assert_eq!(rest.get(EntityKey::from_parts(1, 2)), None);
+        assert!(!rest.contains(key(7)));
+    }
+
+    #[test]
+    fn order_epoch_bumps_only_on_successful_remove() {
+        let mut col = column(4);
+        assert_eq!(col.order_epoch(), 0);
+        col.insert(key(4), 40);
+        col.insert(key(2), 99);
+        col.split_out(key(0), Some(key(1))).unwrap();
+        assert_eq!(col.order_epoch(), 0);
+        assert!(col.remove(key(9)).is_none());
+        assert!(col.remove(EntityKey::from_parts(1, 2)).is_none());
+        assert_eq!(col.order_epoch(), 0);
+        assert_eq!(col.remove(key(1)), Some(10));
+        assert_eq!(col.order_epoch(), 1);
+        let tail = col.iter().last().unwrap().0;
+        assert!(col.remove(tail).is_some());
+        assert_eq!(col.order_epoch(), 2);
+        assert!(col.remove(tail).is_none());
+        assert_eq!(col.order_epoch(), 2);
+        let _ = col.compact(&StoreBarrier::default());
+        assert_eq!(col.order_epoch(), 2);
     }
 }

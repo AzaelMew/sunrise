@@ -155,8 +155,10 @@ impl crate::game::ClientGame<'_> {
         if let Some(key) = self.client.replicas.key_by_wire_i32(id) {
             let view = self.client.replica_store.view();
             if let Some(base) = view.base(key) {
+                let bodies = &lp.common.lv.bodies;
+                let has_body = bodies.mobs.contains(key) || bodies.projectiles.contains(key);
                 match kind_spec(base.kind).map(|spec| spec.family) {
-                    Some(Family::Other) => {}
+                    Some(Family::Other) if !has_body => {}
                     Some(Family::ItemFrame | Family::Painting) => {
                         let Vec3 { x, y, z } = view.bounds(key)?.center();
                         return Some([x, y, z]);
@@ -377,7 +379,11 @@ impl crate::game::ClientGame<'_> {
         base.yaw = yaw;
         base.pitch = pitch;
         let mut cold = ColdBase::new();
-        let mut body = FamilyBody::for_kind(base.kind);
+        let mut body = FamilyBody::for_entity(
+            base.kind,
+            mob.is_some(),
+            sunrise_sim::projectiles::thrown_type(kind).is_some(),
+        );
         if let Some(mob) = mob {
             // The constructor's air, health and gravity hold until the first SetEntityData.
             MobSyncedWork::for_mob(mob, None).install(mob, &mut base, &mut cold, &mut body);

@@ -51,8 +51,7 @@ impl ServerGame<'_> {
                 sunrise_sim::mobs::ai::age_up(m, &mut base, &mut synced, secs, true);
             }
             let sound = nautilus::eat_sound(m);
-            self.commit_base(lp, key, &base);
-            self.write_back_mob(lp, key, Some(&synced));
+            self.settle_mob_row(lp, key, Some(&base), Some(&synced));
             self.use_nautilus_food(lp, item);
             self.nautilus_sound(lp, key, sound);
             return true;
@@ -83,6 +82,7 @@ impl ServerGame<'_> {
                     m.nav_stop();
                 }
                 if tamed {
+                    self.write_back_mob(lp, key, None);
                     self.set_event_ai_target(lp, id, None, self.server.players.actor_conn());
                 }
                 let Some((m, _)) = mob_body(lp, key) else {

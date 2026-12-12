@@ -271,7 +271,7 @@ impl Hub {
             g.sent_health = None;
             g.sent_model_customisation = 0;
             if let Some(entity) = body.body.entity_mut() {
-                entity.sync_client_info(g.info.main_hand, g.info.model_customisation);
+                entity.init_client_info(g.info.main_hand, g.info.model_customisation);
             }
             // ServerPlayer.restoreFrom: the game mode again (onUpdateAbilities).
             g.send(&abilities);
@@ -444,7 +444,7 @@ impl Hub {
             }
             g.place(&mut body, at);
             if let Some(entity) = body.body.entity_mut() {
-                entity.sync_client_info(g.info.main_hand, g.info.model_customisation);
+                entity.init_client_info(g.info.main_hand, g.info.model_customisation);
             }
         });
         if self.guests[i].placed && !self.guests[i].is_fake() {

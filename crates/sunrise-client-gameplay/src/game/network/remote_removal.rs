@@ -44,9 +44,31 @@ impl ClientGame<'_> {
         if let Some(family) = family {
             lp.common.lv.bodies.remove(family, key);
         }
-        // Remote players (Family::Other) and mod mobs (no kind_spec) also live in `bodies.mobs`.
+        // Remote players (Family::Other), mod mobs and mod thrown projectiles (no kind_spec) live in these columns too.
         lp.common.lv.bodies.mobs.remove(key);
+        lp.common.lv.bodies.projectiles.remove(key);
+        self.forget_replica_side_tables(wire);
         true
+    }
+
+    /// Drops what a retired replica's wire id kept outside the store: its pick section, interaction, general row and sound rows.
+    fn forget_replica_side_tables(&mut self, wire: i32) {
+        let id = wire as u32;
+        self.client.client_pick.sections.get_mut().remove(id);
+        self.client.interactions.remove(&wire);
+        self.client.cart_sounds.remove(&id);
+        self.client.bee_sounds.remove(&id);
+        for ridden in [
+            &mut self.client.riding_cart_sounds,
+            &mut self.client.riding_sound,
+        ] {
+            if *ridden == Some(id) {
+                *ridden = None;
+            }
+        }
+        if let Some(r) = self.client.remote.as_mut() {
+            Self::forget_remote_general(r, wire);
+        }
     }
 
     /// `ClientboundRemoveEntitiesPacket`: a packet's ids go together, the big
@@ -186,35 +208,34 @@ impl ClientGame<'_> {
         if self.client.remote.is_none() {
             return;
         }
-        let listen = mod_api::__private::listened(mod_api::HookId::EntityLeaveLevel);
-        let mut left: Vec<(u32, Option<String>)> = {
-            let view = self.client.replica_store.view();
-            self.client
-                .replicas
-                .iter_wire()
-                .filter(|&(_, key, _)| !self.client.replicas.is_local_key(key))
-                .map(|(wire, key, _)| {
-                    let kind = listen
-                        .then(|| {
-                            let base = view.base(key)?;
-                            Some(replica_kind_name(base.kind)?.to_owned())
-                        })
-                        .flatten();
-                    (wire.get(), kind)
-                })
-                .collect()
-        };
-        for &(id, _) in &left {
+        let mut left: Vec<(u32, &'static str)> =
+            if mod_api::__private::listened(mod_api::HookId::EntityLeaveLevel) {
+                let view = self.client.replica_store.view();
+                self.client
+                    .replicas
+                    .iter_wire()
+                    .filter(|&(_, key, _)| !self.client.replicas.is_local_key(key))
+                    .filter_map(|(wire, key, _)| {
+                        let base = view.base(key)?;
+                        Some((wire.get(), replica_kind_name(base.kind)?))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let held: Vec<u32> = self
+            .client
+            .replicas
+            .iter_wire()
+            .filter(|&(_, key, _)| !self.client.replicas.is_local_key(key))
+            .map(|(wire, ..)| wire.get())
+            .collect();
+        for id in held {
             self.retire_replica(lp, id as i32);
-        }
-        if !listen {
-            return;
         }
         left.sort_unstable_by_key(|(id, _)| *id);
         for (id, kind) in left {
-            if let Some(kind) = kind {
-                self.native_entity_leave_level(lp, dimension, id, &kind);
-            }
+            self.native_entity_leave_level(lp, dimension, id, kind);
         }
     }
 }

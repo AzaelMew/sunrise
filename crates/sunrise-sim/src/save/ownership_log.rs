@@ -1,25 +1,50 @@
 //! The durable ownership log (`sunrise/ownership.log`), its crash replay, and the publication and reconciliation protocol over `OwnershipAuthority`.
-use super::handoff::{DecidedEffects, ForwardRefusal, ObligationRefusal, SubmitRefusal};
+use super::handoff::{
+    DecidedEffects, ForwardRefusal, HandoffTracker, HandoffTransition, ObligationRefusal,
+    RetargetRefusal, SubmitRefusal, plan_begin, plan_retarget,
+};
 use super::ownership::{
     AssignmentToken, CommitId, Decision, FenceRefusal, Generation, HandoffGen, HandoffPhase,
     HeldOccurrence, LineageState, Location, LogEntry, Obligations, OccPath, OccurrenceRef,
-    OwnershipAuthority, PhysicalSaveFile, PreservedPath, PublishIntent, Receipt, RecordGen,
-    RegionFolder, Retirement, SaveFile, Selected, Uuid, WriteOutcome,
+    OwnershipAuthority, OwnershipState, PhysicalSaveFile, PreservedPath, PublishIntent, Receipt,
+    RecordGen, RegionFolder, Retirement, SaveFile, Selected, TreeState, Uuid, WriteOutcome,
 };
 use crate::lan::playerdata;
 use smallvec::SmallVec;
+#[cfg(debug_assertions)]
+use std::cell::Cell;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use sunrise_core::position::ChunkPos;
 use sunrise_world::region::{self, ChunkRecord, RawSlot, RegionFile, StagedChunk};
 
-/// The ownership authority and its log, shared by every writer of one world.
-pub type SharedOwnership = Arc<Mutex<WorldOwnership>>;
+/// One world's ownership: its log behind the publisher lock, its authority behind the state lock.
+pub type SharedOwnership = Arc<WorldOwnership>;
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static HELD_CORE: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Log, disk and state-lock entry points run with no state guard held on this thread.
+#[inline]
+fn assert_core_free() {
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(
+        HELD_CORE.get(),
+        0,
+        "the ownership state lock is held across a lock, log or disk call"
+    );
+}
 
 const MAGIC: &[u8; 8] = b"SUNOWN01";
 const FRAME_HEAD: usize = 12;
@@ -508,6 +533,17 @@ fn frame(entry: &LogEntry, out: &mut Vec<u8>) {
 
 /// The entries of the valid prefix and its length; a torn or damaged record ends the log and is dropped with all after it.
 fn scan(bytes: &[u8]) -> io::Result<(Vec<LogEntry>, usize)> {
+    let (framed, valid) = scan_with_offsets(bytes)?;
+    Ok((framed.into_iter().map(|(_, entry)| entry).collect(), valid))
+}
+
+#[cfg(test)]
+pub(crate) fn scan_raw_entries(bytes: &[u8]) -> io::Result<Vec<LogEntry>> {
+    scan(bytes).map(|(entries, _)| entries)
+}
+
+/// `scan` with each entry's frame start offset in the file.
+fn scan_with_offsets(bytes: &[u8]) -> io::Result<(Vec<(u64, LogEntry)>, usize)> {
     if bytes.len() < MAGIC.len() {
         return if MAGIC.starts_with(bytes) {
             Ok((Vec::new(), 0))
@@ -534,10 +570,142 @@ fn scan(bytes: &[u8]) -> io::Result<(Vec<LogEntry>, usize)> {
         let Ok(entry) = decode_entry(payload) else {
             break;
         };
-        entries.push(entry);
+        entries.push((at as u64, entry));
         at += FRAME_HEAD + len;
     }
     Ok((entries, at))
+}
+
+/// Which commits the log's own bytes name.
+#[derive(Debug, Default)]
+struct LogIndex {
+    intents: BTreeSet<u64>,           // LOOKUP
+    decided: BTreeMap<u64, Decision>, // LOOKUP
+    retired: BTreeSet<u64>,           // LOOKUP
+}
+
+impl LogIndex {
+    fn of(entries: &[LogEntry]) -> Self {
+        let mut index = Self::default();
+        for entry in entries {
+            index.add(entry);
+        }
+        index
+    }
+
+    fn add(&mut self, entry: &LogEntry) {
+        match entry {
+            LogEntry::Intent(intent) => {
+                self.intents.insert(intent.id.0);
+            }
+            LogEntry::Decided { id, outcome } => {
+                self.decided.entry(id.0).or_insert_with(|| outcome.clone());
+            }
+            LogEntry::Retired { id } => {
+                self.retired.insert(id.0);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where a test pauses or fails the log's or a record's force.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GatePoint {
+    LogSync,
+    RecordForce,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct GateState {
+    hits: u32,
+    entered: bool,
+    released: bool,
+}
+
+/// A test's hook into the `nth` pass of one force point: it fails that pass, or parks it until released or timed out.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct IoGate {
+    point: GatePoint,
+    nth: u32,
+    fail: Option<io::ErrorKind>,
+    state: Mutex<GateState>,
+    changed: Condvar,
+    injected: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(test)]
+impl IoGate {
+    const RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+    fn new(point: GatePoint, nth: u32, fail: Option<io::ErrorKind>) -> Arc<Self> {
+        Arc::new(Self {
+            point,
+            nth,
+            fail,
+            state: Mutex::new(GateState::default()),
+            changed: Condvar::new(),
+            injected: std::sync::atomic::AtomicU32::new(0),
+        })
+    }
+
+    pub(crate) fn pause(point: GatePoint, nth: u32) -> Arc<Self> {
+        Self::new(point, nth, None)
+    }
+
+    pub(crate) fn fail(point: GatePoint, nth: u32, kind: io::ErrorKind) -> Arc<Self> {
+        Self::new(point, nth, Some(kind))
+    }
+
+    pub(crate) fn wait_entered(&self, timeout: std::time::Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| !state.entered)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.entered
+    }
+
+    pub(crate) fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.released = true;
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn injected(&self) -> u32 {
+        self.injected.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn pass(&self, point: GatePoint) -> io::Result<()> {
+        if point != self.point {
+            return Ok(());
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.hits += 1;
+        if state.hits != self.nth {
+            return Ok(());
+        }
+        if let Some(kind) = self.fail {
+            self.injected
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(io::Error::new(kind, "injected gate failure"));
+        }
+        state.entered = true;
+        self.changed.notify_all();
+        let released = self
+            .changed
+            .wait_timeout_while(state, Self::RELEASE_TIMEOUT, |state| !state.released);
+        drop(released);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn gate_pass(gate: &Option<Arc<IoGate>>, point: GatePoint) -> io::Result<()> {
+    gate.as_ref().map_or(Ok(()), |gate| gate.pass(point))
 }
 
 /// Append-only, fsynced log file; after any failed write or fsync its cached bytes are not evidence and it is reopened.
@@ -546,9 +714,9 @@ pub struct OwnershipLog {
     path: PathBuf,
     file: Option<File>,
     len: u64,
-    intents: BTreeSet<u64>,           // LOOKUP
-    decided: BTreeMap<u64, Decision>, // LOOKUP
-    retired: BTreeSet<u64>,           // LOOKUP
+    index: LogIndex,
+    #[cfg(test)]
+    gate: Option<Arc<IoGate>>,
 }
 
 impl OwnershipLog {
@@ -567,35 +735,18 @@ impl OwnershipLog {
             path: path.to_owned(),
             file: None,
             len: 0,
-            intents: BTreeSet::new(),
-            decided: BTreeMap::new(),
-            retired: BTreeSet::new(),
+            index: LogIndex::of(&entries),
+            #[cfg(test)]
+            gate: None,
         };
-        for entry in &entries {
-            log.index(entry);
-        }
         let mut seen = BTreeSet::new(); // LOOKUP
         entries.retain(|entry| !matches!(entry, LogEntry::Retired { id } if !seen.insert(id.0)));
         log.reopen_at(valid, bytes.len())?;
         Ok((log, entries))
     }
 
-    fn index(&mut self, entry: &LogEntry) {
-        match entry {
-            LogEntry::Intent(intent) => {
-                self.intents.insert(intent.id.0);
-            }
-            LogEntry::Decided { id, outcome } => {
-                self.decided.entry(id.0).or_insert_with(|| outcome.clone());
-            }
-            LogEntry::Retired { id } => {
-                self.retired.insert(id.0);
-            }
-            _ => {}
-        }
-    }
-
     fn reopen_at(&mut self, valid: usize, on_disk: usize) -> io::Result<()> {
+        assert_core_free();
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -617,18 +768,36 @@ impl OwnershipLog {
         Ok(())
     }
 
-    /// Rereads the file from disk, drops a torn tail and rebuilds the index; only the file's own bytes count.
-    fn repair(&mut self) -> io::Result<()> {
+    /// Rereads the file from disk, drops a torn tail and rebuilds the index; only the file's own bytes count, and those bytes are returned.
+    fn repair(&mut self) -> io::Result<Vec<u8>> {
+        assert_core_free();
         self.file = None;
         let bytes = fs::read(&self.path)?;
         let (entries, valid) = scan(&bytes)?;
-        self.intents.clear();
-        self.decided.clear();
-        self.retired.clear();
-        for entry in &entries {
-            self.index(entry);
+        let index = LogIndex::of(&entries);
+        self.reopen_at(valid, bytes.len())?;
+        self.index = index;
+        Ok(bytes)
+    }
+
+    /// The file's bytes in one read, repaired first when the last write or fsync failed; a torn tail past them scans as absent.
+    fn read_repaired(&mut self) -> io::Result<Vec<u8>> {
+        if self.file.is_none() {
+            return self.repair();
         }
-        self.reopen_at(valid, bytes.len())
+        assert_core_free();
+        fs::read(&self.path)
+    }
+
+    /// Every entry whose frame starts at or after `offset` in the repaired file.
+    fn surviving_from(&mut self, offset: u64) -> io::Result<Vec<LogEntry>> {
+        let bytes = self.read_repaired()?;
+        let (framed, _) = scan_with_offsets(&bytes)?;
+        Ok(framed
+            .into_iter()
+            .filter(|(at, _)| *at >= offset)
+            .map(|(_, entry)| entry)
+            .collect())
     }
 
     /// Whether the last write or fsync failed and the next use must reread the file.
@@ -644,15 +813,15 @@ impl OwnershipLog {
     }
 
     pub fn has_intent(&self, id: CommitId) -> bool {
-        self.intents.contains(&id.0)
+        self.index.intents.contains(&id.0)
     }
 
     pub fn has_retired(&self, id: CommitId) -> bool {
-        self.retired.contains(&id.0)
+        self.index.retired.contains(&id.0)
     }
 
     pub fn decision_on_disk(&self, id: CommitId) -> Option<Decision> {
-        self.decided.get(&id.0).cloned()
+        self.index.decided.get(&id.0).cloned()
     }
 
     pub fn len(&self) -> u64 {
@@ -668,6 +837,7 @@ impl OwnershipLog {
         if entries.is_empty() {
             return Ok(());
         }
+        assert_core_free();
         self.ensure_open()?;
         let mut buf = Vec::new();
         for entry in entries {
@@ -679,12 +849,16 @@ impl OwnershipLog {
         let written = file
             .seek(SeekFrom::Start(self.len))
             .and_then(|_| file.write_all(&buf))
-            .and_then(|_| file.sync_all());
+            .and_then(|_| {
+                #[cfg(test)]
+                gate_pass(&self.gate, GatePoint::LogSync)?;
+                file.sync_all()
+            });
         match written {
             Ok(()) => {
                 self.len += buf.len() as u64;
                 for entry in entries {
-                    self.index(entry);
+                    self.index.add(entry);
                 }
                 Ok(())
             }
@@ -697,8 +871,8 @@ impl OwnershipLog {
 
     /// Atomically drops the `Intent`, `Decided` and `Retired` entries of rolled-back commits that an older durable record of their file supersedes.
     pub fn compact(&mut self) -> io::Result<bool> {
-        self.ensure_open()?;
-        let bytes = fs::read(&self.path)?;
+        assert_core_free();
+        let bytes = self.read_repaired()?;
         let (entries, _) = scan(&bytes)?;
         let mut targets = BTreeMap::new(); // LOOKUP
         let mut rolled_back = BTreeSet::new(); // LOOKUP
@@ -1084,6 +1258,7 @@ impl Canonical {
 
     /// A fresh read of the raw header slot and the payload (or the file) against a generation's exact entry and digest.
     fn matches(&self, g: &Generation) -> io::Result<bool> {
+        assert_core_free();
         match self {
             Self::Region { path, slot, .. } => {
                 let want = match &g.at {
@@ -1130,6 +1305,7 @@ impl Canonical {
         attempt: u32,
         cached: Option<&mut RegionFile>,
     ) -> io::Result<()> {
+        assert_core_free();
         match self {
             Self::Region { path, chunk, slot } => {
                 let (raw, external) = match &g.at {
@@ -1200,6 +1376,7 @@ impl Canonical {
 
     /// Step 5: fsync the file and its folder, through the held handle or a fresh one.
     fn force(&self, cached: Option<&RegionFile>) -> io::Result<()> {
+        assert_core_free();
         match (self, cached) {
             (Self::Region { .. }, Some(region)) => region.force_with_directory(),
             (Self::Region { path, .. }, None) => region::force_path(path),
@@ -1426,19 +1603,56 @@ impl GroupPublication {
     }
 }
 
-/// The only component that publishes: the authority, its log, and the outcomes the game drains.
+/// The only component that publishes: the log behind the publisher lock, and the authority and the outcomes the game drains behind the state lock; no disk or log work runs under the state lock.
 #[derive(Debug)]
 pub struct WorldOwnership {
     layout: WorldLayout,
+    log: Mutex<LogState>,
+    state: Mutex<WorldCore>,
+    // Mirrors `LogState::pending_update.is_some()`, written only under the publisher lock.
+    repair_pending: AtomicBool,
+}
+
+#[derive(Debug)]
+struct LogState {
     log: OwnershipLog,
+    pending_update: Option<PendingTreeUpdate>,
+}
+
+/// A tree update whose log force failed: its entries may have survived from `offset_before`, and the trees wait for them before the next protocol step.
+#[derive(Clone, Copy, Debug)]
+struct PendingTreeUpdate {
+    offset_before: u64,
+}
+
+/// The authority and its bookkeeping, behind the state lock.
+#[derive(Debug)]
+pub struct WorldCore {
     authority: OwnershipAuthority,
     unretired: BTreeSet<CommitId>, // LOOKUP
     outcomes: VecDeque<WriteOutcome>,
     // Bumped whenever a region header is installed through a handle other than its cached one.
     region_epochs: BTreeMap<PhysicalSaveFile, u64>, // LOOKUP
-    // Records a group commit fenced and decides with this lock released; nobody else reconciles them meanwhile.
+    // Records a group commit fenced and decides with the publisher lock released; nobody else reconciles them meanwhile.
     in_flight: BTreeSet<SaveFile>, // LOOKUP
     published: Arc<Condvar>,
+}
+
+fn lock_core(state: &Mutex<WorldCore>) -> LockResult<CoreGuard<'_>> {
+    assert_core_free();
+    match state.lock() {
+        Ok(guard) => Ok(CoreGuard::from_guard(guard)),
+        Err(poisoned) => Err(PoisonError::new(CoreGuard::from_guard(
+            poisoned.into_inner(),
+        ))),
+    }
+}
+
+fn is_tree_entry(entry: &LogEntry) -> bool {
+    matches!(
+        entry,
+        LogEntry::HandoffOpen { .. } | LogEntry::Retarget { .. } | LogEntry::Cancelled { .. }
+    )
 }
 
 impl WorldOwnership {
@@ -1467,30 +1681,214 @@ impl WorldOwnership {
         }
         Ok(Self {
             layout,
-            log,
-            authority,
-            unretired,
-            outcomes: VecDeque::new(),
-            region_epochs: BTreeMap::new(),
-            in_flight: BTreeSet::new(),
-            published: Arc::new(Condvar::new()),
+            log: Mutex::new(LogState {
+                log,
+                pending_update: None,
+            }),
+            state: Mutex::new(WorldCore {
+                authority,
+                unretired,
+                outcomes: VecDeque::new(),
+                region_epochs: BTreeMap::new(),
+                in_flight: BTreeSet::new(),
+                published: Arc::new(Condvar::new()),
+            }),
+            repair_pending: AtomicBool::new(false),
         })
     }
 
     pub fn shared(self) -> SharedOwnership {
-        Arc::new(Mutex::new(self))
+        Arc::new(self)
     }
 
     pub fn layout(&self) -> &WorldLayout {
         &self.layout
     }
 
-    pub fn authority(&self) -> &OwnershipAuthority {
-        &self.authority
+    /// Whether a failed tree update waits for `Publisher::ensure_synced`, read without the publisher lock; while false, the state lock alone shows every forced tree entry.
+    pub fn has_pending_repair(&self) -> bool {
+        self.repair_pending.load(Ordering::Acquire)
     }
 
-    pub fn log(&self) -> &OwnershipLog {
-        &self.log
+    /// The publisher lock, always taken before the state lock; a poisoned lock still hands its publisher back.
+    pub fn lock(&self) -> LockResult<Publisher<'_>> {
+        assert_core_free();
+        let (log, poisoned) = match self.log.lock() {
+            Ok(log) => (log, false),
+            Err(poisoned) => (poisoned.into_inner(), true),
+        };
+        let publisher = Publisher {
+            log: LogHold::Locked(log),
+            state: &self.state,
+            layout: &self.layout,
+            repair_pending: &self.repair_pending,
+        };
+        if poisoned {
+            Err(PoisonError::new(publisher))
+        } else {
+            Ok(publisher)
+        }
+    }
+
+    /// The state lock alone: reads and state-only changes that never wait on a log force.
+    pub fn state(&self) -> LockResult<CoreGuard<'_>> {
+        lock_core(&self.state)
+    }
+
+    /// The state lock once no group commit holds `file`.
+    pub(crate) fn wait_while_publishing(&self, file: &SaveFile) -> LockResult<CoreGuard<'_>> {
+        self.wait_core(|core| core.publishing(file))
+    }
+
+    /// The state lock once no group commit holds a record of `physical`.
+    pub(crate) fn wait_while_publishing_physical(
+        &self,
+        physical: &PhysicalSaveFile,
+    ) -> LockResult<CoreGuard<'_>> {
+        self.wait_core(|core| core.publishing_physical(physical))
+    }
+
+    fn wait_core(&self, busy: impl Fn(&WorldCore) -> bool) -> LockResult<CoreGuard<'_>> {
+        assert_core_free();
+        let guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                return Err(PoisonError::new(CoreGuard::from_guard(
+                    poisoned.into_inner(),
+                )));
+            }
+        };
+        let signal = Arc::clone(&guard.published);
+        match signal.wait_while(guard, |core| busy(core)) {
+            Ok(guard) => Ok(CoreGuard::from_guard(guard)),
+            Err(poisoned) => Err(PoisonError::new(CoreGuard::from_guard(
+                poisoned.into_inner(),
+            ))),
+        }
+    }
+
+    /// The publisher of a world nobody else holds, without locking its log.
+    pub fn publisher(&mut self) -> Publisher<'_> {
+        Publisher {
+            log: LogHold::Owned(self.log.get_mut().unwrap_or_else(PoisonError::into_inner)),
+            state: &self.state,
+            layout: &self.layout,
+            repair_pending: &self.repair_pending,
+        }
+    }
+
+    pub fn publish_region(
+        &mut self,
+        file: &SaveFile,
+        region: &mut RegionFile,
+        change: RegionChange<'_>,
+        candidate: Option<PublicationCandidate>,
+    ) -> Published {
+        self.publisher()
+            .publish_region(file, region, change, candidate)
+    }
+
+    pub fn stage_group(
+        &mut self,
+        inputs: Vec<GroupInput<'_>>,
+        regions: &mut [&mut RegionFile],
+    ) -> Vec<GroupPublication> {
+        self.publisher().stage_group(inputs, regions)
+    }
+
+    pub fn submit_group(
+        &mut self,
+        group: &mut [GroupPublication],
+        regions: &mut [&mut RegionFile],
+    ) {
+        self.publisher().submit_group(group, regions)
+    }
+
+    pub fn decide_group(
+        &mut self,
+        group: &mut [GroupPublication],
+        regions: &mut [&mut RegionFile],
+    ) {
+        self.publisher().decide_group(group, regions)
+    }
+
+    pub fn reconcile_open(&mut self) -> Vec<(CommitId, io::Result<Reconciled>)> {
+        self.publisher().reconcile_open()
+    }
+
+    pub fn drain(&mut self) -> Vec<CommitId> {
+        self.publisher().drain()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate_io(&mut self, gate: Arc<IoGate>) {
+        self.log
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .log
+            .gate = Some(gate);
+    }
+}
+
+/// The state lock: reads, and the state-only changes a reader may make without the publisher lock.
+pub struct CoreGuard<'a>(MutexGuard<'a, WorldCore>);
+
+impl<'a> CoreGuard<'a> {
+    fn from_guard(guard: MutexGuard<'a, WorldCore>) -> Self {
+        #[cfg(debug_assertions)]
+        HELD_CORE.set(HELD_CORE.get() + 1);
+        Self(guard)
+    }
+
+    pub fn reserve_target(&mut self, file: &SaveFile) -> RecordGen {
+        self.0.reserve_target(file)
+    }
+
+    pub fn drain_outcomes(&mut self) -> Vec<WriteOutcome> {
+        self.0.drain_outcomes()
+    }
+
+    /// Ends the group commit of `files` and wakes their readers; ending one twice is harmless.
+    pub(crate) fn end_publishing(&mut self, files: &[SaveFile]) {
+        self.0.end_publishing(files)
+    }
+}
+
+impl Deref for CoreGuard<'_> {
+    type Target = WorldCore;
+
+    fn deref(&self) -> &WorldCore {
+        &self.0
+    }
+}
+
+impl Drop for CoreGuard<'_> {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        HELD_CORE.set(HELD_CORE.get() - 1);
+    }
+}
+
+/// The publisher's only mutable view of the state; never held across a log, disk or lock call.
+struct CoreMutGuard<'a>(CoreGuard<'a>);
+
+impl Deref for CoreMutGuard<'_> {
+    type Target = WorldCore;
+
+    fn deref(&self) -> &WorldCore {
+        &self.0.0
+    }
+}
+
+impl DerefMut for CoreMutGuard<'_> {
+    fn deref_mut(&mut self) -> &mut WorldCore {
+        &mut self.0.0
+    }
+}
+
+impl WorldCore {
+    pub fn authority(&self) -> &OwnershipAuthority {
+        &self.authority
     }
 
     pub fn reserve_target(&mut self, file: &SaveFile) -> RecordGen {
@@ -1502,7 +1900,7 @@ impl WorldOwnership {
         self.authority.blocks_readers(file)
     }
 
-    /// Whether a group commit holds `file` between its staging and its decision; a reader waits on `published_signal` until it ends.
+    /// Whether a group commit holds `file` between its staging and its decision; a reader waits in `wait_while_publishing` until it ends.
     pub fn publishing(&self, file: &SaveFile) -> bool {
         self.in_flight.contains(file)
     }
@@ -1514,13 +1912,8 @@ impl WorldOwnership {
             .any(|file| file.physical_file() == *physical)
     }
 
-    /// Notified, under this world's own lock, whenever a group commit ends.
-    pub fn published_signal(&self) -> Arc<Condvar> {
-        Arc::clone(&self.published)
-    }
-
     /// Ends the group commit of `files` and wakes their readers; ending one twice is harmless.
-    pub fn end_publishing<'a>(&mut self, files: impl IntoIterator<Item = &'a SaveFile>) {
+    pub(crate) fn end_publishing(&mut self, files: &[SaveFile]) {
         // ORDER-FREE: removals commute
         for file in files {
             self.in_flight.remove(file);
@@ -1528,44 +1921,14 @@ impl WorldOwnership {
         self.published.notify_all();
     }
 
-    /// The reader fence: every undecided publication of `file` is reconciled first; one that stays undecided refuses the read.
-    pub fn settle_readers(&mut self, file: &SaveFile) -> io::Result<()> {
-        for id in self.authority.reconcile_order() {
-            let named = self
-                .authority
-                .publications()
-                .intent(id)
-                .is_some_and(|intent| intent.target.file == *file);
-            if named {
-                self.reconcile(id)?;
-            }
-        }
-        if self.blocks_readers(file) {
-            return Err(io::Error::other(
-                "a publication of this record is undecided",
-            ));
-        }
-        Ok(())
+    fn end_flight(&mut self, file: &SaveFile) {
+        self.in_flight.remove(file);
+        self.published.notify_all();
     }
 
-    /// The reconnect barrier of a destination record: `settle_readers`, then every undecided publication that names a handoff still open toward it.
-    pub fn settle_handoffs_to(&mut self, file: &SaveFile) -> io::Result<()> {
-        self.settle_readers(file)?;
-        let open = self.authority.open_handoffs_to(file);
-        if open.is_empty() {
-            return Ok(());
-        }
-        for id in self.authority.reconcile_order() {
-            let names_open = self
-                .authority
-                .publications()
-                .intent(id)
-                .is_some_and(|intent| names_any(intent, &open));
-            if names_open {
-                self.reconcile(id)?;
-            }
-        }
-        Ok(())
+    fn unfence(&mut self, file: &SaveFile, id: CommitId) {
+        self.authority.release_fence(file, id);
+        self.end_flight(file);
     }
 
     /// Active holds, retirements and incoming receipts touching `file`.
@@ -1617,24 +1980,48 @@ impl WorldOwnership {
         out
     }
 
-    /// Save-all compaction of the log; true when entries were dropped.
-    pub fn compact_log(&mut self) -> io::Result<bool> {
-        self.log.compact()
+    /// Whether a region record may join a group commit: no tree obligations and no durable tree copy in its current generation, so no handoff it names can move between its intent and its decision.
+    pub fn groups(&self, file: &SaveFile, candidate: Option<&PublicationCandidate>) -> bool {
+        if candidate.is_some_and(|c| !c.obligations.is_empty()) {
+            return false;
+        }
+        let Some(seq) = self.authority.publications().last_decided_seq(file) else {
+            return true;
+        };
+        let current = RecordGen {
+            file: file.clone(),
+            seq,
+        };
+        let from = OccurrenceRef {
+            r#gen: current.clone(),
+            path: OccPath::new(),
+            root_uuid: [i32::MIN; 4],
+        };
+        !self
+            .authority
+            .trees
+            .lineage
+            .range(from..)
+            .take_while(|(occ, _)| occ.r#gen == current)
+            .any(|(_, state)| matches!(state, LineageState::Durable { .. }))
     }
 
-    /// `settle_readers` for every record of one physical region, before its header is listed.
-    pub fn settle_physical(&mut self, physical: &PhysicalSaveFile) -> io::Result<()> {
-        let files: BTreeSet<SaveFile> = self // LOOKUP
-            .authority
-            .reconcile_order()
-            .into_iter()
-            .filter_map(|id| self.authority.publications().intent(id))
-            .map(|intent| intent.target.file.clone())
-            .filter(|file| file.physical_file() == *physical)
-            .collect();
-        // ORDER-FREE: sorted keys
-        for file in &files {
-            self.settle_readers(file)?;
+    /// The outcomes posted since the last drain, bounded to the most recent entries.
+    pub fn drain_outcomes(&mut self) -> Vec<WriteOutcome> {
+        Vec::from(std::mem::take(&mut self.outcomes))
+    }
+
+    /// Replays a failed tree update's surviving entries as `open` replays them, all or none.
+    fn replay_surviving(&mut self, surviving: &[LogEntry]) -> io::Result<()> {
+        let confirmed = self.authority.trees.clone();
+        for entry in surviving.iter().filter(|entry| is_tree_entry(entry)) {
+            if let Err(why) = self.authority.replay_tree_entry(entry) {
+                self.authority.trees = confirmed;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("ownership log tree entry refused on replay: {why:?}"),
+                ));
+            }
         }
         Ok(())
     }
@@ -1663,49 +2050,16 @@ impl WorldOwnership {
         pins
     }
 
-    /// The physical region's one publication boundary: a cached header is resynchronized and every pin carried before it serves a read or an allocation.
-    pub fn admit_region(
-        &self,
-        physical: &PhysicalSaveFile,
-        region: &mut RegionFile,
-    ) -> io::Result<()> {
+    /// The epoch and pins a cached header of `physical` is admitted against.
+    fn admission(&self, physical: &PhysicalSaveFile) -> (u64, Vec<u32>) {
         let epoch = self.region_epochs.get(physical).copied().unwrap_or(0);
-        region.admit(epoch, &self.region_pins(physical))
+        (epoch, self.region_pins(physical))
     }
 
     fn invalidate_region(&mut self, file: &SaveFile) {
         if matches!(file, SaveFile::Region { .. }) {
             *self.region_epochs.entry(file.physical_file()).or_default() += 1;
         }
-    }
-
-    /// The outcomes posted since the last drain, bounded to the most recent entries.
-    pub fn drain_outcomes(&mut self) -> Vec<WriteOutcome> {
-        Vec::from(std::mem::take(&mut self.outcomes))
-    }
-
-    /// Runs a tree operation on the authority and makes the log entries it queued durable.
-    pub fn update<R>(&mut self, f: impl FnOnce(&mut OwnershipAuthority) -> R) -> io::Result<R> {
-        let out = f(&mut self.authority);
-        self.flush_pending()?;
-        Ok(out)
-    }
-
-    fn flush_pending(&mut self) -> io::Result<()> {
-        if self.authority.pending_log.is_empty() {
-            return Ok(());
-        }
-        self.log.ensure_open()?;
-        let fresh: Vec<LogEntry> = self
-            .authority
-            .pending_log
-            .iter()
-            .filter(|entry| !matches!(entry, LogEntry::Intent(i) if self.log.has_intent(i.id)))
-            .cloned()
-            .collect();
-        self.log.append(&fresh)?;
-        self.authority.pending_log.clear();
-        Ok(())
     }
 
     fn push_outcome(&mut self, outcome: WriteOutcome) {
@@ -1742,30 +2096,6 @@ impl WorldOwnership {
         })
     }
 
-    /// Cleans up and retires every earlier decided publication of `file` before a successor stages anything.
-    fn settle_predecessors(&mut self, file: &SaveFile) -> Result<(), CommitId> {
-        let earlier: Vec<CommitId> = self
-            .unretired
-            .iter()
-            .copied()
-            .filter(|id| {
-                self.authority
-                    .publications()
-                    .intent(*id)
-                    .is_some_and(|i| i.target.file == *file)
-            })
-            .collect();
-        for id in earlier {
-            if self.authority.publications().decision(id).is_none() && self.reconcile(id).is_err() {
-                return Err(id);
-            }
-            if self.cleanup(id).is_err() {
-                return Err(id);
-            }
-        }
-        Ok(())
-    }
-
     /// The candidate's target, refused when it names another record or one already superseded.
     fn candidate_target(
         &mut self,
@@ -1785,6 +2115,438 @@ impl WorldOwnership {
         (!superseded).then_some(target)
     }
 
+    /// Carries every durable tree copy of the overwritten generation that no hold names and the snapshot still holds, at its exact index path.
+    fn hold_unheld_roots(&self, occurrences: &OccurrenceIndex, intent: &mut PublishIntent) {
+        let file = &intent.target.file;
+        let Some(seq) = self.authority.publications().last_decided_seq(file) else {
+            return;
+        };
+        let overwritten = RecordGen {
+            file: file.clone(),
+            seq,
+        };
+        let from = OccurrenceRef {
+            r#gen: overwritten.clone(),
+            path: OccPath::new(),
+            root_uuid: [i32::MIN; 4],
+        };
+        let trees = &self.authority.trees;
+        for (occ, state) in trees.lineage.range(from..) {
+            if occ.r#gen != overwritten {
+                break;
+            }
+            let LineageState::Durable { handoff } = state else {
+                continue;
+            };
+            if intent.holds.iter().any(|held| held.previous == *occ) {
+                continue;
+            }
+            let (Some(record), Some((occurrence, _))) = (
+                trees.handoffs.get(handoff),
+                occurrences.occurrence(&intent.target, &occ.root_uuid),
+            ) else {
+                continue;
+            };
+            intent.holds.push(HeldOccurrence {
+                handoff: *handoff,
+                assign: record.active,
+                previous: occ.clone(),
+                occurrence,
+            });
+        }
+    }
+
+    /// Whether this publication's generation is the record's authoritative one: not superseded by a newer durable generation and no later install of the record unresolved.
+    fn owns_canonical(&self, intent: &PublishIntent) -> bool {
+        let file = &intent.target.file;
+        let superseded = self
+            .authority
+            .publications()
+            .last_decided_seq(file)
+            .is_some_and(|durable| durable > intent.target.seq);
+        let later_open = self
+            .unretired
+            .iter()
+            .filter(|other| **other != intent.id)
+            .filter_map(|other| self.authority.publications().intent(*other))
+            .any(|other| other.target.file == *file && other.target.seq > intent.target.seq);
+        !superseded && !later_open
+    }
+}
+
+/// A tree-only view of the authority inside `Publisher::update`: it plans handoff moves against the trees plus its queued entries and never touches publications or fences.
+pub struct TreeUpdate<'a> {
+    authority: &'a OwnershipAuthority,
+    // The authority's trees with `queued` applied, built only when a plan follows a queued entry.
+    staged: Option<TreeState>,
+    queued: Vec<LogEntry>,
+}
+
+impl<'a> TreeUpdate<'a> {
+    pub fn publications(&self) -> &OwnershipState {
+        self.authority.publications()
+    }
+
+    /// The trees with this update's queued entries applied.
+    pub fn trees(&mut self) -> &TreeState {
+        if self.staged.is_none() && !self.queued.is_empty() {
+            let mut staged = self.authority.trees().clone();
+            let mut scratch = Vec::new();
+            let mut tracker = HandoffTracker::new(&mut staged, &mut scratch);
+            for entry in &self.queued {
+                tracker.apply(entry);
+            }
+            self.staged = Some(staged);
+        }
+        self.staged.as_ref().unwrap_or(self.authority.trees())
+    }
+
+    fn queue(&mut self, entry: LogEntry) {
+        if let Some(staged) = &mut self.staged {
+            HandoffTracker::new(staged, &mut Vec::new()).apply(&entry);
+        }
+        self.queued.push(entry);
+    }
+
+    pub fn begin(
+        &mut self,
+        source: OccurrenceRef,
+        nodes: SmallVec<[Uuid; 4]>,
+        to: SaveFile,
+    ) -> Result<(HandoffGen, AssignmentToken), RetargetRefusal> {
+        let (handoff, assign, _) = self.begin_with_transition(source, nodes, to)?;
+        Ok((handoff, assign))
+    }
+
+    pub fn begin_with_transition(
+        &mut self,
+        source: OccurrenceRef,
+        nodes: SmallVec<[Uuid; 4]>,
+        to: SaveFile,
+    ) -> Result<(HandoffGen, AssignmentToken, HandoffTransition), RetargetRefusal> {
+        let authority: &'a OwnershipAuthority = self.authority;
+        let planned = plan_begin(authority.publications(), self.trees(), source, nodes, to)?;
+        self.queue(planned.entry);
+        Ok((planned.handoff, planned.assign, planned.transition))
+    }
+
+    pub fn retarget(
+        &mut self,
+        handoff: HandoffGen,
+        to: SaveFile,
+    ) -> Result<(AssignmentToken, HandoffTransition), RetargetRefusal> {
+        let authority: &'a OwnershipAuthority = self.authority;
+        let planned = plan_retarget(authority.publications(), self.trees(), handoff, to)?;
+        self.queue(planned.entry);
+        Ok((planned.assign, planned.transition))
+    }
+}
+
+enum LogHold<'a> {
+    Locked(MutexGuard<'a, LogState>),
+    Owned(&'a mut LogState),
+}
+
+impl Deref for LogHold<'_> {
+    type Target = LogState;
+
+    fn deref(&self) -> &LogState {
+        match self {
+            Self::Locked(guard) => guard,
+            Self::Owned(state) => state,
+        }
+    }
+}
+
+impl DerefMut for LogHold<'_> {
+    fn deref_mut(&mut self) -> &mut LogState {
+        match self {
+            Self::Locked(guard) => guard,
+            Self::Owned(state) => state,
+        }
+    }
+}
+
+/// Why `commit` refused a request before anything was published.
+enum CommitRefusal {
+    Obligation(ObligationRefusal),
+    Uncertain(CommitId),
+}
+
+impl Request<'_> {
+    /// Drops the request's staged sectors and pinned inputs.
+    fn abandon(&mut self) {
+        assert_core_free();
+        if let (Some(region), Some(staged)) = (self.cached.as_deref_mut(), &self.staged) {
+            region.abandon(staged);
+        }
+        for g in [&self.old, &self.prepared] {
+            if let Some(pinned) = pinned_of(g) {
+                let _ = region::remove_file_if_exists(pinned);
+            }
+        }
+    }
+}
+
+/// The publisher lock: the log and every protocol step; the state lock is taken only around in-memory work.
+pub struct Publisher<'a> {
+    log: LogHold<'a>,
+    state: &'a Mutex<WorldCore>,
+    layout: &'a WorldLayout,
+    repair_pending: &'a AtomicBool,
+}
+
+impl<'a> Publisher<'a> {
+    pub fn layout(&self) -> &WorldLayout {
+        self.layout
+    }
+
+    /// A read of the state; drop it before the next call on this publisher.
+    pub fn state(&self) -> CoreGuard<'_> {
+        lock_core(self.state).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn core_mut(&mut self) -> CoreMutGuard<'_> {
+        CoreMutGuard(lock_core(self.state).unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Settles a tree update whose log force failed; every protocol step starts with it.
+    pub fn ensure_synced(&mut self) -> io::Result<()> {
+        self.resolve_pending_update()
+    }
+
+    fn resolve_pending_update(&mut self) -> io::Result<()> {
+        let Some(pending) = self.log.pending_update else {
+            return Ok(());
+        };
+        let surviving = self.log.log.surviving_from(pending.offset_before)?;
+        self.core_mut().replay_surviving(&surviving)?;
+        self.log.pending_update = None;
+        self.repair_pending.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Entries from `offset_before` may have survived a failed force; the trees wait for them in `ensure_synced`.
+    fn await_repair(&mut self, offset_before: u64) {
+        self.log.pending_update = Some(PendingTreeUpdate { offset_before });
+        self.repair_pending.store(true, Ordering::Release);
+    }
+
+    /// A test's `RecordForce` gate; always passes outside tests.
+    fn record_force_gate(&self) -> io::Result<()> {
+        #[cfg(test)]
+        gate_pass(&self.log.log.gate, GatePoint::RecordForce)?;
+        Ok(())
+    }
+
+    /// Plans a tree operation against the unchanged trees, forces the entries it queued, then applies them; state readers see its trees only once that force succeeded, and a refused or read-only update copies no trees.
+    pub fn update<R>(&mut self, f: impl FnOnce(&mut TreeUpdate<'_>) -> R) -> io::Result<R> {
+        self.resolve_pending_update()?;
+        self.flush_pending()?;
+        let (out, queued, staged) = {
+            let core = self.state();
+            let mut update = TreeUpdate {
+                authority: &core.authority,
+                staged: None,
+                queued: Vec::new(),
+            };
+            let out = f(&mut update);
+            (out, update.queued, update.staged)
+        };
+        if queued.is_empty() {
+            return Ok(out);
+        }
+        self.log.log.ensure_open()?;
+        let offset_before = self.log.log.len();
+        if let Err(error) = self.log.log.append(&queued) {
+            self.await_repair(offset_before);
+            return Err(error);
+        }
+        let applied = {
+            let mut core = self.core_mut();
+            match staged {
+                Some(staged) => {
+                    core.authority.trees = staged;
+                    Ok(())
+                }
+                None => queued
+                    .iter()
+                    .try_for_each(|entry| core.authority.replay_tree_entry(entry)),
+            }
+        };
+        applied.map(|()| out).map_err(|why| {
+            self.await_repair(offset_before);
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("a forced tree entry was refused on apply: {why:?}"),
+            )
+        })
+    }
+
+    fn flush_pending(&mut self) -> io::Result<()> {
+        self.resolve_pending_update()?;
+        let queued = {
+            let core = self.core_mut();
+            if core.authority.pending_log.is_empty() {
+                return Ok(());
+            }
+            core.authority.pending_log.clone()
+        };
+        self.log.log.ensure_open()?;
+        let fresh: Vec<LogEntry> = queued
+            .into_iter()
+            .filter(|entry| !matches!(entry, LogEntry::Intent(i) if self.log.log.has_intent(i.id)))
+            .collect();
+        self.log.log.append(&fresh)?;
+        self.core_mut().authority.pending_log.clear();
+        Ok(())
+    }
+
+    pub fn reserve_target(&mut self, file: &SaveFile) -> RecordGen {
+        self.core_mut().reserve_target(file)
+    }
+
+    pub fn file_obligations(&mut self, file: &SaveFile) -> FileObligations {
+        self.state().file_obligations(file)
+    }
+
+    pub fn publishing(&mut self, file: &SaveFile) -> bool {
+        self.state().publishing(file)
+    }
+
+    pub fn publishing_physical(&mut self, physical: &PhysicalSaveFile) -> bool {
+        self.state().publishing_physical(physical)
+    }
+
+    pub fn groups(&mut self, file: &SaveFile, candidate: Option<&PublicationCandidate>) -> bool {
+        self.state().groups(file, candidate)
+    }
+
+    pub fn drain_outcomes(&mut self) -> Vec<WriteOutcome> {
+        self.core_mut().drain_outcomes()
+    }
+
+    fn post(&mut self, published: Published) -> Published {
+        self.core_mut().post(published)
+    }
+
+    fn rolled_back(&mut self, file: &SaveFile, kind: io::ErrorKind) -> Published {
+        self.core_mut().rolled_back(file, kind)
+    }
+
+    fn rollback_of(&self, file: &SaveFile, kind: io::ErrorKind) -> Published {
+        self.state().rollback_of(file, kind)
+    }
+
+    /// The reader fence: every undecided publication of `file` is reconciled first; one that stays undecided refuses the read.
+    pub fn settle_readers(&mut self, file: &SaveFile) -> io::Result<()> {
+        self.resolve_pending_update()?;
+        let order = self.state().authority.reconcile_order();
+        for id in order {
+            let named = self
+                .state()
+                .authority
+                .publications()
+                .intent(id)
+                .is_some_and(|intent| intent.target.file == *file);
+            if named {
+                self.reconcile(id)?;
+            }
+        }
+        if self.state().blocks_readers(file) {
+            return Err(io::Error::other(
+                "a publication of this record is undecided",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The reconnect barrier of a destination record: `settle_readers`, then every undecided publication that names a handoff still open toward it.
+    pub fn settle_handoffs_to(&mut self, file: &SaveFile) -> io::Result<()> {
+        self.settle_readers(file)?;
+        let open = self.state().authority.open_handoffs_to(file);
+        if open.is_empty() {
+            return Ok(());
+        }
+        let order = self.state().authority.reconcile_order();
+        for id in order {
+            let names_open = self
+                .state()
+                .authority
+                .publications()
+                .intent(id)
+                .is_some_and(|intent| names_any(intent, &open));
+            if names_open {
+                self.reconcile(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Save-all compaction of the log; true when entries were dropped.
+    pub fn compact_log(&mut self) -> io::Result<bool> {
+        self.resolve_pending_update()?;
+        self.log.log.compact()
+    }
+
+    /// `settle_readers` for every record of one physical region, before its header is listed.
+    pub fn settle_physical(&mut self, physical: &PhysicalSaveFile) -> io::Result<()> {
+        self.resolve_pending_update()?;
+        let core = self.state();
+        let files: BTreeSet<SaveFile> = core // LOOKUP
+            .authority
+            .reconcile_order()
+            .into_iter()
+            .filter_map(|id| core.authority.publications().intent(id))
+            .map(|intent| intent.target.file.clone())
+            .filter(|file| file.physical_file() == *physical)
+            .collect();
+        drop(core);
+        // ORDER-FREE: sorted keys
+        for file in &files {
+            self.settle_readers(file)?;
+        }
+        Ok(())
+    }
+
+    /// The physical region's one publication boundary: a cached header is resynchronized and every pin carried before it serves a read or an allocation.
+    pub fn admit_region(
+        &self,
+        physical: &PhysicalSaveFile,
+        region: &mut RegionFile,
+    ) -> io::Result<()> {
+        let (epoch, pins) = self.state().admission(physical);
+        assert_core_free();
+        region.admit(epoch, &pins)
+    }
+
+    /// Cleans up and retires every earlier decided publication of `file` before a successor stages anything.
+    fn settle_predecessors(&mut self, file: &SaveFile) -> Result<(), CommitId> {
+        let earlier: Vec<CommitId> = {
+            let core = self.state();
+            core.unretired
+                .iter()
+                .copied()
+                .filter(|id| {
+                    core.authority
+                        .publications()
+                        .intent(*id)
+                        .is_some_and(|i| i.target.file == *file)
+                })
+                .collect()
+        };
+        for id in earlier {
+            let undecided = self.state().authority.publications().decision(id).is_none();
+            if undecided && self.reconcile(id).is_err() {
+                return Err(id);
+            }
+            if self.cleanup(id).is_err() {
+                return Err(id);
+            }
+        }
+        Ok(())
+    }
+
     /// Publishes one region record: steps 1 and 2 stage and pin, then the shared protocol of steps 3 to 8.
     pub fn publish_region(
         &mut self,
@@ -1793,6 +2555,9 @@ impl WorldOwnership {
         change: RegionChange<'_>,
         candidate: Option<PublicationCandidate>,
     ) -> Published {
+        if let Err(e) = self.resolve_pending_update() {
+            return self.rolled_back(file, e.kind());
+        }
         let SaveFile::Region {
             chunk_x, chunk_z, ..
         } = file
@@ -1821,13 +2586,18 @@ impl WorldOwnership {
         if let Err(e) = self.admit_region(&file.physical_file(), region) {
             return self.rolled_back(file, e.kind());
         }
-        let id = self.authority.fresh_commit();
-        let Some(target) = self.candidate_target(file, candidate.as_ref()) else {
+        let (id, target) = {
+            let mut core = self.core_mut();
+            let id = core.authority.fresh_commit();
+            (id, core.candidate_target(file, candidate.as_ref()))
+        };
+        let Some(target) = target else {
             return self.rolled_back(file, io::ErrorKind::InvalidInput);
         };
         let (occurrences, obligations) = candidate
             .map(|c| (c.occurrences, c.obligations))
             .unwrap_or_default();
+        assert_core_free();
         let old_raw = match region.raw_slot(chunk) {
             Ok(raw) => raw,
             Err(e) => return self.rolled_back(file, e.kind()),
@@ -1841,19 +2611,22 @@ impl WorldOwnership {
             && old_raw.entry == 0
             && obligations.is_empty()
         {
+            let seq = self
+                .state()
+                .authority
+                .publications()
+                .last_decided_seq(file)
+                .unwrap_or(0);
             let kept = RecordGen {
                 file: file.clone(),
-                seq: self
-                    .authority
-                    .publications()
-                    .last_decided_seq(file)
-                    .unwrap_or(0),
+                seq,
             };
             return self.post(Published::plain(WriteOutcome::Durable {
                 file: file.clone(),
                 r#gen: kept,
             }));
         }
+        assert_core_free();
         let staged = match &change {
             RegionChange::Put(record) => match region.stage(chunk, record, id.0) {
                 Ok(staged) => Some(staged),
@@ -1949,38 +2722,22 @@ impl WorldOwnership {
         })
     }
 
-    /// Whether a region record may join a group commit: no tree obligations and no durable tree copy in its current generation, so no handoff it names can move between its intent and its decision.
-    pub fn groups(&self, file: &SaveFile, candidate: Option<&PublicationCandidate>) -> bool {
-        if candidate.is_some_and(|c| !c.obligations.is_empty()) {
-            return false;
-        }
-        let Some(seq) = self.authority.publications().last_decided_seq(file) else {
-            return true;
-        };
-        let current = RecordGen {
-            file: file.clone(),
-            seq,
-        };
-        let from = OccurrenceRef {
-            r#gen: current.clone(),
-            path: OccPath::new(),
-            root_uuid: [i32::MIN; 4],
-        };
-        !self
-            .authority
-            .trees
-            .lineage
-            .range(from..)
-            .take_while(|(occ, _)| occ.r#gen == current)
-            .any(|(_, state)| matches!(state, LineageState::Durable { .. }))
-    }
-
-    /// Group steps 1 and 2 under this lock: predecessors settled, each region admitted once, then every record fenced, staged unforced and pinned; one input per record, in order.
+    /// Group steps 1 and 2: predecessors settled, each region admitted once, then every record fenced, staged unforced and pinned; one input per record, in order.
     pub fn stage_group(
         &mut self,
         inputs: Vec<GroupInput<'_>>,
         regions: &mut [&mut RegionFile],
     ) -> Vec<GroupPublication> {
+        if let Err(error) = self.resolve_pending_update() {
+            return inputs
+                .into_iter()
+                .map(|input| GroupPublication {
+                    state: GroupState::done(self.rollback_of(&input.file, error.kind())),
+                    file: input.file,
+                    region: input.region,
+                })
+                .collect();
+        }
         let settled: Vec<_> = inputs
             .into_iter()
             .map(|input| {
@@ -2069,13 +2826,18 @@ impl WorldOwnership {
             candidate,
             ..
         } = input;
-        let id = self.authority.fresh_commit();
-        let Some(target) = self.candidate_target(&file, candidate.as_ref()) else {
+        let (id, target) = {
+            let mut core = self.core_mut();
+            let id = core.authority.fresh_commit();
+            (id, core.candidate_target(&file, candidate.as_ref()))
+        };
+        let Some(target) = target else {
             return GroupState::done(self.rollback_of(&file, io::ErrorKind::InvalidInput));
         };
         let (occurrences, obligations) = candidate
             .map(|c| (c.occurrences, c.obligations))
             .unwrap_or_default();
+        assert_core_free();
         let old_raw = match region.raw_slot(chunk) {
             Ok(raw) => raw,
             Err(e) => return GroupState::done(self.rollback_of(&file, e.kind())),
@@ -2088,33 +2850,43 @@ impl WorldOwnership {
             && old_raw.entry == 0
             && obligations.is_empty()
         {
+            let seq = self
+                .state()
+                .authority
+                .publications()
+                .last_decided_seq(&file)
+                .unwrap_or(0);
             let kept = RecordGen {
                 file: file.clone(),
-                seq: self
-                    .authority
-                    .publications()
-                    .last_decided_seq(&file)
-                    .unwrap_or(0),
+                seq,
             };
             return GroupState::done(Published::plain(WriteOutcome::Durable {
                 file,
                 r#gen: kept,
             }));
         }
-        if let Err(refusal) = self.authority.acquire_fence(&file, id) {
-            let (FenceRefusal::Held { by } | FenceRefusal::Uncertain { by }) = refusal;
+        let fenced_by = {
+            let mut core = self.core_mut();
+            match core.authority.acquire_fence(&file, id) {
+                Ok(()) => {
+                    core.in_flight.insert(file.clone());
+                    None
+                }
+                Err(FenceRefusal::Held { by } | FenceRefusal::Uncertain { by }) => Some(by),
+            }
+        };
+        if let Some(by) = fenced_by {
             return GroupState::done(Published::plain(WriteOutcome::Uncertain {
                 file,
                 commit: by,
             }));
         }
-        self.in_flight.insert(file.clone());
+        assert_core_free();
         let staged = match &change {
             RegionChange::Put(record) => match region.stage_unsynced(chunk, record, id.0) {
                 Ok(staged) => Some(staged),
                 Err(e) => {
-                    self.authority.release_fence(&file, id);
-                    self.in_flight.remove(&file);
+                    self.core_mut().unfence(&file, id);
                     return GroupState::done(self.rollback_of(&file, e.kind()));
                 }
             },
@@ -2197,15 +2969,15 @@ impl WorldOwnership {
                     id.0,
                 );
                 let _ = region::remove_file_if_exists(&pinned);
-                self.authority.release_fence(&file, id);
-                self.in_flight.remove(&file);
+                self.core_mut().unfence(&file, id);
                 GroupState::done(self.rollback_of(&file, e.kind()))
             }
         }
     }
 
-    /// Releases a fenced record nothing published: its staged sectors and pinned inputs go, its fence opens.
+    /// Releases a fenced record nothing published: its staged sectors and pinned inputs go first, then its fence opens.
     fn abandon_open(&mut self, file: &SaveFile, open: &OpenPublication, region: &mut RegionFile) {
+        assert_core_free();
         if let Some(staged) = &open.staged {
             region.abandon(staged);
         }
@@ -2214,16 +2986,22 @@ impl WorldOwnership {
                 let _ = region::remove_file_if_exists(pinned);
             }
         }
-        self.authority.release_fence(file, open.id);
-        self.in_flight.remove(file);
+        self.core_mut().unfence(file, open.id);
     }
 
-    /// Group step 3 under this lock: every forced record's intent submitted, then one log append and force for all of them.
+    /// Group step 3: every forced record's intent submitted, then one log append and force for all of them.
     pub fn submit_group(
         &mut self,
         group: &mut [GroupPublication],
         regions: &mut [&mut RegionFile],
     ) {
+        if let Err(error) = self.resolve_pending_update() {
+            for entry in group.iter_mut() {
+                if let Some(open) = entry.open_mut() {
+                    open.failure.get_or_insert_with(|| copied(&error));
+                }
+            }
+        }
         let mut submitted = false;
         for entry in group.iter_mut() {
             let GroupState::Open(open) = &mut entry.state else {
@@ -2243,11 +3021,18 @@ impl WorldOwnership {
                     holds: SmallVec::new(),
                 };
                 open.obligations.clone().install(&mut intent);
-                self.hold_unheld_roots(&open.occurrences, &mut intent);
-                match self.authority.submit(intent) {
-                    Ok(()) => {
+                let result = {
+                    let mut core = self.core_mut();
+                    core.hold_unheld_roots(&open.occurrences, &mut intent);
+                    let result = core.authority.submit(intent);
+                    if result.is_ok() {
                         // Live and replayed intents share one lifecycle: pinned and drained from submission until `Retired` is appended.
-                        self.unretired.insert(open.id);
+                        core.unretired.insert(open.id);
+                    }
+                    result
+                };
+                match result {
+                    Ok(()) => {
                         open.submitted = true;
                         submitted = true;
                         None
@@ -2283,49 +3068,73 @@ impl WorldOwnership {
         }
     }
 
-    /// Group steps 6 and 7 under this lock: every verified record's `Decided` in one log append and force, a failed one reconciled alone; then the group's readers wake and its outcomes post in order.
+    /// Group steps 6 and 7: every verified record's `Decided` in one log append and force, a failed one reconciled alone; then the group's readers wake and its outcomes post in order.
     pub fn decide_group(
         &mut self,
         group: &mut [GroupPublication],
         regions: &mut [&mut RegionFile],
     ) {
+        let ready = self
+            .resolve_pending_update()
+            .and_then(|()| self.log.log.ensure_open());
         let mut decisions = Vec::new();
-        let mut entries = Vec::new();
-        for (at, entry) in group.iter_mut().enumerate() {
-            let Some(open) = entry.open_mut() else {
-                continue;
-            };
-            if !open.submitted || open.failure.is_some() {
-                continue;
-            }
-            match self
-                .authority
-                .prepare_decision(open.id, Decision::Durable(open.target.clone()))
-            {
-                Ok(prepared) => {
-                    if self.log.decision_on_disk(open.id).is_none() {
-                        entries.push(prepared.entry());
+        match &ready {
+            Err(error) => {
+                for entry in group.iter_mut() {
+                    if let Some(open) = entry.open_mut()
+                        && open.submitted
+                        && open.failure.is_none()
+                    {
+                        open.failure = Some(copied(error));
                     }
-                    decisions.push((at, prepared));
                 }
-                Err(why) => open.failure = Some(refusal_error(why)),
+            }
+            Ok(()) => {
+                let mut core = self.core_mut();
+                for (at, entry) in group.iter_mut().enumerate() {
+                    let Some(open) = entry.open_mut() else {
+                        continue;
+                    };
+                    if !open.submitted || open.failure.is_some() {
+                        continue;
+                    }
+                    match core
+                        .authority
+                        .prepare_decision(open.id, Decision::Durable(open.target.clone()))
+                    {
+                        Ok(prepared) => decisions.push((at, prepared)),
+                        Err(why) => open.failure = Some(refusal_error(why)),
+                    }
+                }
             }
         }
-        let forced = self.log.append(&entries);
-        for (at, prepared) in decisions {
-            let Some(open) = group[at].open_mut() else {
-                continue;
-            };
-            let applied = match &forced {
-                Ok(()) => self
-                    .authority
-                    .apply_forced_decision(prepared.forced())
-                    .map_err(refusal_error),
-                Err(error) => Err(copied(error)),
-            };
-            match applied {
-                Ok(effects) => open.effects = Some(effects),
-                Err(error) => open.failure = Some(error),
+        let entries: Vec<LogEntry> = decisions
+            .iter()
+            .filter(|(_, prepared)| self.log.log.decision_on_disk(prepared.id()).is_none())
+            .map(|(_, prepared)| prepared.entry())
+            .collect();
+        let forced = if entries.is_empty() {
+            Ok(())
+        } else {
+            self.log.log.append(&entries)
+        };
+        if !decisions.is_empty() {
+            let mut core = self.core_mut();
+            for (at, prepared) in decisions {
+                let Some(open) = group[at].open_mut() else {
+                    continue;
+                };
+                let applied = match &forced {
+                    Ok(()) => core
+                        .authority
+                        .apply_forced_decision(prepared.forced())
+                        .map_err(refusal_error),
+                    Err(error) => Err(copied(error)),
+                };
+                match applied {
+                    Ok(effects) => open.effects = Some(effects),
+                    Err(error) => open.failure = Some(error),
+                }
             }
         }
         let mut touched = BTreeMap::<usize, PhysicalSaveFile>::new(); // LOOKUP
@@ -2347,9 +3156,12 @@ impl WorldOwnership {
                             .failure
                             .as_ref()
                             .map_or(io::ErrorKind::Other, io::Error::kind);
-                        self.in_flight.remove(&file);
-                        self.authority.mark_uncertain(open.id);
-                        self.invalidate_region(&file);
+                        {
+                            let mut core = self.core_mut();
+                            core.end_flight(&file);
+                            core.authority.mark_uncertain(open.id);
+                            core.invalidate_region(&file);
+                        }
                         match self.reconcile(open.id) {
                             Ok(Reconciled {
                                 decision: Decision::Durable(gen_),
@@ -2386,16 +3198,17 @@ impl WorldOwnership {
             entry.state = GroupState::done(published);
         }
         let files: Vec<SaveFile> = group.iter().map(|entry| entry.file.clone()).collect();
-        self.end_publishing(&files);
+        self.core_mut().end_publishing(&files);
         // ORDER-FREE: sorted keys
         for (at, physical) in touched {
             if let Err(e) = self.admit_region(&physical, &mut *regions[at]) {
                 log::warn!("Sunrise: a cached region header is not resynchronized: {e}");
             }
         }
+        let mut core = self.core_mut();
         for entry in group.iter() {
             if let GroupState::Done(published) = &entry.state {
-                self.push_outcome(published.outcome.clone());
+                core.push_outcome(published.outcome.clone());
             }
         }
     }
@@ -2407,6 +3220,9 @@ impl WorldOwnership {
         bytes: Option<&[u8]>,
         candidate: Option<PublicationCandidate>,
     ) -> Published {
+        if let Err(e) = self.resolve_pending_update() {
+            return self.rolled_back(file, e.kind());
+        }
         let canonical = match self.layout.canonical(file) {
             Ok(canonical @ Canonical::File { .. }) => canonical,
             _ => return self.rolled_back(file, io::ErrorKind::InvalidInput),
@@ -2418,13 +3234,18 @@ impl WorldOwnership {
                 commit,
             }));
         }
-        let id = self.authority.fresh_commit();
-        let Some(target) = self.candidate_target(file, candidate.as_ref()) else {
+        let (id, target) = {
+            let mut core = self.core_mut();
+            let id = core.authority.fresh_commit();
+            (id, core.candidate_target(file, candidate.as_ref()))
+        };
+        let Some(target) = target else {
             return self.rolled_back(file, io::ErrorKind::InvalidInput);
         };
         let (occurrences, obligations) = candidate
             .map(|c| (c.occurrences, c.obligations))
             .unwrap_or_default();
+        assert_core_free();
         let staged = (|| -> io::Result<(Generation, Generation)> {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
@@ -2499,103 +3320,60 @@ impl WorldOwnership {
         })
     }
 
-    /// Carries every durable tree copy of the overwritten generation that no hold names and the snapshot still holds, at its exact index path.
-    fn hold_unheld_roots(&self, occurrences: &OccurrenceIndex, intent: &mut PublishIntent) {
-        let file = &intent.target.file;
-        let Some(seq) = self.authority.publications().last_decided_seq(file) else {
-            return;
-        };
-        let overwritten = RecordGen {
-            file: file.clone(),
-            seq,
-        };
-        let from = OccurrenceRef {
-            r#gen: overwritten.clone(),
-            path: OccPath::new(),
-            root_uuid: [i32::MIN; 4],
-        };
-        let trees = &self.authority.trees;
-        for (occ, state) in trees.lineage.range(from..) {
-            if occ.r#gen != overwritten {
-                break;
-            }
-            let LineageState::Durable { handoff } = state else {
-                continue;
-            };
-            if intent.holds.iter().any(|held| held.previous == *occ) {
-                continue;
-            }
-            let (Some(record), Some((occurrence, _))) = (
-                trees.handoffs.get(handoff),
-                occurrences.occurrence(&intent.target, &occ.root_uuid),
-            ) else {
-                continue;
-            };
-            intent.holds.push(HeldOccurrence {
-                handoff: *handoff,
-                assign: record.active,
-                previous: occ.clone(),
-                occurrence,
-            });
-        }
-    }
-
-    fn abandon(&mut self, request: &mut Request<'_>) {
-        if let (Some(region), Some(staged)) = (request.cached.as_deref_mut(), &request.staged) {
-            region.abandon(staged);
-        }
-        for g in [&request.old, &request.prepared] {
-            if let Some(pinned) = pinned_of(g) {
-                let _ = region::remove_file_if_exists(pinned);
-            }
-        }
-    }
-
     /// Steps 3 to 8 for a prepared publication.
     fn commit(&mut self, mut request: Request<'_>) -> Published {
         let id = request.id;
         let file = request.target.file.clone();
-        let mut intent = PublishIntent {
-            id,
-            target: request.target.clone(),
-            old: request.old.clone(),
-            prepared: request.prepared.clone(),
-            receives: SmallVec::new(),
-            retires: SmallVec::new(),
-            holds: SmallVec::new(),
+        let refusal = {
+            let mut core = self.core_mut();
+            let mut intent = PublishIntent {
+                id,
+                target: request.target.clone(),
+                old: request.old.clone(),
+                prepared: request.prepared.clone(),
+                receives: SmallVec::new(),
+                retires: SmallVec::new(),
+                holds: SmallVec::new(),
+            };
+            request.obligations.clone().install(&mut intent);
+            core.hold_unheld_roots(&request.occurrences, &mut intent);
+            // `submit` checks obligations before the file fence, so this unfenced probe registers nothing.
+            if let Err(SubmitRefusal::Obligation(why)) = core.authority.submit(intent.clone()) {
+                Some(CommitRefusal::Obligation(why))
+            } else if let Err(refusal) = core.authority.acquire_fence(&file, id) {
+                let (FenceRefusal::Held { by } | FenceRefusal::Uncertain { by }) = refusal;
+                Some(CommitRefusal::Uncertain(by))
+            } else if core.authority.submit(intent).is_err() {
+                core.authority.release_fence(&file, id);
+                Some(CommitRefusal::Uncertain(id))
+            } else {
+                // Live and replayed intents share one lifecycle: pinned and drained from submission until `Retired` is appended.
+                core.unretired.insert(id);
+                None
+            }
         };
-        request.obligations.clone().install(&mut intent);
-        self.hold_unheld_roots(&request.occurrences, &mut intent);
-        // `submit` checks obligations before the file fence, so this unfenced probe registers nothing.
-        if let Err(SubmitRefusal::Obligation(why)) = self.authority.submit(intent.clone()) {
-            self.abandon(&mut request);
-            let mut refused = self.rolled_back(&file, io::ErrorKind::InvalidInput);
-            refused.refused.push(why);
-            return refused;
+        if let Some(refusal) = refusal {
+            request.abandon();
+            return match refusal {
+                CommitRefusal::Obligation(why) => {
+                    let mut refused = self.rolled_back(&file, io::ErrorKind::InvalidInput);
+                    refused.refused.push(why);
+                    refused
+                }
+                CommitRefusal::Uncertain(by) => {
+                    self.post(Published::plain(WriteOutcome::Uncertain {
+                        file,
+                        commit: by,
+                    }))
+                }
+            };
         }
-        if let Err(refusal) = self.authority.acquire_fence(&file, id) {
-            let (FenceRefusal::Held { by } | FenceRefusal::Uncertain { by }) = refusal;
-            self.abandon(&mut request);
-            return self.post(Published::plain(WriteOutcome::Uncertain {
-                file,
-                commit: by,
-            }));
-        }
-        if self.authority.submit(intent).is_err() {
-            self.authority.release_fence(&file, id);
-            self.abandon(&mut request);
-            return self.post(Published::plain(WriteOutcome::Uncertain {
-                file,
-                commit: id,
-            }));
-        }
-        // Live and replayed intents share one lifecycle: pinned and drained from submission until `Retired` is appended.
-        self.unretired.insert(id);
         let attempt = (|| -> io::Result<Reconciled> {
             self.flush_pending()?;
             request
                 .canonical
                 .install(&request.prepared, id, 0, request.cached.as_deref_mut())?;
+            self.record_force_gate()?;
             request.canonical.force(request.cached.as_deref())?;
             if !request.canonical.matches(&request.prepared)? {
                 return Err(io::Error::other("the prepared generation did not verify"));
@@ -2611,8 +3389,11 @@ impl WorldOwnership {
                 done.effects,
             ),
             Err(e) => {
-                self.authority.mark_uncertain(id);
-                self.invalidate_region(&file);
+                {
+                    let mut core = self.core_mut();
+                    core.authority.mark_uncertain(id);
+                    core.invalidate_region(&file);
+                }
                 match self.reconcile(id) {
                     Ok(Reconciled {
                         decision: Decision::Durable(gen_),
@@ -2645,9 +3426,8 @@ impl WorldOwnership {
                 }
             }
         };
-        if self.authority.may_cleanup(id)
-            && let Err(e) = self.cleanup(id)
-        {
+        let may_cleanup = self.state().authority.may_cleanup(id);
+        if may_cleanup && let Err(e) = self.cleanup(id) {
             log::warn!(
                 "Sunrise: ownership cleanup of commit {} is retried: {e}",
                 id.0
@@ -2668,14 +3448,16 @@ impl WorldOwnership {
     /// Makes one decision durable (`Decided` appended and fsynced) and only then applies it to the authority.
     fn decide(&mut self, id: CommitId, outcome: Decision) -> io::Result<Reconciled> {
         let prepared = self
+            .core_mut()
             .authority
             .prepare_decision(id, outcome.clone())
             .map_err(refusal_error)?;
-        if self.log.decision_on_disk(id).is_none() {
-            let entry = prepared.entry();
-            self.log.append(&[entry])?;
+        self.log.log.ensure_open()?;
+        if self.log.log.decision_on_disk(id).is_none() {
+            self.log.log.append(&[prepared.entry()])?;
         }
         let effects = self
+            .core_mut()
             .authority
             .apply_forced_decision(prepared.forced())
             .map_err(refusal_error)?;
@@ -2687,31 +3469,38 @@ impl WorldOwnership {
 
     /// Reconciliation steps 1 to 5 for one undecided intent; idempotent across crashes and retries.
     pub fn reconcile(&mut self, id: CommitId) -> io::Result<Reconciled> {
-        let Some(intent) = self.authority.publications().intent(id).cloned() else {
-            return Err(io::Error::other("unknown commit"));
+        self.resolve_pending_update()?;
+        let intent = {
+            let core = self.state();
+            let Some(intent) = core.authority.publications().intent(id).cloned() else {
+                return Err(io::Error::other("unknown commit"));
+            };
+            if let Some(decision) = core.authority.publications().decision(id).cloned() {
+                return Ok(Reconciled {
+                    decision,
+                    effects: DecidedEffects::default(),
+                });
+            }
+            if core.in_flight.contains(&intent.target.file) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "a group commit of this record is in flight",
+                ));
+            }
+            intent
         };
-        if let Some(decision) = self.authority.publications().decision(id).cloned() {
-            return Ok(Reconciled {
-                decision,
-                effects: DecidedEffects::default(),
-            });
-        }
-        if self.in_flight.contains(&intent.target.file) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "a group commit of this record is in flight",
-            ));
-        }
         self.flush_pending()?;
-        self.log.ensure_open()?;
-        if !self.log.has_intent(id) {
-            self.log.append(&[LogEntry::Intent(intent.clone())])?;
+        self.log.log.ensure_open()?;
+        if !self.log.log.has_intent(id) {
+            self.log.log.append(&[LogEntry::Intent(intent.clone())])?;
         }
         let file = intent.target.file.clone();
-        let outcome = match self.log.decision_on_disk(id) {
+        let on_disk = self.log.log.decision_on_disk(id);
+        let outcome = match on_disk {
             Some(decision) => decision,
             None => {
-                if let Some(superseding) = self.authority.supersession_fence(&intent.target) {
+                let superseding = self.state().authority.supersession_fence(&intent.target);
+                if let Some(superseding) = superseding {
                     Decision::RolledBack(superseding)
                 } else {
                     let canonical = self.layout.canonical(&file)?;
@@ -2720,23 +3509,31 @@ impl WorldOwnership {
                     } else {
                         Selected::Old
                     };
-                    let wanted = self
-                        .authority
-                        .select_install(id, pick)
-                        .map_err(refusal_error)?
-                        .clone();
-                    self.invalidate_region(&file);
+                    let wanted = {
+                        let mut core = self.core_mut();
+                        let wanted = core
+                            .authority
+                            .select_install(id, pick)
+                            .map_err(refusal_error)?
+                            .clone();
+                        core.invalidate_region(&file);
+                        wanted
+                    };
                     self.install_verified(&canonical, id, &wanted)?;
                     match pick {
                         Selected::New => Decision::Durable(intent.target.clone()),
-                        Selected::Old => Decision::RolledBack(RecordGen {
-                            file: file.clone(),
-                            seq: self
+                        Selected::Old => {
+                            let seq = self
+                                .state()
                                 .authority
                                 .publications()
                                 .last_decided_seq(&file)
-                                .unwrap_or(0),
-                        }),
+                                .unwrap_or(0);
+                            Decision::RolledBack(RecordGen {
+                                file: file.clone(),
+                                seq,
+                            })
+                        }
                     }
                 }
             }
@@ -2746,7 +3543,7 @@ impl WorldOwnership {
 
     /// Reconciliation steps 3 to 5: install from the pinned input unless already in place, force, verify; after an fsync error reinstall through fresh handles.
     fn install_verified(
-        &mut self,
+        &self,
         canonical: &Canonical,
         id: CommitId,
         wanted: &Generation,
@@ -2761,7 +3558,10 @@ impl WorldOwnership {
                 force_install = true;
                 continue;
             }
-            if let Err(e) = canonical.force(None) {
+            if let Err(e) = self
+                .record_force_gate()
+                .and_then(|()| canonical.force(None))
+            {
                 last = e;
                 force_install = true;
                 continue;
@@ -2776,15 +3576,23 @@ impl WorldOwnership {
 
     /// Reconciles every intent the log left undecided, in ascending `target.seq` per file; a failed file keeps its later intents fenced.
     pub fn reconcile_open(&mut self) -> Vec<(CommitId, io::Result<Reconciled>)> {
+        let order = self.state().authority.reconcile_order();
+        if let Err(error) = self.resolve_pending_update() {
+            return order
+                .into_iter()
+                .map(|id| (id, Err(copied(&error))))
+                .collect();
+        }
         let mut failed = BTreeSet::new(); // LOOKUP
         let mut results = Vec::new();
-        for id in self.authority.reconcile_order() {
-            let Some(file) = self
+        for id in order {
+            let file = self
+                .state()
                 .authority
                 .publications()
                 .intent(id)
-                .map(|i| i.target.file.clone())
-            else {
+                .map(|i| i.target.file.clone());
+            let Some(file) = file else {
                 continue;
             };
             if failed.contains(&file) {
@@ -2809,18 +3617,23 @@ impl WorldOwnership {
 
     /// Step 8 before its `Retired` append; false when the commit is already gone.
     fn cleanup_files(&mut self, id: CommitId) -> io::Result<bool> {
-        let Some(intent) = self.authority.publications().intent(id).cloned() else {
-            self.unretired.remove(&id);
-            return Ok(false);
+        let (intent, owner, durable) = {
+            let mut core = self.core_mut();
+            let Some(intent) = core.authority.publications().intent(id).cloned() else {
+                core.unretired.remove(&id);
+                return Ok(false);
+            };
+            if !core.authority.may_cleanup(id) {
+                return Err(io::Error::other("cleanup before Decided"));
+            }
+            let owner = core.owns_canonical(&intent);
+            let durable = matches!(
+                core.authority.publications().decision(id),
+                Some(Decision::Durable(_))
+            );
+            (intent, owner, durable)
         };
-        if !self.authority.may_cleanup(id) {
-            return Err(io::Error::other("cleanup before Decided"));
-        }
-        let owner = self.owns_canonical(&intent);
-        let durable = matches!(
-            self.authority.publications().decision(id),
-            Some(Decision::Durable(_))
-        );
+        assert_core_free();
         let kept = if durable {
             &intent.prepared
         } else {
@@ -2877,16 +3690,18 @@ impl WorldOwnership {
     /// The one retirement: `Retired` is forced first, the authority drops the intent only after, and a `Retired` frame that survived a failed force is not appended twice.
     fn retire(&mut self, id: CommitId) -> io::Result<()> {
         let entry = self
+            .state()
             .authority
             .prepare_retirement(id)
             .map_err(refusal_error)?;
         self.flush_pending()?;
-        self.log.ensure_open()?;
-        if !self.log.has_retired(id) {
-            self.log.append(&[entry])?;
+        self.log.log.ensure_open()?;
+        if !self.log.log.has_retired(id) {
+            self.log.log.append(&[entry])?;
         }
-        self.authority.retire_forced(id).map_err(refusal_error)?;
-        self.unretired.remove(&id);
+        let mut core = self.core_mut();
+        core.authority.retire_forced(id).map_err(refusal_error)?;
+        core.unretired.remove(&id);
         Ok(())
     }
 
@@ -2894,31 +3709,37 @@ impl WorldOwnership {
     fn retire_all(&mut self, ids: Vec<CommitId>) -> io::Result<()> {
         let mut retiring = Vec::with_capacity(ids.len());
         let mut entries = Vec::with_capacity(ids.len());
-        for id in ids {
-            match self.authority.prepare_retirement(id) {
-                Ok(entry) => {
-                    retiring.push(id);
-                    entries.push(entry);
-                }
-                Err(why) => {
-                    log::warn!("Sunrise: ownership commit {} is not retired: {why:?}", id.0)
+        let mut refused = Vec::new();
+        {
+            let core = self.state();
+            for id in ids {
+                match core.authority.prepare_retirement(id) {
+                    Ok(entry) => {
+                        retiring.push(id);
+                        entries.push(entry);
+                    }
+                    Err(why) => refused.push((id, why)),
                 }
             }
+        }
+        for (id, why) in refused {
+            log::warn!("Sunrise: ownership commit {} is not retired: {why:?}", id.0);
         }
         if retiring.is_empty() {
             return Ok(());
         }
         self.flush_pending()?;
-        self.log.ensure_open()?;
+        self.log.log.ensure_open()?;
         entries.retain(
-            |entry| !matches!(entry, LogEntry::Retired { id } if self.log.has_retired(*id)),
+            |entry| !matches!(entry, LogEntry::Retired { id } if self.log.log.has_retired(*id)),
         );
-        self.log.append(&entries)?;
+        self.log.log.append(&entries)?;
         let mut failed = None;
+        let mut core = self.core_mut();
         for id in retiring {
-            match self.authority.retire_forced(id) {
+            match core.authority.retire_forced(id) {
                 Ok(()) => {
-                    self.unretired.remove(&id);
+                    core.unretired.remove(&id);
                 }
                 Err(why) => {
                     failed.get_or_insert_with(|| refusal_error(why));
@@ -2928,31 +3749,20 @@ impl WorldOwnership {
         failed.map_or(Ok(()), Err)
     }
 
-    /// Whether this publication's generation is the record's authoritative one: not superseded by a newer durable generation and no later install of the record unresolved.
-    fn owns_canonical(&self, intent: &PublishIntent) -> bool {
-        let file = &intent.target.file;
-        let superseded = self
-            .authority
-            .publications()
-            .last_decided_seq(file)
-            .is_some_and(|durable| durable > intent.target.seq);
-        let later_open = self
-            .unretired
-            .iter()
-            .filter(|other| **other != intent.id)
-            .filter_map(|other| self.authority.publications().intent(*other))
-            .any(|other| other.target.file == *file && other.target.seq > intent.target.seq);
-        !superseded && !later_open
-    }
-
     /// Retries the cleanup of every decided publication, retiring them in one log force, and compacts a large log; returns the commits still open.
     pub fn drain(&mut self) -> Vec<CommitId> {
-        let decided: Vec<CommitId> = self
-            .unretired
-            .iter()
-            .copied()
-            .filter(|id| self.authority.may_cleanup(*id))
-            .collect();
+        if let Err(e) = self.resolve_pending_update() {
+            log::warn!("Sunrise: ownership cleanup waits for the log repair: {e}");
+            return self.state().unretired.iter().copied().collect(); // ORDER-FREE: sorted keys
+        }
+        let decided: Vec<CommitId> = {
+            let core = self.state();
+            core.unretired
+                .iter()
+                .copied()
+                .filter(|id| core.authority.may_cleanup(*id))
+                .collect()
+        };
         let mut cleaned = Vec::with_capacity(decided.len());
         // ORDER-FREE: sorted keys
         for id in decided {
@@ -2969,12 +3779,12 @@ impl WorldOwnership {
         if let Err(e) = self.retire_all(cleaned) {
             log::warn!("Sunrise: retiring {count} ownership commits is retried: {e}");
         }
-        if self.log.len() > COMPACT_AT
-            && let Err(e) = self.log.compact()
+        if self.log.log.len() > COMPACT_AT
+            && let Err(e) = self.log.log.compact()
         {
             log::warn!("Sunrise: the ownership log is not compacted: {e}");
         }
-        self.unretired.iter().copied().collect() // ORDER-FREE: sorted keys
+        self.state().unretired.iter().copied().collect() // ORDER-FREE: sorted keys
     }
 
     /// Close: every open publication is driven to a decision; the commits that could not be are returned.
@@ -2985,6 +3795,6 @@ impl WorldOwnership {
             }
         }
         self.drain();
-        self.authority.reconcile_order()
+        self.state().authority.reconcile_order()
     }
 }

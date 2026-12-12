@@ -150,9 +150,7 @@ impl ServerGame<'_> {
         let Some(key) = self.mob_key_by_id(lp, id) else {
             return;
         };
-        let lv = &mut lp.common.lv;
-        let (Some(m), Some(random)) = (lv.bodies.mobs.get_mut(key), lv.store.random_mut(key))
-        else {
+        let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
             return;
         };
         let Some(stack) = sunrise_sim::mobs::finalize::item_stack(m, slot) else {
@@ -161,12 +159,10 @@ impl ServerGame<'_> {
         let picked = enchantments.enchant_from_provider(
             "minecraft:mob_spawn_equipment",
             items,
-            random,
+            &mut m.random,
             &stack,
             special,
         );
-        m.random =
-            sunrise_core::random::LegacyRandom::from((random.state(), random.cached_gaussian()));
         let slot = sunrise_sim::mobs::finalize::gear_slot(slot);
         for (enchantment, level) in picked {
             gear::upgrade(m, slot, &enchantment, level);
@@ -197,11 +193,10 @@ impl ServerGame<'_> {
         let special = self.local_difficulty(&lp.common, pos).special();
         let items = server_world_items!(self);
         let enchantments = &server_world_stations!(self).enchantments;
-        let lv = &mut lp.common.lv;
-        let (Some(m), Some(random)) = (lv.bodies.mobs.get_mut(key), lv.store.random_mut(key))
-        else {
+        let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
             return;
         };
+        let random = &mut m.random;
         let enchant = random.next_float() <= odds;
         match kind {
             RaiderType::Pillager if enchant => {
@@ -249,8 +244,6 @@ impl ServerGame<'_> {
             }
             _ => {}
         }
-        m.random =
-            sunrise_core::random::LegacyRandom::from((random.state(), random.cached_gaussian()));
     }
 }
 

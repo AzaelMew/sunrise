@@ -258,6 +258,7 @@ impl ServerGame<'_> {
                         actor.set_fire_ticks(0);
                         put_out.push([p.x, p.y, p.z]);
                     }
+                    self.sync_stand_vitals(lp, key);
                 }
             }
             for stand_at in put_out {

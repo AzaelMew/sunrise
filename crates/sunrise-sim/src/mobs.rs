@@ -2393,9 +2393,7 @@ impl Mob {
         self.fire_ticks = self.fire_ticks.min(0);
     }
 
-    /// What other mobs see of this one this tick, its villager food counted by `items` (`_player`
-    /// is unused: it keyed the villager reputation that nothing read). Inline: the game's snapshot
-    /// of every mob writes each one in its slot, not through a copy.
+    /// What other mobs see of this one this tick, its villager food counted by `items` (`_player` is unused).
     #[inline]
     pub fn seen(
         &self,
@@ -2405,103 +2403,136 @@ impl Mob {
         _player: Option<[i32; 4]>,
         items: &crate::items::Items,
     ) -> Seen {
+        let mut row = Seen::blank(Arc::clone(&self.kind));
+        self.seen_into(&mut row, base, synced, rides, items);
+        row
+    }
+    /// `seen` written over a reused row: every field is overwritten, nothing allocates once the row has grown.
+    #[inline]
+    pub fn seen_into(
+        &self,
+        row: &mut Seen,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        rides: &dyn MobRides,
+        items: &crate::items::Items,
+    ) {
         let m = self;
         let species = m.species();
         let villager = species == Species::Villager;
         let bounds = m.bounds(base);
         let id = base.id.get();
         let vehicle = rides.vehicle(id);
-        let carrying = m.rider.is_some() || rides.first_passenger(id).is_some();
-        Seen {
-            kind: Arc::clone(&m.kind),
-            in_water: self.fluids.in_water,
-            playing_dead: axolotl::is_playing_dead(self),
-            last_damage: self.last_damage.map(|(d, _)| d),
-            id,
-            species,
-            position: base.position(),
-            bounds,
-            hitbox: m.hitbox_from_bounds(base, bounds, vehicle),
-            eye_y: m.eye_y(base),
-            alive: synced.alive(),
-            removed: m.removed,
-            invulnerable: m.is_invulnerable(),
-            baby: m.is_baby(),
-            // A villager is "in love" when it is willing to breed (`canBreed`).
-            in_love: if villager {
-                villager::can_breed(m, items)
-            } else {
-                m.extra.in_love > 0
-            },
-            tame: m.extra.tame,
-            bred: m.extra.bred,
-            owner: m.extra.owner,
-            invisible: synced.invisible() || m.has_effect("minecraft:invisibility"),
-            hostile: m.is_enemy(),
-            target: m.ai.target,
-            health: synced.health(),
-            max_health: m.attrs.max_health,
-            variant: m.extra.variant,
-            size: m.extra.size,
-            color: m.extra.color,
-            job: villager.then_some(m.extra.home).flatten(),
-            bed: villager.then_some(m.extra.bed).flatten(),
-            yaw: m.yaw,
-            velocity: base.velocity,
-            known_speed: base.position().subtract(m.previous),
-            leash: m.extra.leash,
-            caravan: caravan::head_of(m),
-            school: (m.extra.leader, m.extra.followers),
-            section: (m.extra.section, m.extra.section_seq),
-            delay: m.extra.ints[5],
-            hurt_by: m.ai.last_hurt_by.map(|w| (w, m.ai.last_hurt_by_time)),
-            cover: visibility::cover(m),
-            panicking: m.ai.panicking,
-            active_raid: raider::has_active_raid(m),
-            opened_chest: m.extra.opened_chest,
-            passenger: vehicle.is_some(),
-            vehicle,
-            pushable: m.pushable(synced, id, rides),
-            sleeping: villager::sleeping(m)
-                || (species == Species::Fox && fox::flag(m, fox::SLEEPING)),
-            cold_strider: strider::suffocating(m),
-            category: m.category(),
-            potential_job: villager_brain::potential_job_site(m),
-            meeting: villager.then_some(m.extra.meeting).flatten(),
-            profession: villager.then(|| m.extra.profession.index()).flatten(),
-            custom_profession: villager::seen_profession_name(m, villager),
-            secondary_variant: m.extra.variant2,
-            xp: villager::xp(m),
-            villager: villager.then(|| Arc::new(villager::seen(m, synced, items))),
-            // The bases a partner's `setOffspringAttribute` reads.
-            stats: [
-                finalize::base_value(m, finalize::Attr::MaxHealth),
-                m.extra.vector[0],
-                finalize::base_value(m, finalize::Attr::MovementSpeed),
-            ],
-            sitting: m.extra.sitting,
-            silent: synced.silent(),
-            lying: species == Species::Cat
-                && (m.extra.flag
-                    || synced
-                        .species()
-                        .and_then(crate::store::entity_store::MobSpeciesSlots::relax_one)
-                        .unwrap_or(false)),
-            ridden: carrying || vehicle.is_some(),
-            is_vehicle: equine::is_vehicle(m, id, rides),
-            still: species == Species::HappyGhast && happy_ghast::on_still_timeout(m),
-            carrying,
-            knockback_resistance: m.attrs.knockback_resistance,
-            effects: m
-                .extra
+        let first_passenger = rides.first_passenger(id);
+        let carrying = m.rider.is_some() || first_passenger.is_some();
+        let is_vehicle = equine::is_vehicle_with(m, first_passenger);
+        if !Arc::ptr_eq(&row.kind, &m.kind) {
+            row.kind = Arc::clone(&m.kind);
+        }
+        row.in_water = self.fluids.in_water;
+        row.playing_dead = axolotl::is_playing_dead(self);
+        row.last_damage = self.last_damage.map(|(d, _)| d);
+        row.id = id;
+        row.species = species;
+        row.position = base.position();
+        row.bounds = bounds;
+        row.hitbox = m.hitbox_from_bounds(base, bounds, vehicle);
+        row.eye_y = m.eye_y(base);
+        row.alive = synced.alive();
+        row.removed = m.removed;
+        row.invulnerable = m.is_invulnerable();
+        row.baby = m.is_baby();
+        // A villager is "in love" when it is willing to breed (`canBreed`).
+        row.in_love = if villager {
+            villager::can_breed(m, items)
+        } else {
+            m.extra.in_love > 0
+        };
+        row.tame = m.extra.tame;
+        row.bred = m.extra.bred;
+        row.owner = m.extra.owner;
+        row.invisible = synced.invisible() || m.has_effect("minecraft:invisibility");
+        row.hostile = m.is_enemy();
+        row.target = m.ai.target;
+        row.health = synced.health();
+        row.max_health = m.attrs.max_health;
+        row.variant = m.extra.variant;
+        row.size = m.extra.size;
+        row.color = m.extra.color;
+        row.job = villager.then_some(m.extra.home).flatten();
+        row.bed = villager.then_some(m.extra.bed).flatten();
+        row.yaw = m.yaw;
+        row.velocity = base.velocity;
+        row.known_speed = base.position().subtract(m.previous);
+        row.leash = m.extra.leash;
+        row.caravan = caravan::head_of(m);
+        row.school = (m.extra.leader, m.extra.followers);
+        row.section = (m.extra.section, m.extra.section_seq);
+        row.delay = m.extra.ints[5];
+        row.hurt_by = m.ai.last_hurt_by.map(|w| (w, m.ai.last_hurt_by_time));
+        row.cover = visibility::cover(m);
+        row.panicking = m.ai.panicking;
+        row.active_raid = raider::has_active_raid(m);
+        row.opened_chest = m.extra.opened_chest;
+        row.passenger = vehicle.is_some();
+        row.vehicle = vehicle;
+        row.pushable = m.pushable_with(synced, m.on_climbable, first_passenger);
+        row.sleeping =
+            villager::sleeping(m) || (species == Species::Fox && fox::flag(m, fox::SLEEPING));
+        row.cold_strider = strider::suffocating(m);
+        row.category = m.category();
+        row.potential_job = villager_brain::potential_job_site(m);
+        row.meeting = villager.then_some(m.extra.meeting).flatten();
+        row.profession = villager.then(|| m.extra.profession.index()).flatten();
+        let custom_profession = villager::seen_profession_name(m, villager);
+        let same_profession = match (&row.custom_profession, &custom_profession) {
+            (None, None) => true,
+            (Some(held), Some(next)) => Arc::ptr_eq(held, next),
+            _ => false,
+        };
+        if !same_profession {
+            row.custom_profession = custom_profession;
+        }
+        row.secondary_variant = m.extra.variant2;
+        row.xp = villager::xp(m);
+        if villager {
+            let value = villager::seen(m, synced, items);
+            match row.villager.as_mut().and_then(Arc::get_mut) {
+                Some(slot) => *slot = value,
+                None => row.villager = Some(Arc::new(value)),
+            }
+        } else {
+            row.villager = None;
+        }
+        // The bases a partner's `setOffspringAttribute` reads.
+        row.stats = [
+            finalize::base_value(m, finalize::Attr::MaxHealth),
+            m.extra.vector[0],
+            finalize::base_value(m, finalize::Attr::MovementSpeed),
+        ];
+        row.sitting = m.extra.sitting;
+        row.silent = synced.silent();
+        row.lying = species == Species::Cat
+            && (m.extra.flag
+                || synced
+                    .species()
+                    .and_then(crate::store::entity_store::MobSpeciesSlots::relax_one)
+                    .unwrap_or(false));
+        row.ridden = carrying || vehicle.is_some();
+        row.is_vehicle = is_vehicle;
+        row.still = species == Species::HappyGhast && happy_ghast::on_still_timeout(m);
+        row.carrying = carrying;
+        row.knockback_resistance = m.attrs.knockback_resistance;
+        row.effects.clear();
+        row.effects.extend(
+            m.extra
                 .effects
                 .iter()
-                .map(|e| e.id.trim_start_matches("minecraft:"))
-                .collect(),
-            hunted_recently: m.species() == Species::Piglin && m.extra.ints[0] > 0,
-            hurt_recently: m.species() == Species::Piglin && m.extra.piglin.hurt,
-            huntable: m.species() == Species::Hoglin && !m.is_baby() && !m.extra.cannot_be_hunted,
-        }
+                .map(|e| e.id.trim_start_matches("minecraft:")),
+        );
+        row.hunted_recently = species == Species::Piglin && m.extra.ints[0] > 0;
+        row.hurt_recently = species == Species::Piglin && m.extra.piglin.hurt;
+        row.huntable = species == Species::Hoglin && !m.is_baby() && !m.extra.cannot_be_hunted;
     }
     /// `EntityType.getCategory`'s name.
     pub fn category(&self) -> &'static str {
@@ -9304,5 +9335,76 @@ mod live_damage_reduction_tests {
             Damage::of(DamageKind::Generic)
         ));
         assert_eq!(RAN.with_borrow(Clone::clone), vec![(Reduction::Armor, 0.0)]);
+    }
+}
+
+#[cfg(test)]
+mod seen_into_tests {
+    use super::sensor_scan_tests::kind;
+    use super::*;
+    use mod_api::__private::entity_types;
+    use sunrise_core::geometry::Vec3;
+
+    fn mob(id: u32, name: &str, species: Species) -> TestMob {
+        let mut kind = (*kind()).clone();
+        kind.id = name.into();
+        kind.species = species;
+        kind.type_key = match species {
+            Species::Villager => entity_types::VILLAGER,
+            Species::Horse => entity_types::HORSE,
+            Species::Cat => entity_types::CAT,
+            _ => entity_types::COW,
+        };
+        TestMob::new(id, Arc::new(kind), Vec3::new(f64::from(id), 64.0, 0.5), 0.0)
+    }
+
+    /// A reused row equals a fresh `seen` after every kind of mob, with nothing left over from the last one.
+    #[test]
+    fn a_reused_row_matches_a_fresh_snapshot_across_species() {
+        let items = crate::items::Items::empty();
+        let mut villager = mob(1, "minecraft:villager", Species::Villager);
+        villager.load_effect(StoredEffect::new("minecraft:speed", 600, 0));
+        villager.extra.home = Some([1, 2, 3]);
+        villager.extra.profession = villager::ProfessionState::Registered {
+            id: "test:engineer".into(),
+            slot: 15,
+        };
+        let horse = mob(2, "minecraft:horse", Species::Horse);
+        let cat = mob(3, "minecraft:cat", Species::Cat);
+        let ridden = WireRides(vec![(99, 2)]);
+        let none = EmptyRides;
+        let seen = |m: &TestMob, rides: &dyn MobRides| {
+            m.mob.seen(&m.base, m.synced.read(), rides, None, &items)
+        };
+        let reuse = |row: &mut Seen, m: &TestMob, rides: &dyn MobRides| {
+            m.mob
+                .seen_into(row, &m.base, m.synced.read(), rides, &items);
+            row.assert_same_projection(&seen(m, rides));
+        };
+
+        let mut row = seen(&villager, &none);
+        assert!(row.villager.is_some() && !row.effects.is_empty());
+        assert!(row.custom_profession.is_some());
+
+        reuse(&mut row, &horse, &ridden);
+        assert!(row.is_vehicle && row.carrying && row.ridden);
+        assert!(
+            row.villager.is_none() && row.effects.is_empty() && row.custom_profession.is_none()
+        );
+        assert_eq!(row.job, None);
+
+        reuse(&mut row, &cat, &none);
+        assert!(!row.is_vehicle && !row.carrying && !row.ridden);
+        assert_eq!(row.species, Species::Cat);
+
+        reuse(&mut row, &villager, &none);
+        assert!(row.villager.is_some() && !row.effects.is_empty());
+        assert_eq!(row.job, Some([1, 2, 3]));
+
+        let held = Arc::as_ptr(row.villager.as_ref().unwrap());
+        villager.load_effect(StoredEffect::new("minecraft:slowness", 100, 1));
+        reuse(&mut row, &villager, &none);
+        assert_eq!(Arc::as_ptr(row.villager.as_ref().unwrap()), held);
+        assert_eq!(row.effects.len(), 2);
     }
 }

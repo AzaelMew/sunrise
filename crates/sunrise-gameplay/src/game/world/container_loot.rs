@@ -1,6 +1,8 @@
 //! First-access loot shared by blocks and chest vehicles.
 use crate::game::ServerGame;
-use crate::game::loot_facts::{LootOperands, PlayerLootReads, level_id_for_loan, loot_operands};
+use crate::game::loot_facts::{
+    EntityReadScope, LootOperands, PlayerLootReads, level_id_for_loan, loot_operands,
+};
 use crate::game::server_side::level_loan::{LevelLoanScope, LoanFault};
 use sunrise_core::geometry::Vec3;
 use sunrise_core::nbt::Tag;
@@ -84,13 +86,14 @@ impl ServerGame<'_> {
         let view = self.view_player(lp, key).ok()?;
         let tags = self.server.world_tables.0.as_ref()?.tag_generation();
         let name = self.acting_player_name(lp);
-        let reads = PlayerLootReads::new(
-            view,
+        let scope = EntityReadScope {
+            level: &lp.common.lv,
             tags,
-            &self.common.score,
-            name,
-            self.common.level.player_uuid,
-        )?;
+            scores: &self.common.score,
+            variants: self.world_variants(),
+            capture: None,
+        };
+        let reads = PlayerLootReads::new(view, scope, name, self.common.level.player_uuid)?;
         let facts = reads.facts()?;
         Some(OwnedEntityFacts {
             row: facts.row,

@@ -57,7 +57,7 @@ impl ServerGame<'_> {
         for _ in 0..per_frame {
             let Some(&key) = keys.front() else { break };
             let mut chunks = self.entity_chunks(lp, &HashSet::from([key]), false);
-            let owned = self.entity_chunk_publications(lp, &mut chunks);
+            let owned = self.entity_chunk_publications(lp, &mut chunks)?;
             lp.lv.save.0.save_entities_later_owned(chunks, owned)?;
             keys.pop_front();
             if started.elapsed() >= budget {

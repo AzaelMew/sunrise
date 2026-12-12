@@ -102,6 +102,15 @@ pub(crate) fn armor_stand_sync_client_flags(
         stand.no_physics = None;
     }
     let no_physics = stand.no_physics();
+    let held_answer = stand
+        .size_answer
+        .filter(|answer| answer.size.is_some() && answer.vanilla == stand.default_dimensions());
+    if let Some(answer) = held_answer
+        && let Some(position) = edit.base(key).map(|base| base.position())
+    {
+        let [width, height, eye] = answer.effective();
+        edit.set_bounds(at, width, height, eye, stand.bounds_at(position));
+    }
     if let Some((mut actor, _)) = edit.turn_view(key) {
         actor.flags_mut().set(BaseFlags::NO_PHYSICS, no_physics);
     }
@@ -332,7 +341,7 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// Writes the stand `key`'s air and health slots from its row, after the tick or a hit changed them.
-    fn sync_stand_vitals(&mut self, lp: &mut ServerTurn, key: EntityKey) {
+    pub(in crate::game) fn sync_stand_vitals(&mut self, lp: &mut ServerTurn, key: EntityKey) {
         let store = &lp.common.lv.store;
         let (Some(stand), Some(base)) =
             (lp.common.lv.bodies.armor_stands.get(key), store.base(key))

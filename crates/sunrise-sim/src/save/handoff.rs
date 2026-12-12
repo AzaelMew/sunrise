@@ -1,8 +1,8 @@
 use super::ownership::{
     AssignmentToken, CommitId, DecideRefusal, Decision, ForcedDecision, HandoffGen, HandoffPhase,
     HandoffRecord, HeldOccurrence, IntentRefusal, LineageState, LogEntry, MissingRemap,
-    Obligations, OccPath, OccurrenceRef, OwnershipAuthority, PublishIntent, Receipt, RecordGen,
-    RetireRefusal, Retirement, SaveFile, TreeState, Uuid,
+    Obligations, OccPath, OccurrenceRef, OwnershipAuthority, OwnershipState, PublishIntent,
+    Receipt, RecordGen, RetireRefusal, Retirement, SaveFile, TreeState, Uuid,
 };
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
@@ -284,6 +284,156 @@ fn occurrence_owner(trees: &TreeState, occ: &OccurrenceRef) -> OccurrenceOwner {
     }
 }
 
+/// A tree operation validated against the table it changes, which stays untouched: applying `entry` to that table is the operation.
+pub struct PlannedTreeOp {
+    pub entry: LogEntry,
+    pub handoff: HandoffGen,
+    pub assign: AssignmentToken,
+    pub transition: HandoffTransition,
+}
+
+/// The table half of `HandoffTracker::retarget`: refusals and the entry, minting the next token.
+fn plan_tracker_retarget(
+    trees: &TreeState,
+    handoff: HandoffGen,
+    to: SaveFile,
+) -> Result<PlannedTreeOp, RetargetRefusal> {
+    let record = trees
+        .handoffs
+        .get(&handoff)
+        .ok_or(RetargetRefusal::UnknownHandoff)?;
+    if record.phase != HandoffPhase::Open {
+        return Err(RetargetRefusal::NotOpen);
+    }
+    let assign = AssignmentToken::mint(trees.last_assign + 1);
+    let (entry, transition) = if to == record.origin.r#gen.file {
+        (
+            LogEntry::Cancelled {
+                r#gen: handoff,
+                assign,
+            },
+            HandoffTransition::CancelledToSource,
+        )
+    } else {
+        (
+            LogEntry::Retarget {
+                r#gen: handoff,
+                assign,
+                dest: to,
+            },
+            HandoffTransition::Retargeted,
+        )
+    };
+    Ok(PlannedTreeOp {
+        entry,
+        handoff,
+        assign,
+        transition,
+    })
+}
+
+/// The table half of `HandoffTracker::begin_with_transition`: composes with the open handoff of `source`, else opens the next one.
+fn plan_tracker_begin(
+    trees: &TreeState,
+    source: OccurrenceRef,
+    nodes: SmallVec<[Uuid; 4]>,
+    to: SaveFile,
+) -> Result<PlannedTreeOp, RetargetRefusal> {
+    if let Some(open) = trees.open_by_source.get(&source).copied() {
+        return plan_tracker_retarget(trees, open, to);
+    }
+    if !matches!(
+        occurrence_owner(trees, &source),
+        OccurrenceOwner::Unmanaged | OccurrenceOwner::Durable
+    ) {
+        return Err(RetargetRefusal::SourceNotDurable);
+    }
+    let handoff = HandoffGen::mint(trees.last_handoff + 1);
+    let assign = AssignmentToken::mint(trees.last_assign + 1);
+    Ok(PlannedTreeOp {
+        entry: LogEntry::HandoffOpen {
+            r#gen: handoff,
+            assign,
+            source,
+            dest: to,
+            nodes,
+        },
+        handoff,
+        assign,
+        transition: HandoffTransition::Opened,
+    })
+}
+
+/// `OwnershipAuthority::begin_with_transition` against `trees`, changing nothing: refused while a decision of the source's handoff awaits its log force; a new handoff also needs the source record settled and still durable.
+pub(super) fn plan_begin(
+    publications: &OwnershipState,
+    trees: &TreeState,
+    source: OccurrenceRef,
+    nodes: SmallVec<[Uuid; 4]>,
+    to: SaveFile,
+) -> Result<PlannedTreeOp, RetargetRefusal> {
+    let open = trees.open_by_source.get(&source).copied();
+    let lineage = trees.lineage.get(&source).map(|state| match state {
+        LineageState::Durable { handoff }
+        | LineageState::Pending { handoff, .. }
+        | LineageState::Stale { handoff } => *handoff,
+    });
+    for handoff in open.into_iter().chain(lineage) {
+        if let Some(commit) = publications.pending_decision_for_handoff(handoff) {
+            return Err(RetargetRefusal::PendingDecision { commit });
+        }
+    }
+    if open.is_none() {
+        check_source_settled(publications, trees, &source)?;
+    }
+    plan_tracker_begin(trees, source, nodes, to)
+}
+
+/// `OwnershipAuthority::retarget` against `trees`, changing nothing: refused while an attempted decision of `handoff` awaits its log force.
+pub(super) fn plan_retarget(
+    publications: &OwnershipState,
+    trees: &TreeState,
+    handoff: HandoffGen,
+    to: SaveFile,
+) -> Result<PlannedTreeOp, RetargetRefusal> {
+    if let Some(commit) = publications.pending_decision_for_handoff(handoff) {
+        return Err(RetargetRefusal::PendingDecision { commit });
+    }
+    plan_tracker_retarget(trees, handoff, to)
+}
+
+/// The logical-record fence of a new handoff: no rewrite of the source record is in flight, and the reference is its current durable generation.
+fn check_source_settled(
+    publications: &OwnershipState,
+    trees: &TreeState,
+    source: &OccurrenceRef,
+) -> Result<(), RetargetRefusal> {
+    let file = &source.r#gen.file;
+    let in_flight = publications.fence_state(file).holder().or_else(|| {
+        publications.reconcile_order().into_iter().find(|id| {
+            publications
+                .intent(*id)
+                .is_some_and(|intent| intent.target.file == *file)
+        })
+    });
+    if let Some(commit) = in_flight {
+        return Err(RetargetRefusal::PendingDecision { commit });
+    }
+    match publications.last_decided_seq(file) {
+        Some(durable) if durable != source.r#gen.seq => {
+            return Err(RetargetRefusal::StaleSource { durable });
+        }
+        _ => {}
+    }
+    if !matches!(
+        occurrence_owner(trees, source),
+        OccurrenceOwner::Unmanaged | OccurrenceOwner::Durable
+    ) {
+        return Err(RetargetRefusal::SourceNotDurable);
+    }
+    Ok(())
+}
+
 /// Tree-ownership behaviour over the handoff table; every lookup is by exact `OccurrenceRef`.
 pub struct HandoffTracker<'a> {
     trees: &'a mut TreeState,
@@ -295,9 +445,10 @@ impl<'a> HandoffTracker<'a> {
         Self { trees, log }
     }
 
-    fn mint_assign(&mut self) -> AssignmentToken {
-        self.trees.last_assign += 1;
-        AssignmentToken::mint(self.trees.last_assign)
+    /// Applies a planned entry and queues it for the log: the one way a live tree operation changes the table.
+    fn commit(&mut self, entry: LogEntry) {
+        self.apply(&entry);
+        self.log.push(entry);
     }
 
     fn stale_pending(&mut self, handoff: HandoffGen) {
@@ -390,29 +541,9 @@ impl<'a> HandoffTracker<'a> {
         nodes: SmallVec<[Uuid; 4]>,
         to: SaveFile,
     ) -> Result<(HandoffGen, AssignmentToken, HandoffTransition), RetargetRefusal> {
-        if let Some(open) = self.trees.open_by_source.get(&source).copied() {
-            let (assign, transition) = self.retarget(open, to)?;
-            return Ok((open, assign, transition));
-        }
-        if !matches!(
-            occurrence_owner(self.trees, &source),
-            OccurrenceOwner::Unmanaged | OccurrenceOwner::Durable
-        ) {
-            return Err(RetargetRefusal::SourceNotDurable);
-        }
-        self.trees.last_handoff += 1;
-        let handoff = HandoffGen::mint(self.trees.last_handoff);
-        let assign = self.mint_assign();
-        let entry = LogEntry::HandoffOpen {
-            r#gen: handoff,
-            assign,
-            source,
-            dest: to,
-            nodes,
-        };
-        self.apply(&entry);
-        self.log.push(entry);
-        Ok((handoff, assign, HandoffTransition::Opened))
+        let planned = plan_tracker_begin(self.trees, source, nodes, to)?;
+        self.commit(planned.entry);
+        Ok((planned.handoff, planned.assign, planned.transition))
     }
 
     /// Every retarget mints a fresh token; a return to the original source collapses to `Cancelled` with a closing token.
@@ -421,37 +552,9 @@ impl<'a> HandoffTracker<'a> {
         handoff: HandoffGen,
         to: SaveFile,
     ) -> Result<(AssignmentToken, HandoffTransition), RetargetRefusal> {
-        let record = self
-            .trees
-            .handoffs
-            .get(&handoff)
-            .ok_or(RetargetRefusal::UnknownHandoff)?;
-        if record.phase != HandoffPhase::Open {
-            return Err(RetargetRefusal::NotOpen);
-        }
-        let back_to_source = to == record.origin.r#gen.file;
-        let assign = self.mint_assign();
-        let (entry, transition) = if back_to_source {
-            (
-                LogEntry::Cancelled {
-                    r#gen: handoff,
-                    assign,
-                },
-                HandoffTransition::CancelledToSource,
-            )
-        } else {
-            (
-                LogEntry::Retarget {
-                    r#gen: handoff,
-                    assign,
-                    dest: to,
-                },
-                HandoffTransition::Retargeted,
-            )
-        };
-        self.apply(&entry);
-        self.log.push(entry);
-        Ok((assign, transition))
+        let planned = plan_tracker_retarget(self.trees, handoff, to)?;
+        self.commit(planned.entry);
+        Ok((planned.assign, planned.transition))
     }
 
     /// Accepts a destination receipt only for the handoff's current active assignment.
@@ -605,49 +708,9 @@ impl OwnershipAuthority {
         nodes: SmallVec<[Uuid; 4]>,
         to: SaveFile,
     ) -> Result<(HandoffGen, AssignmentToken, HandoffTransition), RetargetRefusal> {
-        let open = self.trees.open_by_source.get(&source).copied();
-        let lineage = self.trees.lineage.get(&source).map(|state| match state {
-            LineageState::Durable { handoff }
-            | LineageState::Pending { handoff, .. }
-            | LineageState::Stale { handoff } => *handoff,
-        });
-        for handoff in open.into_iter().chain(lineage) {
-            if let Some(commit) = self.publications.pending_decision_for_handoff(handoff) {
-                return Err(RetargetRefusal::PendingDecision { commit });
-            }
-        }
-        if open.is_none() {
-            self.check_source_settled(&source)?;
-        }
-        self.tracker().begin_with_transition(source, nodes, to)
-    }
-
-    /// The logical-record fence of a new handoff: no rewrite of the source record is in flight, and the reference is its current durable generation.
-    fn check_source_settled(&self, source: &OccurrenceRef) -> Result<(), RetargetRefusal> {
-        let file = &source.r#gen.file;
-        let in_flight = self.publications.fence_state(file).holder().or_else(|| {
-            self.publications.reconcile_order().into_iter().find(|id| {
-                self.publications
-                    .intent(*id)
-                    .is_some_and(|intent| intent.target.file == *file)
-            })
-        });
-        if let Some(commit) = in_flight {
-            return Err(RetargetRefusal::PendingDecision { commit });
-        }
-        match self.publications.last_decided_seq(file) {
-            Some(durable) if durable != source.r#gen.seq => {
-                return Err(RetargetRefusal::StaleSource { durable });
-            }
-            _ => {}
-        }
-        if !matches!(
-            occurrence_owner(&self.trees, source),
-            OccurrenceOwner::Unmanaged | OccurrenceOwner::Durable
-        ) {
-            return Err(RetargetRefusal::SourceNotDurable);
-        }
-        Ok(())
+        let planned = plan_begin(&self.publications, &self.trees, source, nodes, to)?;
+        self.tracker().commit(planned.entry);
+        Ok((planned.handoff, planned.assign, planned.transition))
     }
 
     /// Refused without any change while an attempted decision of `handoff` awaits its log force.
@@ -656,10 +719,9 @@ impl OwnershipAuthority {
         handoff: HandoffGen,
         to: SaveFile,
     ) -> Result<(AssignmentToken, HandoffTransition), RetargetRefusal> {
-        if let Some(commit) = self.publications.pending_decision_for_handoff(handoff) {
-            return Err(RetargetRefusal::PendingDecision { commit });
-        }
-        self.tracker().retarget(handoff, to)
+        let planned = plan_retarget(&self.publications, &self.trees, handoff, to)?;
+        self.tracker().commit(planned.entry);
+        Ok((planned.assign, planned.transition))
     }
 
     pub fn owner_of_occurrence(&self, occ: &OccurrenceRef) -> OccurrenceOwner {
@@ -776,14 +838,17 @@ impl OwnershipAuthority {
                 .map_err(ReplayError::Retire),
             LogEntry::HandoffOpen { .. }
             | LogEntry::Retarget { .. }
-            | LogEntry::Cancelled { .. } => {
-                let mut scratch = Vec::new();
-                if HandoffTracker::new(&mut self.trees, &mut scratch).apply(entry) {
-                    Ok(())
-                } else {
-                    Err(ReplayError::TreeEntry)
-                }
-            }
+            | LogEntry::Cancelled { .. } => self.replay_tree_entry(entry),
+        }
+    }
+
+    /// Rebuilds tree state from one `HandoffOpen`, `Retarget` or `Cancelled` entry; appends nothing.
+    pub(super) fn replay_tree_entry(&mut self, entry: &LogEntry) -> Result<(), ReplayError> {
+        let mut scratch = Vec::new();
+        if HandoffTracker::new(&mut self.trees, &mut scratch).apply(entry) {
+            Ok(())
+        } else {
+            Err(ReplayError::TreeEntry)
         }
     }
 }

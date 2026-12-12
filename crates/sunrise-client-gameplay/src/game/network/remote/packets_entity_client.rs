@@ -225,6 +225,7 @@ impl ClientEntityEffects<'_, '_> {
         }
         self.lp.common.pl.pitch = 0.0;
         self.game.snap_player_model_pitch(self.lp);
+        self.game.mirror_local_player_pose(self.lp);
     }
 
     /// Slots no `onSyncedDataUpdated` reads: the legacy mirrors their readers still hold until they read the store.

@@ -931,6 +931,7 @@ impl ClientGame<'_> {
         p.position = seat;
         p.velocity = Vec3::ZERO;
         p.fall_distance = 0.0;
+        self.mirror_local_player_pose(lp);
     }
 
     /// `ClientLevel.isTickingEntity`: loaded chunk column membership on a remote client.

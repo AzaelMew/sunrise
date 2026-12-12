@@ -2313,6 +2313,7 @@ fn default_abstract_arrow_slots() -> AbstractArrowSlots {
 pub struct ArmorStandBody {
     synced: ArmorStandSyncedSlots,
     pub latch_flags: u32,
+    bounds_flags: i8,
 }
 
 impl Default for ArmorStandBody {
@@ -2338,6 +2339,7 @@ impl ArmorStandBody {
                 },
             },
             latch_flags: 0,
+            bounds_flags: 0,
         }
     }
 
@@ -2363,6 +2365,21 @@ impl ArmorStandBody {
 
     pub fn is_small(&self) -> bool {
         (self.synced.armor_stand.data_client_flags & 1) != 0
+    }
+
+    /// The flags the stand's dimensions follow: marker alone when set (it zeroes the box whatever `small` says), else `small`.
+    pub fn size_flags(&self) -> i8 {
+        let flags = self.synced.armor_stand.data_client_flags;
+        if (flags & 16) != 0 { 16 } else { flags & 1 }
+    }
+
+    /// The size flags the store last derived this stand's bounds from.
+    pub fn bounds_flags(&self) -> i8 {
+        self.bounds_flags
+    }
+
+    pub(crate) fn set_bounds_flags(&mut self, flags: i8) {
+        self.bounds_flags = flags;
     }
 
     pub fn show_arms(&self) -> bool {
@@ -2420,6 +2437,7 @@ impl ArmorStandBody {
 
     pub fn with_client_flags(mut self, flags: i8) -> Self {
         self.synced.armor_stand.data_client_flags = flags;
+        self.bounds_flags = self.size_flags();
         self
     }
 

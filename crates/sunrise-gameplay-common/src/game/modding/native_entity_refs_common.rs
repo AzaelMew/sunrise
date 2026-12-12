@@ -15,6 +15,7 @@ use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_items::items::ItemStack;
 use sunrise_sim::store::classes_generated::kind_spec;
 use sunrise_sim::store::family::Family;
+use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::store::occupant::ServerOccupant;
 
 /// The mod API face of an engine direction.
@@ -61,6 +62,21 @@ pub fn store_family(kind: EntityTypeKey) -> Option<Family> {
         Some(spec) => Some(spec.family),
         None => general_slot_of_type_key(kind).map(|_| Family::General),
     }
+}
+
+/// The family of the resident body `key` holds: a mob or projectile body wins over its kind's table row (remote players, mod mobs and mod thrown projectiles have none that says so).
+pub fn body_family(
+    bodies: &crate::game::resident_state::LevelBodies,
+    key: EntityKey,
+    kind: EntityTypeKey,
+) -> Option<Family> {
+    if bodies.mobs.contains(key) {
+        return Some(Family::Mob);
+    }
+    if bodies.projectiles.contains(key) {
+        return Some(Family::Projectile);
+    }
+    store_family(kind)
 }
 
 /// The type id of a store kind: the vanilla table's, else the declared general type's.

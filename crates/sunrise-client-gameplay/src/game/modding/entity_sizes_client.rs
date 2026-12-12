@@ -3,7 +3,6 @@ use mod_api::{EntityId, Pose};
 use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_gameplay_common::game::entity_sizes_common::synced_pose;
 use sunrise_sim::pose::SizeAnswer;
-use sunrise_sim::store::classes_generated::kind_spec;
 use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::store::occupant::ClientOccupant;
 
@@ -23,7 +22,7 @@ impl ClientGame<'_> {
     /// The type id (`EntityType`'s name) of the replica at `key`.
     fn copy_kind(&self, key: EntityKey) -> Option<&'static str> {
         let base = self.client.replica_store.base(key)?;
-        kind_spec(base.kind).map(|spec| spec.id)
+        crate::game::client_side::replicas::replica_kind_name(base.kind)
     }
 
     /// What the client copy `id`'s size refresh computes now: its pose and vanilla size, with

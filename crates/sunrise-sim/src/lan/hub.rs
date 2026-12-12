@@ -548,8 +548,6 @@ pub struct Hub {
     track_present: crate::fast_hash::FxHashSet<u32>, // LOOKUP
     /// Reused id scratch for retiring rows absent from the level.
     track_gone: Vec<u32>,
-    /// Reused body scratch for out-of-pass `deliver_track_outputs`.
-    deliver_scratch: Vec<super::Body>,
     /// The attribute dirt each placed player's tick left, by entity id, until its tracker row reads it.
     player_attribute_dirt: crate::fast_hash::FxHashMap<i32, Vec<play::AttributeSnapshot>>, // LOOKUP
     /// Server mods' commands, a root in the commands report's format, sent
@@ -1071,7 +1069,6 @@ impl Hub {
             track_viewer_conns: Vec::new(),
             track_present: Default::default(),
             track_gone: Vec::new(),
-            deliver_scratch: Vec::new(),
             player_attribute_dirt: Default::default(),
             mod_commands: (serde_json::Value::Null, None),
             selector_tokens: Vec::new(),
@@ -3473,140 +3470,6 @@ impl Hub {
         }
     }
 
-    /// Sends `level`'s tracker outputs, encoded once per viewer capability class, to the exact connections they name.
-    pub fn deliver_track_outputs(
-        &mut self,
-        level: HubLevelId,
-        outputs: impl IntoIterator<Item = crate::lan::track::TrackOutput>,
-    ) {
-        let dimension = self.row(level).key.id();
-        let hold = tracking_pass::tracking_listened();
-        let mut bodies = std::mem::take(&mut self.deliver_scratch);
-        let mut delimiter_cache: Option<super::Body> = None;
-        for output in outputs {
-            let split = output.needs_capability_split();
-            let mut sunrise_raw: Option<smallvec::SmallVec<[Vec<u8>; 8]>> = None;
-            let mut vanilla_raw: Option<smallvec::SmallVec<[Vec<u8>; 8]>> = None;
-            let mut sunrise_shared: Option<smallvec::SmallVec<[super::Body; 8]>> = None;
-            let mut vanilla_shared: Option<smallvec::SmallVec<[super::Body; 8]>> = None;
-            for &(conn, caps) in output.audience().iter() {
-                let Some(i) = self.guests.index_of_incarnation(conn) else {
-                    continue;
-                };
-                let watches = self.guests[i].watches_level(dimension);
-                let views = !watches
-                    && super::viewed_levels::entities::tracks_view(&self.guests[i], dimension);
-                if !watches && !views {
-                    continue;
-                }
-                if let super::track::TrackOutput::Unpair { id, .. } = &output {
-                    let recorded = if watches {
-                        self.guests
-                            .update(i, |g| g.tracker.record_unpair(*id as i32, Some(1)))
-                    } else {
-                        self.guests.update(i, |g| {
-                            g.viewed
-                                .views
-                                .get_mut(dimension)
-                                .is_some_and(|v| v.tracker.record_unpair(*id as i32, None))
-                        })
-                    };
-                    if !recorded {
-                        continue;
-                    }
-                }
-                let use_sunrise = !split || caps.sunrise_mod_particles;
-                let eff_caps = if split {
-                    if use_sunrise {
-                        super::track::ViewerCaps::SUNRISE
-                    } else {
-                        super::track::ViewerCaps::VANILLA
-                    }
-                } else {
-                    caps
-                };
-                let raw = if use_sunrise {
-                    sunrise_raw.get_or_insert_with(|| match &output {
-                        super::track::TrackOutput::Pair { id, .. } => self.levels[level]
-                            .entities
-                            .encode_pair_for_caps(*id, &output, eff_caps),
-                        _ => super::track::encode_output_for_caps(&output, eff_caps),
-                    })
-                } else {
-                    vanilla_raw.get_or_insert_with(|| match &output {
-                        super::track::TrackOutput::Pair { id, .. } => self.levels[level]
-                            .entities
-                            .encode_pair_for_caps(*id, &output, eff_caps),
-                        _ => super::track::encode_output_for_caps(&output, eff_caps),
-                    })
-                };
-                if raw.is_empty() {
-                    continue;
-                }
-                if watches {
-                    let shared = if use_sunrise {
-                        sunrise_shared.get_or_insert_with(|| {
-                            raw.iter().cloned().map(super::Body::shared).collect()
-                        })
-                    } else {
-                        vanilla_shared.get_or_insert_with(|| {
-                            raw.iter().cloned().map(super::Body::shared).collect()
-                        })
-                    };
-                    bodies.clear();
-                    if let super::track::TrackOutput::Pair { id, .. } = &output {
-                        let delimiter =
-                            delimiter_cache.get_or_insert_with(super::entity::bundle_delimiter);
-                        bodies.push(delimiter.clone());
-                        bodies.extend(shared.iter().cloned());
-                        bodies.push(delimiter.clone());
-                        let at = Some(bodies.len());
-                        if let Some(tracked) = self.levels[level].entities.tracked_meta(*id) {
-                            self.guests.update(i, |g| {
-                                g.tracker.record_pair(*id as i32, tracked, at, None);
-                            });
-                        }
-                    } else {
-                        bodies.extend(shared.iter().cloned());
-                    }
-                    if hold && self.guests[i].tracker.cut() {
-                        let batch = std::mem::take(&mut bodies);
-                        self.guests.update(i, |g| {
-                            take_tracking(
-                                g,
-                                &mut self.native_tracking,
-                                &mut self.attachment_snapshots,
-                                self.sync_attachments,
-                                Some(batch),
-                            );
-                        });
-                    } else {
-                        let g = &self.guests[i];
-                        self.hold_sound_removals(g.conn, &mut bodies);
-                        g.sender.send_tracking_bodies(&mut bodies);
-                    }
-                } else {
-                    if let super::track::TrackOutput::Pair { id, .. } = &output
-                        && let Some(tracked) = self.levels[level].entities.tracked_meta(*id)
-                    {
-                        self.guests.update(i, |g| {
-                            if let Some(v) = g.viewed.views.get_mut(dimension) {
-                                v.tracker.record_pair(*id as i32, tracked, None, None);
-                            }
-                        });
-                    }
-                    super::viewed_levels::entities::send_to_view(
-                        &self.guests[i],
-                        dimension,
-                        raw.as_slice(),
-                    );
-                }
-            }
-        }
-        bodies.clear();
-        self.deliver_scratch = bodies;
-    }
-
     /// ServerPlayer.stopSleepInBed: the wake-up animation goes to those around, then the wake-up fade (100) starts.
     pub fn wake(
         &mut self,
@@ -3635,6 +3498,19 @@ impl Hub {
     }
 
     // ---- per-player state ------------------------------------------------
+
+    /// Updates the live synced metadata slots of every guest in `level`, before the level's tracker pass reads them.
+    pub fn sync_level_guest_live_metadata(
+        &mut self,
+        level: HubLevelId,
+        players: &mut impl PlayerProgress,
+    ) {
+        for i in 0..self.guests.len() {
+            if self.here(level, &self.guests[i]) {
+                self.sync_guest_live_metadata(i, players);
+            }
+        }
+    }
 
     /// Updates a guest's `PlayerEntity` live synced metadata slots from current body and client info.
     fn sync_guest_live_metadata(&mut self, i: usize, players: &mut impl PlayerProgress) {
@@ -3680,7 +3556,6 @@ impl Hub {
             let g = &self.guests[i];
             g.unacknowledged > 0 || g.max_unacknowledged > 1
         };
-        self.sync_guest_live_metadata(i, players);
         let (_, mut body, progress, _) = players.all(self.guests[i].player).expect(NO_RECORD);
         let progress = progress.as_ref();
         // The first tick's attribute instances wait for the first chunk batch (#5560).
@@ -6444,7 +6319,7 @@ pub(super) mod tests {
                 parts.body.settle(crate::lan::HealthApply::Always);
                 if let Some(entity) = parts.body.entity_mut() {
                     let g = &hub.guests[0];
-                    entity.sync_client_info(g.info.main_hand, g.info.model_customisation);
+                    entity.init_client_info(g.info.main_hand, g.info.model_customisation);
                 }
                 *parts.yaw = 15.0;
                 *parts.pitch = 24.0;

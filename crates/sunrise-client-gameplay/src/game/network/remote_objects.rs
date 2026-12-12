@@ -23,6 +23,7 @@ use sunrise_sim::store::{
         kind_spec,
     },
     cold::ColdBase,
+    entity_store::FamilyBody,
     family::Family,
     key::EntityKey,
     occupant::ClientOccupant,
@@ -213,16 +214,23 @@ impl ClientGame<'_> {
         [yaw, pitch]: [f32; 2],
         bounds: Aabb,
     ) -> EntityKey {
-        self.retire_replica(lp, id as i32);
         let wire = EntityId::from_wire(id as i32).expect("object wire id");
+        if let Some(key) = self.adopt_added_replica(wire, uuid, kind, at, [yaw, pitch], bounds) {
+            return key;
+        }
+        self.retire_replica(lp, id as i32);
         let mut base = EntityBase::new(wire, kind, uuid, at, DEFAULT_MAX_AIR);
         base.yaw = yaw;
         base.pitch = pitch;
+        let is_thrown = sunrise_sim::projectiles::thrown_types()
+            .iter()
+            .any(|thrown| thrown.key == kind);
+        let body = FamilyBody::for_entity(kind, false, is_thrown);
         let key = self
             .client
             .replica_store
             .edit()
-            .spawn(base, ColdBase::new(), bounds, true)
+            .spawn_with_body(base, ColdBase::new(), bounds, body, true)
             .expect("client spawn");
         let (replica, _) = self
             .client
@@ -237,6 +245,50 @@ impl ClientGame<'_> {
             super::replica_facts::EndpointFact::new(kind),
         );
         key
+    }
+
+    /// Takes the replica `AddEntity` admitted under `wire` as the object's own, placing it as a fresh admission would; none when it holds another kind or UUID.
+    fn adopt_added_replica(
+        &mut self,
+        wire: EntityId,
+        uuid: [i32; 4],
+        kind: EntityTypeKey,
+        at: Vec3,
+        [yaw, pitch]: [f32; 2],
+        bounds: Aabb,
+    ) -> Option<EntityKey> {
+        let replica = self.client.replicas.mint_by_wire(wire)?;
+        let key = self
+            .client
+            .replicas
+            .resolve_exact(replica)
+            .filter(|&key| self.client.replicas.is_added(key))?;
+        let held = self
+            .client
+            .replica_store
+            .base(key)
+            .map(|base| (base.kind, base.uuid))?;
+        if held != (kind, uuid) {
+            return None;
+        }
+        let size = bounds.size();
+        let (width, height) = (size.x.max(size.z) as f32, size.y as f32);
+        let mut edit = self.client.replica_store.edit();
+        edit.set_position(ClientOccupant(key), at);
+        if let Some((mut actor, _)) = edit.turn_view(key) {
+            actor.set_rotation(yaw, pitch);
+        }
+        edit.set_bounds(ClientOccupant(key), width, height, height * 0.85, bounds);
+        drop(edit);
+        self.client
+            .replicas
+            .set_live_pose(key, super::replicas::LivePose::new(at, yaw, pitch));
+        self.client.endpoint_facts.insert(
+            replica,
+            key,
+            super::replica_facts::EndpointFact::new(kind),
+        );
+        Some(key)
     }
 
     /// `handleAddEntity` for an object type (hanging ones carry `Direction.from3DDataValue` as data); false when `kind` isn't one.
@@ -992,6 +1044,7 @@ impl ClientGame<'_> {
         self.remove_display_render(id as i32);
         self.client.interactions.remove(&(id as i32));
         if let Some(key) = self.object_key(id)
+            && !self.client.replicas.is_added(key)
             && self
                 .client
                 .replica_store

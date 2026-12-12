@@ -120,6 +120,26 @@ impl crate::game::ClientGame<'_> {
             self.set_replica_old_pose(key, old);
         }
     }
+    /// A `NO_OP`-interpolated replica: placed at once if the packet carries a position, turned if it carries a rotation, its old pose snapped on a teleport.
+    fn move_no_op_replica(
+        &mut self,
+        key: EntityKey,
+        to: Option<Vec3>,
+        (rotation, on_ground): (Option<(f32, f32)>, Option<bool>),
+        (packet, snap_old): (MovePacket, Option<PosRot>),
+    ) {
+        let snap = to.is_some_and(|at| self.is_no_op_snap(key, at, packet));
+        self.write_replica_motion(
+            key,
+            Motion {
+                position: to,
+                rotation: rotation.map(|(yaw, pitch)| (yaw, clamp_pitch(pitch))),
+                on_ground,
+                ..Motion::default()
+            },
+        );
+        self.snap_no_op_old_pose(key, snap, snap_old);
+    }
     /// `SteppedInterpolationHandler.doInterpolate`'s `setPos` and `setRot` on a mob, its yaw kept continuous and its pitch clamped.
     fn place_mob(&mut self, key: EntityKey, m: &mut Mob, at: PosRot) -> PosRot {
         set_mob_rotation(m, at.yaw, at.pitch);
@@ -184,7 +204,6 @@ impl crate::game::ClientGame<'_> {
         }
     }
     /// `Entity.getClientPositionAndRotation` of the mount this client steers: while an interpolation runs, where it is going.
-    #[allow(dead_code)]
     pub(in crate::game::client_side) fn driven_mount_heading(
         &self,
         key: EntityKey,
@@ -680,13 +699,11 @@ impl crate::game::ClientGame<'_> {
             }
             // EyeOfEnder keeps Entity's NO_OP InterpolationHandler too: placed at once, flown on by `tick_remote_eyes`.
             if let Some(key) = key.filter(|&k| lp.common.lv.bodies.eyes.contains(k)) {
-                self.write_replica_motion(
+                self.move_no_op_replica(
                     key,
-                    Motion {
-                        position: path.is_some().then_some(at),
-                        rotation,
-                        ..Motion::default()
-                    },
+                    path.is_some().then_some(at),
+                    (rotation, None),
+                    (packet, snap_old),
                 );
                 return;
             }
@@ -718,28 +735,23 @@ impl crate::game::ClientGame<'_> {
             {
                 if let Some((yaw, pitch)) = rotation {
                     t.yaw = yaw;
-                    t.pitch = pitch;
+                    t.pitch = clamp_pitch(pitch);
                 }
-                self.write_replica_motion(
+                self.move_no_op_replica(
                     key,
-                    Motion {
-                        position: path.is_some().then_some(at),
-                        rotation,
-                        ..Motion::default()
-                    },
+                    path.is_some().then_some(at),
+                    (rotation, None),
+                    (packet, snap_old),
                 );
                 return;
             }
             // So does a firework rocket: its own tick flies it on.
-            if path.is_some()
-                && let Some(key) = key.filter(|&k| lp.common.lv.bodies.rockets.contains(k))
-            {
-                self.write_replica_motion(
+            if let Some(key) = key.filter(|&k| lp.common.lv.bodies.rockets.contains(k)) {
+                self.move_no_op_replica(
                     key,
-                    Motion {
-                        position: Some(at),
-                        ..Motion::default()
-                    },
+                    path.is_some().then_some(at),
+                    (rotation, None),
+                    (packet, snap_old),
                 );
                 return;
             }
@@ -807,13 +819,11 @@ impl crate::game::ClientGame<'_> {
                 && let Some(d) = lp.common.lv.bodies.items.get_mut(key)
             {
                 d.ground.on_ground = on_ground;
-                self.write_replica_motion(
+                self.move_no_op_replica(
                     key,
-                    Motion {
-                        position: Some(at),
-                        on_ground: Some(on_ground),
-                        ..Motion::default()
-                    },
+                    path.is_some().then_some(at),
+                    (rotation, Some(on_ground)),
+                    (packet, snap_old),
                 );
                 return;
             }
@@ -834,13 +844,11 @@ impl crate::game::ClientGame<'_> {
                 && let Some(t) = lp.common.lv.bodies.tnts.get_mut(key)
             {
                 t.ground.on_ground = on_ground;
-                self.write_replica_motion(
+                self.move_no_op_replica(
                     key,
-                    Motion {
-                        position: Some(at),
-                        on_ground: Some(on_ground),
-                        ..Motion::default()
-                    },
+                    path.is_some().then_some(at),
+                    (rotation, Some(on_ground)),
+                    (packet, snap_old),
                 );
                 return;
             }
@@ -876,15 +884,13 @@ impl crate::game::ClientGame<'_> {
                 {
                     if let Some((yaw, pitch)) = rotation {
                         c.yaw = yaw;
-                        c.pitch = pitch;
+                        c.pitch = clamp_pitch(pitch);
                     }
-                    self.write_replica_motion(
+                    self.move_no_op_replica(
                         key,
-                        Motion {
-                            position: path.is_some().then_some(at),
-                            rotation,
-                            ..Motion::default()
-                        },
+                        path.is_some().then_some(at),
+                        (rotation, None),
+                        (packet, snap_old),
                     );
                 }
             } else if !self.side_has_remote_text_display(id)

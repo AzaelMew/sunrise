@@ -100,6 +100,8 @@ impl crate::game::ServerGame<'_> {
                         self.tick_lodestone_compasses(lp);
                     }
                     Step::Entities => {
+                        self.lan_mark_synced(lp);
+                        self.begin_level_entity_walk(lp);
                         sunrise_level::spans::time("tick_entities", || {
                             self.tick_entities(lp, running)
                         })?;
@@ -203,6 +205,8 @@ impl crate::game::ServerGame<'_> {
                 }
             }
         }
+        // ChunkMap.addEntity: what joined after the pass is paired before the tick ends.
+        self.lan_note_joined(lp);
         if !lp.common.lv.store.departures().released().is_empty() {
             let _ = lp.common.lv.store.departures_mut().drain_released();
         }

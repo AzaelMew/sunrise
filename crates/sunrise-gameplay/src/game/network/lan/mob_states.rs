@@ -1,40 +1,26 @@
 //! Mob metadata and live attributes, built on the owning server thread.
 use super::*;
 
+/// Drains the live attribute dirt of the mobs `lan_entities_kept` found dirty into their states, by state index.
 pub(in crate::game) fn take_mob_dirty_attributes(
     lp: &mut crate::game::server_side::ServerTurn,
-    after: u32,
+    dirty: &[(sunrise_sim::store::key::EntityKey, usize)],
     out: &mut States,
 ) {
-    let lv = &mut lp.common.lv;
-    for (key, m) in lv.bodies.mobs.iter_mut() {
-        let Some(id) = lv.store.base(key).map(|base| base.id.get()) else {
+    let mobs = &mut lp.common.lv.bodies.mobs;
+    for &(key, at) in dirty {
+        let Some(live) = mobs.get_mut(key).and_then(|m| m.extra.live.built_mut()) else {
             continue;
         };
-        if id <= after {
-            continue;
-        }
-        let Some(live) = m.extra.live.built_mut() else {
-            continue;
-        };
-        let dirty = sunrise_sim::lan::attributes::take_dirty(live);
-        if dirty.is_empty() {
-            continue;
-        }
-        if let Some(e) = out.as_mut_slice().iter_mut().find(|e| e.id == id as i32) {
-            e.dirty_attributes = dirty;
-        }
+        out.as_mut_slice()[at].dirty_attributes = sunrise_sim::lan::attributes::take_dirty(live);
     }
 }
 
 impl crate::game::ServerGame<'_> {
     pub(in crate::game::server_side) fn fill_mob_state(
         &self,
-        _lp: &crate::game::server_side::ServerTurn,
         m: &Mob,
         synced: sunrise_sim::mobs::MobSyncedRef<'_>,
-        _hub: &Hub,
-        _player_entity: Option<i32>,
         speeds: &mut super::super::lan_attributes::SpeedByType,
         e: &mut sunrise_sim::lan::entity::EntityState,
     ) {

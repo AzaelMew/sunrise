@@ -3,8 +3,8 @@ use super::*;
 use super::{
     ownership::{PhysicalSaveFile, RecordGen, RegionFolder, SaveFile, WriteOutcome, WriterFailed},
     ownership_log::{
-        GroupInput, GroupPublication, PublicationCandidate, Published, RegionChange,
-        SharedOwnership, WorldOwnership,
+        GroupInput, GroupPublication, PublicationCandidate, Published, Publisher, RegionChange,
+        SharedOwnership,
     },
     region::RegionWriteOutcome,
     root::LevelStorage,
@@ -60,6 +60,10 @@ fn saved_fresh(storage: RegionStorage<'_>, x: i32, z: i32) -> Result<Option<Chun
     Ok(region.read(ChunkPos::new(x, z))?)
 }
 
+fn poisoned() -> std::io::Error {
+    std::io::Error::other("the ownership log is poisoned")
+}
+
 fn region_folder(folder: Folder) -> RegionFolder {
     match folder {
         Folder::Region => RegionFolder::Terrain,
@@ -90,14 +94,14 @@ impl OwnershipBinding {
             .and_then(|(file, _)| file.clone()))
     }
 
-    /// The one reader admission: the region handle (cached, or opened when `open`) and the world are held while `settle` decides the fence, the cached header is admitted and `capture` takes the bytes; callers decode after it returns. While a group commit decides a record of the region with the world unlocked, the admission waits for it with no region held.
+    /// The one reader admission: the region handle (cached, or opened when `open`) and the world's publisher are held while `settle` decides the fence, the cached header is admitted and `capture` takes the bytes; callers decode after it returns. While a group commit decides a record of the region with the publisher released, the admission waits for it with no region held.
     fn admitted<R>(
         &self,
         storage: RegionStorage<'_>,
         region: (i32, i32),
         open: bool,
         physical: &PhysicalSaveFile,
-        settle: impl FnOnce(&mut WorldOwnership) -> std::io::Result<()>,
+        settle: impl FnOnce(&mut Publisher<'_>) -> std::io::Result<()>,
         capture: impl FnOnce(Option<&mut RegionFile>) -> Result<R>,
     ) -> Result<R> {
         loop {
@@ -110,17 +114,14 @@ impl OwnershipBinding {
                 Some(handle) => Some(handle.lock().map_err(|_| "region file poisoned")?),
                 None => None,
             };
-            let mut world = self
-                .world
-                .lock()
-                .map_err(|_| "the ownership log is poisoned")?;
+            let mut world = self.world.lock().map_err(|_| poisoned())?;
             if world.publishing_physical(physical) {
                 drop(held);
-                let signal = world.published_signal();
+                drop(world);
                 drop(
-                    signal
-                        .wait_while(world, |world| world.publishing_physical(physical))
-                        .map_err(|_| "the ownership log is poisoned")?,
+                    self.world
+                        .wait_while_publishing_physical(physical)
+                        .map_err(|_| poisoned())?,
                 );
                 continue;
             }
@@ -197,6 +198,7 @@ impl OwnershipBinding {
             |world| {
                 world.settle_readers(&file)?;
                 seq = world
+                    .state()
                     .authority()
                     .publications()
                     .last_decided_seq(&file)
@@ -235,16 +237,20 @@ impl OwnershipBinding {
     /// The logical fence of one record, decided before any queued snapshot of it is exposed.
     pub(super) fn settle_record(&self, folder: Folder, x: i32, z: i32) -> Result<()> {
         let file = self.record(folder, (x, z));
-        let world = self
-            .world
-            .lock()
-            .map_err(|_| "the ownership log is poisoned")?;
-        let signal = world.published_signal();
-        signal
-            .wait_while(world, |world| world.publishing(&file))
-            .map_err(|_| "the ownership log is poisoned")?
-            .settle_readers(&file)?;
-        Ok(())
+        loop {
+            drop(
+                self.world
+                    .wait_while_publishing(&file)
+                    .map_err(|_| poisoned())?,
+            );
+            let mut world = self.world.lock().map_err(|_| poisoned())?;
+            // A group may fence the record between the wait and the lock.
+            if world.publishing(&file) {
+                continue;
+            }
+            world.settle_readers(&file)?;
+            return Ok(());
+        }
     }
 
     /// Publishes a level's data file (`None` deletes it) through the world's log; only a durable decision succeeds.
@@ -330,7 +336,7 @@ fn forward_superseded(
         .lock()
         .ok()
         .and_then(|p| p.get(&(folder, key.0, key.1)).map(|entry| entry.0));
-    let Ok(world) = binding.world.lock() else {
+    let Ok(world) = binding.world.state() else {
         outstanding.fail("the ownership log is poisoned".into());
         return false;
     };
@@ -404,7 +410,7 @@ impl Drop for GroupFence<'_> {
     fn drop(&mut self) {
         if !self.files.is_empty() {
             self.world
-                .lock()
+                .state()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .end_publishing(&self.files);
         }
@@ -494,10 +500,9 @@ fn publish_region_batch(
     let mut regions: Vec<&mut RegionFile> = guards.iter_mut().map(|guard| &mut **guard).collect();
     let mut results: Vec<Option<std::io::Result<Published>>> =
         (0..resolved.len()).map(|_| None).collect();
-    let poisoned = || std::io::Error::other("the ownership log is poisoned");
     let mut next = 0;
     while next < resolved.len() {
-        // Declared before the world guard, so an unwind releases that guard before this re-locks it.
+        // Declared before the publisher, so an unwind releases it before the fence takes the state.
         let mut fence = GroupFence {
             world: &binding.world,
             files: Vec::new(),
@@ -1092,7 +1097,7 @@ impl SaveDir {
                     .filter(|key| !owned.iter().any(|(owned_key, _)| owned_key == key))
                     .collect();
                 if !missing.is_empty()
-                    && let Ok(mut world) = binding.world.lock()
+                    && let Ok(mut world) = binding.world.state()
                 {
                     for key in missing {
                         let file = binding.record(folder, key);
@@ -1549,6 +1554,373 @@ impl Drop for SaveDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::save::handoff::{HandoffTransition, OccurrenceOwner};
+    use crate::save::ownership::{
+        AssignmentToken, CommitId, HandoffGen, HandoffPhase, LogEntry, OccurrenceRef,
+        OwnershipAuthority, Uuid,
+    };
+    use crate::save::ownership_log::{GatePoint, IoGate, WorldOwnership, scan_raw_entries};
+    use std::time::Duration;
+
+    const BOUND: Duration = Duration::from_secs(10);
+
+    /// Releases a paused gate on every exit, so a failed assertion never leaves its writer parked.
+    struct GateRelease(Arc<IoGate>);
+
+    impl Drop for GateRelease {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    fn gated(dir: &Path, gate: &Arc<IoGate>) -> SharedOwnership {
+        let mut world = WorldOwnership::open(dir).unwrap();
+        world.gate_io(Arc::clone(gate));
+        world.shared()
+    }
+
+    fn terrain(x: i32) -> SaveFile {
+        SaveFile::Region {
+            dimension: "minecraft:overworld".into(),
+            folder: RegionFolder::Terrain,
+            chunk_x: x,
+            chunk_z: 0,
+        }
+    }
+
+    fn chunk_record(marker: i32) -> ChunkRecord {
+        let tag = NamedTag {
+            name: "".into(),
+            tag: Tag::compound([("marker", Tag::Int(marker))]),
+        };
+        let record = Record::Tag(Arc::new(tag));
+        compress_records(&[((0, 0), &record)], 1)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .record
+    }
+
+    fn region_of(ownership: &SharedOwnership, file: &SaveFile) -> RegionFile {
+        let Ok(crate::save::ownership_log::Canonical::Region { path, .. }) =
+            ownership.lock().unwrap().layout().canonical(file)
+        else {
+            panic!("a terrain record maps to a region file");
+        };
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        RegionFile::open_writable(&path, true).unwrap()
+    }
+
+    /// One fresh record, published alone or as a one-record group commit.
+    fn publish_one(ownership: &SharedOwnership, file: &SaveFile, grouped: bool) -> WriteOutcome {
+        let mut region = region_of(ownership, file);
+        let record = chunk_record(1);
+        if !grouped {
+            return ownership
+                .lock()
+                .unwrap()
+                .publish_region(file, &mut region, RegionChange::Put(&record), None)
+                .outcome;
+        }
+        let mut regions = [&mut region];
+        let inputs = vec![GroupInput {
+            file: file.clone(),
+            region: 0,
+            change: RegionChange::Put(&record),
+            candidate: None,
+        }];
+        let mut group = ownership.lock().unwrap().stage_group(inputs, &mut regions);
+        GroupPublication::force_staged(&mut group, &regions);
+        ownership
+            .lock()
+            .unwrap()
+            .submit_group(&mut group, &mut regions);
+        GroupPublication::install_and_force(&mut group, &mut regions);
+        ownership
+            .lock()
+            .unwrap()
+            .decide_group(&mut group, &mut regions);
+        group.into_iter().next().unwrap().published().outcome
+    }
+
+    /// `read` on another thread, so a state read that waits on the publisher fails the test instead of hanging it.
+    fn read_bounded<T: Send + 'static>(
+        ownership: &SharedOwnership,
+        read: impl FnOnce(&SharedOwnership) -> T + Send + 'static,
+    ) -> std::result::Result<T, mpsc::RecvTimeoutError> {
+        let (send, receive) = mpsc::channel();
+        let ownership = Arc::clone(ownership);
+        std::thread::spawn(move || {
+            let _ = send.send(read(&ownership));
+        });
+        receive.recv_timeout(BOUND)
+    }
+
+    fn entity_occurrence(x: i32, root: Uuid) -> OccurrenceRef {
+        OccurrenceRef {
+            r#gen: RecordGen {
+                file: SaveFile::Region {
+                    dimension: "minecraft:overworld".into(),
+                    folder: RegionFolder::Entities,
+                    chunk_x: x,
+                    chunk_z: 0,
+                },
+                seq: 0,
+            },
+            path: smallvec::smallvec![0],
+            root_uuid: root,
+        }
+    }
+
+    /// Opens one handoff per source toward its root's player file, durably, through a world dropped afterwards.
+    fn opened(dir: &Path, sources: &[OccurrenceRef]) -> Vec<HandoffGen> {
+        let ownership = WorldOwnership::open(dir).unwrap().shared();
+        let opened: std::io::Result<Vec<HandoffGen>> = ownership.lock().unwrap().update(|t| {
+            sources
+                .iter()
+                .map(|source| {
+                    let to = SaveFile::Player(source.root_uuid);
+                    t.begin(source.clone(), smallvec::smallvec![source.root_uuid], to)
+                        .unwrap()
+                        .0
+                })
+                .collect()
+        });
+        opened.unwrap()
+    }
+
+    /// Retargets every handoff back to its source in one update: one `Cancelled` frame each.
+    fn cancel_all(
+        ownership: &SharedOwnership,
+        back: &[(HandoffGen, SaveFile)],
+    ) -> std::io::Result<()> {
+        ownership.lock().unwrap().update(|t| {
+            for (handoff, source) in back {
+                let (_, transition) = t.retarget(*handoff, source.clone()).unwrap();
+                assert_eq!(transition, HandoffTransition::CancelledToSource);
+            }
+        })
+    }
+
+    type HandoffView = (
+        HandoffGen,
+        HandoffPhase,
+        AssignmentToken,
+        SaveFile,
+        OccurrenceOwner,
+    );
+
+    fn tree_view(authority: &OwnershipAuthority) -> Vec<HandoffView> {
+        authority
+            .trees()
+            .handoffs()
+            .map(|(handoff, record)| {
+                (
+                    handoff,
+                    record.phase.clone(),
+                    record.active,
+                    record.dest.clone(),
+                    authority.owner_of_occurrence(&record.source),
+                )
+            })
+            .collect()
+    }
+
+    fn phase_of(ownership: &SharedOwnership, handoff: HandoffGen) -> Option<HandoffPhase> {
+        let core = ownership.state().unwrap();
+        core.authority()
+            .trees()
+            .handoff(handoff)
+            .map(|record| record.phase.clone())
+    }
+
+    fn replayed_view(dir: &Path) -> Vec<HandoffView> {
+        let reopened = WorldOwnership::open(dir).unwrap();
+        let core = reopened.state().unwrap();
+        tree_view(core.authority())
+    }
+
+    #[test]
+    fn a_state_read_does_not_wait_for_an_ownership_sync() {
+        let cases = [
+            ("record force", GatePoint::RecordForce, 1, false),
+            ("decision append", GatePoint::LogSync, 2, false),
+            ("group intents", GatePoint::LogSync, 1, true),
+        ];
+        for (case, point, nth, grouped) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let gate = IoGate::pause(point, nth);
+            let release = GateRelease(Arc::clone(&gate));
+            let ownership = gated(dir.path(), &gate);
+            let file = terrain(0);
+            let writer = {
+                let ownership = Arc::clone(&ownership);
+                let file = file.clone();
+                std::thread::spawn(move || publish_one(&ownership, &file, grouped))
+            };
+            assert!(
+                gate.wait_entered(BOUND),
+                "{case}: the gate was never reached"
+            );
+            let read = {
+                let file = file.clone();
+                read_bounded(&ownership, move |ownership| {
+                    let core = ownership.state().unwrap();
+                    (
+                        core.authority().publications().last_decided_seq(&file),
+                        core.blocks_readers(&file),
+                    )
+                })
+            };
+            drop(release);
+            assert_eq!(read, Ok((None, true)), "{case}");
+            let outcome = writer.join().unwrap();
+            assert!(
+                matches!(outcome, WriteOutcome::Durable { .. }),
+                "{case}: {outcome:?}"
+            );
+            let core = ownership.state().unwrap();
+            let decided = core.authority().publications().last_decided_seq(&file);
+            assert!(decided.is_some(), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_failed_log_sync_with_the_state_released_decides_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = IoGate::fail(GatePoint::LogSync, 2, std::io::ErrorKind::Other);
+        let ownership = gated(dir.path(), &gate);
+        let file = terrain(0);
+        let outcome = publish_one(&ownership, &file, false);
+        assert_eq!(gate.injected(), 1);
+        assert!(
+            matches!(outcome, WriteOutcome::Durable { .. }),
+            "{outcome:?}"
+        );
+        let log_path = ownership.lock().unwrap().layout().log_path();
+        let entries = scan_raw_entries(&fs::read(&log_path).unwrap()).unwrap();
+        let commits: Vec<CommitId> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                LogEntry::Intent(intent) if intent.target.file == file => Some(intent.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commits.len(), 1);
+        let decided = entries
+            .iter()
+            .filter(|entry| matches!(entry, LogEntry::Decided { id, .. } if *id == commits[0]))
+            .count();
+        assert_eq!(decided, 1);
+        drop(ownership);
+        assert!(
+            WorldOwnership::open(dir.path())
+                .unwrap()
+                .reconcile_open()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_failed_or_in_flight_handoff_update_matches_replay() {
+        let source = entity_occurrence(0, [1, 2, 3, 4]);
+        let back_of =
+            |handoff: HandoffGen, source: &OccurrenceRef| (handoff, source.r#gen.file.clone());
+
+        // In flight: the state keeps the open handoff until the cancellation is durable.
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = opened(dir.path(), std::slice::from_ref(&source))[0];
+        let gate = IoGate::pause(GatePoint::LogSync, 1);
+        let release = GateRelease(Arc::clone(&gate));
+        let ownership = gated(dir.path(), &gate);
+        let writer = {
+            let ownership = Arc::clone(&ownership);
+            let back = [back_of(handoff, &source)];
+            std::thread::spawn(move || cancel_all(&ownership, &back))
+        };
+        assert!(gate.wait_entered(BOUND), "the cancellation never synced");
+        let read = {
+            let source = source.clone();
+            read_bounded(&ownership, move |ownership| {
+                let core = ownership.state().unwrap();
+                let phase = core
+                    .authority()
+                    .trees()
+                    .handoff(handoff)
+                    .map(|record| record.phase.clone());
+                (phase, core.authority().owner_of_occurrence(&source))
+            })
+        };
+        drop(release);
+        assert_eq!(
+            read,
+            Ok((Some(HandoffPhase::Open), OccurrenceOwner::Durable))
+        );
+        writer.join().unwrap().unwrap();
+        assert_eq!(phase_of(&ownership, handoff), Some(HandoffPhase::Cancelled));
+        assert_eq!(
+            ownership
+                .state()
+                .unwrap()
+                .authority()
+                .owner_of_occurrence(&source),
+            OccurrenceOwner::Unmanaged
+        );
+
+        // Failed sync, frame on disk: the update fails unapplied and a resync applies what replay keeps.
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = opened(dir.path(), std::slice::from_ref(&source))[0];
+        let gate = IoGate::fail(GatePoint::LogSync, 1, std::io::ErrorKind::Other);
+        let ownership = gated(dir.path(), &gate);
+        assert!(cancel_all(&ownership, &[back_of(handoff, &source)]).is_err());
+        assert_eq!(gate.injected(), 1);
+        assert_eq!(phase_of(&ownership, handoff), Some(HandoffPhase::Open));
+        ownership.lock().unwrap().ensure_synced().unwrap();
+        let live = tree_view(ownership.state().unwrap().authority());
+        assert_eq!(live, replayed_view(dir.path()));
+        assert_eq!(live[0].1, HandoffPhase::Cancelled);
+
+        // Failed sync, second frame torn: only the intact first cancellation survives, live and on replay.
+        let dir = tempfile::tempdir().unwrap();
+        let sources = [source.clone(), entity_occurrence(1, [5, 6, 7, 8])];
+        let handoffs = opened(dir.path(), &sources);
+        let gate = IoGate::fail(GatePoint::LogSync, 1, std::io::ErrorKind::Other);
+        let ownership = gated(dir.path(), &gate);
+        let log_path = ownership.lock().unwrap().layout().log_path();
+        let cancelled = || -> Vec<HandoffGen> {
+            scan_raw_entries(&fs::read(&log_path).unwrap())
+                .unwrap()
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    LogEntry::Cancelled { r#gen, .. } => Some(r#gen),
+                    _ => None,
+                })
+                .collect()
+        };
+        let back: Vec<_> = handoffs
+            .iter()
+            .zip(&sources)
+            .map(|(handoff, source)| back_of(*handoff, source))
+            .collect();
+        assert!(cancel_all(&ownership, &back).is_err());
+        assert_eq!(gate.injected(), 1);
+        assert_eq!(cancelled(), handoffs);
+        let written = fs::metadata(&log_path).unwrap().len();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&log_path)
+            .unwrap()
+            .set_len(written - 4)
+            .unwrap();
+        assert_eq!(cancelled(), [handoffs[0]]);
+        ownership.lock().unwrap().ensure_synced().unwrap();
+        let live = tree_view(ownership.state().unwrap().authority());
+        assert_eq!(live, replayed_view(dir.path()));
+        let phases: Vec<HandoffPhase> = live.iter().map(|view| view.1.clone()).collect();
+        assert_eq!(phases, [HandoffPhase::Cancelled, HandoffPhase::Open]);
+    }
 
     #[test]
     fn dropping_save_directory_closes_writer_input_before_joining() {
@@ -2008,7 +2380,7 @@ mod tests {
             .unwrap()
             .record(Folder::Entities, (0, 0));
         let decided = ownership
-            .lock()
+            .state()
             .unwrap()
             .authority()
             .publications()

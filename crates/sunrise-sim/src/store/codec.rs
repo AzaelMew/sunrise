@@ -588,7 +588,7 @@ impl BaseCodec for EntityBaseCodec {
         cold.custom_name = tag
             .get_str("CustomName")
             .filter(|name| valid_custom_name_tag(name))
-            .map(|name| Box::new(clone_tag(name)));
+            .map(|name| std::sync::Arc::new(clone_tag(name)));
         load_tags_fresh(tag, cold);
         Ok(())
     }

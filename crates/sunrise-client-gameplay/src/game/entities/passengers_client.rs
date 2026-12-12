@@ -21,6 +21,17 @@ use sunrise_sim::store::occupant::ClientOccupant;
 /// The mobs riding each vehicle, vehicles in the mob store's order.
 type Riding = IndexMap<EntityKey, Vec<EntityKey>>;
 
+/// `EntityType.CUSHION`'s `PASSENGER` attachment height.
+const CUSHION_PASSENGER_Y: f32 = 0.25;
+
+/// A rider's index among `order` and the passenger count (`getPassengers().indexOf` and `size`), the first seat of one for a rider not aboard.
+fn passenger_place(order: &[u32], rider: Option<u32>) -> (usize, usize) {
+    let index = rider
+        .and_then(|rider| order.iter().position(|&id| id == rider))
+        .unwrap_or(0);
+    (index, order.len().max(1))
+}
+
 impl ClientGame<'_> {
     /// The replica's base, copied out of the client store.
     fn client_replica_base(&self, key: EntityKey) -> Option<EntityBase> {
@@ -115,9 +126,7 @@ impl ClientGame<'_> {
         vehicle: u32,
         rider: u32,
     ) -> (usize, usize) {
-        let order = self.client_passenger_order(vehicle);
-        let index = order.iter().position(|&id| id == rider).unwrap_or(0);
-        (index, order.len().max(1))
+        passenger_place(&self.client_passenger_order(vehicle), Some(rider))
     }
 
     /// The mobs riding each vehicle in the riding graph, in the mobs' order.
@@ -430,8 +439,14 @@ impl ClientGame<'_> {
             );
             return Some(riders::seat(attachment, 0.0, base.position(), base.yaw));
         }
-        let at =
-            self.client_passenger_riding_position(lp, vehicle, None, None, &FxHashMap::default())?;
+        let at = self.client_passenger_riding_position_for(
+            lp,
+            vehicle,
+            Some(rider),
+            None,
+            None,
+            &FxHashMap::default(),
+        )?;
         Some(Vec3::new(at.x, at.y, at.z))
     }
 
@@ -446,13 +461,15 @@ impl ClientGame<'_> {
             2.0
         } else if bodies.dragons.contains(key) {
             3.0
+        } else if bodies.cushions.contains(key) {
+            CUSHION_PASSENGER_Y
         } else {
             return None;
         };
         Some(f64::from(height))
     }
 
-    /// Client-side `Entity.getPassengerRidingPosition`.
+    /// Client-side `Entity.getPassengerRidingPosition` for the local player as the rider.
     pub(in crate::game) fn client_passenger_riding_position(
         &self,
         lp: &crate::game::ClientTurn,
@@ -461,9 +478,23 @@ impl ClientGame<'_> {
         own_seat: Option<Vec3>,
         index: &FxHashMap<u32, EntityKey>, // LOOKUP
     ) -> Option<glam::DVec3> {
+        let rider = self.client.replicas.local_id().map(|id| id.wire.get());
+        self.client_passenger_riding_position_for(lp, vehicle, rider, me, own_seat, index)
+    }
+
+    /// Client-side `Entity.getPassengerRidingPosition` of `vehicle` for the passenger with wire id `rider`.
+    pub(in crate::game) fn client_passenger_riding_position_for(
+        &self,
+        lp: &crate::game::ClientTurn,
+        vehicle: u32,
+        rider: Option<u32>,
+        me: Option<u32>,
+        own_seat: Option<Vec3>,
+        index: &FxHashMap<u32, EntityKey>, // LOOKUP
+    ) -> Option<glam::DVec3> {
         self.client_passenger_riding_position_inner(
             lp,
-            vehicle,
+            (vehicle, rider),
             me,
             own_seat,
             index,
@@ -474,7 +505,7 @@ impl ClientGame<'_> {
     pub(in crate::game::client_side) fn client_passenger_riding_position_inner(
         &self,
         lp: &crate::game::ClientTurn,
-        vehicle: u32,
+        (vehicle, rider): (u32, Option<u32>),
         me: Option<u32>,
         own_seat: Option<Vec3>,
         index: &FxHashMap<u32, EntityKey>, // LOOKUP
@@ -501,22 +532,38 @@ impl ClientGame<'_> {
                     0.0,
                 ]
             } else {
-                riders::passenger_attachment(v)
+                let (seat, count) = passenger_place(&self.client_passenger_order(vehicle), rider);
+                sunrise_gameplay_common::game::CommonGame::mob_passenger_attachment(
+                    v, false, seat, count,
+                )
             };
             let at = riders::seat(attachment, 0.0, base.position(), base.yaw);
             return Some(glam::DVec3::new(at.x, at.y, at.z));
         }
         if let Some(d) = self.display(vehicle as i32) {
             return if let Some(parent) = self.client_entity_vehicle(vehicle) {
-                self.client_passenger_riding_position_inner(lp, parent, me, own_seat, index, path)
+                self.client_passenger_riding_position_inner(
+                    lp,
+                    (parent, Some(vehicle)),
+                    me,
+                    own_seat,
+                    index,
+                    path,
+                )
             } else {
                 Some(d.position())
             };
         }
         if let Some(i) = self.client.interactions.get(&(vehicle as i32)) {
             if let Some(parent) = i.vehicle {
-                return self
-                    .client_passenger_riding_position_inner(lp, parent, me, own_seat, index, path);
+                return self.client_passenger_riding_position_inner(
+                    lp,
+                    (parent, Some(vehicle)),
+                    me,
+                    own_seat,
+                    index,
+                    path,
+                );
             }
             let at = i.position;
             return Some(glam::DVec3::new(at.x, at.y, at.z));
@@ -563,7 +610,14 @@ impl ClientGame<'_> {
                 .and_then(|v| self.client.replicas.wire_of_key(v.key()))
                 .map(|id| id.get());
             let at = if let Some(parent) = parent {
-                self.client_passenger_riding_position_inner(lp, parent, me, own_seat, index, path)?
+                self.client_passenger_riding_position_inner(
+                    lp,
+                    (parent, Some(vehicle)),
+                    me,
+                    own_seat,
+                    index,
+                    path,
+                )?
             } else {
                 let p = self.client_replica_base(k)?.position();
                 glam::DVec3::new(p.x, p.y, p.z)
@@ -591,7 +645,7 @@ impl ClientGame<'_> {
             let parent_wire = self.client.replicas.wire_of_key(parent)?.get();
             let at = self.client_passenger_riding_position_inner(
                 lp,
-                parent_wire,
+                (parent_wire, Some(vehicle)),
                 me,
                 own_seat,
                 index,
@@ -635,7 +689,10 @@ impl ClientGame<'_> {
                 p.position
                     .add_vector(Vec3::new(0.0, f64::from(p.dimensions.height), 0.0))
             });
-            let Some(at) = self.client_passenger_riding_position(lp, v, me, own_seat, index) else {
+            let rider_wire = self.client.replicas.wire_of_key(key).map(|id| id.get());
+            let Some(at) =
+                self.client_passenger_riding_position_for(lp, v, rider_wire, me, own_seat, index)
+            else {
                 return;
             };
             let Some(old) = self.client.replicas.live_pose(key).map(|p| p.old_pos) else {
@@ -787,26 +844,38 @@ impl ClientGame<'_> {
                 .add_vector(Vec3::new(0.0, f64::from(p.dimensions.height), 0.0))
         });
         for _ in 0..3 {
-            let mut vehicles: Vec<u32> = self
+            let mut places: Vec<(u32, u32)> = self
                 .displays()
-                .filter_map(|d| self.client_entity_vehicle(d.wire as u32))
-                .chain(self.client.interactions.values().filter_map(|i| i.vehicle))
+                .filter_map(|d| Some((d.wire as u32, self.client_entity_vehicle(d.wire as u32)?)))
+                .chain(
+                    self.client
+                        .interactions
+                        .iter()
+                        .filter_map(|(&id, i)| Some((id as u32, i.vehicle?))),
+                )
                 .collect();
-            vehicles.sort_unstable();
-            vehicles.dedup();
-            // LOOKUP: a vehicle's seat by wire id
-            let seat_at: FxHashMap<u32, glam::DVec3> = vehicles
+            places.sort_unstable();
+            places.dedup();
+            // LOOKUP: a passenger's seat by its wire id and its vehicle's
+            let seat_at: FxHashMap<(u32, u32), glam::DVec3> = places
                 .into_iter()
-                .filter_map(|v| {
-                    self.client_passenger_riding_position(lp, v, me, own_seat, &index)
-                        .map(|at| (v, at))
+                .filter_map(|(rider, v)| {
+                    self.client_passenger_riding_position_for(
+                        lp,
+                        v,
+                        Some(rider),
+                        me,
+                        own_seat,
+                        &index,
+                    )
+                    .map(|at| ((rider, v), at))
                 })
                 .collect();
             let seated: Vec<(EntityKey, i32, glam::DVec3)> = self
                 .displays()
                 .filter_map(|d| {
                     let vehicle = self.client_entity_vehicle(d.wire as u32)?;
-                    Some((d.key, d.wire, *seat_at.get(&vehicle)?))
+                    Some((d.key, d.wire, *seat_at.get(&(d.wire as u32, vehicle))?))
                 })
                 .collect();
             for (key, id, at) in seated {
@@ -816,7 +885,7 @@ impl ClientGame<'_> {
                 .client
                 .interactions
                 .iter()
-                .filter_map(|(&id, i)| Some((id, *seat_at.get(&i.vehicle?)?)))
+                .filter_map(|(&id, i)| Some((id, *seat_at.get(&(id as u32, i.vehicle?))?)))
                 .collect();
             for (id, at) in seated_interactions {
                 self.client_seat_interaction(id, at);
@@ -877,7 +946,9 @@ impl ClientGame<'_> {
         (me, own_seat): (Option<u32>, Option<Vec3>),
         index: &FxHashMap<u32, EntityKey>, // LOOKUP
     ) {
-        let Some(at) = self.client_passenger_riding_position(lp, vehicle, me, own_seat, index)
+        let stand = self.client.replicas.wire_of_key(key).map(|id| id.get());
+        let Some(at) =
+            self.client_passenger_riding_position_for(lp, vehicle, stand, me, own_seat, index)
         else {
             return;
         };
@@ -889,12 +960,12 @@ impl ClientGame<'_> {
             .and_then(|&j| {
                 let v = lp.common.lv.bodies.mobs.get(j)?;
                 let pose = self.client.replicas.live_pose(j)?;
-                Some(riders::seat(
-                    riders::passenger_attachment(v),
-                    0.0,
-                    pose.old_pos,
-                    pose.old_yaw,
-                ))
+                let (seat, count) = passenger_place(&self.client_passenger_order(vehicle), stand);
+                let attachment =
+                    sunrise_gameplay_common::game::CommonGame::mob_passenger_attachment(
+                        v, false, seat, count,
+                    );
+                Some(riders::seat(attachment, 0.0, pose.old_pos, pose.old_yaw))
             })
             .unwrap_or(old);
         let at = Vec3::new(at.x, at.y, at.z);
@@ -973,15 +1044,25 @@ impl ClientGame<'_> {
             self.client.local_chain_seated.push(rider);
             self.client_seat_general_row(lp, rider, rider_wire, vehicle_wire);
         } else if self.display_key(rider_wire as i32).is_some() {
-            if let Some(at) =
-                self.client_passenger_riding_position(lp, vehicle_wire, None, None, index)
-            {
+            if let Some(at) = self.client_passenger_riding_position_for(
+                lp,
+                vehicle_wire,
+                Some(rider_wire),
+                None,
+                None,
+                index,
+            ) {
                 self.client_seat_display(rider, rider_wire as i32, at);
             }
         } else if self.client.interactions.contains_key(&(rider_wire as i32)) {
-            if let Some(at) =
-                self.client_passenger_riding_position(lp, vehicle_wire, None, None, index)
-            {
+            if let Some(at) = self.client_passenger_riding_position_for(
+                lp,
+                vehicle_wire,
+                Some(rider_wire),
+                None,
+                None,
+                index,
+            ) {
                 self.client_seat_interaction(rider_wire as i32, at);
             }
         } else if lp.common.lv.bodies.armor_stands.contains(rider) {
@@ -1101,3 +1182,92 @@ impl ClientGame<'_> {
 }
 
 use sunrise_gameplay_common::game::tables::GameItems as _;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::client_side::remote_vehicles::generic_player_seat;
+    use sunrise_gameplay_common::game::CommonGame;
+    use sunrise_sim::entities::Cushion;
+    use sunrise_sim::mobs::{Mob, Species, equine};
+
+    fn mob(species: Species) -> Mob {
+        let mut kind = sunrise_client::mobs::sensor_scan_tests::kind();
+        std::sync::Arc::make_mut(&mut kind).species = species;
+        Mob::new(kind, 0.0)
+    }
+
+    fn rider_attachment(vehicle: &Mob, order: &[u32], rider: u32) -> [f64; 3] {
+        let (seat, count) = passenger_place(order, Some(rider));
+        CommonGame::mob_passenger_attachment(vehicle, false, seat, count)
+    }
+
+    /// `getPassengers().indexOf(rider)` and `size()`; a rider not aboard sits in the first seat.
+    #[test]
+    fn a_rider_takes_its_place_in_the_passenger_order() {
+        assert_eq!(passenger_place(&[7, 9, 4], Some(4)), (2, 3));
+        assert_eq!(passenger_place(&[7, 9, 4], Some(1)), (0, 3));
+        assert_eq!(passenger_place(&[7, 9, 4], None), (0, 3));
+        assert_eq!(passenger_place(&[], Some(1)), (0, 1));
+    }
+
+    /// `Camel.getPassengerAttachmentPoint`: with two aboard the second rider sits 0.7 behind the middle, the driver 0.5 ahead of it.
+    #[test]
+    fn the_second_camel_rider_sits_behind_the_driver() {
+        let camel = mob(Species::Camel);
+        assert_eq!(rider_attachment(&camel, &[10, 20], 10)[2], 0.5);
+        assert_eq!(
+            rider_attachment(&camel, &[10, 20], 20)[2],
+            f64::from(-0.7_f32)
+        );
+    }
+
+    /// `EntityType.HAPPY_GHAST`: four seats at the corners of its back, picked by the rider's place in `getPassengers`.
+    #[test]
+    fn each_happy_ghast_rider_takes_its_own_corner() {
+        let ghast = mob(Species::HappyGhast);
+        let order = [1, 2, 3, 4];
+        let corners = [
+            [0.0, 4.0, 1.7],
+            [-1.7, 4.0, 0.0],
+            [0.0, 4.0, -1.7],
+            [1.7, 4.0, 0.0],
+        ];
+        for (rider, corner) in order.into_iter().zip(corners) {
+            assert_eq!(rider_attachment(&ghast, &order, rider), corner);
+        }
+    }
+
+    /// `AbstractHorse.getPassengerAttachmentPoint`: a horse up on its hind legs slides its rider 0.15 up and 0.7 back, and the player sits 0.6 below that point.
+    #[test]
+    fn a_rearing_horse_lifts_and_slides_its_rider() {
+        let mut horse = mob(Species::Horse);
+        let level = rider_attachment(&horse, &[5], 5);
+        horse.anim.vo[equine::STAND] = 1.0;
+        let rearing = rider_attachment(&horse, &[5], 5);
+        assert!((rearing[1] - level[1] - 0.15).abs() < 1e-9);
+        assert!((rearing[2] - level[2] + 0.7).abs() < 1e-9);
+        let at = Vec3::new(0.0, 64.0, 0.0);
+        let seat = sunrise_sim::mobs::riders::seat(rearing, 0.0, at, 0.0);
+        let point = glam::DVec3::new(seat.x, seat.y, seat.z);
+        let (player, _) = generic_player_seat(point, point, 1.0);
+        assert!((player.y - (64.0 + rearing[1] - 0.6)).abs() < 1e-9);
+    }
+
+    /// `Cushion.interact`'s seat: its `(0, 0.25, 0)` passenger point less the player's 0.6.
+    #[test]
+    fn a_cushion_lifts_its_rider_by_its_passenger_point() {
+        let cushion = Cushion {
+            attachment_lifetime: Default::default(),
+            pos: [1, 64, 2],
+            yaw: 0.0,
+            color: 0,
+            check_interval: 0,
+            custom_name: None,
+        };
+        let at = Vec3::new(1.5, 64.0, 2.5);
+        let point = glam::DVec3::new(at.x, at.y + f64::from(CUSHION_PASSENGER_Y), at.z);
+        let (seat, _) = generic_player_seat(point, point, 1.0);
+        assert_eq!(seat, cushion.seat_at(at));
+    }
+}

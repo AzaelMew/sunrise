@@ -881,7 +881,7 @@ impl ServerGame<'_> {
         let controls = self.with_ride_facts(lp, |facts, graph| {
             facts.controlling_occupant(graph, direct) == Some(me)
         });
-        if controls {
+        if controls && self.server.players.actor_conn().is_none() {
             // LocalPlayer.aiStep: the riding jump charges while space is held, and the mount spends it on its own turn.
             let saddled_jumpable = lp.common.lv.bodies.mobs.get(key).is_some_and(|m| {
                 m.extra.saddled()
@@ -1362,8 +1362,7 @@ impl ServerGame<'_> {
                         pause,
                     ),
                 };
-                self.commit_base(lp, key, &base);
-                self.write_back_mob(lp, key, Some(&synced));
+                self.settle_mob_row(lp, key, Some(&base), Some(&synced));
                 let Some(pause) = pause else {
                     break;
                 };

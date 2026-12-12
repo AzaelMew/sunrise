@@ -2598,7 +2598,7 @@ impl<'a> crate::game::ServerGame<'a> {
         synced: &MobSyncedWork,
     ) -> Result<EntityKey, (ServerClash, Box<Mob>)> {
         let bounds = mob.bounds_at(base.position());
-        let mut body = FamilyBody::for_kind(base.kind);
+        let mut body = FamilyBody::for_entity(base.kind, true, false);
         synced.install(&mob, &mut base, &mut cold, &mut body);
         self.ensure_host_store_scope(lp);
         let pin = self

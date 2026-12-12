@@ -339,9 +339,11 @@ impl PlayerEntity {
         store_slot(&mut player.data_shoulder_parrot_right, right, header, 20);
     }
 
-    /// Updates main-hand and skin-layer slots, marking dirty only on value change.
-    pub fn sync_client_info(&mut self, main_hand: i32, skin_parts: u8) {
-        self.apply_client_info(main_hand, false, skin_parts, false);
+    /// Sets main-hand and skin-layer slots on a fresh body without dirtying them: the first pairing carries them.
+    pub fn init_client_info(&mut self, main_hand: i32, skin_parts: u8) {
+        let SyncedSlotsMut { avatar, .. } = SyncedSlotsMut::of(&mut self.synced);
+        avatar.data_player_main_hand = SlotHumanoidArm(main_hand);
+        avatar.data_player_mode_customisation = skin_parts as i8;
     }
 
     /// Applies `ClientInformation` slots and forces dirty bits for fields that changed.

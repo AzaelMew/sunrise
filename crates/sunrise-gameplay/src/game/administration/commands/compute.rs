@@ -369,12 +369,16 @@ impl ServerGame<'_> {
     ) -> Result<Computed, Arith> {
         let origin = c.without_this.unwrap_or_else(|| self.source_position(lp));
         let subjects = self.compute_subjects(lp, c)?;
+        let node = self.bind_command_loot(lp, kind, v, "provider")?;
+        let capture = self.capture_roll(
+            lp,
+            node.read_needs(),
+            [&subjects.this, &subjects.target, &subjects.interacting]
+                .into_iter()
+                .flatten(),
+        );
         let mut ops = loot_operands(self, lp).ok_or_else(|| NO_LOOT_TABLES.to_owned())?;
-        let node = ops
-            .generation
-            .bind_inline(kind, v, &ops.generation_sources(), "provider")
-            .map_err(|error| error.to_string())?;
-        let scope = ops.entity_scope();
+        let scope = ops.entity_scope_with(&capture);
         let this = subjects.this.as_ref().and_then(|this| this.reads(scope));
         let target = subjects
             .target

@@ -61,7 +61,6 @@ pub struct TickWalkState {
     pub(in crate::game) guests_dirty: bool,
     pub(in crate::game) world_inputs_dirty: bool,
     pub(in crate::game) leash_boats_dirty: bool,
-    pub(in crate::game) seen_live_count: usize,
     pub(in crate::game) guests: sunrise_gameplay_common::lan::mob_players::GuestViews,
     pub(in crate::game) guest_conns_scratch: Vec<(u32, u128, [f64; 3])>,
     pub(in crate::game) guest_ids: Vec<(u32, u32)>,
@@ -81,7 +80,6 @@ impl TickWalkState {
     fn begin(&mut self, round: TickRound, told: super::native_ticks::Told) {
         self.round = round;
         self.told = told;
-        self.seen_live_count = 0;
         self.begin_creature_pass();
     }
 
@@ -214,7 +212,6 @@ impl crate::game::ServerGame<'_> {
     /// One level tick's walk over the tick list: each entity or player that was listed when it began and still is, in listing order, then the transfers its turns raised.
     pub fn tick_entities_walk(&mut self, lp: Lp<'_>, running: bool) -> Result<()> {
         let _span = sunrise_level::spans::guard("tick_entities_walk");
-        self.common.creatures.seen_buf.clear();
         if let Some(writes) = &mut lp.common.lv.world.path_writes {
             writes.clear();
         }
@@ -354,6 +351,9 @@ impl crate::game::ServerGame<'_> {
             if !proceeds {
                 return Ok(());
             }
+        }
+        if family == Family::Mob {
+            self.sync_sleeping_mob(lp, key);
         }
         // ServerLevel.tickNonPassenger fires Post after any uncanceled Pre, even for an entity removed in its tick; one its Pre removed never ticks.
         let ticks =

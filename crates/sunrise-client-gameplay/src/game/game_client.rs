@@ -4072,17 +4072,24 @@ impl crate::game::ClientGame<'_> {
             }
         }
         let view = self.client.replica_store.view();
+        let bodies = &lp.common.lv.bodies;
+        let general_rows = self.client.remote.as_ref().map(|r| &r.general.rows);
         let lifts: Vec<_> = view
             .tick_list()
             .iter_live()
             .filter_map(|occupant| {
                 let key = occupant.0;
                 let base = view.base(key)?;
-                let family = sunrise_sim::store::classes_generated::kind_spec(base.kind)?.family;
                 use sunrise_sim::store::family::Family as F;
-                if base.is_removed()
-                    || !matches!(family, F::Mob | F::Item | F::Boat | F::Cart | F::ArmorStand)
-                {
+                let pushable = bodies.mobs.contains(key)
+                    || bodies.projectiles.contains(key)
+                    || general_rows.is_some_and(|rows| rows.contains_key(&(base.id.get() as i32)))
+                    || matches!(
+                        sunrise_sim::store::classes_generated::kind_spec(base.kind)
+                            .map(|spec| spec.family),
+                        Some(F::Item | F::Boat | F::Cart | F::ArmorStand)
+                    );
+                if base.is_removed() || !pushable {
                     return None;
                 }
                 let body = view.bounds(key)?;

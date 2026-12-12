@@ -2,7 +2,7 @@
 #[cfg(test)]
 mod tests;
 use super::access::{LootFacts, LootLevelReads, LootRegistries};
-use super::bind::InlineNode;
+use super::bind::{InlineNode, LootReadNeeds};
 use super::{LootListAccess, LootStackAccess};
 use crate::conditions::LoadConditions;
 use serde_json::Value;
@@ -166,6 +166,15 @@ impl GlobalLootModifiers {
     /// The only check a root needs before constructing any callback capability.
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
+    }
+
+    /// What every root roll reads for these modifiers: their callbacks are handed the roll's facts and may roll any table, so any instance reads everything.
+    pub fn read_needs(&self) -> LootReadNeeds {
+        if self.is_empty() {
+            LootReadNeeds::NONE
+        } else {
+            LootReadNeeds::ALL
+        }
     }
 
     /// Run once after the root splitter, before consumption or container shuffle.

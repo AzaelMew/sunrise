@@ -20,7 +20,8 @@ use sunrise_gameplay_common::game::entity_initialization_common::EntityInitializ
 use sunrise_gameplay_common::game::native_entity_refs_common::{store_family, store_kind_id};
 use sunrise_gameplay_common::game::resident_state::LevelBodies;
 use sunrise_sim::{
-    lan::{PlayerKey, player_record::PlayerBody, track::ConnIncarnation},
+    lan::{PlayerKey, player_record::PlayerBody, playerdata::uuid_ints, track::ConnIncarnation},
+    mobs::leash::{Holder, Pending},
     store::{
         base::{EntityBase, RemovalReason, SyncedBase},
         classes_generated::{EntityC, PlayerC},
@@ -675,6 +676,77 @@ fn apply_synced_base(edit: &mut ServerEdit<'_>, at: ServerOccupant, synced: Sync
     let _ = view.set(EntityC::DATA_TICKS_FROZEN, synced.ticks_frozen);
 }
 
+/// `Entity.restoreFrom` saves the lead as `LeashData.delayedLeashInfo`: the holder's UUID or its fence.
+fn carried_lead(
+    holder: Holder,
+    player: Option<[i32; 4]>,
+    entity_uuid: impl FnOnce(u32) -> Option<[i32; 4]>,
+) -> Option<Pending> {
+    let pending = match holder {
+        Holder::Knot(at) => Some(Pending::Knot(at)),
+        Holder::Player => player.map(Pending::Uuid),
+        Holder::Mob(id) | Holder::Boat(id) => entity_uuid(id).map(Pending::Uuid),
+    };
+    if pending.is_none() {
+        log::warn!("a transferred lead's holder {holder:?} has no UUID to follow");
+    }
+    pending
+}
+
+/// A mob leaving its level: the rider seat and the active lead go, the lead returns as the arrival's pending holder with a fresh 100-tick window; the holder released.
+fn depart_mob(
+    m: &mut sunrise_sim::mobs::Mob,
+    host_player: Option<[i32; 4]>,
+    entity_uuid: impl FnOnce(u32) -> Option<[i32; 4]>,
+) -> Option<Holder> {
+    m.rider = None;
+    let player = m.extra.leash_player.or(host_player);
+    let holder = sunrise_sim::mobs::leash::remove(m);
+    if let Some(holder) = holder {
+        m.extra.leash_knot_id = None;
+        m.extra.leash_player = None;
+        m.extra.leash_pending = carried_lead(holder, player, entity_uuid);
+    }
+    if m.extra.leash_pending.is_some() {
+        m.age = 0;
+    }
+    holder
+}
+
+/// A boat leaving its level: the active lead goes and returns as the arrival's pending holder with a fresh 100-tick window; the holder released.
+fn depart_boat(
+    b: &mut sunrise_gameplay_common::game::boats_common::Boat,
+    host_player: Option<[i32; 4]>,
+    entity_uuid: impl FnOnce(u32) -> Option<[i32; 4]>,
+) -> Option<Holder> {
+    let player = b.leash_player.or(host_player);
+    let holder = b.leash.take();
+    if let Some(holder) = holder {
+        b.leash_knot_id = None;
+        b.leash_player = None;
+        b.leash_pending = carried_lead(holder, player, entity_uuid);
+    }
+    if b.leash_pending.is_some() {
+        b.age = 0;
+    }
+    holder
+}
+
+/// `Entity.removeAfterChangingDimensions` on a mob or boat leaving its level; the holder it released.
+fn release_departing_links(
+    bodies: &mut LevelBodies,
+    family: Family,
+    key: EntityKey,
+    host_player: Option<[i32; 4]>,
+    entity_uuid: impl FnOnce(u32) -> Option<[i32; 4]>,
+) -> Option<Holder> {
+    match family {
+        Family::Mob => depart_mob(bodies.mobs.get_mut(key)?, host_player, entity_uuid),
+        Family::Boat => depart_boat(bodies.boats.get_mut(key)?, host_player, entity_uuid),
+        _ => None,
+    }
+}
+
 fn sync_settled_body_shadows(
     bodies: &mut LevelBodies,
     family: Family,
@@ -925,7 +997,6 @@ pub(in crate::game) struct CommittedNode {
     pub(in crate::game) dest_id: Option<EntityId>,
     #[allow(dead_code)]
     pub(in crate::game) dest_part_ids: Vec<EntityId>,
-    #[allow(dead_code)]
     pub(in crate::game) uuid: u128,
     #[allow(dead_code)]
     pub(in crate::game) relative_pose: Option<RelativePose>,
@@ -2442,9 +2513,35 @@ impl GameTransferSteps<'_, '_> {
                 .unwrap_or_default()
         };
         let mut lifted = Vec::with_capacity(moves.len());
+        let mut unleashed = Vec::new();
+        let host_player = self.game.common.level.player_uuid;
+        let batch_uuids: Vec<(u32, [i32; 4])> = committed
+            .nodes()
+            .iter()
+            .filter_map(|node| match node.source_actor {
+                ActorRef::Entity(id) => Some((id.get(), uuid_ints(node.uuid))),
+                _ => None,
+            })
+            .collect();
         if let Some(source) = level_side(&mut self.game.server.levels.0, self.lp, from) {
             for (&(src, _, old, _, family, _), carried) in moves.iter().zip(carried) {
                 let left = source.portals.entities.remove(&old).map(|s| s.cooldown);
+                let store = &*source.store;
+                let entity_uuid = |id: u32| {
+                    batch_uuids
+                        .iter()
+                        .find(|&&(moved, _)| moved == id)
+                        .map(|&(_, uuid)| uuid)
+                        .or_else(|| match store.by_id(EntityId::new(id)?)? {
+                            ServerOccupant::Entity(key) => store.base(key).map(|base| base.uuid),
+                            ServerOccupant::Player(_) => None,
+                        })
+                };
+                if let Some(holder) =
+                    release_departing_links(source.bodies, family, src, host_player, entity_uuid)
+                {
+                    unleashed.push((holder, old));
+                }
                 lifted.push((
                     MovedBody::take(source.bodies, family, src),
                     carried.or(left),
@@ -2453,6 +2550,18 @@ impl GameTransferSteps<'_, '_> {
         } else {
             log::error!("transfer source {from:?} closed before its bodies settled");
             return Vec::new();
+        }
+        if !unleashed.is_empty() {
+            let notified = dim_of(&self.game.server.levels.0, self.lp, from).and_then(|dim| {
+                in_level(self.game, self.lp, dim, |g, lp| {
+                    for (holder, old) in unleashed {
+                        g.notify_knot_leashee_removed(lp, Some(holder), old);
+                    }
+                })
+            });
+            if notified.is_none() {
+                log::error!("transfer source {from:?} closed before its fence knots were told");
+            }
         }
         let root = committed
             .nodes()
@@ -2949,5 +3058,101 @@ impl GamePublisher<'_, '_> {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sunrise_core::geometry::Vec3;
+    use sunrise_gameplay_common::game::boats_common::Boat;
+    use sunrise_sim::mobs::{Mob, equine::Rider, sensor_scan_tests};
+
+    const HOST: [i32; 4] = [1, 2, 3, 4];
+    const GUEST: [i32; 4] = [9, 9, 9, 9];
+    const LEASHER: [i32; 4] = [5, 6, 7, 8];
+
+    fn led_mob(holder: Holder) -> Mob {
+        let mut m = Mob::new(sensor_scan_tests::kind(), 0.0);
+        m.extra.leash = Some(holder);
+        m.extra.leash_knot_id = Some(9);
+        m.rider = Some(Rider::default());
+        m.age = 250;
+        m
+    }
+
+    fn led_boat(holder: Holder) -> Boat {
+        let mut b = Boat::new("oak".into(), Vec3::ZERO, 0.0);
+        b.leash = Some(holder);
+        b.leash_knot_id = Some(9);
+        b.age = 250;
+        b
+    }
+
+    fn uuid_of(id: u32) -> Option<[i32; 4]> {
+        (id == 7).then_some(LEASHER)
+    }
+
+    const CARRIED: [(Holder, Option<Pending>); 5] = [
+        (Holder::Knot([3, 64, -2]), Some(Pending::Knot([3, 64, -2]))),
+        (Holder::Mob(7), Some(Pending::Uuid(LEASHER))),
+        (Holder::Boat(7), Some(Pending::Uuid(LEASHER))),
+        (Holder::Player, Some(Pending::Uuid(HOST))),
+        (Holder::Mob(8), None),
+    ];
+
+    #[test]
+    fn a_departing_mob_carries_its_lead_as_a_pending_holder() {
+        for (holder, pending) in CARRIED {
+            let mut m = led_mob(holder);
+            assert_eq!(depart_mob(&mut m, Some(HOST), uuid_of), Some(holder));
+            assert_eq!(m.extra.leash, None, "{holder:?}");
+            assert_eq!(m.extra.leash_knot_id, None, "{holder:?}");
+            assert_eq!(m.extra.leash_player, None, "{holder:?}");
+            assert_eq!(m.extra.leash_pending, pending, "{holder:?}");
+            assert!(m.rider.is_none(), "{holder:?}");
+            assert_eq!(m.age, if pending.is_some() { 0 } else { 250 });
+        }
+    }
+
+    #[test]
+    fn a_departing_boat_carries_its_lead_as_a_pending_holder() {
+        for (holder, pending) in CARRIED {
+            let mut b = led_boat(holder);
+            assert_eq!(depart_boat(&mut b, Some(HOST), uuid_of), Some(holder));
+            assert_eq!(b.leash, None, "{holder:?}");
+            assert_eq!(b.leash_knot_id, None, "{holder:?}");
+            assert_eq!(b.leash_player, None, "{holder:?}");
+            assert_eq!(b.leash_pending, pending, "{holder:?}");
+            assert_eq!(b.age, if pending.is_some() { 0 } else { 250 });
+        }
+    }
+
+    #[test]
+    fn a_guest_holder_keeps_its_own_uuid() {
+        let mut m = led_mob(Holder::Player);
+        m.extra.leash_player = Some(GUEST);
+        depart_mob(&mut m, Some(HOST), uuid_of);
+        assert_eq!(m.extra.leash_pending, Some(Pending::Uuid(GUEST)));
+        let mut b = led_boat(Holder::Player);
+        b.leash_player = Some(GUEST);
+        depart_boat(&mut b, Some(HOST), uuid_of);
+        assert_eq!(b.leash_pending, Some(Pending::Uuid(GUEST)));
+    }
+
+    #[test]
+    fn a_pending_holder_survives_the_move_with_a_fresh_window() {
+        let mut m = Mob::new(sensor_scan_tests::kind(), 0.0);
+        m.extra.leash_pending = Some(Pending::Uuid(LEASHER));
+        m.age = 250;
+        assert_eq!(depart_mob(&mut m, Some(HOST), uuid_of), None);
+        assert_eq!(m.extra.leash_pending, Some(Pending::Uuid(LEASHER)));
+        assert_eq!(m.age, 0);
+        let mut b = Boat::new("oak".into(), Vec3::ZERO, 0.0);
+        b.leash_pending = Some(Pending::Knot([1, 2, 3]));
+        b.age = 250;
+        assert_eq!(depart_boat(&mut b, Some(HOST), uuid_of), None);
+        assert_eq!(b.leash_pending, Some(Pending::Knot([1, 2, 3])));
+        assert_eq!(b.age, 0);
     }
 }

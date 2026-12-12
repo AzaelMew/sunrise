@@ -926,3 +926,50 @@ impl LevelAtRest {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn byte_entry(index: u8, value: i8) -> DataEntry {
+        DataEntry {
+            index,
+            serializer: 0,
+            value: Value::Byte(value),
+        }
+    }
+
+    #[test]
+    fn dirty_refresh_of_a_tracked_row_reuses_its_pairing_allocation() {
+        let mut order: TrackOrder<u64> = TrackOrder::new();
+        let mut stream = Vec::new();
+        let mut entries = Vec::with_capacity(4);
+        entries.push(byte_entry(0, 1));
+        let row = TrackedRow::new(
+            TrackKey::Entity(TrackTag { id: 1 }),
+            SentState::default(),
+            TrackClock::default(),
+            Delivery::Trackers,
+            PairingSnapshot::new(entries),
+            0,
+        );
+        order.map_mut().insert(1, row);
+        let arc_ptr = Arc::as_ptr(&order.get(1).unwrap().pairing.0);
+        let buffer_ptr = order.get(1).unwrap().pairing.0.as_ptr();
+        for value in 2..6 {
+            let mut view = TrackingView::unscoped(&mut order, &mut stream);
+            assert!(view.send_dirty_entity_data(
+                1,
+                None,
+                vec![byte_entry(0, value)],
+                |entries| entries.push(byte_entry(0, value)),
+                Vec::new(),
+            ));
+            let pairing = &order.get(1).unwrap().pairing;
+            assert_eq!(Arc::strong_count(&pairing.0), 1);
+            assert_eq!(Arc::as_ptr(&pairing.0), arc_ptr);
+            assert_eq!(pairing.0.as_ptr(), buffer_ptr);
+            assert_eq!(pairing.as_slice(), [byte_entry(0, value)]);
+        }
+    }
+}

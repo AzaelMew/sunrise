@@ -4461,13 +4461,26 @@ impl Mob {
         id: u32,
         rides: &dyn super::MobRides,
     ) -> bool {
+        let first_passenger = super::equine::is_equine(self.species())
+            .then(|| rides.first_passenger(id))
+            .flatten();
+        self.pushable_with(synced, climbable, first_passenger)
+    }
+
+    /// `pushable_on` with the level's first passenger already resolved (only an equine reads it).
+    pub(crate) fn pushable_with(
+        &self,
+        synced: MobSyncedRef<'_>,
+        climbable: bool,
+        first_passenger: Option<u32>,
+    ) -> bool {
         synced.alive()
             && !matches!(self.species(), Species::Bat | Species::Shulker)
             && !climbable
             && (self.species() != Species::Creaking || super::creaking::can_move(self))
             && (self.species() != Species::Warden || !super::warden::digging_or_emerging(self))
             && !(super::equine::is_equine(self.species())
-                && super::equine::is_vehicle(self, id, rides))
+                && super::equine::is_vehicle_with(self, first_passenger))
     }
 }
 /// LivingEntity.onClimbable for the pusher (Spider.onClimbable: climbing a wall).

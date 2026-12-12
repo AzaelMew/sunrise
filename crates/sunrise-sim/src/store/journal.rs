@@ -1,7 +1,4 @@
-use std::{
-    fmt,
-    sync::{Arc, Mutex},
-};
+use std::fmt;
 
 use mod_api::EntityId;
 use sunrise_core::{
@@ -50,6 +47,7 @@ pub enum DerivedUndo {
         part: u8,
         aabb: Aabb,
     },
+    ArmorStandBoundsFlags(i8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -232,22 +230,15 @@ pub struct AbortedScope<O: Occupant> {
 struct TagCaptureScratch<O> {
     taken: bool,
     target: Option<O>,
-    captured: Arc<Mutex<Option<BodyUndoTags>>>,
-    sink: Box<dyn FnMut(BodyUndoTags) + Send + Sync>,
+    captured: Option<BodyUndoTags>,
 }
 
 impl<O> TagCaptureScratch<O> {
-    fn new() -> Self {
-        let captured = Arc::new(Mutex::new(None));
-        let sink_slot = Arc::clone(&captured);
-        let sink: Box<dyn FnMut(BodyUndoTags) + Send + Sync> = Box::new(move |undo| {
-            *sink_slot.lock().expect("tag capture scratch poisoned") = Some(undo);
-        });
+    const fn new() -> Self {
         Self {
             taken: false,
             target: None,
-            captured,
-            sink,
+            captured: None,
         }
     }
 }
@@ -652,23 +643,20 @@ impl<O: Occupant> LevelJournal<O> {
             return None;
         }
         let already = self.is_captured_in_current(CaptureKey::BodyTags { at });
+        debug_assert!(self.tag_scratch.captured.is_none());
         self.tag_scratch.taken = already;
-        self.tag_scratch.target = Some(at);
-        Some(TagUndoSlot::new(
+        self.tag_scratch.target = (!already).then_some(at);
+        Some(TagUndoSlot::into_slot(
             &mut self.tag_scratch.taken,
-            &mut self.tag_scratch.sink,
+            &mut self.tag_scratch.captured,
         ))
     }
 
     pub(crate) fn flush_pending_tag_undo(&mut self) {
-        let pending = self
-            .tag_scratch
-            .captured
-            .lock()
-            .expect("tag capture scratch poisoned")
-            .take();
-        let target = self.tag_scratch.target.take();
-        if let (Some(at), Some(was)) = (target, pending) {
+        let Some(at) = self.tag_scratch.target.take() else {
+            return;
+        };
+        if let Some(was) = self.tag_scratch.captured.take() {
             self.record_body_tags_inner(at, was);
         }
     }
@@ -740,5 +728,61 @@ impl<O: Occupant> fmt::Debug for LevelJournal<O> {
             .field("inverse_len", &self.inverse.len())
             .field("track_outputs_len", &self.track_outputs.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{
+        departures::Departures,
+        tags::{LiveTagsMut, TagSet},
+    };
+    use sunrise_core::nbt::JavaString;
+
+    fn open_journal() -> LevelJournal<EntityKey> {
+        let lifetime = LevelLifetime {
+            key: LevelKey::OVERWORLD,
+            instance: LevelInstance::FIRST,
+        };
+        let mut journal = LevelJournal::new(lifetime);
+        journal.begin_scope_inner(0, Departures::default().mark(), 0, None);
+        journal
+    }
+
+    fn add_through_slot(
+        journal: &mut LevelJournal<EntityKey>,
+        at: EntityKey,
+        set: &mut TagSet,
+        tag: &str,
+    ) {
+        let slot = journal.prepare_tag_slot(at);
+        assert!(LiveTagsMut::new(set, slot).add(JavaString::from(tag)));
+    }
+
+    #[test]
+    fn tag_slot_records_once_and_skips_already_captured_bodies() {
+        let at = EntityKey::from_parts(3, 1);
+        let mut journal = open_journal();
+        let mut set = TagSet::default();
+        let original = set.clone();
+
+        add_through_slot(&mut journal, at, &mut set, "a");
+        assert_eq!(journal.tag_scratch.target, Some(at));
+        journal.flush_pending_tag_undo();
+        assert_eq!(journal.tag_scratch.target, None);
+        assert_eq!(journal.tag_scratch.captured, None);
+        assert_eq!(journal.len(), 1);
+
+        add_through_slot(&mut journal, at, &mut set, "b");
+        assert_eq!(journal.tag_scratch.target, None);
+        journal.flush_pending_tag_undo();
+        assert_eq!(journal.len(), 1);
+
+        let aborted = journal.abort_scope().expect("the scope is open");
+        let [Inverse::BodyTags { at: undone, was }] = aborted.reversed.as_slice() else {
+            panic!("one body tag undo expected");
+        };
+        assert_eq!((*undone, was.0.clone()), (at, original));
     }
 }

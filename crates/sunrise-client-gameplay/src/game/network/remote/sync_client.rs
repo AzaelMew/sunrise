@@ -641,6 +641,7 @@ impl crate::game::ClientGame<'_> {
             Some(player) => {
                 player.position = position;
                 player.velocity = delta;
+                player.head_yaw = yaw;
             }
             None => {
                 let mut player = PlayerMotion::new(self.common.motion, position);
@@ -650,6 +651,7 @@ impl crate::game::ClientGame<'_> {
                 // LocalPlayer.aiStep reads MultiPlayerGameMode.isSpectator().
                 player.local_spectator = self.common.spectator(&lp.common);
                 player.velocity = delta;
+                player.head_yaw = yaw;
                 self.take_carried_attributes(&mut player)?;
                 self.discard_own_hook(lp);
                 lp.pl.attachments.retire();
@@ -689,6 +691,8 @@ impl crate::game::ClientGame<'_> {
                 pose.old_pos = position;
                 pose.old_yaw = yaw;
                 pose.old_pitch = pitch;
+                pose.head_yaw = yaw;
+                pose.old_head_yaw = yaw;
                 pose.codec_base = position;
             }
             if let Some(fact) = self.client.endpoint_facts.get_mut(local) {

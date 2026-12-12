@@ -7,6 +7,7 @@ use sunrise_gameplay_common::game::entity_sections::EntitySectionsGameExt1 as _;
 use sunrise_gameplay_common::game::fishing_common::bounds;
 use sunrise_gameplay_common::game::general::general_type_catalog;
 use sunrise_gameplay_common::game::native_entity_motion_values::corners;
+use sunrise_gameplay_common::game::native_entity_refs_common::body_family;
 use sunrise_gameplay_common::game::piston_push::{
     MoveWho, PistonPushGameExt1 as _, pushed_movement,
 };
@@ -14,7 +15,6 @@ use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
 use sunrise_level::collisions::{PowderSnowSubject, SceneCollisions};
 use sunrise_sim::mobs::Mob;
 use sunrise_sim::motion::{BodyCollision, BodyMotion, player_context};
-use sunrise_sim::store::classes_generated::kind_spec;
 use sunrise_sim::store::family::Family;
 use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::store::move_gate::MoveGate;
@@ -26,9 +26,13 @@ impl crate::game::ClientGame<'_> {
         self.client.replicas.key_by_wire(EntityId::new(id)?)
     }
 
-    fn client_family(&self, key: EntityKey) -> Option<Family> {
+    fn client_family(
+        &self,
+        bodies: &sunrise_gameplay_common::game::resident_state::LevelBodies,
+        key: EntityKey,
+    ) -> Option<Family> {
         let kind = self.client.replica_store.base(key)?.kind;
-        kind_spec(kind).map(|spec| spec.family)
+        body_family(bodies, key, kind)
     }
 
     /// The local player's hook, found by its entity id.
@@ -50,17 +54,19 @@ impl crate::game::ClientGame<'_> {
             .as_deref()
             .unwrap_or_else(|| self.common.res.items())
             .entity_type_tags;
-        match self.client_family(key)? {
-            Family::Mob => {
-                let mob = lp.common.lv.bodies.mobs.get(key)?;
-                Some(Mob::support_collision(mob, base, Some(tags)))
-            }
-            Family::ArmorStand => {
-                let stand = lp.common.lv.bodies.armor_stands.get(key)?;
-                Some(stand.support_collision(base.id.get(), base.position(), base.fall_distance))
-            }
-            _ => None,
+        if let Some(mob) = lp.common.lv.bodies.mobs.get(key) {
+            return Some(Mob::support_collision(mob, base, Some(tags)));
         }
+        let stand = lp.common.lv.bodies.armor_stands.get(key)?;
+        Some(stand.support_collision(base.id.get(), base.position(), base.fall_distance))
+    }
+
+    /// Mirrors a replica position write into the interaction copy and its pick section.
+    fn client_mirror_moved_position(&mut self, uid: u32, to: Vec3) {
+        if let Some(inter) = self.client.interactions.get_mut(&(uid as i32)) {
+            inter.position = to;
+        }
+        self.pick_section_move(uid, to.components());
     }
 
     fn client_move_write_context(&self, entity: EntityRef) -> Result<(bool, i32), MoveWriteError> {
@@ -156,6 +162,12 @@ impl crate::game::ClientGame<'_> {
                 d.position = v;
                 self.common.place_dragon_parts(&mut lp.common);
             }
+            let at = self
+                .client
+                .replica_store
+                .base(key)
+                .map_or(v, |base| base.position());
+            self.client_mirror_moved_position(uid, at);
             updated = true;
         } else if let Some(inter) = self.client.interactions.get_mut(&id) {
             inter.position = v;
@@ -251,6 +263,7 @@ impl crate::game::ClientGame<'_> {
                 d.position = new_pos;
                 self.common.place_dragon_parts(&mut lp.common);
             }
+            self.client_mirror_moved_position(uid, new_pos);
             self.entity_section_moved_id(lp, uid);
             let after = self
                 .client
@@ -309,6 +322,7 @@ impl crate::game::ClientGame<'_> {
                 d.position = new_pos;
                 self.common.place_dragon_parts(&mut lp.common);
             }
+            self.client_mirror_moved_position(uid, new_pos);
         }
         let base = self
             .client
@@ -322,7 +336,7 @@ impl crate::game::ClientGame<'_> {
             .bounds(key)
             .ok_or(MoveWriteError::Stale)?;
         let authoritative = self.client_can_simulate_movement(lp, uid);
-        let family = self.client_family(key);
+        let family = self.client_family(&lp.common.lv.bodies, key);
         let motion = BodyMotion {
             world: &lp.common.lv.world,
             collision: self.common.collision,
@@ -598,7 +612,7 @@ impl crate::game::ClientGame<'_> {
             return scan.map_err(|_| MoveWriteError::Unavailable);
         }
         if let Some(key) = self.client_walk_entity(uid) {
-            let Some(family) = self.client_family(key) else {
+            let Some(family) = self.client_family(&lp.common.lv.bodies, key) else {
                 return Err(MoveWriteError::Unavailable);
             };
             let entity_type_tags = &self
@@ -991,6 +1005,80 @@ mod tests {
                 assert!(lo[0] > hi[0]);
                 let entity = game.client_entity_ref(key).unwrap();
                 assert_eq!(game.client_entity_bounding_box(lp, entity), Some([lo, hi]));
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn remote_players_mod_mobs_and_mod_thrown_projectiles_resolve_a_pushable_family() {
+        use crate::game::client_side::native_entity_refs::tests::with_client_game;
+        use crate::game::client_side::remote_mob_data::tests::fixture_mob;
+        use mod_api::__private::{entity_types as vt, parts_installation::entity_type_key};
+        use sunrise_core::geometry::Aabb;
+        use sunrise_sim::projectiles::{Projectile, ProjectileKind};
+        use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
+        use sunrise_sim::store::classes_generated::KIND_COUNT;
+        use sunrise_sim::store::cold::ColdBase;
+        use sunrise_sim::store::entity_store::FamilyBody;
+
+        const AT: Vec3 = Vec3::new(0.5, 64.0, 0.5);
+
+        fn admit(
+            game: &mut crate::game::ClientGame<'_>,
+            id: u32,
+            kind: mod_api::EntityTypeKey,
+            body: FamilyBody,
+        ) -> EntityKey {
+            let base = EntityBase::new(
+                EntityId::new(id).expect("nonzero"),
+                kind,
+                [0, 0, 0, id as i32],
+                AT,
+                DEFAULT_MAX_AIR,
+            );
+            let bounds = Aabb::new(AT, AT.add_vector(Vec3::new(0.6, 1.8, 0.6)));
+            let mut edit = game.client.replica_store.edit();
+            let key = edit
+                .spawn_with_body(base, ColdBase::new(), bounds, body, true)
+                .expect("a fresh store has no clash");
+            edit.commit();
+            key
+        }
+
+        with_client_game(|game| {
+            game.with_here(|game, lp| {
+                let modded = entity_type_key(KIND_COUNT as u32);
+                let player = admit(game, 901, vt::PLAYER, FamilyBody::for_kind(vt::PLAYER));
+                let mob = admit(
+                    game,
+                    902,
+                    modded,
+                    FamilyBody::for_entity(modded, true, false),
+                );
+                let thrown = admit(
+                    game,
+                    903,
+                    modded,
+                    FamilyBody::for_entity(modded, false, true),
+                );
+                let bodies = &mut lp.common.lv.bodies;
+                bodies.mobs.insert(player, fixture_mob("minecraft:zombie"));
+                bodies.mobs.insert(mob, fixture_mob("minecraft:zombie"));
+                bodies
+                    .projectiles
+                    .insert(thrown, Projectile::new(ProjectileKind::Snowball, AT, None));
+                for (key, uid, family) in [
+                    (player, 901, Family::Mob),
+                    (mob, 902, Family::Mob),
+                    (thrown, 903, Family::Projectile),
+                ] {
+                    assert_eq!(game.client_family(&lp.common.lv.bodies, key), Some(family));
+                    let moved = game
+                        .client_move_listed_entity(lp, key, uid, MoverType::Piston, Vec3::ZERO)
+                        .expect("a body the piston pushes");
+                    assert_eq!(moved, [0.0; 3]);
+                }
             })
         });
     }

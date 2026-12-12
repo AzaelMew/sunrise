@@ -2,7 +2,7 @@
 #[cfg(feature = "client")]
 use super::replicas::ReplicaRegistry;
 #[cfg(feature = "client")]
-use super::{Keys, lan_vehicles_client::is_mob_or_projectile, replica_facts::ReplicaFacts};
+use super::{Keys, replica_facts::ReplicaFacts};
 #[cfg(feature = "client")]
 use mod_api::{__private::entity_types as vt, EntityId};
 #[cfg(feature = "client")]
@@ -278,8 +278,7 @@ impl crate::game::ClientGame<'_> {
 
     fn is_mob_or_projectile_replica(&self, id: u32) -> bool {
         self.replica_key(id as i32)
-            .and_then(|key| self.client.replica_store.view().base(key))
-            .is_some_and(|base| is_mob_or_projectile(base.kind))
+            .is_some_and(|key| self.replica_is_mob_or_projectile(key))
     }
 
     /// The nearest pickable non-mob object the view hits within reach.
@@ -736,26 +735,58 @@ impl crate::game::ClientGame<'_> {
         // Settle an invisible seat riding a moving avatar before reading it.
         self.client_position_local_chain(lp);
         let jump = self.charge_jump(lp, keys);
-        let drives = if lp.common.lv.bodies.mobs.contains(vehicle) {
-            let drives = self.controls_vehicle(vehicle);
-            if drives {
-                self.drive_mount(lp, vehicle, keys, jump);
-            }
-            drives
-        } else if lp.common.lv.bodies.boats.contains(vehicle) {
+        if lp.common.lv.bodies.boats.contains(vehicle) {
             self.ride_boat(lp, vehicle, keys);
-            true
-        } else {
-            false
-        };
-        if !drives {
-            self.seat_local_rider(lp, vehicle);
+            self.seat_local_on_boat(lp, vehicle, false);
+            return true;
         }
+        if lp.common.lv.bodies.mobs.contains(vehicle) && self.controls_vehicle(vehicle) {
+            self.drive_mount(lp, vehicle, keys, jump);
+        }
+        self.seat_local_rider(lp, vehicle, false);
         true
     }
 
-    /// Seat the local player on a vehicle this client does not move: a minecart's seat, else the vehicle's passenger point.
-    fn seat_local_rider(&mut self, lp: &mut crate::game::ClientTurn, vehicle: EntityKey) {
+    /// Puts the local player on the seat of the vehicle it rides after that vehicle was snapped, with no previous seat or old pose to ease from.
+    fn snap_local_rider(&mut self, lp: &mut crate::game::ClientTurn) {
+        let Some(vehicle) = self.local_vehicle_key() else {
+            return;
+        };
+        self.client_position_local_chain(lp);
+        if lp.common.lv.bodies.boats.contains(vehicle) {
+            self.seat_local_on_boat(lp, vehicle, true);
+        } else {
+            self.seat_local_rider(lp, vehicle, true);
+        }
+        let seat = lp.common.pl.player.as_ref().map(|p| p.position);
+        if let (Some(seat), Some(local)) = (seat, self.local_key())
+            && let Some(pose) = self.client.replicas.live_pose_mut(local)
+        {
+            pose.old_pos = seat;
+        }
+    }
+
+    /// `AbstractBoat.positionRider` for the local player: the seat of its place among the boat's passengers, a `teleport` leaving no previous seat.
+    fn seat_local_on_boat(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        vehicle: EntityKey,
+        teleport: bool,
+    ) {
+        let Some(wire) = self.client.replicas.wire_of_key(vehicle).map(EntityId::get) else {
+            return;
+        };
+        let seat = self.client_player_boat_seat(lp, vehicle);
+        self.place_local_rider(lp, wire, seat, None, teleport);
+    }
+
+    /// Seat the local player on a vehicle this client does not move, or whose move just ran: a minecart's seat, else the vehicle's passenger point; a `teleport` leaves no previous seat.
+    fn seat_local_rider(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        vehicle: EntityKey,
+        teleport: bool,
+    ) {
         let Some(wire) = self.client.replicas.wire_of_key(vehicle).map(EntityId::get) else {
             return;
         };
@@ -778,12 +809,16 @@ impl crate::game::ClientGame<'_> {
                 .base(vehicle)
                 .map(EntityBase::position)
             {
-                self.place_local_rider(lp, wire, player_cart_seat(at), None, false);
+                self.place_local_rider(lp, wire, player_cart_seat(at), None, teleport);
             }
             return;
         }
-        let lag = self.vehicle_seat_lag(lp, vehicle, wire);
-        self.seat_local_on_vehicle(lp, wire, lag, false);
+        let lag = if teleport {
+            None
+        } else {
+            self.vehicle_seat_lag(lp, vehicle, wire)
+        };
+        self.seat_local_on_vehicle(lp, wire, lag, teleport);
     }
 
     /// How far a display's or armor stand's passenger point trailed last tick: where it sat then, less where it sits now.
@@ -826,6 +861,7 @@ impl crate::game::ClientGame<'_> {
             return;
         };
         let (id, mut pos, mut vel) = (base.id.get(), base.position(), base.velocity);
+        let from = pos;
         let Some(mut boat) = lp.common.lv.bodies.boats.remove(vehicle) else {
             return;
         };
@@ -861,11 +897,14 @@ impl crate::game::ClientGame<'_> {
             Some(vel),
             Some(on_ground),
         );
+        if pos != from {
+            self.entity_section_step(lp, id, from.components(), pos.components());
+        }
     }
 
     /// What a passenger's client sends for its vehicles: the root vehicle move, then the paddles of the boat it controls (`AbstractBoat.tick`).
     pub fn remote_vehicle_packets(&self, lp: &crate::game::ClientTurn) -> Vec<S> {
-        let mut out: Vec<S> = self.driven_move_vehicle().into_iter().collect();
+        let mut out: Vec<S> = self.driven_move_vehicle(lp).into_iter().collect();
         if let Some(boat) = self
             .local_vehicle_key()
             .filter(|&vehicle| self.controls_boat(vehicle))
@@ -880,12 +919,23 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// `ServerboundMoveVehiclePacket.fromEntity` of the root vehicle this client moves.
-    pub(in crate::game::client_side) fn driven_move_vehicle(&self) -> Option<S> {
+    pub(in crate::game::client_side) fn driven_move_vehicle(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<S> {
         let root = self.driven_root()?;
-        self.client.replica_store.view().base(root).map(mount_move)
+        let (at, yaw, pitch) = self.driven_heading(lp, root)?;
+        let on_ground = self
+            .client
+            .replica_store
+            .view()
+            .base(root)?
+            .flags
+            .contains(BaseFlags::ON_GROUND);
+        Some(move_vehicle(at, yaw, pitch, on_ground))
     }
 
-    /// The vehicle this client moves, as `PositionMoveRotation.of` sees it: its pose and its known movement, which is the local player's.
+    /// The vehicle this client moves, as `PositionMoveRotation.of` sees it: where its interpolation is headed with its known movement, which is the local player's.
     pub(in crate::game::client_side) fn driven_vehicle(
         &self,
         lp: &crate::game::ClientTurn,
@@ -894,24 +944,45 @@ impl crate::game::ClientGame<'_> {
         if self.local_key() == Some(vehicle) || !self.controls_vehicle(vehicle) {
             return None;
         }
-        let base = self.client.replica_store.view().base(vehicle)?;
+        let (at, yaw, pitch) = self.driven_heading(lp, vehicle)?;
         let known = lp
             .common
             .pl
             .player
             .as_ref()
             .map_or(Vec3::ZERO, |p| p.velocity);
-        Some((base.position(), base.yaw, base.pitch, known))
+        Some((at, yaw, pitch, known))
     }
 
     /// `Entity.getClientPosition` of the root vehicle this client moves.
-    pub(in crate::game::client_side) fn driven_client_position(&self) -> Option<Vec3> {
+    pub(in crate::game::client_side) fn driven_client_position(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<Vec3> {
         let root = self.driven_root()?;
-        self.client
-            .replica_store
-            .view()
-            .base(root)
-            .map(EntityBase::position)
+        self.driven_heading(lp, root).map(|(at, _, _)| at)
+    }
+
+    /// `Entity.getClientPositionAndRotation` of a vehicle this client moves: where its interpolation is headed, else where it is.
+    fn driven_heading(
+        &self,
+        lp: &crate::game::ClientTurn,
+        vehicle: EntityKey,
+    ) -> Option<(Vec3, f32, f32)> {
+        if let Some(boat) = lp
+            .common
+            .lv
+            .bodies
+            .boats
+            .get(vehicle)
+            .filter(|boat| boat.lerp.is_some())
+        {
+            let at = self.client.replica_store.view().base(vehicle)?.position();
+            return Some(boat.client_position(at));
+        }
+        let heading = self.driven_mount_heading(vehicle)?;
+        let [x, y, z] = heading.position;
+        Some((Vec3::new(x, y, z), heading.yaw, heading.pitch))
     }
 
     fn write_vehicle_state(
@@ -1002,7 +1073,10 @@ impl crate::game::ClientGame<'_> {
         let Some(base) = self.client.replica_store.view().base(vehicle).copied() else {
             return false;
         };
-        let far = base.position().distance_squared(at) > 4096.0;
+        let Some((client_at, _, _)) = self.driven_heading(lp, vehicle) else {
+            return false;
+        };
+        let far = client_at.distance_squared(at) > 4096.0;
         self.write_vehicle_state(
             vehicle,
             far.then_some((at, rotation)),
@@ -1011,7 +1085,8 @@ impl crate::game::ClientGame<'_> {
         );
         if far {
             self.snap_driven_vehicle(lp, vehicle, at, rotation, Some(on_ground));
-            if let Some(report) = self.driven_move_vehicle() {
+            self.snap_local_rider(lp);
+            if let Some(report) = self.driven_move_vehicle(lp) {
                 self.send(lp, report);
             }
         } else if let Some(b) = lp.common.lv.bodies.boats.get_mut(vehicle) {
@@ -1341,12 +1416,20 @@ pub fn riding_jump(player: i32, scale: f32) -> S {
 
 /// `ServerboundMoveVehiclePacket.fromEntity`: where the vehicle this client moves is and how it is turned.
 pub fn mount_move(base: &EntityBase) -> S {
-    let at = base.position();
+    move_vehicle(
+        base.position(),
+        base.yaw,
+        base.pitch,
+        base.flags.contains(BaseFlags::ON_GROUND),
+    )
+}
+
+fn move_vehicle(at: Vec3, yaw: f32, pitch: f32, on_ground: bool) -> S {
     S::MoveVehicle(play::MoveVehicleRequest {
         position: [at.x, at.y, at.z],
-        yaw: base.yaw,
-        pitch: base.pitch,
-        on_ground: base.flags.contains(BaseFlags::ON_GROUND),
+        yaw,
+        pitch,
+        on_ground,
     })
 }
 

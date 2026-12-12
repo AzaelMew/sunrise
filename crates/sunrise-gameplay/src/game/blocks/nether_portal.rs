@@ -341,6 +341,8 @@ pub struct PortalLevelState {
 pub struct Portals {
     /// Positions before this tick's moves, by entity id.
     pub(in crate::game) before: FxHashMap<u32, Vec3>, // LOOKUP
+    /// Set for an entity walk over a level with no portal or End gateway, which sweeps nothing.
+    skip_before: bool,
     pub pending: Vec<PendingPortal>,
     pub legacy_arrivals: Vec<LegacyPortalArrival>,
     legacy_imported: bool,
@@ -373,6 +375,31 @@ pub struct Portals {
 }
 
 impl Portals {
+    /// Starts a level's entity walk: last tick's positions go, and a level that cannot sweep a portal records none.
+    pub(in crate::game) fn begin_entity_walk(&mut self, level_may_sweep: bool) {
+        self.before.clear();
+        self.skip_before = !level_may_sweep;
+    }
+
+    /// Records where entity `id` stands as its tick starts; an entity that has not moved since the last record writes nothing.
+    fn note_before(&mut self, id: u32, at: Vec3) {
+        if self.skip_before {
+            return;
+        }
+        let same = |a: Vec3, b: Vec3| {
+            a.x.to_bits() == b.x.to_bits()
+                && a.y.to_bits() == b.y.to_bits()
+                && a.z.to_bits() == b.z.to_bits()
+        };
+        match self.before.get_mut(&id) {
+            Some(recorded) if same(*recorded, at) => {}
+            Some(recorded) => *recorded = at,
+            None => {
+                self.before.insert(id, at);
+            }
+        }
+    }
+
     /// Whether `root` already waits for its destination or for its transfer to drain.
     pub(in crate::game) fn is_pending(&self, root: ActorRef) -> bool {
         self.transfers.contains_key(&root) || self.pending.iter().any(|p| p.root == root)
@@ -1378,6 +1405,17 @@ impl crate::game::ServerGame<'_> {
             |e| e.portal_after_move()
         ) == Some(true)
     }
+    /// Starts the level's entity walk: whether it holds a portal block (an End level may hold a gateway, which no palette scan sees) decides if entities record where their tick starts.
+    pub(in crate::game) fn begin_level_entity_walk(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        let mut portal_sections = std::mem::take(&mut lp.common.lv.portal_sections);
+        let may_sweep =
+            lp.common.lv.dim() == Dim::End || self.level_may_hold_portal(lp, &mut portal_sections);
+        lp.common.lv.portal_sections = portal_sections;
+        self.server.portals.begin_entity_walk(may_sweep);
+    }
     /// One entity's `Entity.handlePortal`: where its tick starts, then its portal process, which sends it on when it ends.
     fn handle_entity_portal(
         &mut self,
@@ -1401,7 +1439,7 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         if sweeps && from_before {
-            self.server.portals.before.insert(id, at);
+            self.server.portals.note_before(id, at);
         }
         if !lp.lv.portal_states.entities.contains_key(&id) {
             return;
@@ -2395,7 +2433,7 @@ impl crate::game::ServerGame<'_> {
         };
         tags.retain(|saved| !tree.is_root(saved));
         tags.push(tag);
-        let owned = self.entity_chunk_publications(lp, &mut chunks);
+        let owned = self.entity_chunk_publications(lp, &mut chunks)?;
         lp.lv.save.0.save_entities_owned(chunks, owned)?;
         lp.lv.save.0.flush()?;
         Ok(())
@@ -2484,6 +2522,25 @@ pub mod tests {
         assert_eq!(state.cooldown, expected);
         assert_eq!(state.handle(true, 0, delay), None);
         assert_eq!(state.cooldown, expected - 1);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn positions_before_the_tick_do_not_outlive_the_walk_that_took_them() {
+        let (gone, stayed) = (7, 9);
+        let mut portals = Portals::default();
+        portals.begin_entity_walk(true);
+        portals.note_before(gone, Vec3::new(1.0, 2.0, 3.0));
+        portals.note_before(stayed, Vec3::new(4.0, 5.0, 6.0));
+        assert_eq!(portals.before.len(), 2);
+        portals.begin_entity_walk(true);
+        assert!(portals.before.is_empty());
+        portals.note_before(stayed, Vec3::new(4.5, 5.0, 6.0));
+        assert_eq!(portals.before.get(&stayed), Some(&Vec3::new(4.5, 5.0, 6.0)));
+        assert!(!portals.before.contains_key(&gone));
+        portals.begin_entity_walk(false);
+        portals.note_before(gone, Vec3::new(1.0, 2.0, 3.0));
+        assert!(portals.before.is_empty());
     }
 
     #[cfg(test)]
@@ -3103,7 +3160,7 @@ pub mod tests {
         let keys = std::collections::HashSet::from([LANDING]);
         let (mut chunks, refused) = game.unloading_entity_snapshots(lp, &keys);
         assert!(refused.is_empty());
-        let owned = game.entity_chunk_publications(lp, &mut chunks);
+        let owned = game.entity_chunk_publications(lp, &mut chunks).unwrap();
         lp.lv.save.0.save_entities_owned(chunks, owned).unwrap();
         game.remove_unloading_entities(lp, &keys);
         assert!(!lp.common.lv.persist.unknown.contains_key(&LANDING));

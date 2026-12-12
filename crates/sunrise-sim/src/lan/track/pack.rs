@@ -6,12 +6,12 @@ use crate::store::{
         CanonicalId, DefaultValue, KindSpec, LivingSlots, PlayerSyncedSlots, kind_spec,
     },
     cold::ColdBase,
-    entity_store::{EntityStore, FamilyBody},
+    entity_store::{EntityStore, FamilyBody, layout_kind_spec},
     key::EntityKey,
     occupant::ServerOccupant,
     synced::{
         identity::{IdentitySlotValue, SlotIdentity},
-        receive::{SyncedPackSource, WireSyncedEntry, pack_dirty, pack_non_default},
+        receive::{SyncedPackSource, WireSyncedEntry, dirty_indices},
         types::{SlotParticles, SlotValue, SyncedHeader, java_f32_eq},
         write::{read_base_slot, read_plain_slot},
     },
@@ -185,12 +185,43 @@ fn value_matches_default(value: &Value, default: DefaultValue) -> bool {
     }
 }
 
-fn push_wire_entries(wire: Vec<WireSyncedEntry>, out: &mut Vec<DataEntry>) {
-    out.extend(wire.into_iter().map(|entry| DataEntry {
-        index: entry.index,
-        serializer: entry.serializer,
-        value: entry.value,
-    }));
+fn data_entry(source: &impl SyncedPackSource, index: u8) -> DataEntry {
+    let WireSyncedEntry {
+        index,
+        serializer,
+        value,
+    } = source
+        .entry(index)
+        .unwrap_or_else(|| panic!("synced slot {index} has no entry to pack"));
+    DataEntry {
+        index,
+        serializer,
+        value,
+    }
+}
+
+fn push_dirty(
+    base_dirty: u8,
+    header: SyncedHeader,
+    source: &impl SyncedPackSource,
+    out: &mut Vec<DataEntry>,
+) {
+    out.extend(dirty_indices(base_dirty, header).map(|index| data_entry(source, index)));
+}
+
+fn push_non_default(
+    indices: impl IntoIterator<Item = u8>,
+    source: &impl SyncedPackSource,
+    out: &mut Vec<DataEntry>,
+) {
+    for index in indices {
+        let default = source
+            .is_default(index)
+            .unwrap_or_else(|| panic!("synced slot {index} has no default to compare"));
+        if !default {
+            out.push(data_entry(source, index));
+        }
+    }
 }
 
 pub fn entity_has_dirty_data(store: &EntityStore<ServerOccupant>, key: EntityKey) -> bool {
@@ -213,11 +244,6 @@ pub fn player_has_dirty_data(
     player.synced_base().dirty != 0 || player.synced_slots().header.any_dirty()
 }
 
-// Kinds past KIND_COUNT (general and mod types) sync only the Entity base slots, which MARKER's layout is.
-fn entity_pack_spec(kind: EntityTypeKey) -> Option<&'static KindSpec> {
-    kind_spec(kind).or_else(|| kind_spec(entity_types::MARKER))
-}
-
 pub fn pack_entity_dirty(
     store: &EntityStore<ServerOccupant>,
     key: EntityKey,
@@ -229,18 +255,14 @@ pub fn pack_entity_dirty(
     if base.synced().dirty == 0 && !body.header().any_dirty() {
         return;
     }
-    let Some(spec) = entity_pack_spec(base.kind) else {
-        return;
-    };
+    let spec = layout_kind_spec(base.kind, Some(body));
     let source = EntityPackSource {
         spec,
         base: base.synced(),
         cold: store.cold(key),
         body,
     };
-    let mut wire = Vec::new();
-    pack_dirty(base.synced().dirty, *body.header(), &source, &mut wire);
-    push_wire_entries(wire, out);
+    push_dirty(base.synced().dirty, *body.header(), &source, out);
 }
 
 pub(crate) fn pack_entity_non_default_parts(
@@ -250,19 +272,14 @@ pub(crate) fn pack_entity_non_default_parts(
     body: &FamilyBody,
     out: &mut Vec<DataEntry>,
 ) {
-    let Some(spec) = entity_pack_spec(kind) else {
-        return;
-    };
+    let spec = layout_kind_spec(kind, Some(body));
     let source = EntityPackSource {
         spec,
         base,
         cold,
         body,
     };
-    let indices = spec.layout.slots.iter().map(|s| s.index);
-    let mut wire = Vec::new();
-    pack_non_default(indices, &source, &mut wire);
-    push_wire_entries(wire, out);
+    push_non_default(spec.layout.slots.iter().map(|s| s.index), &source, out);
 }
 
 pub fn pack_entity_non_default(
@@ -303,9 +320,7 @@ fn pack_player_parts_dirty(
         cold,
         slots,
     };
-    let mut wire = Vec::new();
-    pack_dirty(base.dirty, slots.header, &source, &mut wire);
-    push_wire_entries(wire, out);
+    push_dirty(base.dirty, slots.header, &source, out);
 }
 
 pub(crate) fn pack_player_parts_non_default(
@@ -323,10 +338,7 @@ pub(crate) fn pack_player_parts_non_default(
         cold,
         slots,
     };
-    let indices = spec.layout.slots.iter().map(|s| s.index);
-    let mut wire = Vec::new();
-    pack_non_default(indices, &source, &mut wire);
-    push_wire_entries(wire, out);
+    push_non_default(spec.layout.slots.iter().map(|s| s.index), &source, out);
 }
 
 pub fn pack_player_dirty(

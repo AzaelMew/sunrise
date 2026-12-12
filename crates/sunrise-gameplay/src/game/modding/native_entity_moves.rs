@@ -78,7 +78,7 @@ impl crate::game::ServerGame<'_> {
         };
         self.teleport_to_level(lp, t, dim, pos, rotation)
     }
-    /// Sends `t` to `pos` in `level`, motion kept: at once in its own level, else a raised mod transfer (true once raised; false without an actor or admissible level).
+    /// Sends `t` to `pos` in `level`, motion kept: at once in its own level, else a raised mod transfer, or for a player the queued level teleport (true once raised; false without an actor or admissible level).
     pub fn teleport_to_level(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -94,6 +94,23 @@ impl crate::game::ServerGame<'_> {
                 self.restore_transition_motion(lp, t, motion);
             }
             return true;
+        }
+        if matches!(t, Target::Player | Target::Guest(_)) {
+            return match self.teleport_across(
+                lp,
+                t,
+                level,
+                pos,
+                rotation,
+                true,
+                TeleportMotion::Keep,
+            ) {
+                Ok(raised) => raised,
+                Err(error) => {
+                    log::error!("player teleport into {}: {error:?}", level.id());
+                    false
+                }
+            };
         }
         let Some(root) = self.transfer_root(lp, t) else {
             return false;
@@ -134,21 +151,13 @@ impl crate::game::ServerGame<'_> {
         );
         true
     }
-    /// The exact actor `t` names, minted from its wire id or the acting player's body.
+    /// The exact entity actor `t` names, minted from its wire id.
     fn transfer_root(
         &self,
         lp: &crate::game::server_side::ServerTurn,
         t: Target,
     ) -> Option<ActorRef> {
-        let wire = match t {
-            Target::Player => return self.server_acting_body(lp).map(ActorRef::Player),
-            Target::Guest(conn) => {
-                let key = self.server.lan.as_ref()?.hub.guest(conn)?.player;
-                self.server.players.identity(key)?.entity_id as u32
-            }
-            _ => target_id(t)?,
-        };
-        self.mint_wire_actor(lp, wire)
+        self.mint_wire_actor(lp, target_id(t)?)
     }
     /// What a teleport of `entity` to `pos` moves, when `/tp` could place it there.
     fn teleport_target(

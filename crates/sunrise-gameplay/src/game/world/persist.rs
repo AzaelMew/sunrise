@@ -364,6 +364,13 @@ fn other_known_keys(kind: &str) -> &'static [&'static str] {
     }
 }
 
+/// Whether `kind` is a content mod's thrown projectile, which has no generated spec.
+fn is_thrown_projectile(kind: mod_api::EntityTypeKey) -> bool {
+    sunrise_sim::projectiles::thrown_types()
+        .iter()
+        .any(|thrown| thrown.key == kind)
+}
+
 /// `EyeOfEnder.readAdditionalSaveData`'s `setItem`: one of the saved `Item`, else `getDefaultItem` (an ender eye) when it is missing, invalid or empty.
 pub(in crate::game) fn loaded_eye_item(tag: &Tag) -> sunrise_items::items::ItemStack {
     match tag
@@ -720,8 +727,7 @@ impl crate::game::ServerGame<'_> {
         Ok(())
     }
 
-    /// `Entity.load` into the store: base fields and tags from `tag`, unknown top-level keys kept (OD-G3(a)), then the family body.
-    #[allow(clippy::too_many_arguments)]
+    /// `Entity.load` into the store: base fields and tags from `tag`, unknown top-level keys kept (OD-G3(a)), then the family body.    #[allow(clippy::too_many_arguments)]
     fn admit_loaded<T>(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -762,7 +768,7 @@ impl crate::game::ServerGame<'_> {
             base,
             cold,
             bounds,
-            FamilyBody::for_kind(kind),
+            FamilyBody::for_entity(kind, false, is_thrown_projectile(kind)),
             part_ids,
             true,
             move |bodies, key| {
@@ -1948,7 +1954,12 @@ impl crate::game::ServerGame<'_> {
         if let Err(error) = world.settle_readers(&file) {
             log::warn!("Sunrise: {file:?} stays undecided before vehicle restore: {error}");
         }
-        let Some(seq) = world.authority().publications().last_decided_seq(&file) else {
+        let Some(seq) = world
+            .state()
+            .authority()
+            .publications()
+            .last_decided_seq(&file)
+        else {
             return false;
         };
         let slot = sunrise_sim::save::ownership::OccurrenceRef {
@@ -1956,8 +1967,9 @@ impl crate::game::ServerGame<'_> {
             path: sunrise_sim::save::ownership::OccPath::from_slice(&[0]),
             root_uuid,
         };
-        world.authority().owner_of_occurrence(&slot)
-            == sunrise_sim::save::handoff::OccurrenceOwner::Stale
+        let state = world.state();
+        let owner = state.authority().owner_of_occurrence(&slot);
+        owner == sunrise_sim::save::handoff::OccurrenceOwner::Stale
     }
     /// K11.O §7.5: after a restore attempt the saved tree's persisted owner follows who rides it now.
     pub(in crate::game::server_side) fn settle_saved_vehicle_owner(
@@ -2755,7 +2767,7 @@ impl crate::game::ServerGame<'_> {
         let mut chunks = self.entity_chunks(lp, &keys, false);
         self.save_entity_metadata(lp)?;
         self.prune_entity_memory(lp);
-        let owned = self.entity_chunk_publications(lp, &mut chunks);
+        let owned = self.entity_chunk_publications(lp, &mut chunks)?;
         if wait {
             lp.lv.save.0.save_entities_owned(chunks, owned)?;
         } else {

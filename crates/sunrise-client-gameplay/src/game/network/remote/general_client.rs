@@ -78,6 +78,7 @@ pub(in crate::game) fn tick_remote_general_in_store(
     rows: &mut IndexMap<i32, RemoteGeneral>,
     replicas: &mut crate::game::client_side::replicas::ReplicaRegistry,
     mut replica_store: Option<&mut sunrise_sim::store::entity_store::EntityStore<ClientOccupant>>,
+    mut moved: impl FnMut(u32, [f64; 3]),
 ) {
     for (&id, row) in rows.iter_mut() {
         row.previous = row.position;
@@ -102,6 +103,7 @@ pub(in crate::game) fn tick_remote_general_in_store(
             let pitch = super::motion::clamp_pitch(at.pitch);
             row.position = at.position;
             row.rotation = [yaw, pitch];
+            moved(id as u32, at.position);
             if let Some(store) = replica_store.as_deref_mut() {
                 let mut edit = store.edit();
                 edit.set_position(
@@ -121,11 +123,24 @@ pub(in crate::game) fn tick_remote_general(
     rows: &mut IndexMap<i32, RemoteGeneral>,
     replicas: &mut crate::game::client_side::replicas::ReplicaRegistry,
 ) {
-    tick_remote_general_in_store(rows, replicas, None);
+    tick_remote_general_in_store(rows, replicas, None, |_, _| {});
 }
 
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
+    /// One client tick of a mod's general rows; a row that moved is refiled in its pick section.
+    pub(in crate::game) fn tick_remote_general_rows(&mut self) {
+        let Some(r) = self.client.remote.as_mut() else {
+            return;
+        };
+        let sections = &self.client.client_pick.sections;
+        tick_remote_general_in_store(
+            &mut r.general.rows,
+            &mut self.client.replicas,
+            Some(&mut self.client.replica_store),
+            |id, to| sections.borrow_mut().move_id(id, to),
+        );
+    }
     /// The server removed general row `id` from the window.
     pub(in crate::game::client_side) fn forget_remote_general(r: &mut Remote, id: i32) {
         r.general.rows.shift_remove(&id);

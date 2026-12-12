@@ -1804,14 +1804,18 @@ impl crate::game::ClientGame<'_> {
             self.guardian_bubbles(lp);
             // The dragon: LivingEntity's interpolation, inside its aiStep.
             self.tick_remote_dragon(lp);
-            // A mod's general rows: the non-living interpolation, and no mod code.
-            if let Some(r) = self.client.remote.as_mut() {
-                general::tick_remote_general_in_store(
-                    &mut r.general.rows,
-                    &mut self.client.replicas,
-                    Some(&mut self.client.replica_store),
-                );
+            // LivingEntity.aiStep: the dragon's head interpolation, which the camera and its model read.
+            for (key, d) in lp.common.lv.bodies.dragons.iter_mut() {
+                if let Some(pose) = self.client.replicas.live_pose_mut(key)
+                    && let Some(head) = pose.head_step.as_mut()
+                {
+                    let next = head.step(pose.head_yaw);
+                    pose.head_yaw = next;
+                    d.head_yaw = next;
+                }
             }
+            // A mod's general rows: the non-living interpolation, and no mod code.
+            self.tick_remote_general_rows();
             self.tick_remote_armor_stands(lp, |_| true);
             let cart_keys: Vec<EntityKey> = lp
                 .common
@@ -2152,14 +2156,17 @@ impl crate::game::ClientGame<'_> {
         }
         result
     }
-    /// Writes the local player's position, look, velocity and pose into its replica row.
-    fn mirror_local_player_pose(&mut self, lp: &crate::game::ClientTurn) {
+    /// Writes the local player's position, look, head yaw, velocity and pose into its replica row.
+    pub(in crate::game) fn mirror_local_player_pose(&mut self, lp: &crate::game::ClientTurn) {
         let Some((local, _)) = self.client.replicas.local() else {
             return;
         };
         let Some(player) = lp.common.pl.player.as_ref() else {
             return;
         };
+        if let Some(pose) = self.client.replicas.live_pose_mut(local) {
+            pose.head_yaw = player.head_yaw;
+        }
         let mut edit = self.client.replica_store.edit();
         edit.set_position(ClientOccupant(local), player.position);
         if let Some((mut turn, _)) = edit.turn_view(local) {
@@ -2248,6 +2255,7 @@ impl crate::game::ClientGame<'_> {
         // LocalPlayer.sendChanges, before the client closes the tick on the wire.
         let start = sunrise_world::moving_colliders::Scope::placed();
         self.carry_pass(lp, &start);
+        self.mirror_local_player_pose(lp);
         self.observe_carry_age(lp, &start);
         if let Some(input) = input {
             self.remote_send_state(lp, input);

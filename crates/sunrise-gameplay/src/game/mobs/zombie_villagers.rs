@@ -59,11 +59,14 @@ impl crate::game::ServerGame<'_> {
             return;
         }
         let difficulty = self.level_data.health_rules.difficulty;
-        let Some(killer_mob) = lp.common.lv.bodies.mobs.get_mut(k) else {
-            return;
+        let infected = {
+            let Some(killer_mob) = lp.common.lv.bodies.mobs.get_mut(k) else {
+                return;
+            };
+            let random = &mut killer_mob.random;
+            infects(difficulty, || random.next_boolean())
         };
-        let random = &mut killer_mob.random;
-        if !infects(difficulty, || random.next_boolean()) {
+        if !infected {
             return;
         }
         // The villager is gone without dying: no drops, no death animation.
@@ -122,8 +125,7 @@ impl crate::game::ServerGame<'_> {
             &mut zombie_base,
             &mut zombie_synced,
         );
-        self.commit_base(lp, zkey, &zombie_base);
-        self.write_back_mob(lp, zkey, Some(&zombie_synced));
+        self.settle_mob_row(lp, zkey, Some(&zombie_base), Some(&zombie_synced));
         self.convert_riding(lp, old_base.id.get(), id);
         self.seat_mob(lp, id);
         if let Some((_, killer_base)) = mob_body(lp, k)
@@ -171,6 +173,7 @@ impl crate::game::ServerGame<'_> {
                 .next_int_bound(zombie_villager::WAIT_SPREAD)
                 .unwrap_or(0);
         villager::ext_mut(m).cure = Some(zombie_villager::Cure { time, starter });
+        self.write_back_mob(lp, key, None);
         if let Some(def) = sunrise_game_data::potions::effect("weakness") {
             self.remove_mob_effect_by_index(lp, id, def.index);
         }
@@ -249,8 +252,7 @@ impl crate::game::ServerGame<'_> {
             &mut villager_synced,
             nausea,
         );
-        self.commit_base(lp, vkey, &villager_base);
-        self.write_back_mob(lp, vkey, Some(&villager_synced));
+        self.settle_mob_row(lp, vkey, Some(&villager_base), Some(&villager_synced));
         self.convert_riding(lp, old_base.id.get(), vid);
         self.seat_mob(lp, vid);
         for stack in drops {

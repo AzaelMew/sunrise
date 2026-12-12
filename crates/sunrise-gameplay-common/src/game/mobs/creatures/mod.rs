@@ -280,15 +280,8 @@ pub struct Creatures {
     /// The guests (by connection) whose `ServerPlayer.tick` a mod's Pre canceled this tick:
     /// every part of it skips them (game/network/lan_actions/tick.rs).
     pub canceled_players: Vec<u32>,
-    /// The snapshot's buffer between ticks, empty: ~400 bytes a mob, so
-    /// thousands of mobs would allocate and free megabytes every tick.
-    pub seen_buf: Vec<Seen>,
     /// Per-tick scratch retained between creature ticks.
     pub event_buf: Vec<MobEvent>,
-    pub seen_grid: sunrise_sim::mobs::seen_grid::SeenGrid,
-    pub seen_index: FxHashMap<u32, u32>, // LOOKUP
-    pub villager_slots_buf: Vec<u32>,
-    pub solid_slots_buf: Vec<u32>,
     pub arrow_hit_scratch: sunrise_sim::entities::arrows::ArrowHitScratch,
     pub pending: FxHashMap<&'static str, PendingMobBatch>, // LOOKUP
     /// The mobs whose own tick ran in the last `tick_creature_entities`:

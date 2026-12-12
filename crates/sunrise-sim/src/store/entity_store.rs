@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, fmt};
+use std::{cmp::Ordering, fmt, sync::Arc};
 
 use mod_api::{__private::entity_types as vt, EntityId, EntityTypeKey};
 use sunrise_core::{
@@ -13,10 +13,10 @@ use super::{
     barrier::{BarrierActive, StoreBarrier},
     base::{BaseFlags, EntityBase, RemovalReason, SyncedBase},
     classes_generated::{
-        AreaEffectCloudSlots, AreaEffectCloudSyncedSlots, BlockDisplaySlots, ClassId, DisplaySlots,
-        DragonSyncedSlots, EnderDragonSlots, ItemDisplaySlots, ItemEntitySlots,
-        ItemEntitySyncedSlots, LivingSlots, MobBaseSyncedSlots, MobSlots, PlayerSlots,
-        PlayerSyncedSlots, SlotSpec, TextDisplaySlots, VehicleEntitySlots, kind_spec,
+        AreaEffectCloudSlots, AreaEffectCloudSyncedSlots, BlockDisplaySlots, ClassId, ClassSpec,
+        DisplaySlots, DragonSyncedSlots, EnderDragonSlots, ItemDisplaySlots, ItemEntitySlots,
+        ItemEntitySyncedSlots, KindSpec, LivingSlots, MobBaseSyncedSlots, MobSlots, PlayerSlots,
+        PlayerSyncedSlots, SlotSpec, TextDisplaySlots, VehicleEntitySlots, class_spec, kind_spec,
     },
     codec::RetainedBranch,
     cold::ColdBase,
@@ -300,7 +300,7 @@ fn write_display_plain(
 #[derive(Clone, Debug)]
 pub struct MobBody {
     synced: MobBaseSyncedSlots,
-    species: Option<Box<MobSpeciesSlots>>,
+    species: Option<Arc<MobSpeciesSlots>>,
     pub ai_cooldown: u32,
     pub latch_flags: u32,
 }
@@ -328,7 +328,7 @@ impl MobBody {
     /// The mob body of `kind` with its species slots (index 16 onward) at their vanilla defaults.
     pub fn for_kind(kind: EntityTypeKey) -> Self {
         Self {
-            species: MobSpeciesSlots::for_kind(kind).map(Box::new),
+            species: MobSpeciesSlots::for_kind(kind).map(Arc::new),
             ..Self::new()
         }
     }
@@ -356,7 +356,15 @@ impl MobBody {
     }
 
     pub fn species_mut(&mut self) -> Option<&mut MobSpeciesSlots> {
-        self.species.as_deref_mut()
+        self.species.as_mut().map(Arc::make_mut)
+    }
+
+    pub fn species_arc(&self) -> Option<&Arc<MobSpeciesSlots>> {
+        self.species.as_ref()
+    }
+
+    pub fn set_species_arc(&mut self, species: Option<Arc<MobSpeciesSlots>>) {
+        self.species = species;
     }
 
     pub fn health(&self) -> f32 {
@@ -444,7 +452,7 @@ impl MobBody {
     }
 
     pub fn with_species(mut self, f: impl FnOnce(&mut MobSpeciesSlots)) -> Self {
-        if let Some(species) = self.species.as_deref_mut() {
+        if let Some(species) = self.species_mut() {
             f(species);
         }
         self
@@ -462,7 +470,7 @@ impl MobBody {
         match index {
             8..=14 => write_living_plain(&mut self.synced.living, index, value),
             15 => write_plain_slot(&mut self.synced.mob.data_mob_flags_id, value),
-            _ => self.species.as_deref_mut()?.write_plain(index, value),
+            _ => self.species_mut()?.write_plain(index, value),
         }
     }
 
@@ -903,6 +911,47 @@ macro_rules! family_extra {
     };
 }
 
+/// The vanilla class whose hierarchy an unregistered kind's synced slots follow, chosen by its stored body.
+fn unregistered_class(body: Option<&FamilyBody>) -> ClassId {
+    match body {
+        Some(FamilyBody::Mob(_)) => ClassId::Mob,
+        Some(FamilyBody::Projectile(_)) => ClassId::ThrowableItemProjectile,
+        _ => ClassId::Entity,
+    }
+}
+
+fn class_lineage(leaf: ClassId) -> impl Iterator<Item = &'static ClassSpec> {
+    std::iter::successors(Some(class_spec(leaf)), |spec| spec.parent.map(class_spec))
+}
+
+/// The vanilla kind whose layout is exactly `unregistered_class(body)`'s hierarchy.
+fn unregistered_layout_spec(body: Option<&FamilyBody>) -> &'static KindSpec {
+    let stand_in = match unregistered_class(body) {
+        ClassId::Mob => vt::GIANT,
+        ClassId::ThrowableItemProjectile => vt::SNOWBALL,
+        _ => vt::MARKER,
+    };
+    kind_spec(stand_in).expect("layout stand-in kinds are vanilla")
+}
+
+/// The spec whose layout carries `kind`'s synced slots; an unregistered kind borrows the vanilla kind laid out as its body's class.
+pub fn layout_kind_spec(kind: EntityTypeKey, body: Option<&FamilyBody>) -> &'static KindSpec {
+    kind_spec(kind).unwrap_or_else(|| unregistered_layout_spec(body))
+}
+
+/// The synced slot `index` of `kind`, resolved through `layout_kind_spec`.
+pub fn layout_slot(
+    kind: EntityTypeKey,
+    body: Option<&FamilyBody>,
+    index: u8,
+) -> Option<&'static SlotSpec> {
+    layout_kind_spec(kind, body)
+        .layout
+        .slots
+        .iter()
+        .find(|slot| slot.index == index)
+}
+
 /// Typed per-family entity body owned by `EntityStore` alongside `EntityBase` and `ColdBase`.
 #[derive(Clone, Debug)]
 pub enum FamilyBody {
@@ -1006,6 +1055,29 @@ impl FamilyBody {
         }
     }
 
+    /// The body of `kind`: its vanilla family, or for a kind with no generated spec the family its flags select.
+    pub fn for_entity(kind: EntityTypeKey, is_mob: bool, is_thrown_projectile: bool) -> Self {
+        if kind_spec(kind).is_some() {
+            Self::for_kind(kind)
+        } else {
+            Self::for_unregistered(is_mob, is_thrown_projectile)
+        }
+    }
+
+    /// The body of a kind with no generated spec: a mob, a thrown item projectile, or a bare entity.
+    pub fn for_unregistered(is_mob: bool, is_thrown_projectile: bool) -> Self {
+        if is_mob {
+            Self::Mob(MobBody::new())
+        } else if is_thrown_projectile {
+            Self::Projectile(Box::new(
+                ProjectileBody::for_kind(vt::SNOWBALL)
+                    .expect("snowball maps in ProjectileBody::for_kind"),
+            ))
+        } else {
+            Self::Empty(EmptyBody::new())
+        }
+    }
+
     pub fn header(&self) -> &SyncedHeader {
         family_extra!(self, b => b.header(),
             Self::Mob(b) => &b.synced.header,
@@ -1085,6 +1157,13 @@ impl FamilyBody {
     pub fn mob_species(&self) -> Option<&MobSpeciesSlots> {
         match self {
             Self::Mob(b) => b.species(),
+            _ => None,
+        }
+    }
+
+    pub fn mob_species_arc(&self) -> Option<&Arc<MobSpeciesSlots>> {
+        match self {
+            Self::Mob(b) => b.species_arc(),
             _ => None,
         }
     }
@@ -3215,7 +3294,7 @@ impl StoreTrackRead<'_> {
             Some(ServerOccupant::Entity(key)) => {
                 if let (Some(base), Some(body)) = (self.bases.get(key), self.bodies.get(key)) {
                     crate::lan::track::pack::pack_entity_non_default_parts(
-                        base.kind,
+                        layout_kind_spec(base.kind, Some(body)).kind,
                         base.synced(),
                         self.cold.get(key),
                         body,
@@ -3908,6 +3987,13 @@ impl<O: OccupantKey> EntityStore<O> {
                         }
                     }
                     DerivedUndo::PositionCodecBase(_) => {}
+                    DerivedUndo::ArmorStandBoundsFlags(was) => {
+                        if let Some(key) = at.entity_key()
+                            && let Some(FamilyBody::ArmorStand(stand)) = self.bodies.get_mut(key)
+                        {
+                            stand.set_bounds_flags(was);
+                        }
+                    }
                     DerivedUndo::DragonPartBounds { part, aabb } => {
                         if let Some(key) = at.entity_key()
                             && let Some(entry) = self
@@ -4388,9 +4474,11 @@ impl<O: OccupantKey> SyncedHost<O> for EntityStore<O> {
             if base.is_removed() {
                 return None;
             }
-            return Some(
-                kind_spec(base.kind).map_or(class == ClassId::Entity, |spec| spec.has_class(class)),
-            );
+            return Some(match kind_spec(base.kind) {
+                Some(spec) => spec.has_class(class),
+                None => class_lineage(unregistered_class(self.bodies.get(key)))
+                    .any(|spec| spec.id == class),
+            });
         }
         if let Some(body) = occupant.player_body() {
             if !self.players.contains(body) {
@@ -4532,11 +4620,11 @@ impl<O: OccupantKey> SyncedHost<O> for EntityStore<O> {
 
 impl<O: OccupantKey> EntityStore<O> {
     fn slot_spec(&self, occupant: O, index: u8) -> Option<&'static SlotSpec> {
-        let kind = match occupant.entity_key() {
-            Some(key) => self.bases.get(key)?.kind,
-            None => vt::PLAYER,
+        let spec = match occupant.entity_key() {
+            Some(key) => layout_kind_spec(self.bases.get(key)?.kind, self.bodies.get(key)),
+            None => kind_spec(vt::PLAYER)?,
         };
-        kind_spec(kind)?.layout.slots.get(usize::from(index))
+        spec.layout.slots.get(usize::from(index))
     }
 
     /// The latches `key`'s body has raised; zero for a gone entity or a body that carries none.
@@ -4629,20 +4717,44 @@ impl<O: OccupantKey> EntityStore<O> {
         let sized =
             |(width, height): (f32, f32)| (centered_aabb(pos, width, height), width, height);
         let mut defer_mob = false;
+        let mut stand_size = None;
         let derived = match body {
             FamilyBody::Cloud(b) => Some(sized((b.radius() * 2.0, 0.5))),
             FamilyBody::Interaction(b) => Some(sized(b.dims())),
-            FamilyBody::ArmorStand(b) => Some(sized(armor_stand_dimensions(b.client_flags()))),
+            FamilyBody::ArmorStand(b) => {
+                let size_flags = b.size_flags();
+                if size_flags == b.bounds_flags() {
+                    return;
+                }
+                stand_size = Some(size_flags);
+                Some(sized(armor_stand_dimensions(size_flags)))
+            }
             FamilyBody::Mob(_) | FamilyBody::Mannequin(_) | FamilyBody::PlayerReplica(_) => {
                 defer_mob = true;
                 None
             }
             _ => None,
         };
+        if let Some(size_flags) = stand_size {
+            self.set_stand_bounds_flags(occupant, key, size_flags);
+        }
         if let Some((aabb, width, height)) = derived {
             self.set_derived_bounds(occupant, key, aabb, width, height);
         } else if defer_mob {
             self.latch_body(occupant, EFFECT_LATCH_MOB_DIMENSIONS);
+        }
+    }
+
+    /// Records the size flags a stand's bounds now follow, journaling the previous ones when a scope is open.
+    fn set_stand_bounds_flags(&mut self, occupant: O, key: EntityKey, size_flags: i8) {
+        let Some(FamilyBody::ArmorStand(stand)) = self.bodies.get_mut(key) else {
+            return;
+        };
+        let was = stand.bounds_flags();
+        stand.set_bounds_flags(size_flags);
+        if self.journal.is_open() {
+            self.journal
+                .record_derived(occupant, DerivedUndo::ArmorStandBoundsFlags(was));
         }
     }
 
@@ -5885,12 +5997,16 @@ impl<'a> ServerEdit<'a> {
     pub fn spawn_with_body_and_parts(
         &mut self,
         base: EntityBase,
-        cold: ColdBase,
+        mut cold: ColdBase,
         bounds: Aabb,
         body: FamilyBody,
         part_ids: &[EntityId],
         ticking: bool,
     ) -> Result<EntityKey, ServerClash> {
+        // A server mob's one random is `Mob.random`.
+        if matches!(body, FamilyBody::Mob(_) | FamilyBody::Mannequin(_)) {
+            cold.random = None;
+        }
         self.core.store.journal.flush_pending_tag_undo();
         let level = self.core.authority.level;
         let id = base.id;
@@ -6508,6 +6624,157 @@ mod family_body_coverage_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unregistered_bodies_carry_their_class_hierarchy_layout() {
+        for (body, class) in [
+            (FamilyBody::for_unregistered(true, false), ClassId::Mob),
+            (
+                FamilyBody::for_unregistered(false, true),
+                ClassId::ThrowableItemProjectile,
+            ),
+            (FamilyBody::for_unregistered(false, false), ClassId::Entity),
+        ] {
+            let mut hierarchy: Vec<SlotSpec> = class_lineage(class)
+                .flat_map(|spec| spec.slots.iter().copied())
+                .collect();
+            hierarchy.sort_by_key(|slot| slot.index);
+            let layout = unregistered_layout_spec(Some(&body)).layout;
+            assert_eq!(layout.slots, hierarchy.as_slice(), "{class:?}");
+            for slot in layout.slots.iter().filter(|slot| slot.index >= 8) {
+                let held = match slot.eq {
+                    EqRule::Equals => body.read_plain(slot.index).is_some(),
+                    EqRule::Identity => body.identified_slot(slot.index).is_some(),
+                };
+                assert!(held, "{class:?} body lacks slot {}", slot.index);
+            }
+        }
+    }
+
+    #[test]
+    fn armor_stand_bounds_refresh_only_when_size_flags_change() {
+        use crate::store::{
+            base::DEFAULT_MAX_AIR,
+            classes_generated::ArmorStandC,
+            level_lifetime::{LevelLives, LevelRegistryPin as _},
+        };
+
+        fn set_flags(edit: &mut ClientEdit<'_>, key: EntityKey, flags: i8) {
+            let mut synced = edit.synced(ClientOccupant(key)).expect("live stand");
+            let mut view = synced.view::<ArmorStandC>().expect("armor stand class");
+            let _ = view.set(ArmorStandC::DATA_CLIENT_FLAGS, flags);
+        }
+
+        let mut lives = LevelLives::default();
+        let lifetime = lives.open(LevelKey::OVERWORLD);
+        let mut store = EntityStore::<ClientOccupant>::new(lifetime);
+        let pos = Vec3::new(1.5, 64.0, 2.5);
+        let held = Aabb::new(pos, pos.add_vector(Vec3::new(3.0, 3.0, 3.0)));
+        let key = {
+            let mut edit = store.edit();
+            let id = EntityId::new(1).unwrap();
+            let base = EntityBase::new(id, vt::ARMOR_STAND, [0, 0, 0, 1], pos, DEFAULT_MAX_AIR);
+            edit.spawn(base, ColdBase::new(), held, true).unwrap()
+        };
+
+        set_flags(&mut store.edit(), key, 0x04 | 0x08);
+        assert_eq!(store.bounds(key), Some(held));
+
+        let small = Aabb::new(
+            Vec3::new(pos.x - 0.125, pos.y, pos.z - 0.125),
+            Vec3::new(pos.x + 0.125, pos.y + f64::from(0.9875_f32), pos.z + 0.125),
+        );
+        {
+            let pin = lives.pin(lifetime).unwrap();
+            let mut edit = store.edit_scoped(pin);
+            set_flags(&mut edit, key, 0x04 | 0x01);
+            assert_eq!(edit.view().bounds(key), Some(small));
+            assert!(edit.abort());
+        }
+        assert_eq!(store.bounds(key), Some(held));
+
+        set_flags(&mut store.edit(), key, 0x01);
+        assert_eq!(store.bounds(key), Some(small));
+
+        let stand_flags = |store: &EntityStore<ClientOccupant>| match store.body(key) {
+            Some(FamilyBody::ArmorStand(stand)) => (stand.size_flags(), stand.bounds_flags()),
+            _ => panic!("live armor stand body"),
+        };
+        let marker_box = Aabb::new(pos, pos);
+        set_flags(&mut store.edit(), key, 0x10);
+        assert_eq!(store.bounds(key), Some(marker_box));
+        assert_eq!(stand_flags(&store), (16, 16));
+
+        set_flags(&mut store.edit(), key, 0x10 | 0x01);
+        assert_eq!(store.bounds(key), Some(marker_box));
+        assert_eq!(stand_flags(&store), (16, 16));
+
+        set_flags(&mut store.edit(), key, 0x01);
+        assert_eq!(store.bounds(key), Some(small));
+        assert_eq!(stand_flags(&store), (1, 1));
+    }
+
+    #[test]
+    fn marker_armor_stand_size_flags_ignore_small() {
+        for flags in [0x10, 0x10 | 0x01, 0x10 | 0x04 | 0x08] {
+            let stand = ArmorStandBody::new().with_client_flags(flags);
+            assert_eq!(
+                (stand.size_flags(), stand.bounds_flags()),
+                (16, 16),
+                "{flags}"
+            );
+        }
+        let small = ArmorStandBody::new().with_client_flags(0x01 | 0x04);
+        assert_eq!((small.size_flags(), small.bounds_flags()), (1, 1));
+        let plain = ArmorStandBody::new().with_client_flags(0x04 | 0x08);
+        assert_eq!((plain.size_flags(), plain.bounds_flags()), (0, 0));
+    }
+
+    #[test]
+    fn for_entity_follows_the_vanilla_family_of_a_registered_kind() {
+        assert!(matches!(
+            FamilyBody::for_entity(vt::PIG, false, false),
+            FamilyBody::Mob(_)
+        ));
+        assert!(matches!(
+            FamilyBody::for_entity(vt::SNOWBALL, true, false),
+            FamilyBody::Projectile(_)
+        ));
+        assert!(matches!(
+            FamilyBody::for_entity(vt::MARKER, true, true),
+            FamilyBody::Empty(_)
+        ));
+    }
+
+    #[test]
+    fn layout_slot_resolves_registered_kinds_and_unregistered_stand_ins() {
+        let pig = FamilyBody::for_kind(vt::PIG);
+        for index in [8, 9, 15] {
+            let slot = layout_slot(vt::PIG, Some(&pig), index).expect("pig slot");
+            assert_eq!(slot.index, index);
+        }
+        assert!(layout_slot(vt::MARKER, None, 7).is_some());
+        assert!(layout_slot(vt::MARKER, None, 8).is_none());
+
+        let find = |body: &FamilyBody, index: u8| {
+            unregistered_layout_spec(Some(body))
+                .layout
+                .slots
+                .iter()
+                .find(|slot| slot.index == index)
+        };
+        let mob = FamilyBody::for_unregistered(true, false);
+        for index in [8, 9, 15] {
+            assert_eq!(find(&mob, index).map(|slot| slot.index), Some(index));
+        }
+        let projectile = FamilyBody::for_unregistered(false, true);
+        assert_eq!(find(&projectile, 8).map(|slot| slot.index), Some(8));
+        let bare = FamilyBody::for_unregistered(false, false);
+        for index in 0..8 {
+            assert_eq!(find(&bare, index).map(|slot| slot.index), Some(index));
+        }
+        assert!(find(&bare, 8).is_none());
     }
 
     #[test]

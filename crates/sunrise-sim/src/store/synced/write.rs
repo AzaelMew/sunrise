@@ -16,7 +16,7 @@ use super::types::{
     SlotItemStack, SlotParticle, SlotParticles, SlotValue,
 };
 use core::marker::PhantomData;
-use std::mem;
+use std::{mem, sync::Arc};
 use sunrise_protocol::entity_data::Value;
 
 /// Canonical synced-slot before-image stored directly in `Inverse::Synced`.
@@ -110,8 +110,8 @@ pub fn write_base_slot(
         }
         (BASE_SLOT_CUSTOM_NAME, Value::OptText(next)) => {
             let cold = cold?;
-            let prev = cold.set_custom_name_raw(next.map(Box::new));
-            Some(Value::OptText(prev.map(|b| *b)))
+            let prev = cold.set_custom_name_raw(next.map(Arc::new));
+            Some(Value::OptText(prev.map(Arc::unwrap_or_clone)))
         }
         (BASE_SLOT_CUSTOM_NAME_VISIBLE, Value::Bool(next)) => {
             let prev = base.custom_name_visible();

@@ -69,16 +69,10 @@ impl crate::game::ServerGame<'_> {
             return None;
         }
         let key = self.mob_key_by_id(lp, parent)?;
-        let lv = &mut lp.common.lv;
-        let random = lv.store.random_mut(key)?;
-        let out = random
+        let random = &mut lp.common.lv.bodies.mobs.get_mut(key)?.random;
+        random
             .next_int_bound(len as i32)
             .ok()
-            .map(|i| RegistryRef::new(i as u32));
-        let state = (random.state(), random.cached_gaussian());
-        if let Some(m) = lv.bodies.mobs.get_mut(key) {
-            m.random = sunrise_core::random::LegacyRandom::from(state);
-        }
-        out
+            .map(|i| RegistryRef::new(i as u32))
     }
 }

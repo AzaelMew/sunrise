@@ -3,8 +3,8 @@
 use super::commands::Target;
 use crate::game::ServerGame;
 use crate::game::loot_facts::{
-    EntityReadScope, LootShares, OwnedPlayerReads, OwnedPlayerSnapshot, StoreEntityReads,
-    level_id_for_loan, loot_operands,
+    EntityReadScope, LootShares, OwnedPlayerReads, OwnedPlayerSnapshot, RollCapture,
+    StoreEntityReads, level_id_for_loan, loot_operands,
 };
 use crate::game::server_side::level_loan::{LevelLoanScope, LoanFault};
 use crate::game::server_side::levels::LevelId;
@@ -62,7 +62,7 @@ impl Subject {
             Self::Store { key, baby } => {
                 StoreEntityReads::new(scope, *key, *baby).map(SubjectReads::Store)
             }
-            Self::Player(snapshot) => Some(SubjectReads::Player(snapshot.reads(scope.scores))),
+            Self::Player(snapshot) => Some(SubjectReads::Player(snapshot.reads(scope))),
         }
     }
 }
@@ -107,6 +107,20 @@ pub(in crate::game) struct EntityRoll<'a> {
     pub seed: Option<NonZeroI64>,
     /// Asks a mod listening to `enchanted_entity_loot` for each attacker enchantment level the table reads.
     pub ask: Option<EntityAsk<'a>>,
+}
+
+impl<'a> EntityRoll<'a> {
+    /// The entities the roll reads, each as the loot context names it.
+    fn subjects(&self) -> impl Iterator<Item = &'a Subject> {
+        [
+            self.this,
+            self.attacker,
+            self.direct_attacker,
+            self.credited.map(|(subject, _)| subject),
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
 /// Why a roll produced no stacks.
@@ -229,12 +243,13 @@ fn roll_on_loan(
     lp: &ServerTurn,
     loan: &mut RandomLoan,
     roll: &EntityRoll<'_>,
+    capture: &RollCapture,
 ) -> Result<Vec<ItemStack>, RollFailure> {
     let mut operands = loot_operands(game, lp).ok_or(RollFailure::NoTables)?;
     let items = operands.items;
     let generation = items.loot_generation();
     let table = table_id(generation, roll.table)?;
-    let scope = operands.entity_scope();
+    let scope = operands.entity_scope_with(capture);
     with_facts(roll, scope, |facts| {
         let (reads, mut pool, mut effects, caps) = operands.split();
         let streams = match roll.seed {
@@ -296,6 +311,7 @@ struct ListenedRoll<'r, 's, 'g, 'c> {
     caps: &'r ItemCaps<'c>,
     roll: &'r EntityRoll<'r>,
     ask: &'r EntityAsk<'r>,
+    capture: &'r RollCapture,
     stream: ListenedStream,
     world_seed: i64,
     /// The first reason the owner refused, so the roll fails as an unasked one would.
@@ -395,6 +411,7 @@ impl<'r, 'c> LootSession<'r, ItemCaps<'c>> for ListenedRoll<'r, '_, '_, 'c> {
             shares,
             caps,
             roll,
+            capture,
             stream,
             failure,
             ..
@@ -402,7 +419,7 @@ impl<'r, 'c> LootSession<'r, ItemCaps<'c>> for ListenedRoll<'r, '_, '_, 'c> {
         let ran = scope.run(
             |game, lp, loan| -> Result<Result<R, LootError>, RollFailure> {
                 let mut operands = shares.operands(game, lp).ok_or(RollFailure::NoTables)?;
-                let entities = operands.entity_scope();
+                let entities = operands.entity_scope_with(capture);
                 with_facts(roll, entities, |facts| -> Result<R, LootError> {
                     let (reads, mut effects) = operands.split_live();
                     let mut cx = LootCx {
@@ -517,12 +534,14 @@ impl ServerGame<'_> {
     ) -> Result<Vec<ItemStack>, RollFailure> {
         let level = level_id_for_loan(self, lp).ok_or(RollFailure::NotLoaded)?;
         let listened = mod_api::__private::listened(mod_api::HookId::EnchantedEntityLoot);
+        let needs = self.table_read_needs(roll.table);
+        let capture = self.capture_roll(lp, needs, roll.subjects());
         if let Some(ask) = roll.ask.as_ref().filter(|_| listened) {
-            return self.roll_listened(lp, level, roll, ask);
+            return self.roll_listened(lp, level, roll, ask, &capture);
         }
         let mut scope = LevelLoanScope::<RandomLoan>::open(&mut *self, lp, level)
             .map_err(|error| RollFailure::Loan(format!("{error:?}")))?;
-        let rolled = scope.run(|game, lp, loan| roll_on_loan(game, &*lp, loan, roll));
+        let rolled = scope.run(|game, lp, loan| roll_on_loan(game, &*lp, loan, roll, &capture));
         let settled = scope.finish();
         settled.map_err(loan_failure)?;
         rolled.map_err(loan_failure)?
@@ -535,6 +554,7 @@ impl ServerGame<'_> {
         level: LevelId,
         roll: &EntityRoll<'_>,
         ask: &EntityAsk<'_>,
+        capture: &RollCapture,
     ) -> Result<Vec<ItemStack>, RollFailure> {
         let shares = LootShares::of(self).ok_or(RollFailure::NoTables)?;
         let generation = shares.generation();
@@ -558,6 +578,7 @@ impl ServerGame<'_> {
             caps: &caps,
             roll,
             ask,
+            capture,
             stream,
             world_seed,
             failure: None,

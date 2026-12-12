@@ -11,6 +11,10 @@ fn players_receive_another_players_initial_main_hand_and_changes() {
     let mut sender = second.guests.remove(0, &mut second_slab);
     let level = overworld(&hub);
     sender.player = slab.alloc_at([0.5, 64.0, 0.5]);
+    sender.conn = 2;
+    sender.uuid = 2;
+    sender.entity_id = 2;
+    sender.info.main_hand = 0; // Initial ClientInformation from configuration.
     {
         let mut parts = slab.body_parts(sender.player).unwrap();
         parts.body.install(|_| {
@@ -19,11 +23,10 @@ fn players_receive_another_players_initial_main_hand_and_changes() {
             ))
         });
         parts.body.settle(crate::lan::HealthApply::Always);
+        if let Some(entity) = parts.body.entity_mut() {
+            entity.init_client_info(sender.info.main_hand, sender.info.model_customisation);
+        }
     }
-    sender.conn = 2;
-    sender.uuid = 2;
-    sender.entity_id = 2;
-    sender.info.main_hand = 0; // Initial ClientInformation from configuration.
     hub.guests.push(sender, &mut slab);
     hub.guests.update_all(|g| {
         g.sent_chunks.insert((0, 0));

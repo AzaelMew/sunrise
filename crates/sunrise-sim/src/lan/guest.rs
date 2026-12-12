@@ -1058,6 +1058,9 @@ impl Guest {
             motion.internal_set_absorption(absorption);
         }
         cell.settle(HealthApply::Always);
+        if let Some(entity) = cell.entity_mut() {
+            entity.init_client_info(self.info.main_hand, self.info.model_customisation);
+        }
         let motion = cell.motion_mut().expect("the body was checked above");
         motion.yaw = **yaw;
         motion.pitch = **pitch;
@@ -1560,7 +1563,7 @@ mod tests {
             parts.body.install(|_| Box::new(body));
             parts.body.settle(HealthApply::Always);
             if let Some(entity) = parts.body.entity_mut() {
-                entity.sync_client_info(g.info.main_hand, g.info.model_customisation);
+                entity.init_client_info(g.info.main_hand, g.info.model_customisation);
             }
         }
         assert!(!g.within_block_range(view(&slab, &g), mode(&slab, &g), [6, 65, 0], 4.0));
@@ -1626,7 +1629,7 @@ mod tests {
             parts.body.install(|_| Box::new(m));
             parts.body.settle(HealthApply::Always);
             if let Some(entity) = parts.body.entity_mut() {
-                entity.sync_client_info(g.info.main_hand, g.info.model_customisation);
+                entity.init_client_info(g.info.main_hand, g.info.model_customisation);
             }
             let old = parts.body.take().unwrap();
             let at = Vec3::new(0.5, 64.0, 0.5);
@@ -1635,7 +1638,7 @@ mod tests {
                 .install(|_| Box::new(PlayerMotion::new(&resources, at)));
             parts.body.settle(HealthApply::Always);
             if let Some(entity) = parts.body.entity_mut() {
-                entity.sync_client_info(g.info.main_hand, g.info.model_customisation);
+                entity.init_client_info(g.info.main_hand, g.info.model_customisation);
             }
             let body = parts.body.into_motion_mut().unwrap();
             body.apply_saved_attributes(Some(&old.carried_attributes(false)));
@@ -1662,7 +1665,7 @@ mod tests {
                 parts.body.install(|_| Box::new(m));
                 parts.body.settle(HealthApply::Always);
                 if let Some(entity) = parts.body.entity_mut() {
-                    entity.sync_client_info(g.info.main_hand, g.info.model_customisation);
+                    entity.init_client_info(g.info.main_hand, g.info.model_customisation);
                 }
                 parts.body.set_fall_flying(true);
             }

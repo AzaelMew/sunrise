@@ -1,10 +1,11 @@
 //! Dropped items and experience orbs: their turns (`tick_item_body`, `tick_orb_body`, `tick_experience`), the stacks a destroyed container lets fall, and spawning and merging orbs.
 use super::*;
+use crate::game::deflect::with_flag;
 use crate::game::server_side::lan_entities::advance_entity_id_counter;
 use sunrise_gameplay_common::game::collision_source::Mover;
 use sunrise_gameplay_common::game::creatures;
 use sunrise_sim::store::{
-    base::{EntityBase, RemovalReason, SHARED_FLAG_ON_FIRE},
+    base::{BaseFlags, EntityBase, RemovalReason, SHARED_FLAG_ON_FIRE},
     classes_generated::{EntityC, ExperienceOrbC, ItemEntityC},
     cold::ColdBase,
     entity_store::{ExperienceOrbBody, FamilyBody},
@@ -369,6 +370,24 @@ impl crate::game::ServerGame<'_> {
             actor.set_fall_distance(state.fall);
             actor.set_fire_ticks(state.fire);
             actor.set_on_ground(state.on_ground);
+        }
+    }
+
+    /// `Entity.setSharedFlagOnFire` for the orb `key`: the synced flag follows its fire ticks or visual fire, written only on a change.
+    fn sync_orb_fire(&mut self, lp: &mut crate::game::server_side::ServerTurn, key: EntityKey) {
+        let mut edit = self.edit_server(lp);
+        let on_fire = edit
+            .base(key)
+            .is_some_and(|b| b.fire_ticks > 0 || b.flags.contains(BaseFlags::HAS_VISUAL_FIRE));
+        let Some(mut synced) = edit.synced(ServerOccupant::Entity(key)) else {
+            return;
+        };
+        if let Some(mut view) = synced.view::<EntityC>() {
+            let shared = view.get(EntityC::DATA_SHARED_FLAGS_ID);
+            let next = with_flag(shared, SHARED_FLAG_ON_FIRE as i8, on_fire);
+            if next != shared {
+                view.set(EntityC::DATA_SHARED_FLAGS_ID, next);
+            }
         }
     }
 
@@ -832,6 +851,9 @@ impl crate::game::ServerGame<'_> {
         state.on_ground = orb.ground.on_ground;
         let (previous, bounds) = (orb.previous, orb.bounds_at(state.pos));
         self.commit_body_state(lp, key, &state);
+        if server {
+            self.sync_orb_fire(lp, key);
+        }
         for top in bubble_tops {
             self.bubble_column_particles(lp, top);
         }

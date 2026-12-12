@@ -183,7 +183,7 @@ impl Hub {
         self.send_viewed(ctx, &*players);
         if let Some((store, rest)) = store_pass {
             self.track_store_level(ctx.level, store, rest, ctx.entities, None, players);
-        } else {
+        } else if !self.levels[ctx.level].store_backed || !ctx.entities.is_empty() {
             self.track_level_entities(ctx.level, ctx.entities, None, players);
         }
         true

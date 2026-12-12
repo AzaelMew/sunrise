@@ -1806,7 +1806,7 @@ impl crate::game::ServerGame<'_> {
             .ok_or_else(|| loan_failed("the level is not loaded: its random cannot be lent"))?;
         let mut scope = LevelLoanScope::<RandomLoan>::open(self, lp, level).map_err(loan_failed)?;
         let held = scope.run(|game, lp, loan| {
-            game.predicate_holds(&*lp, &node, source.entity, source.pos, &mut loan.random)
+            game.predicate_holds(lp, &node, source.entity, source.pos, &mut loan.random)
         });
         scope.finish().map_err(loan_failed)?;
         held.map_err(loan_failed)?.map_err(loot_failed)
@@ -1815,7 +1815,7 @@ impl crate::game::ServerGame<'_> {
     /// `LootItemCondition.test` of a bound `/execute if predicate` condition in the `command` context: THIS_ENTITY and ORIGIN.
     fn predicate_holds(
         &mut self,
-        lp: &crate::game::server_side::ServerTurn,
+        lp: &mut crate::game::server_side::ServerTurn,
         node: &sunrise_world::loot::bind::InlineNode,
         this: Option<Target>,
         origin: [f64; 3],
@@ -1828,9 +1828,10 @@ impl crate::game::ServerGame<'_> {
             return Err("the bound predicate is not a condition".to_owned());
         };
         let subject = this.and_then(|target| self.loot_subject(lp, target));
+        let capture = self.capture_roll(lp, node.read_needs(), subject.iter());
         let mut ops = crate::game::loot_facts::loot_operands(self, lp)
             .ok_or_else(|| "the world's loot tables are not loaded".to_owned())?;
-        let scope = ops.entity_scope();
+        let scope = ops.entity_scope_with(&capture);
         let this = subject.as_ref().and_then(|subject| subject.reads(scope));
         let mut facts = command_facts(origin, None, None);
         if let Some(this) = &this {

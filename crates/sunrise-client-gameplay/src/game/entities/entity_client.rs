@@ -164,6 +164,7 @@ impl ClientGame<'_> {
         let local = self.client.replicas.local().map(|(key, _)| key);
         let local_shown = self.player_model_shown(lp);
         let view = self.client.replica_store.view();
+        let general_rows = self.client.remote.as_ref().map(|r| &r.general.rows);
         for occupant in view.tick_list().iter_live() {
             let key = occupant.0;
             let Some(base) = view.base(key) else {
@@ -172,22 +173,13 @@ impl ClientGame<'_> {
             let family = if Some(key) == local {
                 local_shown.then_some(DrawFamily::LocalPlayer)
             } else {
-                match kind_spec(base.kind).map(|spec| spec.family) {
-                    Some(Family::Mob) => Some(DrawFamily::Mob),
-                    Some(Family::Item) => Some(DrawFamily::Item),
-                    Some(Family::Orb) => Some(DrawFamily::Orb),
-                    Some(Family::Falling) => Some(DrawFamily::Falling),
-                    Some(Family::Tnt) => Some(DrawFamily::Tnt),
-                    Some(Family::ArmorStand) => Some(DrawFamily::ArmorStand),
-                    Some(Family::Boat) => Some(DrawFamily::Boat),
-                    Some(Family::Cart) => Some(DrawFamily::Cart),
-                    Some(Family::Trident) => Some(DrawFamily::Trident),
-                    Some(Family::Rocket) => Some(DrawFamily::Rocket),
-                    Some(Family::Dragon) => Some(DrawFamily::Dragon),
-                    Some(Family::Crystal) => draw_crystals.then_some(DrawFamily::Crystal),
-                    Some(Family::General) => draw_general.then_some(DrawFamily::RemoteGeneral),
-                    _ => None,
-                }
+                remote_draw_family(
+                    kind_spec(base.kind).map(|spec| spec.family),
+                    lp.common.lv.bodies.mobs.contains(key),
+                    general_rows.is_some_and(|rows| rows.contains_key(&(base.id.get() as i32))),
+                    draw_general,
+                    draw_crystals,
+                )
             };
             let Some(family) = family else {
                 continue;
@@ -432,6 +424,39 @@ pub enum DrawFamily {
     Rocket,
 }
 
+/// Runtime bodies decide before `kind_spec`, which files players under `Other` and has no row for mod kinds.
+#[cfg(feature = "client")]
+fn remote_draw_family(
+    spec: Option<Family>,
+    is_mob: bool,
+    is_general_row: bool,
+    draw_general: bool,
+    draw_crystals: bool,
+) -> Option<DrawFamily> {
+    if is_mob {
+        return Some(DrawFamily::Mob);
+    }
+    if draw_general && is_general_row {
+        return Some(DrawFamily::RemoteGeneral);
+    }
+    match spec {
+        Some(Family::Mob) => Some(DrawFamily::Mob),
+        Some(Family::Item) => Some(DrawFamily::Item),
+        Some(Family::Orb) => Some(DrawFamily::Orb),
+        Some(Family::Falling) => Some(DrawFamily::Falling),
+        Some(Family::Tnt) => Some(DrawFamily::Tnt),
+        Some(Family::ArmorStand) => Some(DrawFamily::ArmorStand),
+        Some(Family::Boat) => Some(DrawFamily::Boat),
+        Some(Family::Cart) => Some(DrawFamily::Cart),
+        Some(Family::Trident) => Some(DrawFamily::Trident),
+        Some(Family::Rocket) => Some(DrawFamily::Rocket),
+        Some(Family::Dragon) => Some(DrawFamily::Dragon),
+        Some(Family::Crystal) => draw_crystals.then_some(DrawFamily::Crystal),
+        Some(Family::General) => draw_general.then_some(DrawFamily::RemoteGeneral),
+        _ => None,
+    }
+}
+
 /// Entities of one family that are adjacent in the draw order; `range` indexes the draw keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrawRun {
@@ -440,3 +465,28 @@ pub struct DrawRun {
 }
 
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
+
+#[cfg(all(test, feature = "client"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_bodies_draw_when_kind_spec_misses() {
+        let player = kind_spec(mod_api::__private::entity_types::PLAYER).map(|spec| spec.family);
+        assert_eq!(player, Some(Family::Other));
+        assert_eq!(
+            remote_draw_family(player, true, false, true, true),
+            Some(DrawFamily::Mob)
+        );
+        assert_eq!(remote_draw_family(player, false, false, true, true), None);
+        assert_eq!(
+            remote_draw_family(None, true, false, true, true),
+            Some(DrawFamily::Mob)
+        );
+        assert_eq!(
+            remote_draw_family(None, false, true, true, true),
+            Some(DrawFamily::RemoteGeneral)
+        );
+        assert_eq!(remote_draw_family(None, false, true, false, true), None);
+    }
+}

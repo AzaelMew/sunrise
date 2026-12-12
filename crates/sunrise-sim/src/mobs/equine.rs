@@ -698,7 +698,11 @@ pub(crate) fn hoof_steps(s: Species) -> bool {
 }
 /// `Entity.isVehicle`: someone on its back, the player steering it (`rider`) or any passenger in the level's riding graph.
 pub fn is_vehicle(m: &Mob, id: u32, rides: &dyn MobRides) -> bool {
-    m.rider.is_some() || rides.first_passenger(id).is_some()
+    is_vehicle_with(m, rides.first_passenger(id))
+}
+/// `is_vehicle` with the level's first passenger already resolved.
+pub(crate) fn is_vehicle_with(m: &Mob, first_passenger: Option<u32>) -> bool {
+    m.rider.is_some() || first_passenger.is_some()
 }
 /// `SkeletonHorse.getSwimSound`: an undead horse splashes its own way. In the
 /// water it swims; on the ground a horse with nobody on it splashes, and a

@@ -1191,7 +1191,7 @@ mod hub_tests {
             });
             parts.body.settle(crate::lan::HealthApply::Always);
             if let Some(entity) = parts.body.entity_mut() {
-                entity.sync_client_info(main_hand, skin_parts);
+                entity.init_client_info(main_hand, skin_parts);
             }
             parts
                 .body

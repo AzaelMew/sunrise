@@ -717,7 +717,7 @@ pub enum LineageState {
 }
 
 /// Handoff table and exact-occurrence lineage; `save/handoff.rs` owns the behaviour.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TreeState {
     pub(super) handoffs: BTreeMap<HandoffGen, HandoffRecord>,
     pub(super) lineage: BTreeMap<OccurrenceRef, LineageState>,

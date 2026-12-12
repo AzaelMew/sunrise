@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use mod_api::EntityId;
 use sunrise_core::{
@@ -14,7 +14,7 @@ pub type CustomName = Tag;
 
 pub struct ColdBase {
     tags: JavaHashSet<JavaString>,
-    pub custom_name: Option<Box<CustomName>>,
+    pub custom_name: Option<Arc<CustomName>>,
     pub unknown_nbt: Vec<(String, Tag)>,
     pub retained: Vec<RetainedBranch<EntityId>>,
     /// None on a player body, whose one random is `PlayerMotion.random`.
@@ -93,10 +93,18 @@ impl ColdBase {
         self.custom_name.as_deref()
     }
 
+    pub fn custom_name_arc(&self) -> Option<&Arc<CustomName>> {
+        self.custom_name.as_ref()
+    }
+
+    pub fn set_custom_name_arc(&mut self, name: Option<Arc<CustomName>>) {
+        self.custom_name = name;
+    }
+
     pub fn set_custom_name_raw(
         &mut self,
-        name: Option<Box<CustomName>>,
-    ) -> Option<Box<CustomName>> {
+        name: Option<Arc<CustomName>>,
+    ) -> Option<Arc<CustomName>> {
         std::mem::replace(&mut self.custom_name, name)
     }
 

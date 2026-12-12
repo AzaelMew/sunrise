@@ -803,15 +803,13 @@ impl ServerGame<'_> {
         true
     }
     /// Ask after this mob's tick Pre; its living tick applies the answer.
-    #[allow(dead_code)]
     pub(in crate::game::server_side) fn sync_sleeping_mob(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         key: EntityKey,
     ) {
-        debug_assert!(self.is_logical_server(), "sync_sleeping_mob is server-only");
-        if !self.common.is_logical_server()
-            || !mod_api::__private::listened(mod_api::HookId::CanContinueSleeping)
+        if !mod_api::__private::listened(mod_api::HookId::CanContinueSleeping)
+            || !self.common.is_logical_server()
         {
             return;
         }
@@ -840,6 +838,7 @@ impl ServerGame<'_> {
         let problem = self.sleep_problem(lp, bed_exists, false);
         let mut may_continue = None;
         self.native_can_continue_sleeping(lp, uuid, "", &kind, pos, problem, &mut may_continue);
+        self.server.ordered.invalidate_all();
         if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
             villager::ext_mut(m).may_continue_sleeping =
                 Some(may_continue.unwrap_or(problem.is_none()));

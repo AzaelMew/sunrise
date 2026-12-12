@@ -11,9 +11,9 @@ use sunrise_sim::{
     store::{
         barrier::{BarrierActive, StoreBarrier},
         base::{EntityBase, RemovalReason},
-        classes_generated::{ClassId, EffectId, EqRule, SlotSpec, class_spec, kind_spec},
+        classes_generated::{EffectId, EqRule, SlotSpec, kind_spec},
         column::SlotColumn,
-        entity_store::{EntityStore, StoreView},
+        entity_store::{EntityStore, StoreView, layout_slot},
         key::{EntityKey, Occupant},
         occupant::ClientOccupant,
         sim_caps::{Retire, RetireReason},
@@ -259,6 +259,7 @@ pub struct ReplicaRegistry {
     pending_local_attributes: Option<(ReplicaId, PendingLocalAttributes)>,
     player_records_by_uuid: FxHashMap<u128, PlayerRecord>, // LOOKUP
     player_uuids_by_record: FxHashMap<PlayerRecord, u128>, // LOOKUP
+    added: Option<EntityKey>,
 }
 
 impl fmt::Debug for ReplicaRegistry {
@@ -275,6 +276,7 @@ impl fmt::Debug for ReplicaRegistry {
             .field("pending_local_attributes", &self.pending_local_attributes)
             .field("player_records_by_uuid", &self.player_records_by_uuid)
             .field("player_uuids_by_record", &self.player_uuids_by_record)
+            .field("added", &self.added)
             .finish()
     }
 }
@@ -293,7 +295,18 @@ impl ReplicaRegistry {
             pending_local_attributes: None,
             player_records_by_uuid: FxHashMap::default(),
             player_uuids_by_record: FxHashMap::default(),
+            added: None,
         }
+    }
+
+    /// Marks the replica `AddEntity` just admitted, which its family's placement adopts instead of retiring it and admitting another.
+    pub fn set_added(&mut self, key: Option<EntityKey>) {
+        self.added = key;
+    }
+
+    /// Whether `key` is the replica `AddEntity` is placing now, never a previous occupant of its wire id.
+    pub fn is_added(&self, key: EntityKey) -> bool {
+        self.added == Some(key)
     }
 
     pub const fn binding(&self) -> RoleBinding {
@@ -412,6 +425,9 @@ impl ReplicaRegistry {
     }
 
     fn forget_key(&mut self, key: EntityKey) {
+        if self.added == Some(key) {
+            self.added = None;
+        }
         self.by_key.remove(&key);
         self.live_poses.remove(key);
         self.present.remove(key);
@@ -516,6 +532,7 @@ impl ReplicaRegistry {
         self.cart_lerps = SlotColumn::new();
         self.hook_owners = SlotColumn::new();
         self.pending_local_attributes = None;
+        self.added = None;
     }
 
     /// Retires the replica holding `wire` from the registry, endpoint facts and store, detaching its riding there.
@@ -850,11 +867,9 @@ impl<'a> ReplicaReceiveTarget<'a> {
         Self { store, key, kind }
     }
 
-    /// The generated spec of slot `index` in this kind's layout.
+    /// The generated spec of slot `index` in this kind's layout, which the store resolves by the family body the replica was admitted with.
     pub fn slot(&self, index: u8) -> Option<&'static SlotSpec> {
-        let slots = kind_spec(self.kind)
-            .map_or(class_spec(ClassId::Entity).slots, |spec| spec.layout.slots);
-        slots.iter().find(|slot| slot.index == index)
+        layout_slot(self.kind, self.store.body(self.key), index)
     }
 }
 
@@ -907,8 +922,15 @@ impl Retire for ClientRetire {
 #[cfg(test)]
 mod tests {
     use super::{ReplicaRegistry, ReplicaSerials};
+    use mod_api::{__private::entity_types as vt, EntityTypeKey};
     use sunrise_core::LevelKey;
-    use sunrise_sim::lan::view_transition::{RoleBinding, ViewEpoch, ViewRole};
+    use sunrise_sim::{
+        lan::view_transition::{RoleBinding, ViewEpoch, ViewRole},
+        store::{
+            classes_generated::kind_spec,
+            entity_store::{FamilyBody, layout_slot},
+        },
+    };
 
     const UUID: u128 = 0x1234;
 
@@ -932,6 +954,45 @@ mod tests {
         assert!(second.get() > first.get());
         assert_eq!(registry.uuid_of_player_record(second), Some(UUID));
         assert_eq!(registry.retire_player_record(0xdead), None);
+    }
+
+    fn serializers(
+        kind: EntityTypeKey,
+        body: Option<&FamilyBody>,
+        indices: std::ops::RangeInclusive<u8>,
+    ) -> Vec<Option<i32>> {
+        indices
+            .map(|index| layout_slot(kind, body, index).map(|slot| slot.serializer))
+            .collect()
+    }
+
+    #[test]
+    fn an_unregistered_kind_resolves_slots_by_the_family_it_was_admitted_as() {
+        let kind = mod_api::__private::parts_installation::entity_type_key(
+            sunrise_sim::store::classes_generated::KIND_COUNT as u32,
+        );
+        assert!(kind_spec(kind).is_none());
+
+        let mob = FamilyBody::for_entity(kind, true, false);
+        assert!(matches!(mob, FamilyBody::Mob(_)));
+        let pig = serializers(vt::PIG, None, 0..=15);
+        assert!(pig.iter().all(Option::is_some));
+        assert_eq!(serializers(kind, Some(&mob), 0..=15), pig);
+
+        let thrown = FamilyBody::for_entity(kind, false, true);
+        assert!(matches!(thrown, FamilyBody::Projectile(_)));
+        let item = layout_slot(vt::SNOWBALL, None, 8).unwrap();
+        assert_eq!(
+            layout_slot(kind, Some(&thrown), 8).map(|slot| slot.serializer),
+            Some(item.serializer)
+        );
+        assert!(layout_slot(kind, Some(&thrown), 0).is_some());
+
+        let bare = FamilyBody::for_entity(kind, false, false);
+        assert!(matches!(bare, FamilyBody::Empty(_)));
+        assert!(layout_slot(kind, Some(&bare), 7).is_some());
+        assert!(layout_slot(kind, Some(&bare), 8).is_none());
+        assert!(layout_slot(kind, None, 8).is_none());
     }
 
     #[test]

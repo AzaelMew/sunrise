@@ -212,7 +212,7 @@ impl crate::game::ServerGame<'_> {
         bounds: Aabb,
         insert: impl FnOnce(&mut LevelBodies, EntityKey),
     ) -> Option<EntityKey> {
-        let body = FamilyBody::for_kind(parts.0.kind);
+        let body = FamilyBody::for_entity(parts.0.kind, false, is_thrown_projectile(parts.0.kind));
         self.admit_loaded_with_body(lp, parts, body, bounds, insert)
     }
 
@@ -900,7 +900,7 @@ impl crate::game::ServerGame<'_> {
         }
         self.remember(lp, id, Some(uuid), tag);
         self.bind_saved_entity_attachments(lp, id, &mut m.attachment_lifetime);
-        let mut body = FamilyBody::for_kind(base.kind);
+        let mut body = FamilyBody::for_entity(base.kind, true, false);
         synced.install(&m, &mut base, &mut cold, &mut body);
         let key = self.admit_loaded_with_body(lp, (base, cold), body, bounds, |bodies, key| {
             bodies.mobs.insert(key, m);
@@ -1037,6 +1037,7 @@ impl crate::game::ServerGame<'_> {
         // the target is the entity the mob is angry at (`settle_anger_end`).
         let anger = self.mob_at(lp, object).extra.anger;
         if sunrise_sim::mobs::persistent_anger(self.mob_at(lp, object).species()) {
+            // The settle stays on the live mob so later saves keep the end absolute (#13076).
             let game_time = self.level_data.game_time;
             let lv = &mut lp.common.lv;
             let synced = mob_synced_ref(&lv.store, object).expect("mob object synced slots");

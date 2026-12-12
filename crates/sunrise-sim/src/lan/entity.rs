@@ -340,7 +340,7 @@ struct ServerEntity {
     tracked_steps: Vec<([f64; 3], i32)>,
     /// The ticks since the last step (-1 before the first update).
     ticks_since_step: i32,
-    /// trackedDataValues: the non-default entity data a client pairing now is given.
+    /// trackedDataValues kept for a transient order, which reseeds its rows from it; a persistent order's row owns the snapshot.
     pairing: PairingSnapshot,
     pending_attributes: Vec<AttributeSnapshot>,
     equipment: Vec<(u8, Option<Stack>)>,
@@ -1152,6 +1152,9 @@ impl ServerEntity {
             Vec::new()
         };
         let dirty_attrs = std::mem::take(&mut self.pending_attributes);
+        if store_read.is_some() && !self.pairing.is_empty() {
+            self.pairing = PairingSnapshot::default();
+        }
         view.send_dirty_entity_data(
             id,
             self_caps,
@@ -1165,7 +1168,10 @@ impl ServerEntity {
             },
             dirty_attrs,
         );
-        if has_data && let Some(row) = view.order().get(id) {
+        if has_data
+            && store_read.is_none()
+            && let Some(row) = view.order().get(id)
+        {
             self.pairing = row.pairing.clone();
         }
         has_data
@@ -2344,9 +2350,6 @@ impl Entities {
         };
         s.seen = self.tick;
         s.clock = row.clock;
-        if !row.pairing.is_empty() {
-            s.pairing = row.pairing.clone();
-        }
         s.general_rotation = [e.yaw, e.pitch];
         self.states.insert(id, s);
     }

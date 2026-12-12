@@ -3,7 +3,7 @@ use super::access::{HolderSetRef, LootRegisteredCondition, LootRegisteredFunctio
 use super::kinds::*;
 use super::number::int_value;
 use super::schema::{
-    ConditionBody, FloatBody, FunctionBody, IntBody, LevelValueBody, SlotSourceBody,
+    ConditionBody, EntryBody, FloatBody, FunctionBody, IntBody, LevelValueBody, SlotSourceBody,
     VALUE_EFFECT_COMPONENTS, ValueEffectBody, ValueEffectShape,
 };
 use super::tree::*;
@@ -357,6 +357,462 @@ pub struct LootGeneration {
     names: Arc<NameMaps>,
     table_names: Arc<[Option<Identifier>]>,
     effects: Arc<FxHashMap<String, EnchantmentEffects>>, // LOOKUP
+    read_needs: Arc<ReadNeedsCache>,
+}
+
+/// What a bound rule reads of its entities beyond their live facts, so a roll captures only that.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LootReadNeeds(u8);
+
+impl LootReadNeeds {
+    pub const NONE: Self = Self(0);
+    /// An entity's saved compound: the `nbt` predicate, `copy_name`, `copy_custom_data` and `copy_components`.
+    pub const NBT: Self = Self(1);
+    /// The entities one rides, carries or targets: `vehicle`, `passenger` and `targeted_entity`.
+    pub const RELATIONS: Self = Self(1 << 1);
+    pub const ALL: Self = Self(Self::NBT.0 | Self::RELATIONS.0);
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn needs_nbt(self) -> bool {
+        self.0 & Self::NBT.0 != 0
+    }
+
+    pub const fn needs_relations(self) -> bool {
+        self.0 & Self::RELATIONS.0 != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// The read needs of every table, predicate and modifier of a generation's frozen arenas, computed once at bind.
+#[derive(Default)]
+struct ReadNeedsCache {
+    tables: Box<[LootReadNeeds]>,
+    conditions: Box<[LootReadNeeds]>,
+    functions: Box<[LootReadNeeds]>,
+}
+
+impl ReadNeedsCache {
+    fn of(generation: &LootGeneration) -> Self {
+        let mut walk = NeedsWalk::new(generation);
+        let arenas = &generation.arenas;
+        Self {
+            tables: (0..arenas.tables.len())
+                .map(|index| walk.node(NeedsNode::Table(TableId::at(index))))
+                .collect(),
+            conditions: (0..arenas.conditions.len())
+                .map(|index| walk.node(NeedsNode::Condition(ConditionId::at(index))))
+                .collect(),
+            functions: (0..arenas.functions.len())
+                .map(|index| walk.node(NeedsNode::Function(FunctionId::at(index))))
+                .collect(),
+        }
+    }
+
+    fn get(&self, node: NeedsNode) -> Option<LootReadNeeds> {
+        match node {
+            NeedsNode::Table(id) => self.tables.get(id.index()).copied(),
+            NeedsNode::Condition(id) => self.conditions.get(id.index()).copied(),
+            NeedsNode::Function(id) => self.functions.get(id.index()).copied(),
+            NeedsNode::Entry(_) | NeedsNode::Int(_) | NeedsNode::Float(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum NeedsNode {
+    Table(TableId),
+    Entry(EntryId),
+    Function(FunctionId),
+    Condition(ConditionId),
+    Int(IntId),
+    Float(FloatId),
+}
+
+/// A memoized walk of everything a node evaluates; a node reached again while it is being walked reads as `ALL`.
+struct NeedsWalk<'g> {
+    generation: &'g LootGeneration,
+    memo: FxHashMap<NeedsNode, Option<LootReadNeeds>>, // LOOKUP
+}
+
+impl<'g> NeedsWalk<'g> {
+    fn new(generation: &'g LootGeneration) -> Self {
+        Self {
+            generation,
+            memo: FxHashMap::default(),
+        }
+    }
+
+    fn node(&mut self, node: NeedsNode) -> LootReadNeeds {
+        if let Some(cached) = self.generation.read_needs.get(node) {
+            return cached;
+        }
+        match self.memo.get(&node) {
+            Some(Some(needs)) => return *needs,
+            Some(None) => return LootReadNeeds::ALL,
+            None => {}
+        }
+        self.memo.insert(node, None);
+        let needs = match node {
+            NeedsNode::Table(id) => self.table(id),
+            NeedsNode::Entry(id) => self.entry(id),
+            NeedsNode::Function(id) => self.function(id),
+            NeedsNode::Condition(id) => self.condition(id),
+            NeedsNode::Int(id) => self.int(id),
+            NeedsNode::Float(id) => self.float(id),
+        };
+        self.memo.insert(node, Some(needs));
+        needs
+    }
+
+    fn all(&mut self, nodes: impl IntoIterator<Item = NeedsNode>) -> LootReadNeeds {
+        nodes.into_iter().fold(LootReadNeeds::NONE, |needs, node| {
+            needs.union(self.node(node))
+        })
+    }
+
+    fn table(&mut self, id: TableId) -> LootReadNeeds {
+        let generation = self.generation;
+        let table = generation.table(id);
+        let mut needs = self.all(table.modifier.map(NeedsNode::Function));
+        for &pool in table.pools.iter() {
+            let pool = generation.pool(pool);
+            needs = needs
+                .union(self.all(pool.condition.map(NeedsNode::Condition)))
+                .union(self.all(pool.modifier.map(NeedsNode::Function)))
+                .union(self.node(NeedsNode::Int(pool.rolls)))
+                .union(self.node(NeedsNode::Float(pool.bonus_rolls)))
+                .union(self.all(pool.entries.iter().copied().map(NeedsNode::Entry)));
+        }
+        needs
+    }
+
+    fn entry(&mut self, id: EntryId) -> LootReadNeeds {
+        let generation = self.generation;
+        let entry = generation.entry(id);
+        let body = match &entry.body {
+            EntryBody::LootTable { value, .. } => {
+                self.all(value.iter().copied().map(NeedsNode::Table))
+            }
+            EntryBody::Alternatives { children }
+            | EntryBody::Sequence { children }
+            | EntryBody::Group { children } => {
+                self.all(children.iter().copied().map(NeedsNode::Entry))
+            }
+            EntryBody::Empty { .. }
+            | EntryBody::Item { .. }
+            | EntryBody::Dynamic { .. }
+            | EntryBody::Tag { .. }
+            | EntryBody::Slots { .. } => LootReadNeeds::NONE,
+        };
+        body.union(self.all(entry.condition.map(NeedsNode::Condition)))
+            .union(self.all(entry.modifier.map(NeedsNode::Function)))
+    }
+
+    fn function(&mut self, id: FunctionId) -> LootReadNeeds {
+        let generation = self.generation;
+        let function = generation.function(id);
+        let body = match &function.body {
+            FunctionBody::SetCount { count: value, .. }
+            | FunctionBody::EnchantWithLevels { levels: value, .. }
+            | FunctionBody::SetRandomDyes {
+                number_of_dyes: value,
+            }
+            | FunctionBody::SetOminousBottleAmplifier { amplifier: value } => {
+                self.node(NeedsNode::Int(*value))
+            }
+            FunctionBody::SetEnchantments { enchantments, .. } => {
+                self.all(enchantments.iter().map(|(_, level)| NeedsNode::Int(*level)))
+            }
+            FunctionBody::SetStewEffect {
+                effects: stew_effects,
+            } => self.all(
+                stew_effects
+                    .iter()
+                    .map(|effect| NeedsNode::Int(effect.duration)),
+            ),
+            FunctionBody::LimitCount { limit } => {
+                self.all(limit.min.into_iter().chain(limit.max).map(NeedsNode::Int))
+            }
+            FunctionBody::EnchantedCountIncrease { count: value, .. }
+            | FunctionBody::SetDamage { damage: value, .. } => self.node(NeedsNode::Float(*value)),
+            FunctionBody::SetAttributes { modifiers, .. } => self.all(
+                modifiers
+                    .iter()
+                    .map(|modifier| NeedsNode::Float(modifier.amount)),
+            ),
+            FunctionBody::SetCustomModelData { floats, colors, .. } => {
+                let floats = floats.iter().flat_map(|floats| floats.values.iter());
+                let colors = colors.iter().flat_map(|colors| colors.values.iter());
+                self.all(
+                    floats
+                        .map(|id| NeedsNode::Float(*id))
+                        .chain(colors.map(|id| NeedsNode::Int(*id))),
+                )
+            }
+            FunctionBody::CopyName { source } | FunctionBody::CopyComponents { source, .. } => {
+                entity_source_needs(*source)
+            }
+            FunctionBody::CopyCustomData { source, .. } => match source {
+                NbtProvider::Context(arg) => entity_source_needs(*arg),
+                NbtProvider::Storage(_) => LootReadNeeds::NONE,
+            },
+            FunctionBody::SetContents { entries, .. } => {
+                self.all(entries.iter().copied().map(NeedsNode::Entry))
+            }
+            FunctionBody::ModifyContents { modifier, .. } => {
+                self.node(NeedsNode::Function(*modifier))
+            }
+            FunctionBody::Filtered {
+                on_pass, on_fail, ..
+            } => self.all(
+                on_pass
+                    .iter()
+                    .chain(on_fail)
+                    .map(|id| NeedsNode::Function(*id)),
+            ),
+            FunctionBody::Sequence { functions } => {
+                self.all(functions.iter().copied().map(NeedsNode::Function))
+            }
+            FunctionBody::Registered(_) => LootReadNeeds::ALL,
+            FunctionBody::SetItem { .. }
+            | FunctionBody::EnchantRandomly { .. }
+            | FunctionBody::SetCustomData { .. }
+            | FunctionBody::SetComponents { .. }
+            | FunctionBody::FurnaceSmelt { .. }
+            | FunctionBody::SetName { .. }
+            | FunctionBody::ExplorationMap { .. }
+            | FunctionBody::ApplyBonus { .. }
+            | FunctionBody::SetLootTable { .. }
+            | FunctionBody::ExplosionDecay
+            | FunctionBody::SetLore { .. }
+            | FunctionBody::FillPlayerHead { .. }
+            | FunctionBody::CopyState { .. }
+            | FunctionBody::SetBannerPattern { .. }
+            | FunctionBody::SetPotion { .. }
+            | FunctionBody::SetRandomPotion { .. }
+            | FunctionBody::SetInstrument { .. }
+            | FunctionBody::SetFireworks { .. }
+            | FunctionBody::SetFireworkExplosion { .. }
+            | FunctionBody::SetBookCover { .. }
+            | FunctionBody::SetWrittenBookPages { .. }
+            | FunctionBody::SetWritableBookPages { .. }
+            | FunctionBody::ToggleTooltips { .. }
+            | FunctionBody::Discard => LootReadNeeds::NONE,
+        };
+        body.union(self.all(function.condition.map(NeedsNode::Condition)))
+    }
+
+    fn condition(&mut self, id: ConditionId) -> LootReadNeeds {
+        let generation = self.generation;
+        match &generation.condition(id).body {
+            ConditionBody::Inverted { term } => self.node(NeedsNode::Condition(*term)),
+            ConditionBody::AnyOf { terms } | ConditionBody::AllOf { terms } => {
+                self.all(terms.iter().copied().map(NeedsNode::Condition))
+            }
+            ConditionBody::RandomChance { chance } => self.node(NeedsNode::Float(*chance)),
+            ConditionBody::EntityProperties { predicate, .. } => predicate
+                .as_ref()
+                .map_or(LootReadNeeds::NONE, entity_predicate_needs),
+            ConditionBody::DamageSourceProperties { predicate } => predicate
+                .as_ref()
+                .map_or(LootReadNeeds::NONE, damage_predicate_needs),
+            ConditionBody::EntityScores { scores, .. } => {
+                self.all(scores.iter().flat_map(|(_, range)| int_range(range)))
+            }
+            ConditionBody::TimeCheck { value, .. } => self.all(int_range(value)),
+            ConditionBody::IntValueCheck { value, test } => self
+                .node(NeedsNode::Int(*value))
+                .union(self.all(int_range(test))),
+            ConditionBody::FloatValueCheck { value, test } => self
+                .node(NeedsNode::Float(*value))
+                .union(self.all(float_range(test))),
+            ConditionBody::Registered(_) => LootReadNeeds::ALL,
+            ConditionBody::RandomChanceWithEnchantedBonus { .. }
+            | ConditionBody::KilledByPlayer
+            | ConditionBody::MatchBlock { .. }
+            | ConditionBody::MatchTool { .. }
+            | ConditionBody::TableBonus { .. }
+            | ConditionBody::SurvivesExplosion
+            | ConditionBody::LocationCheck { .. }
+            | ConditionBody::WeatherCheck { .. }
+            | ConditionBody::EnchantmentActiveCheck { .. }
+            | ConditionBody::EnvironmentAttributeCheck { .. } => LootReadNeeds::NONE,
+        }
+    }
+
+    fn int(&mut self, id: IntId) -> LootReadNeeds {
+        let generation = self.generation;
+        let nodes: Vec<NeedsNode> = match generation.int(id) {
+            IntBody::Abs { input } | IntBody::Negate { input } => vec![NeedsNode::Int(*input)],
+            IntBody::Avg { inputs }
+            | IntBody::Max { inputs }
+            | IntBody::Min { inputs }
+            | IntBody::Mul { inputs }
+            | IntBody::Add { inputs } => inputs.iter().copied().map(NeedsNode::Int).collect(),
+            IntBody::Binomial { n, p } => vec![NeedsNode::Int(*n), NeedsNode::Float(*p)],
+            IntBody::Conditional {
+                condition,
+                on_true,
+                on_false,
+            } => vec![
+                NeedsNode::Condition(*condition),
+                NeedsNode::Int(*on_true),
+                NeedsNode::Int(*on_false),
+            ],
+            IntBody::Sub { left, right }
+            | IntBody::FloorMod { left, right }
+            | IntBody::FloorDiv { left, right }
+            | IntBody::Mod { left, right }
+            | IntBody::Div { left, right } => vec![NeedsNode::Int(*left), NeedsNode::Int(*right)],
+            IntBody::Pow { base, exponent } => {
+                vec![NeedsNode::Int(*base), NeedsNode::Int(*exponent)]
+            }
+            IntBody::Uniform { min, max } => vec![NeedsNode::Int(*min), NeedsNode::Int(*max)],
+            IntBody::FromFloat { input } => vec![NeedsNode::Float(*input)],
+            IntBody::NumberDispatcher { cases, r#default } => cases
+                .iter()
+                .flat_map(|case| {
+                    [
+                        NeedsNode::Condition(case.condition),
+                        NeedsNode::Int(case.value),
+                    ]
+                })
+                .chain([NeedsNode::Int(*r#default)])
+                .collect(),
+            IntBody::Score { fallback, .. } | IntBody::Storage { fallback, .. } => {
+                vec![NeedsNode::Int(*fallback)]
+            }
+            IntBody::WeightedList { distribution } => distribution
+                .iter()
+                .map(|weighted| NeedsNode::Int(weighted.data))
+                .collect(),
+            IntBody::Constant { .. } | IntBody::EnvironmentAttribute { .. } => Vec::new(),
+        };
+        self.all(nodes)
+    }
+
+    fn float(&mut self, id: FloatId) -> LootReadNeeds {
+        let generation = self.generation;
+        let nodes: Vec<NeedsNode> = match generation.float(id) {
+            FloatBody::Abs { input }
+            | FloatBody::Ceil { input }
+            | FloatBody::Cos { input }
+            | FloatBody::Floor { input }
+            | FloatBody::Negate { input }
+            | FloatBody::Round { input }
+            | FloatBody::Sin { input }
+            | FloatBody::Sqrt { input }
+            | FloatBody::Truncate { input } => vec![NeedsNode::Float(*input)],
+            FloatBody::Avg { inputs }
+            | FloatBody::Length { inputs }
+            | FloatBody::Max { inputs }
+            | FloatBody::Min { inputs }
+            | FloatBody::Mul { inputs }
+            | FloatBody::Add { inputs } => inputs.iter().copied().map(NeedsNode::Float).collect(),
+            FloatBody::Conditional {
+                condition,
+                on_true,
+                on_false,
+            } => vec![
+                NeedsNode::Condition(*condition),
+                NeedsNode::Float(*on_true),
+                NeedsNode::Float(*on_false),
+            ],
+            FloatBody::Sub { left, right }
+            | FloatBody::Mod { left, right }
+            | FloatBody::Div { left, right } => {
+                vec![NeedsNode::Float(*left), NeedsNode::Float(*right)]
+            }
+            FloatBody::Pow { base, exponent } => {
+                vec![NeedsNode::Float(*base), NeedsNode::Float(*exponent)]
+            }
+            FloatBody::Uniform { min, max } => {
+                vec![NeedsNode::Float(*min), NeedsNode::Float(*max)]
+            }
+            FloatBody::FromInt { input } => vec![NeedsNode::Int(*input)],
+            FloatBody::NumberDispatcher { cases, r#default } => cases
+                .iter()
+                .flat_map(|case| {
+                    [
+                        NeedsNode::Condition(case.condition),
+                        NeedsNode::Float(case.value),
+                    ]
+                })
+                .chain([NeedsNode::Float(*r#default)])
+                .collect(),
+            FloatBody::Storage { fallback, .. } => vec![NeedsNode::Float(*fallback)],
+            FloatBody::WeightedList { distribution } => distribution
+                .iter()
+                .map(|weighted| NeedsNode::Float(weighted.data))
+                .collect(),
+            FloatBody::Constant { .. }
+            | FloatBody::EnchantmentLevel { .. }
+            | FloatBody::EnvironmentAttribute { .. } => Vec::new(),
+        };
+        self.all(nodes)
+    }
+}
+
+fn int_range(range: &IntRange) -> Vec<NeedsNode> {
+    match *range {
+        IntRange::Point(id) => vec![NeedsNode::Int(id)],
+        IntRange::Line { min, max } => min.into_iter().chain(max).map(NeedsNode::Int).collect(),
+    }
+}
+
+fn float_range(range: &FloatRange) -> Vec<NeedsNode> {
+    match *range {
+        FloatRange::Point(id) => vec![NeedsNode::Float(id)],
+        FloatRange::Line { min, max } => min.into_iter().chain(max).map(NeedsNode::Float).collect(),
+    }
+}
+
+/// A copy function's source reads the saved compound only when it names an entity.
+const fn entity_source_needs(source: ContextArg) -> LootReadNeeds {
+    match source {
+        ContextArg::This
+        | ContextArg::Attacker
+        | ContextArg::DirectAttacker
+        | ContextArg::AttackingPlayer
+        | ContextArg::TargetEntity
+        | ContextArg::InteractingEntity => LootReadNeeds::NBT,
+        ContextArg::BlockEntity | ContextArg::Tool | ContextArg::Container => LootReadNeeds::NONE,
+    }
+}
+
+/// The parts of an `EntityPredicate` that read past the live facts, as `EntityMatch::part` keys them.
+fn entity_predicate_needs(predicate: &Value) -> LootReadNeeds {
+    let Some(parts) = predicate.as_object() else {
+        return LootReadNeeds::NONE;
+    };
+    parts
+        .iter()
+        .fold(LootReadNeeds::NONE, |needs, (key, part)| {
+            needs.union(match key.strip_prefix("minecraft:").unwrap_or(key) {
+                "nbt" => LootReadNeeds::NBT,
+                "vehicle" | "passenger" | "targeted_entity" => {
+                    LootReadNeeds::RELATIONS.union(entity_predicate_needs(part))
+                }
+                _ => LootReadNeeds::NONE,
+            })
+        })
+}
+
+/// A `DamageSourcePredicate` reads its direct and causing entities through entity predicates.
+fn damage_predicate_needs(predicate: &Value) -> LootReadNeeds {
+    ["direct_entity", "source_entity"]
+        .into_iter()
+        .filter_map(|key| predicate.get(key))
+        .fold(LootReadNeeds::NONE, |needs, part| {
+            needs.union(entity_predicate_needs(part))
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -486,12 +942,30 @@ impl LootGeneration {
                 *slot = Identifier::parse(id).ok();
             }
         }
-        Ok(Self {
+        let mut generation = Self {
             arenas: arenas.freeze(),
             names: Arc::new(local),
             table_names: Arc::from(table_names),
             effects: Arc::new(effects),
-        })
+            read_needs: Arc::default(),
+        };
+        generation.read_needs = Arc::new(ReadNeedsCache::of(&generation));
+        Ok(generation)
+    }
+
+    /// What a roll of `id` reads past its entities' live facts, through every pool, entry, nested table and modifier.
+    pub fn table_read_needs(&self, id: TableId) -> LootReadNeeds {
+        NeedsWalk::new(self).node(NeedsNode::Table(id))
+    }
+
+    /// What a test of the predicate `id` reads past its entities' live facts.
+    pub fn predicate_read_needs(&self, id: ConditionId) -> LootReadNeeds {
+        NeedsWalk::new(self).node(NeedsNode::Condition(id))
+    }
+
+    /// What applying the item modifier `id` reads past its entities' live facts.
+    pub fn modifier_read_needs(&self, id: FunctionId) -> LootReadNeeds {
+        NeedsWalk::new(self).node(NeedsNode::Function(id))
     }
 
     /// Binds one level based value alone, into a generation of no named values.
@@ -552,9 +1026,25 @@ impl LootGeneration {
                 names: Arc::clone(&self.names),
                 table_names: Arc::clone(&self.table_names),
                 effects: Arc::clone(&self.effects),
+                read_needs: Arc::clone(&self.read_needs),
             },
             root,
         })
+    }
+}
+
+impl InlineNode {
+    /// What evaluating this value reads past its entities' live facts; a slot source reads none.
+    pub fn read_needs(&self) -> LootReadNeeds {
+        let node = match self.root {
+            InlineRoot::Condition(id) => NeedsNode::Condition(id),
+            InlineRoot::Modifier(id) => NeedsNode::Function(id),
+            InlineRoot::Table(id) => NeedsNode::Table(id),
+            InlineRoot::Int(id) => NeedsNode::Int(id),
+            InlineRoot::Float(id) => NeedsNode::Float(id),
+            InlineRoot::SlotSource(_) => return LootReadNeeds::NONE,
+        };
+        NeedsWalk::new(&self.generation).node(node)
     }
 }
 
@@ -624,6 +1114,7 @@ impl<'a> Binder<'a> {
             names: Arc::new(local),
             table_names: Arc::from([]),
             effects: Arc::default(),
+            read_needs: Arc::default(),
         }
     }
 
@@ -2079,5 +2570,312 @@ impl<'a> Binder<'a> {
         Ok(EnchantmentEffects {
             components: components.into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod read_needs_tests {
+    use super::*;
+    use serde_json::json;
+
+    struct NoRows;
+
+    impl RegistryRows for NoRows {
+        fn row(&self, _: RowRegistry, _: &Identifier) -> Option<u32> {
+            None
+        }
+        fn has_tag(&self, _: RowRegistry, _: &Identifier, _: u32) -> bool {
+            false
+        }
+    }
+
+    impl GenerationSources for NoRows {
+        fn rows(&self) -> &dyn RegistryRows {
+            self
+        }
+        fn has_entry(&self, _: RegistryKind, _: &Identifier) -> bool {
+            false
+        }
+        fn has_tag(&self, _: RegistryKind, _: &Identifier) -> bool {
+            false
+        }
+        fn has_row_tag(&self, _: RowRegistry, _: &Identifier) -> bool {
+            false
+        }
+        fn has_param_set(&self, _: &Identifier) -> bool {
+            false
+        }
+        fn registered(&self) -> Option<&dyn LootRegistry> {
+            None
+        }
+    }
+
+    fn id(text: &str) -> Identifier {
+        Identifier::parse(text).expect("a test id")
+    }
+
+    fn entity(predicate: Value) -> Value {
+        json!({"type": "minecraft:entity_properties", "entity": "this", "predicate": predicate})
+    }
+
+    fn table(condition: Option<Value>, modifier: Option<Value>) -> Value {
+        let mut entry = json!({"type": "minecraft:empty"});
+        if let Some(condition) = condition {
+            entry["condition"] = condition;
+        }
+        if let Some(modifier) = modifier {
+            entry["modifier"] = modifier;
+        }
+        json!({"pools": [{"rolls": 1, "entries": [entry]}]})
+    }
+
+    fn bound(tables: &[(&str, Value)], predicates: &[(&str, Value)]) -> LootGeneration {
+        let mut named = NamedValues::default();
+        for (name, value) in tables {
+            named.insert(NamedFamily::Table, &id(name), value.clone());
+        }
+        for (name, value) in predicates {
+            named.insert(NamedFamily::Predicate, &id(name), value.clone());
+        }
+        LootGeneration::bind(&named, &NoRows).expect("the test data binds")
+    }
+
+    fn table_needs(generation: &LootGeneration, name: &str) -> LootReadNeeds {
+        let table = generation.table_id(&id(name)).expect("a bound table");
+        generation.table_read_needs(table)
+    }
+
+    fn predicate_needs(generation: &LootGeneration, name: &str) -> LootReadNeeds {
+        let predicate = generation
+            .predicate_id(&id(name))
+            .expect("a bound predicate");
+        generation.predicate_read_needs(predicate)
+    }
+
+    const NBT_AND_RELATIONS: LootReadNeeds = LootReadNeeds::ALL;
+
+    #[test]
+    fn plain_tables_and_predicates_read_nothing_past_live_facts() {
+        let generation = bound(
+            &[(
+                "test:plain",
+                table(
+                    Some(json!({"type": "minecraft:random_chance", "chance": 0.5})),
+                    Some(
+                        json!([{"type": "minecraft:set_count", "count": {"type": "minecraft:uniform", "min": 1, "max": 3}},
+                           {"type": "minecraft:copy_name", "source": "block_entity"}]),
+                    ),
+                ),
+            )],
+            &[
+                ("test:killed", json!({"type": "minecraft:killed_by_player"})),
+                (
+                    "test:typed",
+                    entity(
+                        json!({"minecraft:entity_type": "minecraft:zombie", "flags": {"is_on_fire": true}}),
+                    ),
+                ),
+            ],
+        );
+        assert_eq!(table_needs(&generation, "test:plain"), LootReadNeeds::NONE);
+        assert_eq!(
+            predicate_needs(&generation, "test:killed"),
+            LootReadNeeds::NONE
+        );
+        assert_eq!(
+            predicate_needs(&generation, "test:typed"),
+            LootReadNeeds::NONE
+        );
+    }
+
+    #[test]
+    fn entity_predicates_read_nbt_and_relations_by_their_parts() {
+        let generation = bound(
+            &[],
+            &[
+                ("test:nbt", entity(json!({"minecraft:nbt": "{Silent:1b}"}))),
+                (
+                    "test:vehicle",
+                    entity(json!({"vehicle": {"minecraft:entity_type": "minecraft:oak_boat"}})),
+                ),
+                ("test:passenger", entity(json!({"passenger": {}}))),
+                (
+                    "test:targeted",
+                    entity(
+                        json!({"targeted_entity": {"minecraft:entity_type": "minecraft:player"}}),
+                    ),
+                ),
+                (
+                    "test:rider_nbt",
+                    entity(json!({"vehicle": {"nbt": "{Silent:1b}"}})),
+                ),
+                (
+                    "test:damage",
+                    json!({"type": "minecraft:damage_source_properties",
+                           "predicate": {"source_entity": {"nbt": "{Silent:1b}"}}}),
+                ),
+                (
+                    "test:damage_direct",
+                    json!({"type": "minecraft:damage_source_properties",
+                           "predicate": {"direct_entity": {"passenger": {}}}}),
+                ),
+                (
+                    "test:inverted",
+                    json!({"type": "minecraft:inverted", "term": "test:nbt"}),
+                ),
+                (
+                    "test:any",
+                    json!({"type": "minecraft:any_of", "terms": ["test:vehicle", "test:nbt"]}),
+                ),
+            ],
+        );
+        let expect = [
+            ("test:nbt", LootReadNeeds::NBT),
+            ("test:vehicle", LootReadNeeds::RELATIONS),
+            ("test:passenger", LootReadNeeds::RELATIONS),
+            ("test:targeted", LootReadNeeds::RELATIONS),
+            ("test:rider_nbt", NBT_AND_RELATIONS),
+            ("test:damage", LootReadNeeds::NBT),
+            ("test:damage_direct", LootReadNeeds::RELATIONS),
+            ("test:inverted", LootReadNeeds::NBT),
+            ("test:any", NBT_AND_RELATIONS),
+        ];
+        for (name, needs) in expect {
+            assert_eq!(predicate_needs(&generation, name), needs, "{name}");
+        }
+    }
+
+    #[test]
+    fn copy_functions_from_an_entity_read_its_saved_compound() {
+        let copy_data = json!({"type": "minecraft:copy_custom_data", "source": "this",
+            "ops": [{"source": "Silent", "target": "loud", "op": "replace"}]});
+        let copy_storage = json!({"type": "minecraft:copy_custom_data",
+            "source": {"type": "minecraft:storage", "source": "test:store"},
+            "ops": [{"source": "a", "target": "b", "op": "replace"}]});
+        let generation = bound(
+            &[
+                (
+                    "test:name",
+                    table(
+                        None,
+                        Some(json!([{"type": "minecraft:copy_name", "source": "this"}])),
+                    ),
+                ),
+                ("test:data", table(None, Some(json!([copy_data])))),
+                ("test:storage", table(None, Some(json!([copy_storage])))),
+                (
+                    "test:components",
+                    table(
+                        None,
+                        Some(json!([{"type": "minecraft:copy_components", "source": "attacker"}])),
+                    ),
+                ),
+                (
+                    "test:nested",
+                    table(
+                        None,
+                        Some(json!([{"type": "minecraft:sequence", "functions": [
+                        {"type": "minecraft:filtered", "item_filter": {},
+                         "on_pass": {"type": "minecraft:copy_name", "source": "this"}}]}])),
+                    ),
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(table_needs(&generation, "test:name"), LootReadNeeds::NBT);
+        assert_eq!(table_needs(&generation, "test:data"), LootReadNeeds::NBT);
+        assert_eq!(
+            table_needs(&generation, "test:storage"),
+            LootReadNeeds::NONE
+        );
+        assert_eq!(
+            table_needs(&generation, "test:components"),
+            LootReadNeeds::NBT
+        );
+        assert_eq!(table_needs(&generation, "test:nested"), LootReadNeeds::NBT);
+    }
+
+    #[test]
+    fn needs_flow_through_sub_tables_and_named_predicates() {
+        let generation = bound(
+            &[
+                ("test:inner", table(Some(json!("test:rides")), None)),
+                (
+                    "test:outer",
+                    json!({"pools": [{"rolls": 1, "entries": [
+                        {"type": "minecraft:loot_table", "value": "test:inner"}]}]}),
+                ),
+                (
+                    "test:rolls",
+                    json!({"pools": [{"rolls": {"type": "minecraft:conditional",
+                        "condition": "test:saved", "on_true": 2, "on_false": 1},
+                        "entries": [{"type": "minecraft:empty"}]}]}),
+                ),
+            ],
+            &[
+                ("test:rides", entity(json!({"vehicle": {}}))),
+                ("test:saved", entity(json!({"nbt": "{Silent:1b}"}))),
+            ],
+        );
+        assert_eq!(
+            table_needs(&generation, "test:inner"),
+            LootReadNeeds::RELATIONS
+        );
+        assert_eq!(
+            table_needs(&generation, "test:outer"),
+            LootReadNeeds::RELATIONS
+        );
+        assert_eq!(table_needs(&generation, "test:rolls"), LootReadNeeds::NBT);
+    }
+
+    #[test]
+    fn inline_predicates_read_what_they_reference() {
+        let generation = bound(
+            &[],
+            &[("test:saved", entity(json!({"nbt": "{Silent:1b}"})))],
+        );
+        let inline = |value: Value| {
+            generation
+                .bind_inline(InlineKind::Condition, &value, &NoRows, "inline")
+                .expect("the inline predicate binds")
+                .read_needs()
+        };
+        assert_eq!(inline(json!("test:saved")), LootReadNeeds::NBT);
+        assert_eq!(
+            inline(json!({"type": "minecraft:all_of",
+                "terms": ["test:saved", entity(json!({"passenger": {}}))]})),
+            NBT_AND_RELATIONS
+        );
+        assert_eq!(
+            inline(json!({"type": "minecraft:weather_check", "raining": true})),
+            LootReadNeeds::NONE
+        );
+    }
+
+    #[test]
+    fn a_reference_that_names_nothing_or_itself_does_not_bind() {
+        let mut named = NamedValues::default();
+        named.insert(
+            NamedFamily::Predicate,
+            &id("test:missing"),
+            json!({"type": "minecraft:inverted", "term": "test:nowhere"}),
+        );
+        let missing = LootGeneration::bind(&named, &NoRows)
+            .err()
+            .map(|error| error.kind);
+        assert!(matches!(
+            missing,
+            Some(BindErrorKind::UnknownReference { .. })
+        ));
+        let mut named = NamedValues::default();
+        named.insert(
+            NamedFamily::Predicate,
+            &id("test:loop"),
+            json!({"type": "minecraft:inverted", "term": "test:loop"}),
+        );
+        let cyclic = LootGeneration::bind(&named, &NoRows)
+            .err()
+            .map(|error| error.kind);
+        assert!(matches!(cyclic, Some(BindErrorKind::ReferenceCycle { .. })));
     }
 }

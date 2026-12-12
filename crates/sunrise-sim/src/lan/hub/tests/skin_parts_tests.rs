@@ -107,7 +107,7 @@ fn turning_off_all_skin_layers_resets_them_for_other_players() {
         });
         parts.body.settle(crate::lan::HealthApply::Always);
         if let Some(entity) = parts.body.entity_mut() {
-            entity.sync_client_info(sender.info.main_hand, sender.info.model_customisation);
+            entity.init_client_info(sender.info.main_hand, sender.info.model_customisation);
         }
     }
     sender.conn = 2;

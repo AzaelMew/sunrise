@@ -257,6 +257,14 @@ impl ClientGame<'_> {
         self.client.jukebox_sounds.clear();
         // Mod plays still queued for the next audio update go too.
         self.client.mod_sounds.clear();
+        self.clear_entity_sound_rows();
+    }
+    /// The minecart, bee and riding loops tracked per entity: the level they sounded in is gone.
+    pub(in crate::game::client_side) fn clear_entity_sound_rows(&mut self) {
+        self.client.cart_sounds.clear();
+        self.client.riding_cart_sounds = None;
+        self.client.riding_sound = None;
+        self.client.bee_sounds.clear();
     }
     /// `getSituationalMusic` and `getMusicVolume`.
     pub fn situational_music(&self, lp: &crate::game::ClientTurn) -> (Option<Music>, f32) {

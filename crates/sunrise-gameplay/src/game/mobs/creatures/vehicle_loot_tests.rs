@@ -26,7 +26,7 @@ const TABLE: &str = r#"{"pools":[
 ]}"#;
 
 /// Binds `files` over an empty item registry and installs them as the server's loot.
-fn install_loot(game: &mut ServerGame<'_>, files: &[(String, Vec<Vec<u8>>)]) {
+pub(in crate::game) fn install_loot(game: &mut ServerGame<'_>, files: &[(String, Vec<Vec<u8>>)]) {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("items.json"), "{}").unwrap();
     let defaults = sunrise_world::item_defaults::read(root.path()).unwrap();
@@ -56,7 +56,7 @@ fn install_loot(game: &mut ServerGame<'_>, files: &[(String, Vec<Vec<u8>>)]) {
         .set(Some(std::sync::Arc::new(loot)));
 }
 
-fn spawn_boat(
+pub(in crate::game) fn spawn_boat(
     game: &mut ServerGame<'_>,
     lp: &mut crate::game::server_side::ServerTurn,
     id: u32,

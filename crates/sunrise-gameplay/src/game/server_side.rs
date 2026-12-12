@@ -1694,6 +1694,7 @@ impl ServerState {
             spawn_scratch,
             spawn_counts: None,
             fight,
+            seen: Default::default(),
         });
         let pl = Box::new(ServerPlayer {
             craft_table: None,

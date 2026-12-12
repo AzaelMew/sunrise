@@ -487,13 +487,16 @@ impl ServerGame<'_> {
         }
         let key = damage_victim_key(lp, id)?;
         let lv = &mut lp.common.lv;
+        if let Some(m) = lv.bodies.mobs.get_mut(key) {
+            let mut r = EntityRandom::own(m.random.clone());
+            let out = effect(&mut r);
+            m.random = LegacyRandom::from((r.state(), r.cached_gaussian()));
+            return Some(out);
+        }
         let random = lv.store.random_mut(key)?;
         let out = effect(random);
         let copy = random.clone();
-        if let Some(m) = lv.bodies.mobs.get_mut(key) {
-            m.random =
-                sunrise_core::random::LegacyRandom::from((copy.state(), copy.cached_gaussian()));
-        } else if let Some(d) = lv.bodies.dragons.get_mut(key) {
+        if let Some(d) = lv.bodies.dragons.get_mut(key) {
             d.random = copy;
         }
         Some(out)
@@ -526,6 +529,9 @@ impl ServerGame<'_> {
             None => {}
         }
         let key = random_copy_key(lp, id)?;
+        if let Some(m) = lp.common.lv.bodies.mobs.get(key) {
+            return Some(EntityRandom::own(m.random.clone()));
+        }
         let random = lp.common.lv.store.cold(key)?.random.as_ref()?;
         Some(copy(random))
     }

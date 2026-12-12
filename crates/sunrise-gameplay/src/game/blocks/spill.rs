@@ -461,6 +461,14 @@ impl crate::game::ServerGame<'_> {
             return self.acting_loot_facts(lp);
         }
         let tags = self.server.world_tables.0.as_ref()?.tag_generation();
+        let level = &lp.common.lv;
+        let scope = EntityReadScope {
+            level,
+            tags,
+            scores: &self.common.score,
+            variants: self.world_variants(),
+            capture: None,
+        };
         let guest = self
             .server
             .lan
@@ -469,18 +477,11 @@ impl crate::game::ServerGame<'_> {
             .find(|guest| u32::try_from(guest.entity_id).ok() == Some(id));
         if let Some(guest) = guest {
             let view = self.view_player(lp, guest.player).ok()?;
-            let reads = PlayerLootReads::new(view, tags, &self.common.score, &guest.name, None)?;
+            let reads = PlayerLootReads::new(view, scope, &guest.name, None)?;
             return Some(owned_facts(reads.facts()?, reads.team()));
         }
         let key = entity_key_of(lp, id)?;
-        let level = &lp.common.lv;
         let baby = level.bodies.mobs.get(key).is_some_and(|mob| mob.is_baby());
-        let scope = EntityReadScope {
-            level,
-            tags,
-            scores: &self.common.score,
-            variants: self.world_variants(),
-        };
         let reads = StoreEntityReads::new(scope, key, baby)?;
         Some(owned_facts(reads.facts(), reads.team()))
     }

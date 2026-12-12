@@ -15,7 +15,7 @@ use crate::{
         },
         ownership_log::{
             Canonical, IndexedOccurrence, OccurrenceIndex, PublicationCandidate, Published,
-            SharedOwnership, WorldOwnership,
+            Publisher, SharedOwnership,
         },
         put, read_dat, read_doubles,
         root::{RelPath, RootHandle, RootReadError, RootWriteError},
@@ -228,7 +228,7 @@ pub fn encode_dat(tag: Tag) -> std::io::Result<Vec<u8>> {
 
 /// Publishes a player file through the ownership log: pinned `.tmp`/`.prev`, install, force, verify, `Decided`, then cleanup.
 fn publish_player(
-    ownership: &mut WorldOwnership,
+    ownership: &mut Publisher<'_>,
     uuid: u128,
     tag: Tag,
     candidate: Option<PublicationCandidate>,
@@ -243,7 +243,7 @@ fn publish_player(
 
 /// The one publication of a bound player file: [`root_vehicle_candidate`] and the publish under the caller's one world lock, so no handoff moves between them.
 pub fn publish_player_record(
-    world: &mut WorldOwnership,
+    world: &mut Publisher<'_>,
     uuid: u128,
     mut tag: Tag,
 ) -> std::io::Result<WriteOutcome> {
@@ -260,7 +260,7 @@ pub fn publish_player_record(
 
 /// Reserves the player file's next target and builds the snapshot's candidate from it: `build` names the tree roots the snapshot holds and the receipts, retirements and holds it carries.
 fn player_candidate(
-    ownership: &mut WorldOwnership,
+    ownership: &mut Publisher<'_>,
     uuid: u128,
     build: impl FnOnce(&RecordGen) -> (OccurrenceIndex, Obligations),
 ) -> std::io::Result<PublicationCandidate> {
@@ -272,13 +272,13 @@ fn player_candidate(
 }
 
 /// Login reads a player file only after every publication for that player is decided.
-pub fn settle_for_read(ownership: &mut WorldOwnership, uuid: u128) -> std::io::Result<()> {
+pub fn settle_for_read(ownership: &mut Publisher<'_>, uuid: u128) -> std::io::Result<()> {
     ownership.settle_readers(&SaveFile::Player(uuid_ints(uuid)))
 }
 
 /// Reconnect: every publication of the player's file is decided, and so is every publication naming a handoff still open toward it.
 pub fn settle_player_for_reconnect(
-    ownership: &mut WorldOwnership,
+    ownership: &mut Publisher<'_>,
     uuid: u128,
 ) -> std::io::Result<()> {
     ownership.settle_handoffs_to(&SaveFile::Player(uuid_ints(uuid)))
@@ -312,7 +312,7 @@ fn carried_tree(tag: &Tag) -> Option<(Uuid, [u8; 16])> {
 
 /// Puts the record's durable `RootVehicle` for `root` into `tag`, read from its canonical file (the caller holds the world lock).
 fn keep_durable_tree(
-    world: &WorldOwnership,
+    world: &Publisher<'_>,
     file: &SaveFile,
     root: Uuid,
     tag: &mut Tag,
@@ -342,11 +342,12 @@ fn keep_durable_tree(
 
 /// A player file write's K11.O candidate, built under the world lock: one `RootVehicle` tree at `[0]`; `None` when the write holds no tree and retires nothing.
 pub fn root_vehicle_candidate(
-    world: &mut WorldOwnership,
+    world: &mut Publisher<'_>,
     uuid: u128,
     tag: &mut Tag,
 ) -> std::io::Result<Option<PublicationCandidate>> {
     let file = SaveFile::Player(uuid_ints(uuid));
+    world.ensure_synced()?;
     world.settle_readers(&file)?;
     let owed = world.file_obligations(&file);
     let kept: Vec<_> = owed

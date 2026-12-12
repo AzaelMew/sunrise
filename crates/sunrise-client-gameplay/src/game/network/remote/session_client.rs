@@ -126,6 +126,7 @@ impl crate::game::ClientGame<'_> {
         self.client.audio.0.leave_level();
         self.client.jukebox_sounds.clear();
         self.client.mod_sounds.clear();
+        self.clear_entity_sound_rows();
         self.update_window_title(lp);
         self.client.gui.atlas.clear_object_skins();
         before_pack_cleanup(&mut self.client.server_packs.0);
@@ -431,15 +432,9 @@ impl crate::game::ClientGame<'_> {
             self.native_lifecycle_open_at(lp, level.handle.epoch());
             self.native_lifecycle_world_ready(lp);
             self.clear_client_level_particles();
-            let old_dim = self
-                .client
-                .remote
-                .as_mut()
-                .and_then(|r| r.heard_level.replace(spawn.dimension.clone()));
-            if let Some(old_dim) = old_dim {
-                self.notify_all_remote_entities_leave(lp, &old_dim);
-            }
             if let Some(r) = self.client.remote.as_mut() {
+                debug_assert!(r.heard_level.is_none());
+                r.heard_level = Some(spawn.dimension.clone());
                 r.synced_attributes.clear();
                 r.general.clear();
                 r.colliders.clear();

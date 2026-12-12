@@ -10,22 +10,41 @@ pub type TagSet = JavaHashSet<JavaString>;
 #[derive(Clone, Debug, PartialEq)]
 pub struct BodyUndoTags(pub TagSet);
 
+enum TagUndoTarget<'j> {
+    Slot(&'j mut Option<BodyUndoTags>),
+    Sink(&'j mut dyn FnMut(BodyUndoTags)),
+}
+
 /// A journal frame's once-only snapshot slot for one body's tag set.
 pub struct TagUndoSlot<'j> {
     taken: &'j mut bool,
-    sink: &'j mut dyn FnMut(BodyUndoTags),
+    target: TagUndoTarget<'j>,
 }
 
 impl<'j> TagUndoSlot<'j> {
     pub(crate) fn new(taken: &'j mut bool, sink: &'j mut dyn FnMut(BodyUndoTags)) -> Self {
-        Self { taken, sink }
+        Self {
+            taken,
+            target: TagUndoTarget::Sink(sink),
+        }
     }
 
-    /// Pushes a clone of `current` the first time in the frame; later calls do nothing.
+    pub(crate) fn into_slot(taken: &'j mut bool, slot: &'j mut Option<BodyUndoTags>) -> Self {
+        Self {
+            taken,
+            target: TagUndoTarget::Slot(slot),
+        }
+    }
+
+    /// Stores a clone of `current` the first time in the frame; later calls do nothing.
     fn save_once(&mut self, current: &TagSet) {
         if !*self.taken {
             *self.taken = true;
-            (self.sink)(BodyUndoTags(current.clone()));
+            let undo = BodyUndoTags(current.clone());
+            match &mut self.target {
+                TagUndoTarget::Slot(slot) => **slot = Some(undo),
+                TagUndoTarget::Sink(sink) => sink(undo),
+            }
         }
     }
 }

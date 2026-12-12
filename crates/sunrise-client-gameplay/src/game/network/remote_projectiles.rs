@@ -245,7 +245,7 @@ impl crate::game::ClientGame<'_> {
         out
     }
 
-    /// Retires the replica under `id` when its body lives in one of `families`.
+    /// Retires the previous occupant of `id` when its body lives in one of `families`, a mod thrown projectile by its projectile body.
     fn retire_replica_in(
         &mut self,
         lp: &mut crate::game::ClientTurn,
@@ -255,13 +255,18 @@ impl crate::game::ClientGame<'_> {
         let Some(key) = self.projectile_key(id) else {
             return false;
         };
+        if self.client.replicas.is_added(key) {
+            return false;
+        }
         let held = self
             .client
             .replica_store
             .view()
             .base(key)
             .and_then(|base| kind_spec(base.kind))
-            .is_some_and(|spec| families.contains(&spec.family));
+            .is_some_and(|spec| families.contains(&spec.family))
+            || (families.contains(&Family::Projectile)
+                && lp.common.lv.bodies.projectiles.contains(key));
         held && self.retire_replica(lp, id as i32)
     }
 
@@ -2579,5 +2584,106 @@ mod tnt_block_state_sync_tests {
             })
             },
         );
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod mod_thrown_replica_tests {
+    use super::*;
+    use sunrise_protocol::{entity_data::serializer, packets::play};
+    use sunrise_sim::store::entity_store::FamilyBody;
+
+    const ID: i32 = 612;
+
+    /// A mod thrown projectile is admitted once with its projectile body, takes its item slot, and leaves no body behind.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_thrown_projectile_keeps_its_projectile_body_from_add_entity_to_removal() {
+        if crate::game::native_entity_refs::tests::run_fresh_cases(
+            concat!(
+                module_path!(),
+                "::a_mod_thrown_projectile_keeps_its_projectile_body_from_add_entity_to_removal"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+            "SUNRISE_MOD_THROWN_REPLICA_CHILD",
+            &["bolt"],
+        ) {
+            return;
+        }
+        mod_platform::__private::test_platform::install();
+        mod_api::__private::resolve_entity_types(
+            vt::VANILLA_NAMES.iter().copied().chain(["ruby:bolt"]),
+            |_| None,
+        )
+        .unwrap();
+        assert!(sunrise_sim::projectiles::register_thrown_types([(
+            "ruby:bolt".into(),
+            "minecraft:snowball".into(),
+            0.0,
+        )]));
+        sunrise_sim::projectiles::bind_thrown_type_keys(
+            mod_api::__private::resolved_entity_type_key,
+        )
+        .unwrap();
+        let bolt = mod_api::__private::resolved_entity_type_key("ruby:bolt").unwrap();
+        assert!(kind_spec(bolt).is_none());
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.with_here(|game, lp| {
+                let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, client, "ModThrown").unwrap();
+                game.client.remote.as_mut().unwrap().logged_in = true;
+
+                let packet = play::AddEntity {
+                    id: ID,
+                    uuid: 0x6120,
+                    kind: 0,
+                    position: [2.5, 64.0, 2.5],
+                    velocity: [0.0; 3],
+                    pitch: 0,
+                    yaw: 0,
+                    head_yaw: 0,
+                    data: 0,
+                };
+                game.add_entity_of_kind(lp, packet, "ruby:bolt");
+                let key = game
+                    .client
+                    .replicas
+                    .key_by_wire_i32(ID)
+                    .expect("the bolt's replica");
+                assert_eq!(game.client.replica_store.base(key).unwrap().kind, bolt);
+                assert!(matches!(
+                    game.client.replica_store.body(key),
+                    Some(FamilyBody::Projectile(_))
+                ));
+                assert!(lp.common.lv.bodies.projectiles.contains(key));
+
+                let admitted = game
+                    .client
+                    .replicas
+                    .mint_by_wire(EntityId::from_wire(ID).unwrap())
+                    .unwrap()
+                    .serial;
+                assert_eq!(
+                    admitted.next(),
+                    Some(game.client.replica_serials.mint()),
+                    "AddEntity admitted the replica more than once"
+                );
+
+                game.apply_set_entity_data_packet(
+                    lp,
+                    play::SetEntityData {
+                        id: ID,
+                        values: vec![(8, serializer::ITEM_STACK, Value::Item(None))],
+                    },
+                )
+                .expect("a mod thrown projectile has the item slot");
+
+                game.apply_remove_entities_packet(lp, play::RemoveEntities { ids: vec![ID] });
+                assert!(game.client.replicas.key_by_wire_i32(ID).is_none());
+                assert!(!lp.common.lv.bodies.projectiles.contains(key));
+            });
+        });
     }
 }

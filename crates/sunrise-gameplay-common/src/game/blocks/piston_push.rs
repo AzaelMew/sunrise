@@ -3,7 +3,7 @@
 pub mod carrying;
 pub use super::move_gate::MoveWho;
 use crate::game::collision_source::Mover;
-use crate::game::native_entity_refs_common::store_family;
+use crate::game::native_entity_refs_common::{body_family, store_family};
 use mod_api::EntityTypeKey;
 pub use sunrise_core::geometry::{Aabb, Direction, Vec3, border::BorderGeometry};
 use sunrise_core::position::BlockPos;
@@ -158,45 +158,6 @@ impl crate::game::CommonGame<'_> {
             .is_some_and(|base| base.flags.contains(BaseFlags::NO_PHYSICS))
     }
 
-    /// The step height, push reaction and supporting block of the pushable body `key` holds in its family's column; none for a family a piston never moves.
-    pub fn push_facts<O: OccupantKey>(
-        &self,
-        view: StoreView<'_, O>,
-        bodies: &crate::game::resident_state::LevelBodies,
-        key: EntityKey,
-    ) -> Option<PushFacts> {
-        use crate::game::entity::Entity;
-        macro_rules! facts {
-            ($column:ident) => {
-                bodies.$column.get(key).map(|row| PushFacts {
-                    step_height: Entity::get_step_height(row),
-                    piston_reaction: Entity::get_piston_push_reaction(row),
-                    supporting_block: Entity::ground_state(row)
-                        .and_then(|ground| ground.supporting_block),
-                })
-            };
-        }
-        match store_family(view.base(key)?.kind)? {
-            Family::Mob => bodies.mobs.get(key).map(|row| PushFacts {
-                step_height: crate::game::entity::mob_step_height(row),
-                piston_reaction: crate::game::entity::MOB_PISTON_PUSH_REACTION,
-                supporting_block: row.ground.supporting_block,
-            }),
-            Family::Item => facts!(items),
-            Family::Orb => facts!(orbs),
-            Family::Projectile => facts!(projectiles),
-            Family::Trident => facts!(tridents),
-            Family::Rocket => facts!(rockets),
-            Family::Tnt => facts!(tnts),
-            Family::Falling => facts!(falling),
-            Family::Boat => facts!(boats),
-            Family::Cart => facts!(carts),
-            Family::ArmorStand => facts!(armor_stands),
-            Family::General => facts!(general),
-            _ => None,
-        }
-    }
-
     /// What a move needs from a stored entity; none once it is gone.
     pub fn listed_body<O: OccupantKey>(
         &self,
@@ -207,7 +168,7 @@ impl crate::game::CommonGame<'_> {
     ) -> Option<Body> {
         let base = view.base(key).filter(|base| !base.is_removed())?;
         let bounds = view.bounds(key)?;
-        let facts = self.push_facts(view, bodies, key)?;
+        let facts = push_facts(view, bodies, key)?;
         Some(Body {
             bounds,
             position: base.position(),
@@ -243,6 +204,44 @@ impl crate::game::CommonGame<'_> {
             subject: None,
         };
         no_collision_empty(&mut scene, bounds)
+    }
+}
+
+/// The step height, push reaction and supporting block of the pushable body `key` holds in its family's column; none for a family a piston never moves.
+pub fn push_facts<O: OccupantKey>(
+    view: StoreView<'_, O>,
+    bodies: &crate::game::resident_state::LevelBodies,
+    key: EntityKey,
+) -> Option<PushFacts> {
+    use crate::game::entity::Entity;
+    macro_rules! facts {
+        ($column:ident) => {
+            bodies.$column.get(key).map(|row| PushFacts {
+                step_height: Entity::get_step_height(row),
+                piston_reaction: Entity::get_piston_push_reaction(row),
+                supporting_block: Entity::ground_state(row)
+                    .and_then(|ground| ground.supporting_block),
+            })
+        };
+    }
+    match body_family(bodies, key, view.base(key)?.kind)? {
+        Family::Mob => bodies.mobs.get(key).map(|row| PushFacts {
+            step_height: crate::game::entity::mob_step_height(row),
+            piston_reaction: crate::game::entity::MOB_PISTON_PUSH_REACTION,
+            supporting_block: row.ground.supporting_block,
+        }),
+        Family::Item => facts!(items),
+        Family::Orb => facts!(orbs),
+        Family::Projectile => facts!(projectiles),
+        Family::Trident => facts!(tridents),
+        Family::Rocket => facts!(rockets),
+        Family::Tnt => facts!(tnts),
+        Family::Falling => facts!(falling),
+        Family::Boat => facts!(boats),
+        Family::Cart => facts!(carts),
+        Family::ArmorStand => facts!(armor_stands),
+        Family::General => facts!(general),
+        _ => None,
     }
 }
 
@@ -433,5 +432,186 @@ pub mod tests {
             "the body did not move the whole push: {moved:?}"
         );
         assert_eq!(gate.bounds(), Some(before.move_by(moved)));
+    }
+
+    const AT: Vec3 = Vec3::new(0.5, 64.0, 0.5);
+
+    /// A kind past the vanilla table, as a mod's entity type is.
+    fn mod_kind() -> EntityTypeKey {
+        mod_api::__private::parts_installation::entity_type_key(
+            sunrise_sim::store::classes_generated::KIND_COUNT as u32,
+        )
+    }
+
+    fn mob_type(kind: EntityTypeKey) -> std::sync::Arc<sunrise_sim::mobs::MobType> {
+        use sunrise_sim::mobs::{Anim, Brain, Flags, MobType, Species};
+        std::sync::Arc::new(MobType {
+            id: "test:mob".into(),
+            species: Species::Zombie,
+            width: 0.6,
+            height: 1.95,
+            eye_height: 1.5,
+            category: "monster".into(),
+            max_health: 20.0,
+            speed: 0.25,
+            flying_speed: 0.0,
+            attack_damage: 0.0,
+            attack_knockback: 0.0,
+            follow_range: 16.0,
+            step_height: 0.6,
+            armor: 0.0,
+            armor_toughness: 0.0,
+            knockback_resistance: 0.0,
+            jump_strength: 0.42,
+            attributes: Default::default(),
+            item_stack_limits: Default::default(),
+            attribute_bounds: Default::default(),
+            gravity: 0.08,
+            safe_fall_distance: 3.0,
+            fall_damage_multiplier: 1.0,
+            water_efficiency: 0.0,
+            water_slowdown: 0.8,
+            air_speed: 0.02,
+            baby_scale: 0.5,
+            head_rot_speed: 10.0,
+            max_head_x_rot: 40.0,
+            max_head_y_rot: 75.0,
+            ambient_interval: 120,
+            flags: Flags::default(),
+            brain: Brain::Passive,
+            anim: Anim::Zombie,
+            sounds: [""; 3],
+            sound_overrides: Default::default(),
+            food: Default::default(),
+            tempt: Default::default(),
+            passenger_attachments: Vec::new(),
+            type_key: kind,
+        })
+    }
+
+    /// A level's store and resident bodies, holding entities the way the client's replicas do.
+    struct Level {
+        store: sunrise_sim::store::entity_store::EntityStore<
+            sunrise_sim::store::occupant::ClientOccupant,
+        >,
+        bodies: crate::game::resident_state::LevelBodies,
+    }
+
+    impl Level {
+        fn new() -> Self {
+            Self {
+                store: sunrise_sim::store::entity_store::EntityStore::new(
+                    sunrise_sim::store::level_lifetime::LevelLives::default()
+                        .open(sunrise_core::LevelKey::OVERWORLD),
+                ),
+                bodies: Default::default(),
+            }
+        }
+
+        fn admit(
+            &mut self,
+            id: u32,
+            kind: EntityTypeKey,
+            body: sunrise_sim::store::entity_store::FamilyBody,
+        ) -> EntityKey {
+            let base = sunrise_sim::store::base::EntityBase::new(
+                mod_api::EntityId::new(id).expect("nonzero"),
+                kind,
+                [0, 0, 0, id as i32],
+                AT,
+                sunrise_sim::store::base::DEFAULT_MAX_AIR,
+            );
+            let bounds = Aabb::new(AT, AT.add_vector(Vec3::new(0.6, 1.8, 0.6)));
+            let mut edit = self.store.edit();
+            let key = edit
+                .spawn_with_body(
+                    base,
+                    sunrise_sim::store::cold::ColdBase::new(),
+                    bounds,
+                    body,
+                    true,
+                )
+                .expect("a fresh store has no clash");
+            edit.commit();
+            key
+        }
+
+        fn admit_mob(
+            &mut self,
+            id: u32,
+            kind: EntityTypeKey,
+            body: sunrise_sim::store::entity_store::FamilyBody,
+        ) -> EntityKey {
+            let key = self.admit(id, kind, body);
+            let mob = sunrise_sim::mobs::Mob::remote_with_random(
+                mob_type(kind),
+                0.0,
+                sunrise_sim::mobs::entity_random(id, AT),
+            );
+            self.bodies.mobs.insert(key, mob);
+            key
+        }
+
+        fn admit_projectile(&mut self, id: u32, kind: EntityTypeKey) -> EntityKey {
+            use sunrise_sim::projectiles::{Projectile, ProjectileKind};
+            let body = sunrise_sim::store::entity_store::FamilyBody::for_entity(kind, false, true);
+            let key = self.admit(id, kind, body);
+            self.bodies
+                .projectiles
+                .insert(key, Projectile::new(ProjectileKind::Snowball, AT, None));
+            key
+        }
+    }
+
+    /// A remote player, a mod mob and a mod thrown projectile have no table row that names their body's family.
+    #[test]
+    fn body_family_follows_the_resident_body_before_the_kind_table() {
+        use mod_api::__private::entity_types as vt;
+        use sunrise_sim::store::entity_store::FamilyBody;
+        let mut level = Level::new();
+        let player = level.admit_mob(1, vt::PLAYER, FamilyBody::for_kind(vt::PLAYER));
+        let modded = level.admit_mob(
+            2,
+            mod_kind(),
+            FamilyBody::for_entity(mod_kind(), true, false),
+        );
+        let thrown = level.admit_projectile(3, mod_kind());
+        assert_eq!(
+            body_family(&level.bodies, player, vt::PLAYER),
+            Some(Family::Mob)
+        );
+        assert_eq!(
+            body_family(&level.bodies, modded, mod_kind()),
+            Some(Family::Mob)
+        );
+        assert_eq!(
+            body_family(&level.bodies, thrown, mod_kind()),
+            Some(Family::Projectile)
+        );
+        let none = crate::game::resident_state::LevelBodies::default();
+        assert_eq!(body_family(&none, player, vt::PLAYER), Some(Family::Other));
+    }
+
+    /// A piston pushes a remote player, a mod mob and a mod thrown projectile like any other body.
+    #[test]
+    fn push_facts_cover_remote_players_mod_mobs_and_mod_thrown_projectiles() {
+        use mod_api::__private::entity_types as vt;
+        use sunrise_sim::store::entity_store::FamilyBody;
+        let mut level = Level::new();
+        let player = level.admit_mob(1, vt::PLAYER, FamilyBody::for_kind(vt::PLAYER));
+        let modded = level.admit_mob(
+            2,
+            mod_kind(),
+            FamilyBody::for_entity(mod_kind(), true, false),
+        );
+        let thrown = level.admit_projectile(3, mod_kind());
+        for key in [player, modded] {
+            let facts =
+                push_facts(level.store.view(), &level.bodies, key).expect("a mob body is pushed");
+            assert_eq!(facts.step_height, 0.6);
+            assert_eq!(facts.piston_reaction, PushReaction::PushPull);
+            assert_eq!(facts.supporting_block, None);
+        }
+        assert!(push_facts(level.store.view(), &level.bodies, thrown).is_some());
     }
 }

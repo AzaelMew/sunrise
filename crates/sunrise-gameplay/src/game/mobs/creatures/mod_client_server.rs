@@ -86,6 +86,7 @@ impl ServerGame<'_> {
             tags,
             scores: &self.common.score,
             variants: self.world_variants(),
+            capture: None,
         };
         let reads = StoreEntityReads::new(scope, key, baby)?;
         let facts = reads.facts();

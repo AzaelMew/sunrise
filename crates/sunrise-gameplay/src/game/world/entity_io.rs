@@ -19,12 +19,11 @@ use sunrise_sim::{
         handoff::{OccurrenceOwner, RetargetRefusal},
         ownership::{
             AssignmentToken, HandoffGen, HandoffPhase, HandoffRecord, HeldOccurrence, Obligations,
-            OccPath, OccurrenceRef, OwnershipAuthority, Receipt, RecordGen, RegionFolder, SaveFile,
-            TreeState, Uuid,
+            OccPath, OccurrenceRef, Receipt, RecordGen, RegionFolder, SaveFile, TreeState, Uuid,
         },
         ownership_log::{
-            IndexedOccurrence, OccurrenceIndex, PublicationCandidate, SharedOwnership,
-            WorldOwnership,
+            CoreGuard, IndexedOccurrence, OccurrenceIndex, PublicationCandidate, Publisher,
+            SharedOwnership, TreeUpdate, WorldCore,
         },
     },
     store::{
@@ -390,7 +389,7 @@ fn durable_occurrence(
 }
 
 /// Whether `source`'s generation is still its record's decided one and no group commit holds that record.
-fn source_still_decided(world: &WorldOwnership, source: &OccurrenceRef) -> bool {
+fn source_still_decided(world: &WorldCore, source: &OccurrenceRef) -> bool {
     let file = &source.r#gen.file;
     !world.publishing(file)
         && world
@@ -403,11 +402,9 @@ fn source_still_decided(world: &WorldOwnership, source: &OccurrenceRef) -> bool 
 
 /// Appends one owner change to the log; a refusal or a failed append keeps the current owner and warns.
 fn log_owner_change(
-    world: &mut WorldOwnership,
+    world: &mut Publisher<'_>,
     root_uuid: Uuid,
-    change: impl FnOnce(
-        &mut OwnershipAuthority,
-    ) -> Result<(HandoffGen, AssignmentToken), RetargetRefusal>,
+    change: impl FnOnce(&mut TreeUpdate<'_>) -> Result<(HandoffGen, AssignmentToken), RetargetRefusal>,
 ) -> Option<(HandoffGen, AssignmentToken)> {
     match world.update(change) {
         Ok(Ok(moved)) => Some(moved),
@@ -438,16 +435,24 @@ pub(in crate::game) fn move_vehicle_owner(
             log::warn!("Sunrise: ownership log poisoned; vehicle {root_uuid:?} keeps its owner");
             return None;
         };
-        let owner = newest_handoff(held.authority().trees(), dimension, root_uuid)
-            .map_or(TreeOwner::Chunk, |(handoff, record)| {
-                TreeOwner::of(handoff, record)
-            });
+        if let Err(error) = held.ensure_synced() {
+            log::warn!(
+                "Sunrise: ownership log repair failed; vehicle {root_uuid:?} keeps its owner: {error}"
+            );
+            return None;
+        }
+        let owner = {
+            let state = held.state();
+            newest_handoff(state.authority().trees(), dimension, root_uuid)
+                .map_or(TreeOwner::Chunk, |(handoff, record)| {
+                    TreeOwner::of(handoff, record)
+                })
+        };
         let source = match owner {
             TreeOwner::Moving { dest, .. } if dest == to => return None,
             TreeOwner::Moving { handoff, .. } => {
-                return log_owner_change(&mut held, root_uuid, |authority| {
-                    authority
-                        .retarget(handoff, to)
+                return log_owner_change(&mut held, root_uuid, |tree| {
+                    tree.retarget(handoff, to)
                         .map(|(assign, _)| (handoff, assign))
                 });
             }
@@ -455,7 +460,7 @@ pub(in crate::game) fn move_vehicle_owner(
             TreeOwner::PlayerFile(occurrence) => occurrence,
             TreeOwner::Chunk if !is_player_file(&to) => return None,
             TreeOwner::Chunk => match captured.take() {
-                Some(source) if source_still_decided(&held, &source) => source,
+                Some(source) if source_still_decided(&held.state(), &source) => source,
                 _ if captures == SOURCE_CAPTURES => {
                     log::warn!(
                         "Sunrise: the entity chunk of vehicle {root_uuid:?} kept publishing; it keeps its owner"
@@ -471,9 +476,7 @@ pub(in crate::game) fn move_vehicle_owner(
                 }
             },
         };
-        return log_owner_change(&mut held, root_uuid, |authority| {
-            authority.begin(source, nodes, to)
-        });
+        return log_owner_change(&mut held, root_uuid, |tree| tree.begin(source, nodes, to));
     }
 }
 
@@ -666,14 +669,33 @@ pub(in crate::game) fn player_ridden_roots(lp: &ServerTurn) -> FxHashSet<Uuid> {
         .collect()
 }
 
-/// (d) of §7.5: an open handoff whose destination is another chunk follows its root to the chunk whose snapshot holds it now.
-fn retarget_moved_roots(
-    world: &mut WorldOwnership,
+fn poisoned_ownership() -> std::io::Error {
+    std::io::Error::other("the ownership lock is poisoned")
+}
+
+/// The state lock with every forced tree entry applied: a failed tree update is first settled under the publisher lock, taken only then.
+fn synced_state(ownership: &SharedOwnership) -> std::io::Result<CoreGuard<'_>> {
+    if !ownership.has_pending_repair() {
+        let state = ownership.state().map_err(|_| poisoned_ownership())?;
+        if !ownership.has_pending_repair() {
+            return Ok(state);
+        }
+    }
+    let mut world = ownership.lock().map_err(|_| poisoned_ownership())?;
+    world.ensure_synced()?;
+    // Taken before the publisher lock drops, so no tree update can fail in between.
+    ownership.state().map_err(|_| poisoned_ownership())
+}
+
+/// (d) of §7.5: each open handoff whose destination is another chunk, paired with the chunk whose snapshot holds its root now.
+fn moved_roots(
+    state: &WorldCore,
     dimension: &str,
     save: &SaveDir,
     chunks: &[(ChunkKey, Vec<Tag>)],
-) {
-    let newest = newest_handoffs(world.authority().trees(), dimension);
+) -> Vec<(HandoffGen, SaveFile)> {
+    let trees = state.authority().trees();
+    let newest = newest_handoffs(trees, dimension);
     let mut moves: Vec<(HandoffGen, SaveFile)> = Vec::new();
     for (key, tags) in chunks {
         if save.is_entity_read_failed(key.0, key.1) {
@@ -684,32 +706,35 @@ fn retarget_moved_roots(
             let Some(&handoff) = newest.get(&uuid) else {
                 continue;
             };
-            let moved = world
-                .authority()
-                .trees()
-                .handoff(handoff)
-                .is_some_and(|record| {
-                    record.phase == HandoffPhase::Open
-                        && matches!(record.dest, SaveFile::Region { .. })
-                        && record.dest != here
-                });
+            let moved = trees.handoff(handoff).is_some_and(|record| {
+                record.phase == HandoffPhase::Open
+                    && matches!(record.dest, SaveFile::Region { .. })
+                    && record.dest != here
+            });
             if moved && !moves.iter().any(|(taken, _)| *taken == handoff) {
                 moves.push((handoff, here.clone()));
             }
         }
     }
+    moves
+}
+
+/// (d) of §7.5 under the publisher lock: an open handoff whose destination is another chunk follows its root to the chunk whose snapshot holds it now.
+fn retarget_moved_roots(
+    world: &mut Publisher<'_>,
+    dimension: &str,
+    save: &SaveDir,
+    chunks: &[(ChunkKey, Vec<Tag>)],
+) -> std::io::Result<()> {
+    world.ensure_synced()?;
+    let moves = moved_roots(&world.state(), dimension, save, chunks);
     if moves.is_empty() {
-        return;
+        return Ok(());
     }
-    let refused = world.update(|authority| {
+    let refused = world.update(|tree| {
         moves
             .into_iter()
-            .filter_map(|(handoff, to)| {
-                authority
-                    .retarget(handoff, to)
-                    .err()
-                    .map(|why| (handoff, why))
-            })
+            .filter_map(|(handoff, to)| tree.retarget(handoff, to).err().map(|why| (handoff, why)))
             .collect::<Vec<_>>()
     });
     match refused {
@@ -722,9 +747,35 @@ fn retarget_moved_roots(
         }
         Err(error) => log::warn!("Sunrise: moved vehicle handoffs were not logged: {error}"),
     }
+    Ok(())
 }
 
-/// K11.O for entity chunk snapshots: moved roots receipt where they are, an open handoff's source writes its durable copy, trees a player file owns or a sole player rides (`ridden`) stay out; then the `PublicationCandidate`s.
+/// The open handoff sources each chunk's snapshot writes as their durable copies.
+fn open_sources(
+    state: &WorldCore,
+    dimension: &str,
+    save: &SaveDir,
+    chunks: &[(ChunkKey, Vec<Tag>)],
+) -> Vec<(usize, ChunkKey, Vec<OccurrenceRef>)> {
+    let mut open_sources = Vec::new();
+    for (idx, (key, _)) in chunks.iter().enumerate() {
+        if save.is_entity_read_failed(key.0, key.1) {
+            continue;
+        }
+        let sources: Vec<OccurrenceRef> = state
+            .file_obligations(&entity_chunk_file(dimension, *key))
+            .source_holds
+            .into_iter()
+            .filter_map(|(_, _, source, is_open)| is_open.then_some(source))
+            .collect();
+        if !sources.is_empty() {
+            open_sources.push((idx, *key, sources));
+        }
+    }
+    open_sources
+}
+
+/// K11.O for entity chunk snapshots: moved roots receipt where they are, an open handoff's source writes its durable copy, trees a player file owns or a sole player rides (`ridden`) stay out; then the `PublicationCandidate`s. The publisher lock is taken only for moved roots or a pending log repair, and no digest runs under either lock; an error publishes nothing.
 pub(in crate::game) fn prepare_chunk_publications(
     dimension: &str,
     save: &SaveDir,
@@ -732,28 +783,18 @@ pub(in crate::game) fn prepare_chunk_publications(
     // LOOKUP
     ridden: &FxHashSet<Uuid>,
     chunks: &mut [(ChunkKey, Vec<Tag>)],
-) -> Vec<(ChunkKey, PublicationCandidate)> {
-    let open_sources: Vec<(usize, ChunkKey, Vec<OccurrenceRef>)> = {
-        let Ok(mut world) = ownership.lock() else {
-            return Vec::new();
-        };
-        retarget_moved_roots(&mut world, dimension, save, chunks);
-        let mut open_sources = Vec::new();
-        for (idx, (key, _)) in chunks.iter().enumerate() {
-            if save.is_entity_read_failed(key.0, key.1) {
-                continue;
-            }
-            let sources: Vec<OccurrenceRef> = world
-                .file_obligations(&entity_chunk_file(dimension, *key))
-                .source_holds
-                .into_iter()
-                .filter_map(|(_, _, source, is_open)| is_open.then_some(source))
-                .collect();
-            if !sources.is_empty() {
-                open_sources.push((idx, *key, sources));
-            }
+) -> std::io::Result<Vec<(ChunkKey, PublicationCandidate)>> {
+    let open_sources = {
+        let state = synced_state(ownership)?;
+        if moved_roots(&state, dimension, save, chunks).is_empty() {
+            open_sources(&state, dimension, save, chunks)
+        } else {
+            drop(state);
+            let mut world = ownership.lock().map_err(|_| poisoned_ownership())?;
+            retarget_moved_roots(&mut world, dimension, save, chunks)?;
+            let state = world.state();
+            open_sources(&state, dimension, save, chunks)
         }
-        open_sources
     };
     for (idx, key, sources) in open_sources {
         let Ok(stored) = save.load_entities(key.0, key.1) else {
@@ -791,81 +832,84 @@ pub(in crate::game) fn prepare_chunk_publications(
             }
         }
     }
-    let Ok(mut world) = ownership.lock() else {
-        return Vec::new();
-    };
-    let newest = newest_handoffs(world.authority().trees(), dimension);
-    let mut candidates = Vec::with_capacity(chunks.len());
-    for (key, tags) in chunks.iter_mut() {
-        if save.is_entity_read_failed(key.0, key.1) {
-            continue;
-        }
-        let file = entity_chunk_file(dimension, *key);
-        let obs = world.file_obligations(&file);
-        let current_seq = world
-            .authority()
-            .publications()
-            .last_decided_seq(&file)
-            .unwrap_or(0);
-        // LOOKUP
-        let kept_uuids: FxHashSet<Uuid> = obs
-            .dest_receives
-            .iter()
-            .map(|(_, _, u)| *u)
-            .chain(obs.source_holds.iter().map(|(_, _, occ, _)| occ.root_uuid))
-            .chain(obs.dest_holds.iter().map(|(_, _, occ)| occ.root_uuid))
-            .collect();
-        // LOOKUP
-        let retired_uuids: FxHashSet<Uuid> = obs
-            .source_retires
-            .iter()
-            .map(|(_, _, occ)| occ.root_uuid)
-            .collect();
-        let mut rank = 0usize;
-        tags.retain(|tag| {
-            let cur_rank = rank;
-            rank += 1;
-            let Some(uuid) = entity_nbt::uuid(tag) else {
-                return true;
-            };
-            if kept_uuids.contains(&uuid) {
-                return true;
+    let mut reserved = Vec::with_capacity(chunks.len());
+    {
+        let mut state = synced_state(ownership)?;
+        let newest = newest_handoffs(state.authority().trees(), dimension);
+        for (idx, (key, tags)) in chunks.iter_mut().enumerate() {
+            if save.is_entity_read_failed(key.0, key.1) {
+                continue;
             }
-            if retired_uuids.contains(&uuid) || ridden.contains(&uuid) {
-                return false;
-            }
-            let owned_elsewhere = newest.get(&uuid).is_some_and(|&handoff| {
-                world
-                    .authority()
-                    .trees()
-                    .handoff(handoff)
-                    .is_some_and(|record| TreeOwner::of(handoff, record).excludes_live_chunk_copy())
+            let file = entity_chunk_file(dimension, *key);
+            let obs = state.file_obligations(&file);
+            let authority = state.authority();
+            let current_seq = authority
+                .publications()
+                .last_decided_seq(&file)
+                .unwrap_or(0);
+            // LOOKUP
+            let kept_uuids: FxHashSet<Uuid> = obs
+                .dest_receives
+                .iter()
+                .map(|(_, _, u)| *u)
+                .chain(obs.source_holds.iter().map(|(_, _, occ, _)| occ.root_uuid))
+                .chain(obs.dest_holds.iter().map(|(_, _, occ)| occ.root_uuid))
+                .collect();
+            // LOOKUP
+            let retired_uuids: FxHashSet<Uuid> = obs
+                .source_retires
+                .iter()
+                .map(|(_, _, occ)| occ.root_uuid)
+                .collect();
+            let mut rank = 0usize;
+            tags.retain(|tag| {
+                let cur_rank = rank;
+                rank += 1;
+                let Some(uuid) = entity_nbt::uuid(tag) else {
+                    return true;
+                };
+                if kept_uuids.contains(&uuid) {
+                    return true;
+                }
+                if retired_uuids.contains(&uuid) || ridden.contains(&uuid) {
+                    return false;
+                }
+                let owned_elsewhere = newest.get(&uuid).is_some_and(|&handoff| {
+                    authority.trees().handoff(handoff).is_some_and(|record| {
+                        TreeOwner::of(handoff, record).excludes_live_chunk_copy()
+                    })
+                });
+                if owned_elsewhere {
+                    return false;
+                }
+                let occ = OccurrenceRef {
+                    r#gen: RecordGen {
+                        file: file.clone(),
+                        seq: current_seq,
+                    },
+                    path: OccPath::from_slice(&[u16::try_from(cur_rank).unwrap_or(u16::MAX)]),
+                    root_uuid: uuid,
+                };
+                let owner = authority.owner_of_occurrence(&occ);
+                let stale = matches!(owner, OccurrenceOwner::Stale)
+                    || (cur_rank != 0
+                        && matches!(owner, OccurrenceOwner::Unmanaged)
+                        && matches!(
+                            authority.owner_of_occurrence(&OccurrenceRef {
+                                path: OccPath::from_slice(&[0]),
+                                ..occ
+                            }),
+                            OccurrenceOwner::Stale
+                        ));
+                !stale
             });
-            if owned_elsewhere {
-                return false;
-            }
-            let occ = OccurrenceRef {
-                r#gen: RecordGen {
-                    file: file.clone(),
-                    seq: current_seq,
-                },
-                path: OccPath::from_slice(&[u16::try_from(cur_rank).unwrap_or(u16::MAX)]),
-                root_uuid: uuid,
-            };
-            let owner = world.authority().owner_of_occurrence(&occ);
-            let stale = matches!(owner, OccurrenceOwner::Stale)
-                || (cur_rank != 0
-                    && matches!(owner, OccurrenceOwner::Unmanaged)
-                    && matches!(
-                        world.authority().owner_of_occurrence(&OccurrenceRef {
-                            path: OccPath::from_slice(&[0]),
-                            ..occ
-                        }),
-                        OccurrenceOwner::Stale
-                    ));
-            !stale
-        });
-        let target = world.reserve_target(&file);
+            let target = state.reserve_target(&file);
+            reserved.push((idx, target, obs));
+        }
+    }
+    let mut candidates = Vec::with_capacity(reserved.len());
+    for (idx, target, obs) in reserved {
+        let (key, tags) = &chunks[idx];
         // LOOKUP
         let mut seen = FxHashSet::default();
         let mut indexed_roots = Vec::with_capacity(tags.len());
@@ -945,7 +989,7 @@ pub(in crate::game) fn prepare_chunk_publications(
             }
         }
     }
-    candidates
+    Ok(candidates)
 }
 
 /// K11 root loader: accepted roots record their id, refused and opaque roots stay in the ledger at their rank, dropped roots are skipped.
@@ -1508,7 +1552,7 @@ mod family_slot_tests {
 mod vehicle_owner_tests {
     use super::*;
     use sunrise_core::level_key::LevelKey;
-    use sunrise_sim::save::{LevelShape, root::RootHandle};
+    use sunrise_sim::save::{LevelShape, ownership_log::WorldOwnership, root::RootHandle};
 
     fn root(uuid: Uuid) -> Tag {
         Tag::compound([("UUID", Tag::IntArray(uuid.to_vec()))])
@@ -1529,7 +1573,7 @@ mod vehicle_owner_tests {
         let dimension = LevelKey::OVERWORLD.id();
         let file = entity_chunk_file(dimension, (0, 0));
         let decided = ownership
-            .lock()
+            .state()
             .unwrap()
             .authority()
             .publications()
@@ -1549,8 +1593,8 @@ mod vehicle_owner_tests {
         )
         .expect("a handoff was begun");
 
-        let world = ownership.lock().unwrap();
-        let record = world.authority().trees().handoff(handoff).unwrap();
+        let state = ownership.state().unwrap();
+        let record = state.authority().trees().handoff(handoff).unwrap();
         assert_eq!(
             record.source,
             OccurrenceRef {
@@ -1558,6 +1602,53 @@ mod vehicle_owner_tests {
                 path: OccPath::from_slice(&[0]),
                 root_uuid: boat,
             }
+        );
+    }
+
+    #[test]
+    fn chunk_publications_without_moves_or_repair_never_wait_on_the_publisher_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ownership = WorldOwnership::open(dir.path()).unwrap().shared();
+        let session = RootHandle::bound(dir.path().to_path_buf(), ownership.clone());
+        let storage = session.level_storage(LevelKey::OVERWORLD).unwrap();
+        let save = SaveDir::new_bound(&storage, LevelShape::OVERWORLD, None);
+        let boat = [1, 2, 3, 4];
+        save.save_entities(vec![((0, 0), vec![root(boat)])])
+            .unwrap();
+        let dimension = LevelKey::OVERWORLD.id();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let ownership = ownership.clone();
+            std::thread::spawn(move || {
+                let _fsync_in_flight = ownership.lock().unwrap();
+                held_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .is_ok()
+            })
+        };
+        held_rx.recv().unwrap();
+
+        let mut chunks = vec![((0, 0), vec![root(boat)])];
+        let candidates = prepare_chunk_publications(
+            dimension,
+            &save,
+            &ownership,
+            &FxHashSet::default(),
+            &mut chunks,
+        )
+        .expect("ownership was readable");
+        release_tx.send(()).unwrap();
+
+        assert!(
+            holder.join().unwrap(),
+            "preparing waited for the held publisher lock"
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            candidates[0].1.target().file,
+            entity_chunk_file(dimension, (0, 0))
         );
     }
 }

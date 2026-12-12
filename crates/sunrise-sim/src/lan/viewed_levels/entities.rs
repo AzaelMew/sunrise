@@ -37,18 +37,6 @@ pub(in crate::lan) fn tracks_view(g: &Guest, dimension: &str) -> bool {
     g.views_level(dimension) && g.viewed.view(dimension).is_some()
 }
 
-/// The level-scoped `packets` for `g`'s view of `dimension`, wrapped in runs of its level.
-pub(in crate::lan) fn send_to_view(g: &Guest, dimension: &str, packets: &[Vec<u8>]) {
-    let Some(view) = g.viewed.view(dimension) else {
-        return;
-    };
-    let mut runs = Runs::new(view.level);
-    for packet in packets.iter().filter(|packet| scoped(packet)) {
-        runs.push(packet);
-    }
-    g.sender.send_many(runs.finish());
-}
-
 /// `g`'s client loses entity `id`, unless it is its own player (`ServerEntity.removePairing`, a
 /// player respawned as a new entity): its level's tracker and each of its views' trackers forget
 /// it, and each that tracked it sends `RemoveEntities`, a view's wrapped in a run of its level.

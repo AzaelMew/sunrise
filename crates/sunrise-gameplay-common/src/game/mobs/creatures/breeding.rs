@@ -34,13 +34,21 @@ impl crate::game::CommonGame<'_> {
         let Some(m) = lp.lv.bodies.mobs.get_mut(parent) else {
             return Some(own);
         };
-        if m.random.next_int_bound(20).unwrap_or(1) == 0 {
-            return Some(fresh);
+        let chosen = if m.random.next_int_bound(20).unwrap_or(1) == 0 {
+            fresh
+        } else {
+            // The coin is drawn only for a rabbit partner.
+            match mate {
+                Some(mate) if m.random.next_boolean() => mate,
+                _ => own,
+            }
+        };
+        let random = m.random.clone();
+        if let Some(slot) = lp.lv.store.random_mut(parent)
+            && (slot.state(), slot.cached_gaussian()) != (random.state(), random.cached_gaussian())
+        {
+            *slot = sunrise_core::random::EntityRandom::own(random);
         }
-        // The coin is drawn only for a rabbit partner.
-        Some(match mate {
-            Some(mate) if m.random.next_boolean() => mate,
-            _ => own,
-        })
+        Some(chosen)
     }
 }

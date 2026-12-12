@@ -164,12 +164,13 @@ impl ServerGame<'_> {
         done
     }
 
-    /// Writes the store's fire ticks and no-physics flag for `key` through a journaled edit.
-    fn set_store_fire_and_no_physics(
+    /// Writes the store's fire ticks, invulnerable and no-physics flags for `key` through a journaled edit.
+    fn set_store_fire_invulnerable_and_no_physics(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         key: EntityKey,
         fire_ticks: i32,
+        invulnerable: bool,
         no_physics: bool,
     ) -> bool {
         self.ensure_host_store_scope(lp);
@@ -189,6 +190,7 @@ impl ServerGame<'_> {
         let done = match edit.turn_view(key) {
             Some((mut actor, _)) => {
                 actor.set_fire_ticks(fire_ticks);
+                actor.flags_mut().set(BaseFlags::INVULNERABLE, invulnerable);
                 actor.flags_mut().set(BaseFlags::NO_PHYSICS, no_physics);
                 true
             }
@@ -414,6 +416,11 @@ impl ServerGame<'_> {
                 .base(entity_key_of(&lv.store, id)?)
                 .map(|b| b.fire_ticks)
         };
+        let stored_invulnerable = |id: u32| {
+            lv.store
+                .base(entity_key_of(&lv.store, id)?)
+                .map(|b| b.flags.contains(BaseFlags::INVULNERABLE))
+        };
         Some(match t {
             Target::Player | Target::Guest(_) => {
                 let p = self.native_player_body(lp, t)?;
@@ -436,35 +443,40 @@ impl ServerGame<'_> {
             Target::Stand(id) => {
                 let s = body_by_id(&lv.store, &lv.bodies.armor_stands, id)?;
                 base.fire_ticks = stored_fire(id)?;
+                base.invulnerable = stored_invulnerable(id)?;
                 base.no_gravity = s.no_gravity;
-                (FIRE | NO_GRAVITY, s.mod_fire_immune)
+                (FIRE | INVULNERABLE | NO_GRAVITY, s.mod_fire_immune)
             }
             Target::Item(id) => {
                 let i = body_by_id(&lv.store, &lv.bodies.items, id)?;
                 base.fire_ticks = stored_fire(id)?;
+                base.invulnerable = stored_invulnerable(id)?;
                 base.no_gravity = i.no_gravity;
                 // `ItemEntity.fireImmune`: a stack that fire cannot hurt.
                 let immune =
                     self.stack_can_be_hurt_by(&i.stack, "minecraft:in_fire") == Some(false);
-                (FIRE | NO_GRAVITY, immune)
+                (FIRE | INVULNERABLE | NO_GRAVITY, immune)
             }
             Target::Orb(id) => {
                 let o = body_by_id(&lv.store, &lv.bodies.orbs, id)?;
                 base.fire_ticks = stored_fire(id)?;
+                base.invulnerable = stored_invulnerable(id)?;
                 base.no_gravity = o.no_gravity;
-                (FIRE | NO_GRAVITY, false)
+                (FIRE | INVULNERABLE | NO_GRAVITY, false)
             }
             Target::Boat(id) => {
                 let b = body_by_id(&lv.store, &lv.bodies.boats, id)?;
                 base.fire_ticks = stored_fire(id)?;
+                base.invulnerable = stored_invulnerable(id)?;
                 base.no_gravity = b.no_gravity;
-                (FIRE | NO_GRAVITY, false)
+                (FIRE | INVULNERABLE | NO_GRAVITY, false)
             }
             Target::Cart(id) => {
                 let c = body_by_id(&lv.store, &lv.bodies.carts, id)?;
                 base.fire_ticks = c.fire_ticks;
+                base.invulnerable = stored_invulnerable(id)?;
                 base.no_gravity = c.no_gravity;
-                (FIRE | NO_GRAVITY, false)
+                (FIRE | INVULNERABLE | NO_GRAVITY, false)
             }
             Target::Projectile(id) => {
                 let key = entity_key_of(&lv.store, id)?;
@@ -477,12 +489,12 @@ impl ServerGame<'_> {
                 match p.arrow.as_ref() {
                     Some(a) => {
                         base.fire_ticks = a.fire_ticks;
-                        (FIRE | NO_GRAVITY, false)
+                        (FIRE | INVULNERABLE | NO_GRAVITY, false)
                     }
                     None => {
                         base.fire_ticks = p.fire_ticks;
                         // No projectile type is built with `.fireImmune()`.
-                        (FIRE | NO_GRAVITY, false)
+                        (FIRE | INVULNERABLE | NO_GRAVITY, false)
                     }
                 }
             }
@@ -495,12 +507,17 @@ impl ServerGame<'_> {
                     .store
                     .base(key)
                     .is_some_and(|b| b.flags.contains(BaseFlags::INVULNERABLE));
-                (FIRE | NO_GRAVITY, false)
+                (FIRE | INVULNERABLE | NO_GRAVITY, false)
             }
             Target::Tnt(id) => {
                 let t = body_by_id(&lv.store, &lv.bodies.tnts, id)?;
+                base.fire_ticks = stored_fire(id)?;
+                base.invulnerable = stored_invulnerable(id)?;
                 base.no_gravity = t.no_gravity;
-                (NO_GRAVITY, BuiltinKind::Tnt.fire_immune())
+                (
+                    FIRE | INVULNERABLE | NO_GRAVITY,
+                    BuiltinKind::Tnt.fire_immune(),
+                )
             }
             Target::Falling(id) => {
                 let key = entity_key_of(&lv.store, id)?;
@@ -511,7 +528,7 @@ impl ServerGame<'_> {
                     .store
                     .base(key)
                     .is_some_and(|b| b.flags.contains(BaseFlags::INVULNERABLE));
-                (FIRE | NO_GRAVITY, false)
+                (FIRE | INVULNERABLE | NO_GRAVITY, false)
             }
             Target::Crystal(id) => {
                 let c = body_by_id(&lv.store, &lv.bodies.crystals, id)?;
@@ -534,12 +551,15 @@ impl ServerGame<'_> {
             Target::Rocket(id) => {
                 let r = body_by_id(&lv.store, &lv.bodies.rockets, id)?;
                 base.silent = r.silent;
-                (SILENT, false)
+                base.fire_ticks = stored_fire(id)?;
+                base.invulnerable = stored_invulnerable(id)?;
+                (FIRE | INVULNERABLE | SILENT, false)
             }
             Target::Fangs(id) => {
                 body_by_id(&lv.store, &lv.bodies.fangs, id)?;
                 base.fire_ticks = stored_fire(id)?;
-                (FIRE, false)
+                base.invulnerable = stored_invulnerable(id)?;
+                (FIRE | INVULNERABLE, false)
             }
             Target::Eye(id) => {
                 let key = entity_key_of(&lv.store, id)?;
@@ -626,7 +646,13 @@ impl ServerGame<'_> {
                 };
                 s.no_gravity = new.no_gravity;
                 let no_physics = s.no_physics.unwrap_or(s.marker || s.no_gravity);
-                return self.set_store_fire_and_no_physics(lp, key, new.fire_ticks, no_physics);
+                return self.set_store_fire_invulnerable_and_no_physics(
+                    lp,
+                    key,
+                    new.fire_ticks,
+                    new.invulnerable,
+                    no_physics,
+                );
             }
             Target::Item(id) => {
                 let Some(key) = entity_key_of(&lp.common.lv.store, id) else {
@@ -637,7 +663,12 @@ impl ServerGame<'_> {
                 };
                 i.no_gravity = new.no_gravity;
                 i.needs_sync |= changed & owned::NO_GRAVITY != 0;
-                return self.set_store_fire_ticks(lp, key, new.fire_ticks);
+                return self.set_store_fire_and_invulnerable(
+                    lp,
+                    key,
+                    new.fire_ticks,
+                    new.invulnerable,
+                );
             }
             Target::Orb(id) => {
                 let Some(key) = entity_key_of(&lp.common.lv.store, id) else {
@@ -647,7 +678,12 @@ impl ServerGame<'_> {
                     return false;
                 };
                 o.no_gravity = new.no_gravity;
-                return self.set_store_fire_ticks(lp, key, new.fire_ticks);
+                return self.set_store_fire_and_invulnerable(
+                    lp,
+                    key,
+                    new.fire_ticks,
+                    new.invulnerable,
+                );
             }
             Target::Boat(id) => {
                 let Some(key) = entity_key_of(&lp.common.lv.store, id) else {
@@ -657,7 +693,12 @@ impl ServerGame<'_> {
                     return false;
                 };
                 b.no_gravity = new.no_gravity;
-                return self.set_store_fire_ticks(lp, key, new.fire_ticks);
+                return self.set_store_fire_and_invulnerable(
+                    lp,
+                    key,
+                    new.fire_ticks,
+                    new.invulnerable,
+                );
             }
             Target::Cart(id) => {
                 let Some(key) = entity_key_of(&lp.common.lv.store, id) else {
@@ -775,7 +816,12 @@ impl ServerGame<'_> {
                     return false;
                 };
                 r.silent = new.silent;
-                return self.set_store_fire_ticks(lp, key, new.fire_ticks);
+                return self.set_store_fire_and_invulnerable(
+                    lp,
+                    key,
+                    new.fire_ticks,
+                    new.invulnerable,
+                );
             }
             Target::Fangs(id) => {
                 let Some(key) = entity_key_of(&lp.common.lv.store, id) else {
@@ -784,7 +830,12 @@ impl ServerGame<'_> {
                 if !lp.common.lv.bodies.fangs.contains(key) {
                     return false;
                 }
-                return self.set_store_fire_ticks(lp, key, new.fire_ticks);
+                return self.set_store_fire_and_invulnerable(
+                    lp,
+                    key,
+                    new.fire_ticks,
+                    new.invulnerable,
+                );
             }
             Target::Eye(id) => {
                 let Some(key) = entity_key_of(&lp.common.lv.store, id) else {

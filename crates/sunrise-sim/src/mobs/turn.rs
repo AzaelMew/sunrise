@@ -18,7 +18,7 @@ use crate::store::classes_generated::{
     MannequinC, MannequinSlots, MobC, OcelotC, PigC, SheepC, SnowGolemC, TadpoleC, WardenC, WolfC,
     ZombieNautilusC,
 };
-use crate::store::cold::ColdBase;
+use crate::store::cold::{ColdBase, CustomName};
 use crate::store::entity_store::{FamilyBody, MobSpeciesSlots};
 use crate::store::key::Occupant;
 use crate::store::synced::family_slots::default_living_slots;
@@ -28,6 +28,7 @@ use crate::store::synced::types::{
 };
 use crate::store::synced::write::SyncedMut;
 use mod_api::EntityTypeKey;
+use std::sync::Arc;
 use sunrise_core::nbt::Tag;
 use sunrise_protocol::entity_data::Profile;
 
@@ -62,6 +63,8 @@ const D_MOB: u16 = 1 << 12;
 const D_SPECIES: u16 = 1 << 13;
 const D_AVATAR: u16 = 1 << 14;
 const D_ALL: u16 = (1 << 15) - 1;
+const D_ENTITY: u16 =
+    D_SHARED | D_AIR | D_NAME | D_NAME_VISIBLE | D_SILENT | D_NO_GRAVITY | D_FROZEN;
 
 /// The `Avatar` and `Mannequin` class slots of a mannequin (or a client's player replica).
 #[derive(Clone, Debug)]
@@ -76,7 +79,7 @@ struct AvatarWork {
 pub struct MobSyncedWork {
     shared_flags: u8,
     air: i32,
-    custom_name: Option<SlotComponent>,
+    custom_name: Option<Arc<CustomName>>,
     base_bits: u8,
     ticks_frozen: i32,
     pose: EntityPose,
@@ -86,7 +89,7 @@ pub struct MobSyncedWork {
     stingers: i32,
     sleeping_pos: Option<[i32; 3]>,
     mob_flags: u8,
-    species: Option<MobSpeciesSlots>,
+    species: Option<Arc<MobSpeciesSlots>>,
     avatar: Option<Box<AvatarWork>>,
     dirty: u16,
 }
@@ -136,7 +139,7 @@ impl MobSyncedWork {
         Some(Self {
             shared_flags: synced.shared_flags,
             air: synced.air,
-            custom_name: cold.custom_name().cloned().map(SlotComponent),
+            custom_name: cold.custom_name_arc().cloned(),
             base_bits: synced.bits,
             ticks_frozen: synced.ticks_frozen,
             pose: synced.pose,
@@ -146,7 +149,7 @@ impl MobSyncedWork {
             stingers: living.data_stinger_count_id,
             sleeping_pos: living.sleeping_pos_id,
             mob_flags: body.mob().map_or(0, |m| m.data_mob_flags_id as u8),
-            species: body.mob_species().cloned(),
+            species: body.mob_species_arc().cloned(),
             avatar: avatar_of(body),
             dirty: 0,
         })
@@ -169,7 +172,7 @@ impl MobSyncedWork {
             stingers: 0,
             sleeping_pos: None,
             mob_flags: 0,
-            species: body.mob_species().cloned(),
+            species: body.mob_species_arc().cloned(),
             avatar: avatar_of(&body),
             dirty: D_ALL,
         }
@@ -191,9 +194,37 @@ impl MobSyncedWork {
             work.set_no_gravity(true);
         }
         if let (Some(tables), Some(species)) = (variants, work.species.as_mut()) {
-            species.init_default_variants(tables);
+            Arc::make_mut(species).init_default_variants(tables);
         }
         work
+    }
+
+    /// Whether [`Self::write_back`] with a clean work set would change a derived slot of `m`'s stored body.
+    pub fn derived_needs_sync(m: &Mob, base: &EntityBase, body: &FamilyBody) -> bool {
+        let synced = base.synced();
+        if (synced.shared_flags & !HELD_SHARED) != derived_shared(m)
+            || synced.pose != EntityPose::from_id(pose_id(m))
+        {
+            return true;
+        }
+        if let Some(living) = body.living() {
+            if (living.data_living_entity_flags as u8) & !HELD_LIVING != using_item(m) {
+                return true;
+            }
+            if m.species() == Species::Villager
+                && living.sleeping_pos_id != villager::sleeping_pos(m)
+            {
+                return true;
+            }
+        }
+        body.mob_species()
+            .and_then(MobSpeciesSlots::ageable)
+            .is_some_and(|a| a.data_baby_id != m.is_baby())
+    }
+
+    /// Whether [`Self::write_back`] would change any stored slot: a setter ran or a derived slot moved.
+    pub fn needs_sync(&self, m: &Mob, base: &EntityBase, body: &FamilyBody) -> bool {
+        self.is_dirty() || Self::derived_needs_sync(m, base, body)
     }
 
     /// A read view of the working slots.
@@ -258,9 +289,10 @@ impl MobSyncedWork {
     }
     /// Sets the custom-name component slot (`name_component` builds a plain name's).
     pub fn set_custom_name(&mut self, v: Option<SlotComponent>) {
-        let changed = self.custom_name != v;
-        self.custom_name = v;
-        self.mark(D_NAME, changed);
+        if self.custom_name.as_deref() != v.as_ref().map(|c| &c.0) {
+            self.custom_name = v.map(|c| Arc::new(c.0));
+            self.mark(D_NAME, true);
+        }
     }
     /// Sets the custom-name-visible slot.
     pub fn set_name_visible(&mut self, v: bool) {
@@ -326,18 +358,27 @@ impl MobSyncedWork {
     }
     /// Sets the age-locked slot on an ageable mob or tadpole; false when the kind has no such slot.
     pub fn set_age_locked(&mut self, v: bool) -> bool {
-        let Some(species) = self.species.as_mut() else {
+        let Some(had) = self
+            .species
+            .as_deref()
+            .and_then(MobSpeciesSlots::age_locked)
+        else {
             return false;
         };
-        let had = species.age_locked();
-        let set = species.set_age_locked(v);
-        self.mark(D_SPECIES, set && had != Some(v));
+        if had == v {
+            return true;
+        }
+        let set = self
+            .species
+            .as_mut()
+            .is_some_and(|species| Arc::make_mut(species).set_age_locked(v));
+        self.mark(D_SPECIES, set);
         set
     }
     /// The species class slots (S-pure fields through the `MobSpeciesSlots` helpers); marks them for write-back.
     pub fn species_mut(&mut self) -> Option<&mut MobSpeciesSlots> {
         self.dirty |= D_SPECIES;
-        self.species.as_mut()
+        self.species.as_mut().map(Arc::make_mut)
     }
 
     fn avatar_mut(&mut self) -> Option<&mut AvatarWork> {
@@ -422,7 +463,7 @@ impl MobSyncedWork {
         synced.bits = self.base_bits;
         synced.ticks_frozen = self.ticks_frozen;
         synced.pose = EntityPose::from_id(pose_id(m));
-        cold.custom_name = self.custom_name.clone().map(|name| Box::new(name.0));
+        cold.set_custom_name_arc(self.custom_name.clone());
         let living_flags = ((self.living_flags & HELD_LIVING) | using_item(m)) as i8;
         match body {
             FamilyBody::Mob(b) => {
@@ -433,10 +474,17 @@ impl MobSyncedWork {
                     .init_stinger_count(self.stingers)
                     .init_sleeping_pos(villager::sleeping_pos(m).or(self.sleeping_pos))
                     .init_mob_flags(self.mob_flags as i8);
-                if let (Some(to), Some(from)) = (built.species_mut(), self.species.as_ref()) {
-                    *to = from.clone();
+                if built.species().is_some()
+                    && let Some(from) = &self.species
+                {
+                    built.set_species_arc(Some(Arc::clone(from)));
                 }
-                if let Some(species) = built.species_mut() {
+                if built
+                    .species()
+                    .and_then(MobSpeciesSlots::is_baby)
+                    .is_some_and(|baby| baby != m.is_baby())
+                    && let Some(species) = built.species_mut()
+                {
                     let _ = species.set_baby(m.is_baby());
                 }
                 *b = built;
@@ -615,7 +663,7 @@ impl<'a> MobSyncedRef<'a> {
     pub fn custom_name(self) -> Option<&'a Tag> {
         match self {
             Self::Stored { cold, .. } => cold.custom_name(),
-            Self::Working(w) => w.custom_name.as_ref().map(|name| &name.0),
+            Self::Working(w) => w.custom_name.as_deref(),
         }
     }
     /// Custom-name-visible slot.
@@ -714,7 +762,7 @@ impl<'a> MobSyncedRef<'a> {
     pub fn species(self) -> Option<&'a MobSpeciesSlots> {
         match self {
             Self::Stored { body, .. } => body.mob_species(),
-            Self::Working(w) => w.species.as_ref(),
+            Self::Working(w) => w.species.as_deref(),
         }
     }
     /// `Avatar.getMainArm` is the left arm; false without avatar slots.
@@ -821,20 +869,22 @@ fn write_mob<O: Occupant>(work: Option<&MobSyncedWork>, m: &Mob, synced: &mut Sy
     let dirty = work.map_or(0, |w| w.dirty);
     let held = |bit: u16| dirty & bit != 0;
     if let Some(mut v) = synced.view::<EntityC>() {
+        let stored = v.get(EntityC::DATA_SHARED_FLAGS_ID);
         let kept = match work {
             Some(w) if held(D_SHARED) => w.shared_flags,
-            _ => v.get(EntityC::DATA_SHARED_FLAGS_ID) as u8,
+            _ => stored as u8,
         } & HELD_SHARED;
-        let _ = v.set(
-            EntityC::DATA_SHARED_FLAGS_ID,
-            (kept | derived_shared(m)) as i8,
-        );
-        if let Some(w) = work {
+        let want_shared = (kept | derived_shared(m)) as i8;
+        if stored != want_shared {
+            let _ = v.set(EntityC::DATA_SHARED_FLAGS_ID, want_shared);
+        }
+        if let Some(w) = work.filter(|_| held(D_ENTITY & !D_SHARED)) {
             if held(D_AIR) {
                 let _ = v.set(EntityC::DATA_AIR_SUPPLY_ID, w.air);
             }
             if held(D_NAME) {
-                let _ = v.set(EntityC::DATA_CUSTOM_NAME, w.custom_name.clone());
+                let name = w.custom_name.as_deref().cloned().map(SlotComponent);
+                let _ = v.set(EntityC::DATA_CUSTOM_NAME, name);
             }
             if held(D_NAME_VISIBLE) {
                 let _ = v.set(EntityC::DATA_CUSTOM_NAME_VISIBLE, w.name_visible());
@@ -849,17 +899,21 @@ fn write_mob<O: Occupant>(work: Option<&MobSyncedWork>, m: &Mob, synced: &mut Sy
                 let _ = v.set(EntityC::DATA_TICKS_FROZEN, w.ticks_frozen);
             }
         }
-        let _ = v.set(EntityC::DATA_POSE, SlotPose(pose_id(m)));
+        let want_pose = SlotPose(pose_id(m));
+        if v.get(EntityC::DATA_POSE) != want_pose {
+            let _ = v.set(EntityC::DATA_POSE, want_pose);
+        }
     }
     if let Some(mut v) = synced.view::<LivingEntityC>() {
+        let stored = v.get(LivingEntityC::DATA_LIVING_ENTITY_FLAGS);
         let kept = match work {
             Some(w) if held(D_LIVING) => w.living_flags,
-            _ => v.get(LivingEntityC::DATA_LIVING_ENTITY_FLAGS) as u8,
+            _ => stored as u8,
         } & HELD_LIVING;
-        let _ = v.set(
-            LivingEntityC::DATA_LIVING_ENTITY_FLAGS,
-            (kept | using_item(m)) as i8,
-        );
+        let want_living = (kept | using_item(m)) as i8;
+        if stored != want_living {
+            let _ = v.set(LivingEntityC::DATA_LIVING_ENTITY_FLAGS, want_living);
+        }
         if let Some(w) = work {
             if held(D_HEALTH) {
                 let _ = v.set(LivingEntityC::DATA_HEALTH_ID, w.health.max(0.0));
@@ -875,7 +929,10 @@ fn write_mob<O: Occupant>(work: Option<&MobSyncedWork>, m: &Mob, synced: &mut Sy
             }
         }
         if m.species() == Species::Villager {
-            let _ = v.set(LivingEntityC::SLEEPING_POS_ID, villager::sleeping_pos(m));
+            let want_sleep = villager::sleeping_pos(m);
+            if v.get(LivingEntityC::SLEEPING_POS_ID) != want_sleep {
+                let _ = v.set(LivingEntityC::SLEEPING_POS_ID, want_sleep);
+            }
         }
     }
     if let Some(w) = work.filter(|_| held(D_MOB))
@@ -883,12 +940,14 @@ fn write_mob<O: Occupant>(work: Option<&MobSyncedWork>, m: &Mob, synced: &mut Sy
     {
         let _ = v.set(MobC::DATA_MOB_FLAGS_ID, w.mob_flags as i8);
     }
-    if let Some(mut v) = synced.view::<AgeableMobC>() {
+    if let Some(mut v) = synced.view::<AgeableMobC>()
+        && v.get(AgeableMobC::DATA_BABY_ID) != m.is_baby()
+    {
         let _ = v.set(AgeableMobC::DATA_BABY_ID, m.is_baby());
     }
     if let Some(species) = work
         .filter(|_| held(D_SPECIES))
-        .and_then(|w| w.species.as_ref())
+        .and_then(|w| w.species.as_deref())
     {
         write_species(species, synced);
     }
@@ -1453,7 +1512,6 @@ mod tests {
     use crate::store::synced::types::SyncedHeader;
     use mod_api::__private::entity_types as vt;
     use mod_api::EntityId;
-    use std::sync::Arc;
     use sunrise_core::LevelKey;
     use sunrise_core::geometry::Vec3;
 

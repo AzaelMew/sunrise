@@ -728,21 +728,7 @@ impl crate::game::ServerGame<'_> {
                             return None;
                         };
                         let key = self.mob_key_by_id(lp, id)?;
-                        let (draw, synced) = {
-                            let random = lp.common.lv.store.random_mut(key)?;
-                            let draw = random.next_float();
-                            (
-                                draw,
-                                sunrise_core::random::LegacyRandom::from((
-                                    random.state(),
-                                    random.cached_gaussian(),
-                                )),
-                            )
-                        };
-                        if let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) {
-                            mob.random = synced;
-                        }
-                        draw
+                        lp.common.lv.bodies.mobs.get_mut(key)?.random.next_float()
                     }
                     None => lp.common.pl.player.as_mut()?.random.next_float(),
                 };

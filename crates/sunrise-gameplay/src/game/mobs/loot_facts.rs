@@ -1,9 +1,13 @@
 //! The server's loot operands: generation sources, level reads, entity projections and the disjoint splitter.
 
+use super::commands::Target;
+use super::entity_io::inspect_entity_nbt;
 use crate::game::ServerGame;
+use crate::game::loot_rolls::{Subject, SubjectReads};
 use crate::game::server_side::ServerTurn;
 use crate::game::server_side::levels::LevelId;
 use crate::game::server_side::player_resolve::PlayerView;
+use crate::game::server_side::players::PlayerKey;
 use mod_api::__private::entity_types as vt;
 use mod_api::EntityId;
 use std::cell::OnceCell;
@@ -18,7 +22,6 @@ use sunrise_core::position::BlockPos;
 use sunrise_game_data::registries::Registries;
 use sunrise_game_data::tags::TagGeneration;
 use sunrise_gameplay_common::game::advancements_common::TagSources;
-use sunrise_gameplay_common::game::container_loot_level::OwnedNbt;
 use sunrise_gameplay_common::game::global_loot_modifiers::root_caps_with;
 use sunrise_gameplay_common::game::location_world::{LevelLocation, LocationRefs};
 use sunrise_gameplay_common::game::scoreboard_common::ScoreState;
@@ -40,6 +43,7 @@ use sunrise_level::loot_caps::{
 };
 use sunrise_level::world::World;
 use sunrise_sim::crafting::Recipes;
+use sunrise_sim::lan::player_record::PlayerBody;
 use sunrise_sim::mobs::ai::brain_target;
 use sunrise_sim::mobs::variants::VariantTables;
 use sunrise_sim::mobs::{Mob, Species, Who, drops, raider};
@@ -54,7 +58,7 @@ use sunrise_world::loot::access::{
     LootEntityFacts, LootEntityReads, LootError, LootNbtRead, LootSlotSource, MapId, MapSpec,
     SlotRange, WeatherFacts,
 };
-use sunrise_world::loot::bind::{GenerationSources, LootGeneration, LootRegistry};
+use sunrise_world::loot::bind::{GenerationSources, LootGeneration, LootReadNeeds, LootRegistry};
 use sunrise_world::loot::global_modifiers::GlobalLootModifiers;
 use sunrise_world::loot::kinds::RegistryKind;
 use sunrise_world::loot::{LootStackAccess, copy::StorageData};
@@ -372,6 +376,7 @@ fn state_definition(
     built
 }
 
+#[derive(Clone, Debug)]
 struct StoredCompound(Compound);
 
 impl LootNbtRead for StoredCompound {
@@ -841,13 +846,230 @@ fn cached_slot(
         .map(|candidate| candidate as &dyn LootStackAccess)
 }
 
-/// What every store entity projection of one roll reads: the level, the tag rows, the scoreboard and the variant tables.
+/// What every entity projection of one roll reads: the level, the tag rows, the scoreboard, the variant tables and the roll's capture.
 #[derive(Clone, Copy)]
 pub(in crate::game) struct EntityReadScope<'a> {
     pub level: &'a CommonLevel,
     pub tags: &'a TagGeneration,
     pub scores: &'a ScoreState,
     pub variants: &'a VariantTables,
+    /// `None` for a read that took no capture: its entities answer no saved NBT and its related players no reads.
+    pub capture: Option<&'a RollCapture>,
+}
+
+/// Seats a capture follows from a subject, so a predicate nests this deep at most.
+const SEAT_DEPTH: usize = 8;
+
+/// One player a roll reads: the loot snapshot of the record and its saved compound.
+#[derive(Default)]
+struct CapturedPlayer {
+    snapshot: Option<OwnedPlayerSnapshot>,
+    nbt: Option<StoredCompound>,
+}
+
+/// What a roll reads that only the whole game can build, taken before the roll borrows it: saved compounds, and the players that ride, are ridden or are targeted.
+#[derive(Default)]
+pub(in crate::game) struct RollCapture {
+    acting: Option<PlayerBody>,
+    entities: FxHashMap<EntityKey, StoredCompound>, // LOOKUP
+    players: FxHashMap<PlayerBody, CapturedPlayer>, // LOOKUP
+}
+
+impl RollCapture {
+    fn entity_nbt(&self, key: EntityKey) -> Option<&StoredCompound> {
+        self.entities.get(&key)
+    }
+
+    fn player_nbt(&self, body: PlayerBody) -> Option<&StoredCompound> {
+        self.players.get(&body)?.nbt.as_ref()
+    }
+
+    fn player(&self, body: PlayerBody) -> Option<&OwnedPlayerSnapshot> {
+        self.players.get(&body)?.snapshot.as_ref()
+    }
+}
+
+/// The saved compound of the player body `body`, as the capture of `scope` holds it.
+fn captured_nbt<'a>(
+    scope: EntityReadScope<'a>,
+    body: Option<PlayerBody>,
+) -> Option<&'a StoredCompound> {
+    scope.capture?.player_nbt(body?)
+}
+
+/// The body of the record a view resolves, `None` for a record with no body now.
+fn player_body(player: &PlayerView<'_>) -> Option<PlayerBody> {
+    player.target.live?;
+    let guard = player.body().body.current_guard()?;
+    Some(PlayerBody {
+        key: player.key(),
+        guard,
+    })
+}
+
+/// What `rider` rides, as the level's riding graph holds it.
+fn vehicle_seat(level: &CommonLevel, rider: ServerOccupant) -> Option<ServerOccupant> {
+    level.store.riding().vehicle_of(rider)
+}
+
+/// The first seat of `vehicle`, as `Entity.getFirstPassenger` reads it.
+fn passenger_seat(level: &CommonLevel, vehicle: ServerOccupant) -> Option<ServerOccupant> {
+    level.store.riding().first_passenger(vehicle)
+}
+
+/// `Mob.getTarget` of the mob `key`; `Who::Player` carries no player, so it names the acting one, as `Target::Player` does.
+fn target_seat(
+    level: &CommonLevel,
+    key: EntityKey,
+    acting: Option<PlayerBody>,
+) -> Option<ServerOccupant> {
+    let mob = level.bodies.mobs.get(key)?;
+    let base = level.store.base(key)?;
+    match brain_target(mob, base).unwrap_or(mob.ai.target)? {
+        Who::Player => acting.map(ServerOccupant::Player),
+        Who::Mob(id) => level.store.by_id(EntityId::new(id)?),
+    }
+}
+
+/// The reads of whatever occupies `seat`: a live store entity, or a player the capture holds.
+fn related_reads<'a>(
+    scope: EntityReadScope<'a>,
+    seat: Option<ServerOccupant>,
+) -> Option<Box<SubjectReads<'a>>> {
+    let reads = match seat? {
+        ServerOccupant::Entity(key) => {
+            let baby = scope
+                .level
+                .bodies
+                .mobs
+                .get(key)
+                .is_some_and(|mob| mob.is_baby());
+            SubjectReads::Store(StoreEntityReads::new(scope, key, baby)?)
+        }
+        ServerOccupant::Player(body) => {
+            SubjectReads::Player(scope.capture?.player(body)?.reads(scope))
+        }
+    };
+    Some(Box::new(reads))
+}
+
+impl ServerGame<'_> {
+    /// The target `key`'s record answers to, `None` for a record no target names.
+    fn player_target(&self, key: PlayerKey) -> Option<Target> {
+        if key == self.server.players.actor().unwrap_or(PlayerKey::CONSOLE) {
+            return Some(Target::Player);
+        }
+        self.player_key_row(key)
+            .map(|guest| Target::Guest(guest.conn))
+    }
+
+    /// What a roll of `table` reads past its entities' live facts, with the global modifiers every root runs; a table the roll cannot find reads nothing, as the roll fails first.
+    pub(in crate::game) fn table_read_needs(&self, table: &str) -> LootReadNeeds {
+        let Some(tables) = self.server.world_tables.0.as_ref() else {
+            return LootReadNeeds::NONE;
+        };
+        let generation = server_items(&self.common, tables).loot_generation();
+        let Some(id) = Identifier::parse(table)
+            .ok()
+            .and_then(|id| generation.table_id(&id))
+        else {
+            return LootReadNeeds::NONE;
+        };
+        generation
+            .table_read_needs(id)
+            .union(tables.loot.global_modifiers().read_needs())
+    }
+
+    /// The capture of a roll over `subjects` that reads `needs`: saved compounds only for `NBT`, and the seats they ride, carry and target, down to `SEAT_DEPTH`, only for `RELATIONS`.
+    pub(in crate::game) fn capture_roll<'s>(
+        &mut self,
+        lp: &mut ServerTurn,
+        needs: LootReadNeeds,
+        subjects: impl IntoIterator<Item = &'s Subject>,
+    ) -> RollCapture {
+        let mut capture = RollCapture {
+            acting: self.server_acting_body(lp),
+            ..RollCapture::default()
+        };
+        if needs.is_empty() {
+            return capture;
+        }
+        let relations = needs.needs_relations();
+        let mut seats: Vec<(ServerOccupant, usize)> = Vec::new();
+        for subject in subjects {
+            match subject {
+                Subject::Store { key, .. } => seats.push((ServerOccupant::Entity(*key), 0)),
+                Subject::Player(snapshot) => {
+                    if let Some(body) = snapshot.body {
+                        if relations {
+                            capture.players.entry(body).or_default().snapshot =
+                                Some(snapshot.clone());
+                        }
+                        seats.push((ServerOccupant::Player(body), 0));
+                    }
+                }
+            }
+        }
+        let mut seen: FxHashSet<ServerOccupant> = FxHashSet::default(); // LOOKUP
+        while let Some((seat, depth)) = seats.pop() {
+            if !seen.insert(seat) {
+                continue;
+            }
+            if needs.needs_nbt() {
+                self.capture_saved(lp, seat, &mut capture);
+            }
+            if !relations {
+                continue;
+            }
+            if let ServerOccupant::Player(body) = seat {
+                let held = capture.players.entry(body).or_default();
+                if held.snapshot.is_none() {
+                    held.snapshot = match self.player_loot_subject(lp, body.key) {
+                        Some(Subject::Player(snapshot)) => Some(snapshot),
+                        _ => None,
+                    };
+                }
+            }
+            if depth < SEAT_DEPTH {
+                let level = &lp.common.lv;
+                let target = match seat {
+                    ServerOccupant::Entity(key) => target_seat(level, key, capture.acting),
+                    ServerOccupant::Player(_) => None,
+                };
+                let related = [
+                    vehicle_seat(level, seat),
+                    passenger_seat(level, seat),
+                    target,
+                ];
+                seats.extend(related.into_iter().flatten().map(|seat| (seat, depth + 1)));
+            }
+        }
+        capture
+    }
+
+    /// The saved compound of whatever occupies `seat`, as `/data get` reads it.
+    fn capture_saved(
+        &mut self,
+        lp: &mut ServerTurn,
+        seat: ServerOccupant,
+        capture: &mut RollCapture,
+    ) {
+        match seat {
+            ServerOccupant::Entity(key) => {
+                if let Some(Tag::Compound(nbt)) = inspect_entity_nbt(self, lp, key, false) {
+                    capture.entities.insert(key, StoredCompound(nbt));
+                }
+            }
+            ServerOccupant::Player(body) => {
+                let target = self.player_target(body.key);
+                let nbt = target.and_then(|target| self.entity_tag_in_level(lp, target, false));
+                capture.players.entry(body).or_default().nbt = match nbt {
+                    Some(Tag::Compound(nbt)) => Some(StoredCompound(nbt)),
+                    _ => None,
+                };
+            }
+        }
+    }
 }
 
 /// `LootEntityFacts` of one live store entity, projected from its `EntityBase` and body; the scoreboard holder is its UUID text.
@@ -861,10 +1083,9 @@ pub(in crate::game) struct StoreEntityReads<'a> {
     baby: bool,
     holder: HolderScores<'a>,
     gear: [OnceCell<Option<LootCandidate>>; EquipmentSlot::ALL.len()],
-    vehicle: OnceCell<Option<Box<StoreEntityReads<'a>>>>,
-    passenger: OnceCell<Option<Box<StoreEntityReads<'a>>>>,
-    targeted: OnceCell<Option<Box<StoreEntityReads<'a>>>>,
-    nbt: Option<OwnedNbt>,
+    vehicle: OnceCell<Option<Box<SubjectReads<'a>>>>,
+    passenger: OnceCell<Option<Box<SubjectReads<'a>>>>,
+    targeted: OnceCell<Option<Box<SubjectReads<'a>>>>,
 }
 
 impl<'a> StoreEntityReads<'a> {
@@ -895,28 +1116,7 @@ impl<'a> StoreEntityReads<'a> {
             vehicle: OnceCell::new(),
             passenger: OnceCell::new(),
             targeted: OnceCell::new(),
-            nbt: None,
         })
-    }
-
-    /// The entity's `saveWithoutId`, captured by a caller that may encode it before the roll.
-    #[must_use]
-    #[allow(dead_code)]
-    pub(in crate::game) fn with_nbt(mut self, nbt: Compound) -> Self {
-        self.nbt = Some(OwnedNbt(nbt));
-        self
-    }
-
-    fn related(&self, occupant: Option<ServerOccupant>) -> Option<Box<Self>> {
-        let key = occupant?.entity_key()?;
-        let baby = self
-            .scope
-            .level
-            .bodies
-            .mobs
-            .get(key)
-            .is_some_and(|mob| mob.is_baby());
-        Self::new(self.scope, key, baby).map(Box::new)
     }
 
     pub(in crate::game) fn facts(&self) -> LootEntityFacts<'_> {
@@ -1021,38 +1221,39 @@ impl LootEntityReads for StoreEntityReads<'_> {
     fn vehicle(&self) -> Option<LootEntityFacts<'_>> {
         self.vehicle
             .get_or_init(|| {
-                let riding = self.scope.level.store.riding();
-                self.related(riding.vehicle_of(ServerOccupant::Entity(self.key)))
+                let seat = vehicle_seat(self.scope.level, ServerOccupant::Entity(self.key));
+                related_reads(self.scope, seat)
             })
             .as_deref()
-            .map(StoreEntityReads::facts)
+            .map(SubjectReads::facts)
     }
 
     fn passenger(&self) -> Option<LootEntityFacts<'_>> {
         self.passenger
             .get_or_init(|| {
-                let riding = self.scope.level.store.riding();
-                self.related(riding.first_passenger(ServerOccupant::Entity(self.key)))
+                let seat = passenger_seat(self.scope.level, ServerOccupant::Entity(self.key));
+                related_reads(self.scope, seat)
             })
             .as_deref()
-            .map(StoreEntityReads::facts)
+            .map(SubjectReads::facts)
     }
 
     fn targeted(&self) -> Option<LootEntityFacts<'_>> {
         self.targeted
             .get_or_init(|| {
-                let mob = self.mob?;
-                let Who::Mob(id) = brain_target(mob, self.base).unwrap_or(mob.ai.target)? else {
-                    return None;
-                };
-                self.related(self.scope.level.store.by_id(EntityId::new(id)?))
+                let acting = self.scope.capture.and_then(|capture| capture.acting);
+                let seat = target_seat(self.scope.level, self.key, acting);
+                related_reads(self.scope, seat)
             })
             .as_deref()
-            .map(StoreEntityReads::facts)
+            .map(SubjectReads::facts)
     }
 
     fn nbt(&self) -> Option<&dyn LootNbtRead> {
-        self.nbt.as_ref().map(|nbt| nbt as &dyn LootNbtRead)
+        let capture = self.scope.capture?;
+        capture
+            .entity_nbt(self.key)
+            .map(|nbt| nbt as &dyn LootNbtRead)
     }
 
     fn slots(&self, _range: SlotRange) -> &dyn LootSlotSource {
@@ -1079,31 +1280,38 @@ impl LootEntityReads for StoreEntityReads<'_> {
 
 /// `LootEntityFacts` of one resolved player record, projected by its `PlayerView`; the scoreboard holder is the player's name.
 pub(in crate::game) struct PlayerLootReads<'a> {
+    body: Option<PlayerBody>,
     player: PlayerView<'a>,
+    scope: EntityReadScope<'a>,
     row: EntityTypeRow,
     console_uuid: Option<[i32; 4]>,
     holder: HolderScores<'a>,
     slots: SlotCache,
+    vehicle: OnceCell<Option<Box<SubjectReads<'a>>>>,
+    passenger: OnceCell<Option<Box<SubjectReads<'a>>>>,
 }
 
 impl<'a> PlayerLootReads<'a> {
-    /// `None` when `tags` has no entity row for the player type.
+    /// `None` when the tags of `scope` have no entity row for the player type.
     pub(in crate::game) fn new(
         player: PlayerView<'a>,
-        tags: &TagGeneration,
-        scores: &'a ScoreState,
+        scope: EntityReadScope<'a>,
         holder: &str,
         console_uuid: Option<[i32; 4]>,
     ) -> Option<Self> {
         Some(Self {
+            body: player_body(&player),
             player,
-            row: tags.entity_row(vt::PLAYER)?,
+            scope,
+            row: scope.tags.entity_row(vt::PLAYER)?,
             console_uuid,
             holder: HolderScores {
-                scores,
+                scores: scope.scores,
                 name: holder.to_owned(),
             },
             slots: OnceCell::new(),
+            vehicle: OnceCell::new(),
+            passenger: OnceCell::new(),
         })
     }
 
@@ -1146,11 +1354,23 @@ impl LootEntityReads for PlayerLootReads<'_> {
     }
 
     fn vehicle(&self) -> Option<LootEntityFacts<'_>> {
-        None
+        self.vehicle
+            .get_or_init(|| {
+                let seat = vehicle_seat(self.scope.level, ServerOccupant::Player(self.body?));
+                related_reads(self.scope, seat)
+            })
+            .as_deref()
+            .map(SubjectReads::facts)
     }
 
     fn passenger(&self) -> Option<LootEntityFacts<'_>> {
-        None
+        self.passenger
+            .get_or_init(|| {
+                let seat = passenger_seat(self.scope.level, ServerOccupant::Player(self.body?));
+                related_reads(self.scope, seat)
+            })
+            .as_deref()
+            .map(SubjectReads::facts)
     }
 
     fn targeted(&self) -> Option<LootEntityFacts<'_>> {
@@ -1158,7 +1378,7 @@ impl LootEntityReads for PlayerLootReads<'_> {
     }
 
     fn nbt(&self) -> Option<&dyn LootNbtRead> {
-        None
+        captured_nbt(self.scope, self.body).map(|nbt| nbt as &dyn LootNbtRead)
     }
 
     fn slots(&self, _range: SlotRange) -> &dyn LootSlotSource {
@@ -1186,6 +1406,7 @@ pub(in crate::game) struct OwnedPlayerSnapshot {
     pub pos: Vec3,
     pub flags: EntityFlagFacts,
     pub holder: String,
+    body: Option<PlayerBody>,
     effects: Vec<(Identifier, EffectFacts)>,
     slots: Box<[Option<LootCandidate>]>,
     profile: Option<Tag>,
@@ -1228,6 +1449,7 @@ impl OwnedPlayerSnapshot {
             pos: facts.pos,
             flags: facts.flags,
             holder: holder.to_owned(),
+            body: player_body(player),
             effects,
             slots: player_slot_ids()
                 .map(|slot| {
@@ -1240,18 +1462,24 @@ impl OwnedPlayerSnapshot {
         })
     }
 
-    pub(in crate::game) fn reads<'a>(&'a self, scores: &'a ScoreState) -> OwnedPlayerReads<'a> {
+    pub(in crate::game) fn reads<'a>(&'a self, scope: EntityReadScope<'a>) -> OwnedPlayerReads<'a> {
         OwnedPlayerReads {
             snapshot: self,
-            scores,
+            scope,
+            nbt: captured_nbt(scope, self.body),
+            vehicle: OnceCell::new(),
+            passenger: OnceCell::new(),
         }
     }
 }
 
-/// `LootEntityReads` pairing an `OwnedPlayerSnapshot` with live `ScoreState` during a loaned roll.
+/// `LootEntityReads` pairing an `OwnedPlayerSnapshot` with the live level, `ScoreState` and capture of a loaned roll.
 pub(in crate::game) struct OwnedPlayerReads<'a> {
     snapshot: &'a OwnedPlayerSnapshot,
-    scores: &'a ScoreState,
+    scope: EntityReadScope<'a>,
+    nbt: Option<&'a StoredCompound>,
+    vehicle: OnceCell<Option<Box<SubjectReads<'a>>>>,
+    passenger: OnceCell<Option<Box<SubjectReads<'a>>>>,
 }
 
 impl OwnedPlayerReads<'_> {
@@ -1301,11 +1529,25 @@ impl LootEntityReads for OwnedPlayerReads<'_> {
     }
 
     fn vehicle(&self) -> Option<LootEntityFacts<'_>> {
-        None
+        self.vehicle
+            .get_or_init(|| {
+                let body = self.snapshot.body?;
+                let seat = vehicle_seat(self.scope.level, ServerOccupant::Player(body));
+                related_reads(self.scope, seat)
+            })
+            .as_deref()
+            .map(SubjectReads::facts)
     }
 
     fn passenger(&self) -> Option<LootEntityFacts<'_>> {
-        None
+        self.passenger
+            .get_or_init(|| {
+                let body = self.snapshot.body?;
+                let seat = passenger_seat(self.scope.level, ServerOccupant::Player(body));
+                related_reads(self.scope, seat)
+            })
+            .as_deref()
+            .map(SubjectReads::facts)
     }
 
     fn targeted(&self) -> Option<LootEntityFacts<'_>> {
@@ -1313,7 +1555,7 @@ impl LootEntityReads for OwnedPlayerReads<'_> {
     }
 
     fn nbt(&self) -> Option<&dyn LootNbtRead> {
-        None
+        self.nbt.map(|nbt| nbt as &dyn LootNbtRead)
     }
 
     fn slots(&self, _range: SlotRange) -> &dyn LootSlotSource {
@@ -1321,14 +1563,16 @@ impl LootEntityReads for OwnedPlayerReads<'_> {
     }
 
     fn team(&self) -> Option<&str> {
-        self.scores
+        self.scope
+            .scores
             .board
             .players_team(&self.snapshot.holder)
             .map(|team| team.name.as_str())
     }
 
     fn score(&self, objective: &str) -> Option<i32> {
-        self.scores
+        self.scope
+            .scores
             .board
             .score(&self.snapshot.holder, objective)
             .map(|score| score.value)
@@ -1366,13 +1610,31 @@ impl<'a> LootOperands<'a> {
         self.scores
     }
 
-    /// The level reads a store entity projection of this roll answers from.
+    /// The level reads an entity projection of this roll answers from, with no capture taken.
     pub(in crate::game) fn entity_scope(&self) -> EntityReadScope<'a> {
         EntityReadScope {
             level: self.level,
             tags: self.tags,
             scores: self.scores,
             variants: self.variants,
+            capture: None,
+        }
+    }
+
+    /// [`Self::entity_scope`] over the `capture` the roll took before it borrowed the game.
+    pub(in crate::game) fn entity_scope_with<'c>(
+        &self,
+        capture: &'c RollCapture,
+    ) -> EntityReadScope<'c>
+    where
+        'a: 'c,
+    {
+        EntityReadScope {
+            level: self.level,
+            tags: self.tags,
+            scores: self.scores,
+            variants: self.variants,
+            capture: Some(capture),
         }
     }
 
@@ -1613,4 +1875,229 @@ pub(in crate::game) fn level_id_for_loan(
     lp: &ServerTurn,
 ) -> Option<LevelId> {
     LevelId::loaded(lp, game, lp.common.lv.dim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::loot_rolls::EntityRoll;
+    use crate::game::native_entity_refs::tests::{bind_local_player, run_fresh_cases, with_game};
+    use crate::game::server_side::creatures_server::vehicle_loot_tests::{
+        install_loot, spawn_boat,
+    };
+
+    const CHILD: &str = "SUNRISE_TEST_LOOT_FACTS_CHILD";
+
+    const NBT_TABLE: &str = r#"{"pools":[
+        {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}],
+         "condition":{"type":"minecraft:entity_properties","entity":"this",
+            "predicate":{"minecraft:nbt":"{Silent:1b}"}}},
+        {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}],
+         "condition":{"type":"minecraft:entity_properties","entity":"this",
+            "predicate":{"minecraft:entity_type":"minecraft:player","minecraft:nbt":"{XpLevel:0}"}}},
+        {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:paper",
+            "modifier":{"type":"minecraft:sequence","functions":[
+                {"type":"minecraft:copy_name","source":"this"},
+                {"type":"minecraft:copy_custom_data","source":"this","ops":[
+                    {"source":"Silent","target":"loud","op":"replace"}]}]}}]}
+    ]}"#;
+
+    const SEATS_TABLE: &str = r#"{"pools":[
+        {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}],
+         "condition":{"type":"minecraft:entity_properties","entity":"this",
+            "predicate":{"minecraft:vehicle":{"minecraft:entity_type":"minecraft:oak_boat"}}}},
+        {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}],
+         "condition":{"type":"minecraft:entity_properties","entity":"this",
+            "predicate":{"minecraft:passenger":{"minecraft:entity_type":"minecraft:player"}}}},
+        {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:gold_ingot"}],
+         "condition":{"type":"minecraft:entity_properties","entity":"this",
+            "predicate":{"minecraft:targeted_entity":{"minecraft:entity_type":"minecraft:player"}}}}
+    ]}"#;
+
+    fn files(table: &str) -> Vec<(String, Vec<Vec<u8>>)> {
+        vec![(
+            "loot_table/test:facts".to_owned(),
+            vec![table.as_bytes().to_vec()],
+        )]
+    }
+
+    fn roll(game: &mut ServerGame<'_>, lp: &mut ServerTurn, this: Target) -> Vec<ItemStack> {
+        let subject = game
+            .loot_subject(lp, this)
+            .expect("the target is a loot subject");
+        let roll = EntityRoll {
+            table: "test:facts",
+            this: Some(&subject),
+            ..Default::default()
+        };
+        game.roll_entity_loot(lp, &roll).expect("the table rolls")
+    }
+
+    fn items(stacks: &[ItemStack]) -> Vec<&str> {
+        stacks.iter().map(|stack| &*stack.item).collect()
+    }
+
+    fn summon_zombie(game: &mut ServerGame<'_>, lp: &mut ServerTurn, at: f64, nbt: &str) -> Target {
+        game.summon_with_nbt(lp, "minecraft:zombie", [at, 100.0, 0.5], nbt)
+            .unwrap()
+            .expect("the zombie is summoned")
+    }
+
+    /// A roll reads the saved NBT of its subject: `nbt`, `copy_name` and `copy_custom_data` of a mob, and `nbt` of the player.
+    #[test]
+    #[ignore = "daily"]
+    fn a_roll_reads_the_saved_nbt_of_entity_and_player_subjects() {
+        if run_fresh_cases(
+            "game::server_side::loot_facts::tests::a_roll_reads_the_saved_nbt_of_entity_and_player_subjects",
+            CHILD,
+            &["nbt"],
+        ) {
+            return;
+        }
+        mod_platform::__private::test_platform::install();
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                install_loot(game, &files(NBT_TABLE));
+                let loud = summon_zombie(game, lp, 0.5, r#"{Silent:1b,CustomName:"Bob"}"#);
+                let quiet = summon_zombie(game, lp, 4.5, "{}");
+
+                let stacks = roll(game, lp, loud);
+                assert_eq!(items(&stacks), ["minecraft:diamond", "minecraft:paper"]);
+                assert_eq!(stacks[1].custom_name().as_deref(), Some("Bob"));
+                assert_eq!(
+                    stacks[1]
+                        .custom_data()
+                        .and_then(|data| data.get_str("loud")),
+                    Some(&Tag::Byte(1))
+                );
+
+                let stacks = roll(game, lp, quiet);
+                assert_eq!(items(&stacks), ["minecraft:paper"]);
+                assert_eq!(stacks[0].custom_name(), None);
+
+                let stacks = roll(game, lp, Target::Player);
+                assert_eq!(items(&stacks), ["minecraft:emerald", "minecraft:paper"]);
+            })
+        });
+    }
+
+    /// A roll captures only what its table reads: nothing, the subject's own compound for `nbt`, its seats' snapshots for relations.
+    fn assert_capture_roll_gating(game: &mut ServerGame<'_>, lp: &mut ServerTurn, boat: EntityKey) {
+        assert_eq!(game.table_read_needs("test:nbt"), LootReadNeeds::NBT);
+        assert_eq!(
+            game.table_read_needs("test:facts"),
+            LootReadNeeds::RELATIONS
+        );
+        let player = game
+            .loot_subject(lp, Target::Player)
+            .expect("the player is a loot subject");
+
+        let none = game.capture_roll(lp, LootReadNeeds::NONE, [&player]);
+        assert!(none.entities.is_empty() && none.players.is_empty());
+
+        let own = game.capture_roll(lp, LootReadNeeds::NBT, [&player]);
+        assert!(
+            own.entities.is_empty(),
+            "no seat is walked without relations"
+        );
+        assert_eq!(own.players.len(), 1);
+        assert!(
+            own.players
+                .values()
+                .all(|held| held.nbt.is_some() && held.snapshot.is_none())
+        );
+
+        let seats = game.capture_roll(lp, LootReadNeeds::RELATIONS, [&player]);
+        assert!(
+            seats.entities.is_empty(),
+            "relations alone encode no compound"
+        );
+        assert!(
+            seats
+                .players
+                .values()
+                .all(|held| held.nbt.is_none() && held.snapshot.is_some())
+        );
+
+        let all = game.capture_roll(lp, LootReadNeeds::ALL, [&player]);
+        assert!(all.entities.contains_key(&boat));
+    }
+
+    /// A roll reads what a player rides and carries: the player's vehicle, a player as the passenger of a boat, and a mob that targets a player.
+    #[test]
+    #[ignore = "daily"]
+    fn a_roll_reads_the_seats_of_player_and_entity_subjects() {
+        if run_fresh_cases(
+            "game::server_side::loot_facts::tests::a_roll_reads_the_seats_of_player_and_entity_subjects",
+            CHILD,
+            &["seats"],
+        ) {
+            return;
+        }
+        mod_platform::__private::test_platform::install();
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                install_loot(
+                    game,
+                    &[
+                        (
+                            "loot_table/test:facts".to_owned(),
+                            vec![SEATS_TABLE.as_bytes().to_vec()],
+                        ),
+                        (
+                            "loot_table/test:nbt".to_owned(),
+                            vec![NBT_TABLE.as_bytes().to_vec()],
+                        ),
+                    ],
+                );
+                let boat = spawn_boat(game, lp, 70, "oak");
+                let at = lp
+                    .common
+                    .lv
+                    .store
+                    .base(boat)
+                    .expect("the boat is live")
+                    .position();
+                let mut player = sunrise_sim::motion::PlayerMotion::new(game.motion, at);
+                player.entity_id = 511;
+                game.hold_console_body(lp, Box::new(player));
+                bind_local_player(game, lp, 511, 511);
+                assert!(game.start_riding_target(lp, Target::Player, Target::Boat(70), true));
+
+                assert_eq!(
+                    items(&roll(game, lp, Target::Player)),
+                    ["minecraft:diamond"]
+                );
+                assert_eq!(
+                    items(&roll(game, lp, Target::Boat(70))),
+                    ["minecraft:emerald"]
+                );
+
+                let Target::Mob(id) = summon_zombie(game, lp, 8.5, "{}") else {
+                    panic!("a zombie is a mob");
+                };
+                let key = lp
+                    .common
+                    .lv
+                    .store
+                    .by_id(EntityId::new(id).expect("a wire id"))
+                    .and_then(ServerOccupant::entity_key)
+                    .expect("the zombie is live");
+                assert!(items(&roll(game, lp, Target::Mob(id))).is_empty());
+                lp.common
+                    .lv
+                    .bodies
+                    .mobs
+                    .get_mut(key)
+                    .expect("the zombie has a body")
+                    .ai
+                    .target = Some(Who::Player);
+                assert_eq!(
+                    items(&roll(game, lp, Target::Mob(id))),
+                    ["minecraft:gold_ingot"]
+                );
+                assert_capture_roll_gating(game, lp, boat);
+            })
+        });
+    }
 }

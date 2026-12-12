@@ -200,6 +200,8 @@ pub struct ServerLevel {
     pub(in crate::game) spawn_counts: Option<(i32, [i32; 8])>,
     /// The ender dragon fight (game/mobs/dragon.rs); only the End's is ever loaded.
     pub fight: super::dragon::Fight,
+    /// The others' view this level's mobs read during its walk.
+    pub(in crate::game) seen: crate::game::server_side::creatures_server::seen_cache::SeenCache,
 }
 
 impl ServerLevel {
@@ -2442,6 +2444,7 @@ fn new_level_record(
             spawn_scratch,
             spawn_counts: None,
             fight: Default::default(),
+            seen: Default::default(),
         }),
     }
 }

@@ -7,7 +7,7 @@
 
 use crate::game::ClientGame;
 use crate::game::client_side::remote_client::Remote;
-use crate::game::client_side::replicas::LivePose;
+use crate::game::client_side::replicas::{LivePose, replica_kind_name};
 use sunrise_client::{
     camera::{AvatarBob, HurtBob},
     mobs::render,
@@ -1007,8 +1007,14 @@ impl ClientGame<'_> {
         let view = self.client.replica_store.view();
         let base = view.base(key)?;
         let pose = self.client.replicas.live_pose(key)?;
-        let spec = kind_spec(base.kind)?;
+        let kind_id = replica_kind_name(base.kind)?;
         let bodies = &lp.common.lv.bodies;
+        let family = match client_body_family(base.kind) {
+            Some(family) => family,
+            None if bodies.mobs.contains(key) => Family::Mob,
+            None if remote.general.rows.contains_key(&id) => Family::General,
+            None => return None,
+        };
         let mount = self.living_vehicle_values(lp, key);
         let has_player_passenger = self.entity_has_player_passenger(lp, remote, uid);
         let non_living_subject = |camera, collision_kind, kind: &str| ResolvedCameraEntity {
@@ -1048,7 +1054,7 @@ impl ClientGame<'_> {
                 d.kind(),
             ));
         }
-        match client_body_family(base.kind)? {
+        match family {
             Family::Dragon => {
                 let d = bodies.dragons.get(key)?;
                 let (scale, camera_distance) = self.remote_entity_living_values(id);
@@ -1169,7 +1175,7 @@ impl ClientGame<'_> {
                     fov_player: None,
                     has_player_passenger,
                     collision_kind: EntityContextKind::Living,
-                    post_effect: entity_post_effect(spec.id),
+                    post_effect: entity_post_effect(kind_id),
                     detached_hud: None,
                 })
             }
@@ -1180,7 +1186,7 @@ impl ClientGame<'_> {
                 Some(non_living_subject(
                     camera,
                     EntityContextKind::Other,
-                    spec.id,
+                    kind_id,
                 ))
             }
             Family::Painting => {
@@ -1190,7 +1196,7 @@ impl ClientGame<'_> {
                 Some(non_living_subject(
                     camera,
                     EntityContextKind::Other,
-                    spec.id,
+                    kind_id,
                 ))
             }
             Family::Boat => {
@@ -1199,7 +1205,7 @@ impl ClientGame<'_> {
                 Some(non_living_subject(
                     camera,
                     EntityContextKind::Other,
-                    spec.id,
+                    kind_id,
                 ))
             }
             Family::Tnt => {
@@ -1208,7 +1214,7 @@ impl ClientGame<'_> {
                 Some(non_living_subject(
                     camera,
                     EntityContextKind::Other,
-                    spec.id,
+                    kind_id,
                 ))
             }
             family => {
@@ -1216,7 +1222,7 @@ impl ClientGame<'_> {
                     base,
                     pose,
                     false,
-                    self.common.type_eye_height(spec.id) as f32,
+                    self.common.type_eye_height(kind_id) as f32,
                     None,
                 );
                 camera.mount = mount;
@@ -1225,7 +1231,7 @@ impl ClientGame<'_> {
                 } else {
                     EntityContextKind::Other
                 };
-                Some(non_living_subject(camera, collision_kind, spec.id))
+                Some(non_living_subject(camera, collision_kind, kind_id))
             }
         }
     }

@@ -80,6 +80,14 @@ pub(in crate::game) fn boat_seat_at(
     sunrise_sim::mobs::riders::seat([0.0, ride_height, f64::from(z)], rider_offset, at, yaw)
 }
 
+/// The local rider's index among a boat's passengers and the count, a rider not yet aboard taking the next seat.
+fn local_boat_place(passengers: &[ClientOccupant], local: Option<EntityKey>) -> (usize, usize) {
+    match local.and_then(|local| passengers.iter().position(|p| p.key() == local)) {
+        Some(index) => (index, passengers.len().max(1)),
+        None => (0, passengers.len() + 1),
+    }
+}
+
 fn fixture_boat(lp: &mut crate::game::ClientTurn, key: EntityKey) -> &mut Boat {
     lp.common
         .lv
@@ -331,7 +339,7 @@ impl crate::game::ClientGame<'_> {
                 old_pos.y + (now.y - old_pos.y) * alpha,
                 old_pos.z + (now.z - old_pos.z) * alpha,
             ) - camera;
-            let yaw = old_yaw + (base.yaw - old_yaw) * a;
+            let yaw = sunrise_core::mth::rot_lerp_f32(a, old_yaw, base.yaw);
             if super::native_render_state_modifiers::any_render_state_modifiers() {
                 let kind = b.entity_type();
                 self.run_stock_render_state_modifiers(lp, &kind, id, || {
@@ -500,15 +508,14 @@ impl crate::game::ClientGame<'_> {
             .view()
             .riding()
             .passengers_of(ClientOccupant(key));
-        let (index, count) = match self
-            .client
-            .replicas
-            .local()
-            .and_then(|(local, _)| passengers.iter().position(|&p| p.key() == local))
-        {
-            Some(index) => (index, passengers.len().max(1)),
-            None => (0, passengers.len() + 1),
-        };
+        let local = self.client.replicas.local().map(|(local, _)| local);
+        let (index, count) = local_boat_place(passengers, local);
+        let scale = lp
+            .common
+            .pl
+            .player
+            .as_ref()
+            .map_or(1.0, |p| f64::from(p.scale));
         boat_seat_at(
             b,
             base.position(),
@@ -516,7 +523,7 @@ impl crate::game::ClientGame<'_> {
             index,
             count,
             false,
-            PLAYER_RIDING_OFFSET,
+            PLAYER_RIDING_OFFSET * scale,
         )
     }
 
@@ -660,3 +667,41 @@ impl crate::game::ClientGame<'_> {
 }
 
 use sunrise_gameplay_common::game::boats_common::BoatsCommonGameExt1 as _;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(slot: u32) -> EntityKey {
+        EntityKey::from_parts(slot, 1)
+    }
+
+    fn seat(index: usize, count: usize) -> Vec3 {
+        let at = Vec3::new(0.5, 64.0, 0.5);
+        let boat = Boat::new("oak".into(), at, 0.0);
+        boat_seat_at(&boat, at, 0.0, index, count, false, PLAYER_RIDING_OFFSET)
+    }
+
+    /// `getPassengers().indexOf(player)` and `size()`, with a rider not yet aboard counted after the others.
+    #[test]
+    fn the_local_rider_takes_its_own_place_among_a_boats_passengers() {
+        let (me, other) = (key(1), key(2));
+        let both = [ClientOccupant(other), ClientOccupant(me)];
+        assert_eq!(local_boat_place(&both, Some(me)), (1, 2));
+        assert_eq!(local_boat_place(&both[..1], Some(me)), (0, 2));
+        assert_eq!(local_boat_place(&both[1..], Some(me)), (0, 1));
+        assert_eq!(local_boat_place(&[], Some(me)), (0, 1));
+        assert_eq!(local_boat_place(&both, None), (0, 3));
+    }
+
+    /// `AbstractBoat.getPassengerAttachmentPoint`: with two aboard the driver sits 0.2 ahead of the middle and the second 0.6 behind, 0.6 above the local player's feet less its vehicle attachment.
+    #[test]
+    fn a_boat_driver_and_second_passenger_sit_ahead_and_behind_the_middle() {
+        let want_y = 64.0 + 0.1875 - 0.6;
+        for (index, count, z) in [(0, 1, 0.5), (0, 2, 0.7), (1, 2, -0.1)] {
+            let at = seat(index, count);
+            assert!(at.x == 0.5 && (at.y - want_y).abs() < 1e-6, "{at:?}");
+            assert!((at.z - z).abs() < 1e-6, "seat {index} of {count}: {at:?}");
+        }
+    }
+}

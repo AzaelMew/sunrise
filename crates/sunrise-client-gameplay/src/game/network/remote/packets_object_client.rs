@@ -19,6 +19,16 @@ impl crate::game::ClientGame<'_> {
                     .map(str::to_owned)
             })
             .unwrap_or_default();
+        self.add_entity_of_kind(lp, p, &kind);
+    }
+
+    /// `ClientLevel.addEntity` of `p` as the entity type `kind` names: one replica, admitted once and placed by its family.
+    pub(in crate::game::client_side) fn add_entity_of_kind(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: play::AddEntity,
+        kind: &str,
+    ) {
         // `createEntityFromPacket`: an unlisted PlayerInfo still supplies its profile.
         if kind == "minecraft:player"
             && !self
@@ -86,20 +96,23 @@ impl crate::game::ClientGame<'_> {
             Holder::Entity(p.id as u32)
         };
         let replace = self.tracks_remote_entity(p.id);
-        self.spawn_entity_with_uuid(lp, p.id, uuid, &kind, p.position, rotation);
-        if let Some(key) = self.client.replicas.key_by_wire_i32(p.id) {
+        self.spawn_entity_with_uuid(lp, p.id, uuid, kind, p.position, rotation);
+        let added = self.client.replicas.key_by_wire_i32(p.id);
+        if let Some(key) = added {
             self.client.replicas.remove_cart_lerp(key);
             if let Some(pose) = self.client.replicas.live_pose_mut(key) {
                 pose.linear = None;
             }
         }
-        if !self.spawn_remote_object_with_uuid(lp, p.id, uuid, &kind, p.position, rotation, p.data)
-        {
-            self.spawn_added_projectile(lp, &p, &kind, (rotation[0], rotation[1]), replace);
+        // The object or projectile adopts this replica rather than retiring it for a second admission.
+        self.client.replicas.set_added(added);
+        if !self.spawn_remote_object_with_uuid(lp, p.id, uuid, kind, p.position, rotation, p.data) {
+            self.spawn_added_projectile(lp, &p, kind, (rotation[0], rotation[1]), replace);
         }
+        self.client.replicas.set_added(None);
         // The constructor's `EntityEvent.Size` comes after replica attach and before `EntityConstructing`.
-        let constructed = self.native_constructing_size(lp, p.id as u32, &kind);
-        self.initialize_entity(lp, holder, &kind);
+        let constructed = self.native_constructing_size(lp, p.id as u32, kind);
+        self.initialize_entity(lp, holder, kind);
         // Entity.recreateFromPacket: objects must exist before applying motion.
         self.remote_motion(lp, p.id, p.velocity);
         if self.minecart_improvements()
@@ -183,12 +196,12 @@ impl crate::game::ClientGame<'_> {
         p: play::MoveVehicle,
     ) {
         // handleMoveVehicle: the vehicle this client moves goes where the server says unless within 1e-5, and is reported back at once.
-        if let Some(at) = self.driven_client_position() {
+        if let Some(at) = self.driven_client_position(lp) {
             let to = Vec3::new(p.position[0], p.position[1], p.position[2]);
             if to.subtract(at).length() > f64::from(1.0e-5_f32) {
                 self.remote_move_vehicle_and_file(lp, p.position, (p.yaw, p.pitch));
             }
-            if let Some(report) = self.driven_move_vehicle() {
+            if let Some(report) = self.driven_move_vehicle(lp) {
                 self.send(lp, report);
             }
         }
@@ -424,7 +437,7 @@ impl crate::game::ClientGame<'_> {
                     item.stack.count
                 });
             if remaining.is_none_or(|count| count == 0) {
-                self.remove_entity(lp, p.item);
+                self.apply_remove_entities_packet(lp, play::RemoveEntities { ids: vec![p.item] });
             }
         }
     }

@@ -32,6 +32,19 @@ pub(in crate::game) enum FreshTree {
     Spawner,
 }
 
+/// One loaded chunk's roots after the pure pre-pass, before any ownership lookup.
+struct LoadedChunk {
+    key: ChunkKey,
+    chunk: ChunkPos,
+    chunk_file: SaveFile,
+    owns_disk_section: bool,
+    count: usize,
+    skipped: usize,
+    roots: Vec<Tag>,
+    reasons: Vec<sunrise_level::world::EntityLoadReason>,
+    check_ranks: Vec<Option<usize>>,
+}
+
 impl crate::game::ServerGame<'_> {
     pub(in crate::game) fn stage_entity_tree(&self, mut tag: Tag) -> Option<StagedEntityTree> {
         self.retain_feature_eligible_entity_tree(&mut tag)
@@ -70,6 +83,7 @@ impl crate::game::ServerGame<'_> {
     pub fn spawn_loaded_entities(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         let _save_lease = sunrise_gameplay_common::game::transactions::SaveGateLease::enter();
         let loaded = std::mem::take(&mut lp.common.lv.world.loaded_entities);
+        let mut chunks = Vec::new();
         for (key, tags) in loaded {
             let owns_disk_section = lp.common.lv.persist.hidden_entity_sections.contains(&key);
             let count = tags.len();
@@ -111,60 +125,30 @@ impl crate::game::ServerGame<'_> {
                 chunk_x: key.0,
                 chunk_z: key.1,
             };
-            let (revision, stale_flags): (u64, Vec<bool>) = match self
-                .server
-                .session
-                .0
-                .root()
-                .ok()
-                .and_then(|r| r.ownership())
-            {
-                Some(ownership) => match ownership.lock() {
-                    Ok(world) => {
-                        let auth = world.authority();
-                        let seq = auth
-                            .publications()
-                            .last_decided_seq(&chunk_file)
-                            .unwrap_or(0);
-                        let flags = roots
-                            .iter()
-                            .zip(&check_ranks)
-                            .map(|(tag, check_rank)| {
-                                let Some(rank) = *check_rank else {
-                                    return false;
-                                };
-                                let Some(uuid) = entity_nbt::uuid(tag) else {
-                                    return false;
-                                };
-                                let occ = OccurrenceRef {
-                                    r#gen: RecordGen {
-                                        file: chunk_file.clone(),
-                                        seq,
-                                    },
-                                    path: OccPath::from_slice(&[
-                                        u16::try_from(rank).unwrap_or(u16::MAX)
-                                    ]),
-                                    root_uuid: uuid,
-                                };
-                                let owner = auth.owner_of_occurrence(&occ);
-                                matches!(owner, OccurrenceOwner::Stale)
-                                    || (rank != 0
-                                        && matches!(owner, OccurrenceOwner::Unmanaged)
-                                        && matches!(
-                                            auth.owner_of_occurrence(&OccurrenceRef {
-                                                path: OccPath::from_slice(&[0]),
-                                                ..occ
-                                            }),
-                                            OccurrenceOwner::Stale
-                                        ))
-                            })
-                            .collect();
-                        (seq, flags)
-                    }
-                    Err(_) => (0, vec![false; roots.len()]),
-                },
-                None => (0, vec![false; roots.len()]),
-            };
+            chunks.push(LoadedChunk {
+                key,
+                chunk,
+                chunk_file,
+                owns_disk_section,
+                count,
+                skipped,
+                roots,
+                reasons,
+                check_ranks,
+            });
+        }
+        let lookups = self.decided_lookups(&chunks);
+        for (loaded_chunk, (revision, stale_flags)) in chunks.into_iter().zip(lookups) {
+            let LoadedChunk {
+                key,
+                chunk,
+                owns_disk_section,
+                count,
+                skipped,
+                roots,
+                reasons,
+                ..
+            } = loaded_chunk;
             let has_disk_section =
                 reasons.contains(&sunrise_level::world::EntityLoadReason::DiskSection);
             let source = Provenance {
@@ -223,6 +207,78 @@ impl crate::game::ServerGame<'_> {
                 );
             }
         }
+    }
+
+    /// One brief state lock for the whole pass: the decided seq and stale flags of every chunk.
+    fn decided_lookups(&self, chunks: &[LoadedChunk]) -> Vec<(u64, Vec<bool>)> {
+        let unmanaged = || -> Vec<(u64, Vec<bool>)> {
+            chunks
+                .iter()
+                .map(|c| (0, vec![false; c.roots.len()]))
+                .collect()
+        };
+        if chunks.iter().all(|c| c.roots.is_empty()) {
+            return unmanaged();
+        }
+        let Some(ownership) = self
+            .server
+            .session
+            .0
+            .root()
+            .ok()
+            .and_then(|r| r.ownership())
+        else {
+            return unmanaged();
+        };
+        let Ok(world) = ownership.state() else {
+            return unmanaged();
+        };
+        let auth = world.authority();
+        chunks
+            .iter()
+            .map(|c| {
+                if c.roots.is_empty() {
+                    return (0, Vec::new());
+                }
+                let seq = auth
+                    .publications()
+                    .last_decided_seq(&c.chunk_file)
+                    .unwrap_or(0);
+                let flags = c
+                    .roots
+                    .iter()
+                    .zip(&c.check_ranks)
+                    .map(|(tag, check_rank)| {
+                        let Some(rank) = *check_rank else {
+                            return false;
+                        };
+                        let Some(uuid) = entity_nbt::uuid(tag) else {
+                            return false;
+                        };
+                        let occ = OccurrenceRef {
+                            r#gen: RecordGen {
+                                file: c.chunk_file.clone(),
+                                seq,
+                            },
+                            path: OccPath::from_slice(&[u16::try_from(rank).unwrap_or(u16::MAX)]),
+                            root_uuid: uuid,
+                        };
+                        let owner = auth.owner_of_occurrence(&occ);
+                        matches!(owner, OccurrenceOwner::Stale)
+                            || (rank != 0
+                                && matches!(owner, OccurrenceOwner::Unmanaged)
+                                && matches!(
+                                    auth.owner_of_occurrence(&OccurrenceRef {
+                                        path: OccPath::from_slice(&[0]),
+                                        ..occ
+                                    }),
+                                    OccurrenceOwner::Stale
+                                ))
+                    })
+                    .collect();
+                (seq, flags)
+            })
+            .collect()
     }
 
     /// Install one fixture record through the same metadata and join boundary.
