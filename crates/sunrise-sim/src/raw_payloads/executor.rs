@@ -29,6 +29,13 @@ fn assert_staged_fits<P>() {
     }
 }
 
+impl Incoming {
+    /// A payload whose callback runs on the receiving thread rather than as a main root.
+    pub fn runs_on_receiver(&self) -> bool {
+        matches!(self.body, Body::Payload(_)) && self.receiver.thread != HandlerThread::Main
+    }
+}
+
 /// Called by the physical receiving executor. Main events use its ordinary ordered stream.
 pub fn dispatch_client<Ev: ClientEvent>(
     incoming: Incoming,
@@ -129,9 +136,7 @@ fn execute_hosted<Ev: HostedEvent>(
     endpoint: &Endpoint,
     main: &ServerQueue<Ev>,
 ) -> Option<Incoming> {
-    let root =
-        matches!(incoming.body, Body::Work(_)) || incoming.receiver.thread == HandlerThread::Main;
-    if !root || !incoming.epoch.active() || incoming.receiver.poisoned() {
+    if incoming.runs_on_receiver() || !incoming.epoch.active() || incoming.receiver.poisoned() {
         execute(incoming, endpoint, main, None, |reason| {
             endpoint.disconnect(reason);
         });
@@ -186,7 +191,7 @@ fn execute<Ev, R: MainRoute<Ev>>(
     if !incoming.epoch.active() {
         return;
     }
-    if matches!(incoming.body, Body::Work(_)) || incoming.receiver.thread == HandlerThread::Main {
+    if !incoming.runs_on_receiver() {
         // The callback may have panicked while this delivery waited for its ordered turn.
         if incoming.receiver.poisoned() {
             return;

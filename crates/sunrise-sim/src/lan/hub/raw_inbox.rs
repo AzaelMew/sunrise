@@ -133,7 +133,7 @@ impl Hub {
         delivery: Box<crate::raw_payloads::Delivery>,
         credit: crate::raw_payloads::ingress::ReceiveLease<NetEvent>,
         events: &mut Vec<HostEvent>,
-        credits: &mut Vec<crate::raw_payloads::ingress::ReceiveLease<NetEvent>>,
+        credits: &mut Vec<crate::lan::guest::InputCredit>,
     ) {
         if let Some(conn) = delivery.conn {
             self.update_guest(conn, |g| {
@@ -143,7 +143,7 @@ impl Hub {
             });
         } else {
             events.push(HostEvent::RawPayload(delivery));
-            credits.push(credit);
+            credits.push(credit.into());
         }
     }
 }
@@ -167,9 +167,9 @@ pub(super) fn yield_raw(
     delivery: Box<crate::raw_payloads::Delivery>,
     credit: crate::raw_payloads::ingress::ReceiveLease<NetEvent>,
     events: &mut Vec<HostEvent>,
-    credits: &mut Vec<crate::raw_payloads::ingress::ReceiveLease<NetEvent>>,
+    credits: &mut Vec<crate::lan::guest::InputCredit>,
 ) -> bool {
-    credits.push(credit);
+    credits.push(credit.into());
     if !delivery.incoming.epoch.active() {
         return false;
     }

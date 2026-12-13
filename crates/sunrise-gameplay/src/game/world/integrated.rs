@@ -18,6 +18,7 @@ use super::{
 };
 #[cfg(any())]
 use crate::game::client_side::integrated_client::Integrated;
+use crate::game::server_side::entity_io::continue_past_refusals;
 use crate::game::server_side::levels::LevelId;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::mpsc::channel;
@@ -323,7 +324,10 @@ impl crate::game::ServerGame<'_> {
                             // everything (saveEverything, without flushing), as an
                             // autosave does.
                             log::info!("Saving and pausing game...");
-                            g.save_game_with(lp, false)?;
+                            continue_past_refusals(
+                                g.save_game_with(lp, false),
+                                format_args!("the pause save"),
+                            )?;
                         }
                         was_paused = paused;
                         if paused {

@@ -149,14 +149,33 @@ struct GuestInit {
 /// the value through the inbox and derived HostEvent segments, never a wire-size
 /// refund/re-reserve gap. Raw work is not subject to vanilla movement freezing.
 pub enum InboxItem {
-    Packet(
-        play::Serverbound,
-        Option<crate::raw_payloads::ingress::ReceiveLease<super::NetEvent>>,
-    ),
+    Packet(play::Serverbound, Option<InputCredit>),
     Raw(
         Box<crate::raw_payloads::Delivery>,
         crate::raw_payloads::ingress::ReceiveLease<super::NetEvent>,
     ),
+}
+
+/// Released once Game has run the input: its ingress credit and a held-back packet's payload turn.
+pub struct InputCredit {
+    _lease: crate::raw_payloads::ingress::ReceiveLease<super::NetEvent>,
+    _turn: Option<crate::raw_payloads::connection::PayloadTurn>,
+}
+impl InputCredit {
+    pub fn new(
+        lease: crate::raw_payloads::ingress::ReceiveLease<super::NetEvent>,
+        turn: Option<crate::raw_payloads::connection::PayloadTurn>,
+    ) -> Self {
+        Self {
+            _lease: lease,
+            _turn: turn,
+        }
+    }
+}
+impl From<crate::raw_payloads::ingress::ReceiveLease<super::NetEvent>> for InputCredit {
+    fn from(lease: crate::raw_payloads::ingress::ReceiveLease<super::NetEvent>) -> Self {
+        Self::new(lease, None)
+    }
 }
 #[cfg(test)]
 impl InboxItem {

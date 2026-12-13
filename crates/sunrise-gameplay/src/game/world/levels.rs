@@ -54,6 +54,7 @@ use sunrise_sim::{
 use sunrise_world::level::Ticks;
 
 use crate::game::server_side::ServerTurn;
+use crate::game::server_side::entity_io::{continue_past_refusals, is_publication_refusal};
 use crate::game::server_side::native_departures::DrainReport;
 
 #[cfg(feature = "test-support")]
@@ -3867,7 +3868,10 @@ impl crate::game::ServerGame<'_> {
             {
                 continue;
             }
-            self.evict_idle_level_chunks(lp, dim)?;
+            continue_past_refusals(
+                self.evict_idle_level_chunks(lp, dim),
+                format_args!("idle level {}", dim.id()),
+            )?;
         }
         Ok(())
     }
@@ -4648,15 +4652,23 @@ impl crate::game::ServerGame<'_> {
         wait: bool,
     ) -> Result<()> {
         let dims = self.loaded_level_order(lp);
-        let mut failed = None;
+        let mut failed: Option<Box<dyn std::error::Error>> = None;
         for dim in dims {
             let id = LevelId::loaded(lp, self, dim).ok_or(NotEntered::Stale)?;
             // A failed chunk never stops vanilla's `saveAllChunks` from saving the later levels.
             if let Err(error) = self.run_in_level(lp, id, |g, lp| g.save_level(lp, wait))? {
-                if failed.is_some() {
-                    log::error!("Sunrise: level {} also failed to save: {error}", dim.id());
-                } else {
-                    failed = Some(error);
+                // A failure that makes the save unsafe outranks an earlier level's refused entity chunks.
+                let refusal = is_publication_refusal;
+                match failed.take() {
+                    Some(first) if refusal(first.as_ref()) && !refusal(error.as_ref()) => {
+                        log::error!("Sunrise: an earlier level also failed to save: {first}");
+                        failed = Some(error);
+                    }
+                    Some(first) => {
+                        log::error!("Sunrise: level {} also failed to save: {error}", dim.id());
+                        failed = Some(first);
+                    }
+                    None => failed = Some(error),
                 }
             }
         }
@@ -4941,7 +4953,11 @@ impl crate::game::ServerGame<'_> {
             serving.set_saving(self.common.autosaving);
         }
         if self.common.autosaving {
-            span("autosave", || self.save_game_with(lp, false))?;
+            // MinecraftServer.autoSave keeps its schedule; a refused entity chunk is reported alone.
+            continue_past_refusals(
+                span("autosave", || self.save_game_with(lp, false)),
+                format_args!("the autosave"),
+            )?;
             self.server.ticks_until_autosave = self.next_autosave_interval();
             if let Some(serving) = &self.server.serving {
                 serving.set_saving(false);

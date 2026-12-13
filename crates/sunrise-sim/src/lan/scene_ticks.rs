@@ -62,7 +62,7 @@ impl Lan {
             return Ok(());
         }
         self.scene_wait_events(|event| {
-            if let NetEvent::Packet(conn, packet, _) = event
+            if let NetEvent::Packet(conn, packet, ..) = event
                 && matches!(packet.as_ref(), Serverbound::Pong(pong) if pong.id == id)
             {
                 waiting.remove(conn);

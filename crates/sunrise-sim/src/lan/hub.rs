@@ -240,7 +240,7 @@ pub struct LevelChange {
 /// What the gameplay code has to do for a guest.
 pub enum HostEvent {
     /// Release input reservations only after this segment has finished in Game.
-    InputCredits(Vec<crate::raw_payloads::ingress::ReceiveLease<NetEvent>>),
+    InputCredits(Vec<super::guest::InputCredit>),
     RawPayload(Box<crate::raw_payloads::Delivery>),
     /// A joined player's play pong; dispatch before resuming their inbox.
     PlayerPong {

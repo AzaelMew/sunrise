@@ -59,7 +59,7 @@ impl Hub {
                     self.poll_raw_payload(delivery, credit, &mut events, &mut credits);
                 }
                 NetEvent::Joined(j, spawn) => {
-                    credits.push(credit);
+                    credits.push(credit.into());
                     while let Some(i) = self
                         .guests
                         .iter()
@@ -74,22 +74,23 @@ impl Hub {
                     }
                 }
                 NetEvent::Left(conn, reason) => {
-                    credits.push(credit);
+                    credits.push(credit.into());
                     if let Some(i) = self.guests.iter().position(|g| g.conn == conn) {
                         let g = self.remove_guest(i, &reason, slab);
                         events.push(HostEvent::Left(Box::new(g)));
                     }
                 }
-                NetEvent::Packet(conn, packet, bytes) => {
+                NetEvent::Packet(conn, packet, bytes, turn) => {
                     self.update_guest(conn, |g| {
                         g.sender.undrained.taken(bytes);
                         if g.left_reason.is_empty() {
+                            let credit = crate::lan::guest::InputCredit::new(credit, turn);
                             g.inbox.push_back(InboxItem::Packet(*packet, Some(credit)));
                         }
                     });
                 }
                 NetEvent::Duplicate(conns) => {
-                    credits.push(credit);
+                    credits.push(credit.into());
                     for conn in conns {
                         if let Some(i) = self.guests.connection_index(conn) {
                             let at = self.pending_kicks.len();

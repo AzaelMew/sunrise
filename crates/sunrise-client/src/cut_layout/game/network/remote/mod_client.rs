@@ -248,11 +248,9 @@ pub(crate) mod tests {
                         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
                     with_guests_at(root, |game| {
                         game.with_turn(|game, lp2| {
-                            lp2.common
-                                .lv
-                                .world
-                                .chunks
-                                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                            let mut chunk = Chunk::empty(0, 0);
+                            chunk.lit = true;
+                            lp2.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
                             game.sync_tick_chunks(lp2);
                             let gate = game
                                 .pack

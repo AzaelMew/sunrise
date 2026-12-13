@@ -775,6 +775,42 @@ fn open_sources(
     open_sources
 }
 
+/// A save error that only reports entity chunks whose snapshot could not publish; their healthy siblings, the level and the world still saved (`EntityStorage.storeEntities` reports one chunk alone).
+#[derive(Debug)]
+pub(in crate::game) struct EntityPublicationRefused(String);
+
+impl std::fmt::Display for EntityPublicationRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EntityPublicationRefused {}
+
+/// Whether `err` (or an error it wraps) only reports refused entity chunk publications, which an automatic save logs and continues past.
+pub(in crate::game) fn is_publication_refusal(err: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(err), |e| e.source()).any(|e| {
+        e.is::<EntityPublicationRefused>()
+            || e.downcast_ref::<std::io::Error>()
+                .and_then(|io| io.get_ref())
+                .is_some_and(|inner| inner.is::<EntityPublicationRefused>())
+    })
+}
+
+/// An automatic save's result (`MinecraftServer.autoSave`, a pause, an idle eviction): refused entity chunks are logged and the caller continues; any other failure stays an error.
+pub(in crate::game) fn continue_past_refusals(
+    saved: sunrise_game_data::Result<()>,
+    what: std::fmt::Arguments<'_>,
+) -> sunrise_game_data::Result<()> {
+    match saved {
+        Err(error) if is_publication_refusal(error.as_ref()) => {
+            log::error!("Sunrise: {what} refused entity chunks and continues: {error}");
+            Ok(())
+        }
+        saved => saved,
+    }
+}
+
 /// Logs why the snapshot of entity chunk `key` cannot publish and returns it as the save's error.
 fn refuse_publication(key: ChunkKey, why: std::fmt::Arguments<'_>) -> std::io::Error {
     log::error!(
@@ -782,10 +818,10 @@ fn refuse_publication(key: ChunkKey, why: std::fmt::Arguments<'_>) -> std::io::E
         key.0,
         key.1
     );
-    std::io::Error::other(format!(
+    std::io::Error::other(EntityPublicationRefused(format!(
         "entity chunk [{}, {}] publication refused: {why}",
         key.0, key.1
-    ))
+    )))
 }
 
 /// The occurrence path rank of root `index` in chunk `key`'s snapshot; a rank past `u16::MAX` has no path, so the snapshot is refused.
@@ -815,7 +851,9 @@ impl ChunkPublications {
             .iter()
             .map(|(_, error)| error.to_string())
             .collect();
-        Some(std::io::Error::other(why.join("; ")))
+        Some(std::io::Error::other(EntityPublicationRefused(
+            why.join("; "),
+        )))
     }
 }
 
@@ -1760,6 +1798,40 @@ mod vehicle_owner_tests {
         assert_eq!(prepared.refused.len(), 1);
         assert_eq!(prepared.refused[0].0, (0, 0));
         assert!(chunks.is_empty(), "the refused snapshot stayed queued");
+    }
+
+    #[test]
+    fn only_publication_refusals_are_recognised_through_a_wrapping_error() {
+        #[derive(Debug)]
+        struct Wrapped(std::io::Error);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("saving the overworld")
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let refused = || ChunkPublications {
+            ready: Vec::new(),
+            refused: vec![(
+                (0, 0),
+                refuse_publication((0, 0), format_args!("a fixture refusal")),
+            )],
+        };
+
+        let plain: Box<dyn std::error::Error> = refused().refusal().unwrap().into();
+        let wrapped: Box<dyn std::error::Error> = Box::new(Wrapped(refused().refusal().unwrap()));
+        let disk: Box<dyn std::error::Error> = std::io::Error::other("disk full").into();
+        let wrapped_disk: Box<dyn std::error::Error> =
+            Box::new(Wrapped(std::io::Error::other("disk full")));
+
+        assert!(is_publication_refusal(plain.as_ref()));
+        assert!(is_publication_refusal(wrapped.as_ref()));
+        assert!(!is_publication_refusal(disk.as_ref()));
+        assert!(!is_publication_refusal(wrapped_disk.as_ref()));
     }
 
     #[test]

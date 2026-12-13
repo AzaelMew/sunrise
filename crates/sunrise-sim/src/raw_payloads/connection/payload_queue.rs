@@ -14,7 +14,7 @@ pub(super) struct PayloadQueue {
 }
 
 /// Finishing or cancelling a root releases the next receiving turn, never invokes it.
-pub(crate) struct PayloadTurn {
+pub struct PayloadTurn {
     connection: Weak<Connection>,
 }
 impl Drop for PayloadTurn {
@@ -50,6 +50,18 @@ impl Connection {
             connection: Arc::downgrade(self),
         });
         Some(incoming)
+    }
+
+    /// The idle receiving turn for a held-back packet, so later payloads wait for its gameplay.
+    pub(crate) fn hold_turn(self: &Arc<Self>) -> Option<PayloadTurn> {
+        let mut queue = self.payloads.lock().unwrap();
+        if queue.active || !queue.pending.is_empty() {
+            return None;
+        }
+        queue.active = true;
+        Some(PayloadTurn {
+            connection: Arc::downgrade(self),
+        })
     }
 
     pub(in crate::raw_payloads) fn next_payload(self: &Arc<Self>) -> Option<Incoming> {

@@ -9,7 +9,7 @@ fn publish_packet(hub: &Hub, packet: S) {
     hub.lan
         .shared
         .events
-        .send(NetEvent::Packet(guest.conn, Box::new(packet), 0))
+        .send(NetEvent::Packet(guest.conn, Box::new(packet), 0, None))
         .unwrap();
 }
 

@@ -3049,24 +3049,30 @@ impl PlayConn {
                 return true;
             };
             match next {
-                Deferred::Event(event, charge) => match self.shared.events.send(event) {
-                    Ok(()) => self.deferred_bytes -= charge,
-                    Err(Refused {
-                        reason: Refusal::Pressure,
-                        value,
-                    }) => {
-                        self.deferred.push_front(Deferred::Event(value, charge));
+                Deferred::Event(mut event, charge) => {
+                    if !self.hold_turn_for_follower(&mut event) {
+                        self.deferred.push_front(Deferred::Event(event, charge));
                         return true;
                     }
-                    Err(Refused {
-                        reason: Refusal::Closed,
-                        ..
-                    }) => {
-                        self.ingress_closed = true;
-                        self.clear_deferred();
-                        return false;
+                    match self.shared.events.send(event) {
+                        Ok(()) => self.deferred_bytes -= charge,
+                        Err(Refused {
+                            reason: Refusal::Pressure,
+                            value,
+                        }) => {
+                            self.deferred.push_front(Deferred::Event(value, charge));
+                            return true;
+                        }
+                        Err(Refused {
+                            reason: Refusal::Closed,
+                            ..
+                        }) => {
+                            self.ingress_closed = true;
+                            self.clear_deferred();
+                            return false;
+                        }
                     }
-                },
+                }
                 Deferred::Payload(incoming) => {
                     if let Some(held) = self.dispatch_payload(incoming) {
                         self.deferred.push_front(Deferred::Payload(held));
@@ -3075,6 +3081,24 @@ impl PlayConn {
                 }
             }
         }
+    }
+    /// A packet a receiving-thread payload follows holds the payload turn; `false` while another does.
+    fn hold_turn_for_follower(&self, event: &mut NetEvent) -> bool {
+        let NetEvent::Packet(.., turn) = event else {
+            return true;
+        };
+        let followed = matches!(
+            self.deferred.front(),
+            Some(Deferred::Payload(next)) if next.runs_on_receiver()
+        );
+        if turn.is_some() || !followed {
+            return true;
+        }
+        let Some(connection) = self.payload_transport.connection.as_ref() else {
+            return true;
+        };
+        *turn = connection.hold_turn();
+        turn.is_some()
     }
     /// Hold back `event` behind the others, or `false` (dropping them all) past the limit.
     fn defer(&mut self, event: NetEvent) -> bool {
@@ -3256,7 +3280,7 @@ impl io_pool::Session for PlayConn {
                 if !self.undrained.handed(payload.len()) {
                     return kick(undrained_exceeded(&self.shared, &self.name));
                 }
-                let event = NetEvent::Packet(self.conn, Box::new(p), payload.len());
+                let event = NetEvent::Packet(self.conn, Box::new(p), payload.len(), None);
                 // Behind held-back events or queued payloads, a packet waits its turn.
                 let refused = if self.deferred.is_empty() && self.drain_pending_payloads() {
                     match self.shared.events.send(event) {
@@ -5069,7 +5093,7 @@ mod tests {
         lan.poll()
             .into_iter()
             .filter_map(|receipt| match receipt.into_parts().0 {
-                NetEvent::Packet(conn, packet, _) => match *packet {
+                NetEvent::Packet(conn, packet, ..) => match *packet {
                     play::Serverbound::MovePlayerRot(r) => Some((conn, r.yaw)),
                     _ => None,
                 },
@@ -5128,10 +5152,10 @@ mod tests {
         let lan = pressure_lan("Share");
         let mut flooding = pressure_conn(&lan, 1);
         let mut healthy = pressure_conn(&lan, 2);
-        let charge = lan
-            .shared
-            .events
-            .charge_of(&NetEvent::Packet(1, Box::new(rotation(0.0)), 0));
+        let charge =
+            lan.shared
+                .events
+                .charge_of(&NetEvent::Packet(1, Box::new(rotation(0.0)), 0, None));
         flooding.deferred_limit = 2 * charge;
         let held = fill_ingress(&lan);
         for yaw in [1.0, 2.0] {
@@ -5189,10 +5213,14 @@ mod tests {
     }
 
     fn probe_payload(c: &mut PlayConn, byte: u8) -> io_pool::Verdict {
+        channel_payload(c, crate::raw_payloads::test_support::CHANNEL, byte)
+    }
+
+    fn channel_payload(c: &mut PlayConn, channel: &str, byte: u8) -> io_pool::Verdict {
         use sunrise_protocol::ids::play::serverbound::CUSTOM_PAYLOAD;
         use sunrise_protocol::packets::custom_payload::CustomPayload;
         let body = play::Serverbound::CustomPayload(CustomPayload {
-            channel: crate::raw_payloads::test_support::CHANNEL.into(),
+            channel: channel.into(),
             data: vec![byte],
         })
         .encode();
@@ -5210,7 +5238,7 @@ mod tests {
         lan.poll()
             .into_iter()
             .map(|receipt| match receipt.into_parts().0 {
-                NetEvent::Packet(_, packet, _)
+                NetEvent::Packet(_, packet, ..)
                     if matches!(*packet, play::Serverbound::Unknown(COMMAND_SUGGESTION, _)) =>
                 {
                     "suggestion"
@@ -5276,7 +5304,7 @@ mod tests {
         lan.poll()
             .into_iter()
             .map(|receipt| match receipt.into_parts().0 {
-                NetEvent::Packet(_, packet, _) => match *packet {
+                NetEvent::Packet(_, packet, ..) => match *packet {
                     play::Serverbound::MovePlayerRot(r) => format!("turn {}", r.yaw),
                     _ => "packet".to_owned(),
                 },
@@ -5311,6 +5339,94 @@ mod tests {
             assert_eq!(published_labels(&lan), ["payload 3", "turn 4"]);
             assert!(out().is_empty());
             assert!(!transport.closed());
+        });
+    }
+
+    mod network_probe {
+        use super::*;
+        use mod_api::{
+            HandlerThread, Hooks, IPayloadContext, IPayloadHandler, ModEntry, PayloadBytes,
+            Registrar,
+        };
+        pub(super) const CHANNEL: &str = "network_turn_probe:message";
+        /// A play payload run on the receiving thread that counts its calls and disconnects.
+        struct Probe(Arc<AtomicUsize>);
+        impl IPayloadHandler for Probe {
+            fn handle(
+                &self,
+                _: PayloadBytes,
+                ctx: &mut dyn IPayloadContext,
+            ) -> Result<(), mod_api::PayloadHandleError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ctx.disconnect(mod_api::Text::literal("network probe"));
+                Ok(())
+            }
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for Probe {
+            fn register(&self, registrar: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+                registrar
+                    .payload_handlers()
+                    .registrar("1")
+                    .executes_on(HandlerThread::Network)
+                    .play_to_server(PayloadId(CHANNEL.into()), Arc::new(Probe(self.0.clone())));
+            }
+        }
+        pub(super) fn with_peer<R>(
+            calls: Arc<AtomicUsize>,
+            run: impl FnOnce(Arc<Transport>) -> R,
+        ) -> R {
+            mod_platform::testing::with_mods(
+                vec![ModEntry::new("network_turn_probe", Box::new(Probe(calls)))].into(),
+                || {
+                    mod_platform::__private::part_tests::install_parts_fixture(
+                        mod_api::__private::mods(),
+                    )
+                    .unwrap();
+                    let transport = Transport::capture(
+                        crate::raw_payloads::Side::Server,
+                        crate::raw_payloads::TEST_RECORD_OVERHEAD,
+                    )
+                    .unwrap();
+                    assert!(transport.local.owns(CHANNEL));
+                    transport
+                        .accept(transport.local.manifest.entries())
+                        .unwrap();
+                    transport.finish_configuration().unwrap();
+                    run(transport)
+                },
+            )
+        }
+    }
+
+    /// A receiving-thread payload behind a held-back packet runs only once Game has run that packet.
+    #[test]
+    fn a_network_payload_waits_for_the_held_back_packet_before_it() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        network_probe::with_peer(calls.clone(), |transport| {
+            let lan = pressure_lan("NetworkTurn");
+            let (mut c, _out) = payload_conn(&lan, transport.clone());
+            let held = fill_ingress(&lan);
+            assert!(matches!(turn(&mut c, 1.0), io_pool::Verdict::Go));
+            assert!(matches!(
+                channel_payload(&mut c, network_probe::CHANNEL, 2),
+                io_pool::Verdict::Go
+            ));
+            assert_eq!(c.deferred.len(), 2);
+            drop(held);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert!(c.deferred.is_empty());
+            let mut polled = lan.poll();
+            assert_eq!(polled.len(), 1);
+            let (running, credit) = polled.pop().unwrap().into_parts();
+            assert!(matches!(&running, NetEvent::Packet(1, _, _, Some(_))));
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!transport.closed());
+            drop((running, credit));
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(transport.closed());
         });
     }
 

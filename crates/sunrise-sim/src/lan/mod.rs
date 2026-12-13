@@ -132,8 +132,13 @@ pub enum NetEvent {
     RawPayload(Box<crate::raw_payloads::Delivery>),
     /// A client finished configuration and enters the play state.
     Joined(Box<Joined>, Option<configuration_tasks::Configured>),
-    /// A packet and the bytes of its body on the wire.
-    Packet(u32, Box<play::Serverbound>, usize),
+    /// A packet, the bytes of its body on the wire, and the payload turn a held-back one keeps.
+    Packet(
+        u32,
+        Box<play::Serverbound>,
+        usize,
+        Option<crate::raw_payloads::connection::PayloadTurn>,
+    ),
     /// The connection ended (reason for the log).
     Left(u32, String),
     /// The admitted connections selected by PlayerList.disconnectAllPlayersWithProfile.
@@ -219,7 +224,7 @@ impl NetEvent {
                     .saturating_add(info.owned_heap_bytes())
                     .saturating_add(brand.capacity())
             }
-            Self::Packet(_, packet, _) => {
+            Self::Packet(_, packet, ..) => {
                 size_of::<play::Serverbound>().saturating_add(packet.as_ref().owned_heap_bytes())
             }
             Self::Left(_, reason) => reason.capacity(),
