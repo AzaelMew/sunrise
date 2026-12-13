@@ -674,7 +674,16 @@ impl<'g, S: crate::game::SideGame<'g>> Drop for Suspended<'_, 'g, S> {
         }
         self.game.transactions.resume(parked);
         if let Some(parked_score) = self.parked_score.take() {
-            self.game.score.resume_frames(parked_score);
+            let common = self.game.common_mut();
+            common.score.resume_frames(
+                parked_score,
+                common
+                    .transactions
+                    .frames
+                    .iter_mut()
+                    .chain(common.transactions.suspended.iter_mut().flatten())
+                    .map(|frame| &mut frame.board),
+            );
         }
         drop(self.capture.take());
         if let Some(payload) = cleanup
@@ -1233,8 +1242,12 @@ pub trait TransactionsGameExt<'g>: crate::game::SideGame<'g> {
         f: impl FnOnce(&mut Self, &mut crate::game::Turn<Self::TurnSide>) -> R,
     ) -> R {
         let common = self.common_mut();
+        let has_saved_boards = common
+            .transactions
+            .open_frames()
+            .any(|frame| frame.board.is_some());
         let parked = common.transactions.suspend();
-        let parked_score = common.score.suspend_frames();
+        let parked_score = common.score.suspend_frames(has_saved_boards);
         let guard = Suspended {
             game: self,
             lp,

@@ -1058,6 +1058,7 @@ pub(in crate::game) struct CommittedTransfer {
     post_teleport_cursor: usize,
     post_teleport_phase_done: bool,
     bodies_settled: bool,
+    arrivals: Vec<(u32, TransferredEntityState)>,
 }
 
 impl CommittedTransfer {
@@ -1118,6 +1119,14 @@ impl CommittedTransfer {
 
     pub(in crate::game) fn mark_bodies_settled(&mut self) {
         self.bodies_settled = true;
+    }
+
+    pub(in crate::game) fn set_arrivals(&mut self, arrivals: Vec<(u32, TransferredEntityState)>) {
+        self.arrivals = arrivals;
+    }
+
+    pub(in crate::game) fn take_arrivals(&mut self) -> Vec<(u32, TransferredEntityState)> {
+        std::mem::take(&mut self.arrivals)
     }
 
     pub(in crate::game) fn is_drained(&self) -> bool {
@@ -1953,6 +1962,7 @@ impl<'a, 't> TransferSettlement<'a, 't> {
             post_teleport_cursor: 0,
             post_teleport_phase_done: false,
             bodies_settled: false,
+            arrivals: Vec::new(),
         });
     }
 }
@@ -2466,15 +2476,21 @@ impl ServerGame<'_> {
             return;
         }
         let mut boundary = self.server.levels.0.take_transfer_boundary();
-        let outcomes = boundary.drain_at_outer_boundary(&mut GameTransferSteps {
-            game: self,
-            lp,
-            staging: None,
-        });
+        let drained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            boundary.drain_at_outer_boundary(&mut GameTransferSteps {
+                game: self,
+                lp,
+                staging: None,
+            })
+        }));
         for intent in self.transfer_boundary_mut().take_raised() {
             boundary.raise_for_next_drain(intent);
         }
         self.server.levels.0.restore_transfer_boundary(boundary);
+        let outcomes = match drained {
+            Ok(outcomes) => outcomes,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
         for outcome in outcomes {
             if let TransferOutcome::Dropped { root } | TransferOutcome::Refused { root, .. } =
                 outcome
@@ -2500,16 +2516,16 @@ impl GameTransferSteps<'_, '_> {
         }
     }
 
-    /// Callback-free settlement of what lives beside the store: family bodies, portal cooldowns and the root's arrival motion; returns each arrival's taken runtime state by its new id.
-    fn settle(&mut self, committed: &mut CommittedTransfer) -> Vec<(u32, TransferredEntityState)> {
+    /// Callback-free settlement of what lives beside the store: family bodies, portal cooldowns and the root's arrival motion; stores each arrival's taken runtime state on `committed`.
+    fn settle(&mut self, committed: &mut CommittedTransfer) {
         if committed.bodies_settled() {
-            return Vec::new();
+            return;
         }
         let (from, to) = (committed.from(), committed.to());
         let mut moves: Vec<(EntityKey, EntityKey, u32, Option<u32>, Family, u16)> = Vec::new();
         {
             let Some(dest) = level_side(&mut self.game.server.levels.0, self.lp, to) else {
-                return Vec::new();
+                return;
             };
             for node in committed.nodes() {
                 let (
@@ -2630,7 +2646,7 @@ impl GameTransferSteps<'_, '_> {
             }
         } else {
             log::error!("transfer source {from:?} closed before its bodies settled");
-            return Vec::new();
+            return;
         }
         for uuid in player_boat_holders {
             let raw = ints_uuid(uuid);
@@ -2666,7 +2682,7 @@ impl GameTransferSteps<'_, '_> {
         {
             let Some(dest) = level_side(&mut self.game.server.levels.0, self.lp, to) else {
                 log::error!("transfer destination {to:?} closed before its bodies settled");
-                return Vec::new();
+                return;
             };
             for (&(_, dst, _, new, family, plan_index), (body, cooldown)) in
                 moves.iter().zip(lifted)
@@ -2711,6 +2727,12 @@ impl GameTransferSteps<'_, '_> {
                     .note_change(ChangeDomain::Boat, ChangeReason::BoatUpdate, Some(occ));
             }
         }
+        let arrivals: Vec<(u32, TransferredEntityState)> = moves
+            .iter()
+            .zip(taken)
+            .filter_map(|(&(_, _, _, new, ..), state)| Some((new?, state)))
+            .collect();
+        committed.set_arrivals(arrivals);
         committed.mark_bodies_settled();
         if !unleashed.is_empty() {
             let notified = dim_of(&self.game.server.levels.0, self.lp, from).and_then(|dim| {
@@ -2724,16 +2746,11 @@ impl GameTransferSteps<'_, '_> {
                 log::error!("transfer source {from:?} closed before its fence knots were told");
             }
         }
-        let arrivals: Vec<(u32, TransferredEntityState)> = moves
-            .iter()
-            .zip(taken)
-            .filter_map(|(&(_, _, _, new, ..), state)| Some((new?, state)))
-            .collect();
         let (Some(arrival), Some(dst), Some(pin)) = (arrival, root_dest, committed.to_pin()) else {
-            return arrivals;
+            return;
         };
         if matches!(arrival.motion, ArrivalMotion::Keep) {
-            return arrivals;
+            return;
         }
         let pin = pin.clone();
         let state = &mut self.game.server;
@@ -2742,7 +2759,7 @@ impl GameTransferSteps<'_, '_> {
             .0
             .commit_parts(&mut self.lp.common.lv.store, from, to)
         else {
-            return arrivals;
+            return;
         };
         let mut edit = parts.dest.edit_server_direct(parts.directory, pin);
         let new_velocity = edit.turn_view(dst).map(|(mut actor, _)| {
@@ -2765,7 +2782,6 @@ impl GameTransferSteps<'_, '_> {
                 d.velocity = vel;
             }
         }
-        arrivals
     }
 }
 
@@ -2996,19 +3012,28 @@ impl TransferOuterSteps for GameTransferSteps<'_, '_> {
     }
 
     fn publish(&mut self, committed: &mut CommittedTransfer, queue: &mut PublishQueue<'_>) {
-        let arrivals = self.settle(committed);
+        self.settle(committed);
         let levels = &self.game.server.levels.0;
         let (from, to) = (committed.from(), committed.to());
         let (from_dim, to_dim) = (dim_of(levels, self.lp, from), dim_of(levels, self.lp, to));
-        committed.publish(&mut GamePublisher {
-            game: &mut *self.game,
-            lp: &mut *self.lp,
-            from,
-            to,
-            from_dim,
-            to_dim,
-            arrivals,
-        });
+        let mut arrivals = committed.take_arrivals();
+        let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            committed.publish(&mut GamePublisher {
+                game: &mut *self.game,
+                lp: &mut *self.lp,
+                from,
+                to,
+                from_dim,
+                to_dim,
+                arrivals: &mut arrivals,
+            });
+        }));
+        if !arrivals.is_empty() {
+            committed.set_arrivals(arrivals);
+        }
+        if let Err(payload) = published {
+            std::panic::resume_unwind(payload);
+        }
         self.forward_raised(queue);
     }
 
@@ -3020,8 +3045,13 @@ impl TransferOuterSteps for GameTransferSteps<'_, '_> {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FAULT_NEXT_TRANSIT_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Delivers one committed transfer's effects to the game in §6.5 order while the ledger holds both pins.
-struct GamePublisher<'s, 'g> {
+struct GamePublisher<'s, 'g, 'a> {
     game: &'s mut ServerGame<'g>,
     lp: &'s mut ServerTurn,
     from: LevelLifetime,
@@ -3029,11 +3059,15 @@ struct GamePublisher<'s, 'g> {
     from_dim: Option<Dim>,
     to_dim: Option<Dim>,
     /// Each arrival's runtime state taken at settlement, by its new id, installed once its fresh copy is constructed.
-    arrivals: Vec<(u32, TransferredEntityState)>,
+    arrivals: &'a mut Vec<(u32, TransferredEntityState)>,
 }
 
-impl TransferPublisher for GamePublisher<'_, '_> {
+impl TransferPublisher for GamePublisher<'_, '_, '_> {
     fn deliver_transit_packets(&mut self, packets: &[StagedTransitPackets]) {
+        #[cfg(test)]
+        if FAULT_NEXT_TRANSIT_PUBLISH.with(|flag| flag.replace(false)) {
+            panic!("injected publication fault after settlement");
+        }
         debug_assert!(
             packets.is_empty(),
             "player nodes change level on their own trip and are excluded at veto"
@@ -3099,7 +3133,7 @@ impl TransferPublisher for GamePublisher<'_, '_> {
     }
 }
 
-impl GamePublisher<'_, '_> {
+impl GamePublisher<'_, '_, '_> {
     /// Cross-dimension arrival for one entity: construct the copy, restore the traveller's state, and join the destination level.
     fn arrive(&mut self, dim: Dim, node: &CommittedNode) {
         let (ServerOccupant::Entity(key), Some(new)) = (node.dest_occupant, node.dest_id) else {
@@ -3573,6 +3607,12 @@ mod tests {
                 }
 
                 let (boat_c_id, boat_c_key) = spawn_boat(game, lp, Vec3::new(9.5, 64.0, 0.5));
+                let marker_raw = sunrise_core::nbt::Tag::String("recovered-boat".into());
+                lp.common
+                    .lv
+                    .persist
+                    .raw
+                    .insert(boat_c_id, marker_raw.clone());
                 assert!(game.set_leash(lp, Target::Boat(boat_c_id), Holder::Boat(holder_id), None));
                 assert!(game.teleport_to_level(
                     lp,
@@ -3582,62 +3622,12 @@ mod tests {
                     None,
                 ));
 
-                struct FaultAfterSettle<'s, 'g> {
-                    inner: GameTransferSteps<'s, 'g>,
-                }
-                impl TransferOuterSteps for FaultAfterSettle<'_, '_> {
-                    fn open_scopes(&self) -> OpenScopes {
-                        self.inner.open_scopes()
-                    }
-                    fn stage(&mut self, intent: &TransferIntent) -> Option<TransferPlan> {
-                        self.inner.stage(intent)
-                    }
-                    fn veto(
-                        &mut self,
-                        plan: &mut TransferPlan,
-                        queue: &mut PublishQueue<'_>,
-                    ) -> TransferVetoResult {
-                        self.inner.veto(plan, queue)
-                    }
-                    fn sync_before_commit(&mut self, plan: &TransferPlan) {
-                        self.inner.sync_before_commit(plan);
-                    }
-                    fn commit_operand(
-                        &mut self,
-                        from: LevelLifetime,
-                        to: LevelLifetime,
-                    ) -> Option<TransferCommitOperand<'_>> {
-                        self.inner.commit_operand(from, to)
-                    }
-                    fn players_rehomed(&mut self) {
-                        self.inner.players_rehomed();
-                    }
-                    fn publish(
-                        &mut self,
-                        committed: &mut CommittedTransfer,
-                        _: &mut PublishQueue<'_>,
-                    ) {
-                        let _ = self.inner.settle(committed);
-                        panic!("injected publication fault after settlement");
-                    }
-                    fn release(&mut self, plan: TransferPlan, why: TransferRefusal) {
-                        self.inner.release(plan, why);
-                    }
-                }
-
-                let mut boundary = game.server.levels.0.take_transfer_boundary();
+                FAULT_NEXT_TRANSIT_PUBLISH.with(|flag| flag.set(true));
                 let faulted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    boundary.drain_at_outer_boundary(&mut FaultAfterSettle {
-                        inner: GameTransferSteps {
-                            game,
-                            lp,
-                            staging: None,
-                        },
-                    })
+                    game.drain_transfers(lp);
                 }));
                 assert!(faulted.is_err());
-                assert!(!boundary.is_empty());
-                game.server.levels.0.restore_transfer_boundary(boundary);
+                assert!(!game.server.levels.0.transfer_boundary().is_empty());
 
                 let source_stamps_c: Vec<ServerOccupant> = lp
                     .common
@@ -3708,6 +3698,7 @@ mod tests {
                         .turn_changes()
                         .is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat),
                 );
+                assert!(nether.persist.raw.values().any(|tag| tag == &marker_raw));
             });
         });
     }

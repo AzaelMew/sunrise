@@ -55,6 +55,8 @@ pub struct ScoreState {
     committed_board_team_rev: u64,
     /// Moves on every aborted board restore, for derived caches that saw the discarded board.
     rollback_revision: CheckedRevision,
+    /// Counts full board replacements so suspended frames rebase onto the replaced board.
+    replace_count: u64,
     /// One entry per open transaction, innermost last.
     tx_frames: Vec<ScoreFrame>,
     #[cfg(test)]
@@ -65,7 +67,8 @@ pub struct ScoreState {
 #[must_use = "the suspended scoreboard frames stay parked until they are resumed"]
 pub struct SuspendedScoreFrames {
     frames: Vec<ScoreFrame>,
-    committed_at_suspend: RevisionStamp,
+    before_board: Option<Scoreboard>,
+    replace_count: u64,
 }
 
 /// The board team steps an open transaction made, counted in board revision differences so a wrap costs nothing.
@@ -74,8 +77,6 @@ struct ScoreFrame {
     start_board_rev: u64,
     /// Steps counted before `start_board_rev`: its own earlier ones and those of its committed children.
     accumulated: u128,
-    /// Whether a suspended commit changed the live board while this frame was parked.
-    suspended_committed: bool,
 }
 
 impl ScoreFrame {
@@ -110,6 +111,7 @@ impl ScoreState {
             "ScoreState::replace_board requires a settled boundary"
         );
         self.board = board;
+        self.replace_count = self.replace_count.wrapping_add(1);
         self.committed_team_revision.reset_epoch();
         self.committed_board_team_rev = self.board_rev();
     }
@@ -142,7 +144,6 @@ impl ScoreState {
         self.tx_frames.push(ScoreFrame {
             start_board_rev: now,
             accumulated: 0,
-            suspended_committed: false,
         });
     }
 
@@ -166,16 +167,13 @@ impl ScoreState {
         };
         self.board.restore(saved);
         self.rollback_revision.bump();
-        let popped = self.tx_frames.pop();
+        self.tx_frames.pop();
         let now = self.board_rev();
-        if popped.is_some_and(|frame| frame.suspended_committed) {
-            self.committed_team_revision.reset_epoch();
-        }
         self.hand_up(0, now);
     }
 
     /// Parks every open transaction frame so writes inside a suspension settle immediately.
-    pub fn suspend_frames(&mut self) -> SuspendedScoreFrames {
+    pub fn suspend_frames(&mut self, has_saved_boards: bool) -> SuspendedScoreFrames {
         let now = self.board_rev();
         match self.tx_frames.last_mut() {
             Some(top) => {
@@ -186,19 +184,42 @@ impl ScoreState {
         }
         SuspendedScoreFrames {
             frames: std::mem::take(&mut self.tx_frames),
-            committed_at_suspend: self.committed_team_revision.stamp(),
+            before_board: has_saved_boards.then(|| self.board.clone()),
+            replace_count: self.replace_count,
+        }
+    }
+
+    /// Re-bases parked transaction board snapshots with every edit committed during suspension.
+    fn rebase_suspended_boards<'a>(
+        &self,
+        parked: &SuspendedScoreFrames,
+        parked_boards: impl IntoIterator<Item = &'a mut Option<Scoreboard>>,
+    ) {
+        if self.replace_count != parked.replace_count {
+            for saved in parked_boards {
+                if saved.is_some() {
+                    *saved = Some(self.board.clone());
+                }
+            }
+        } else if let Some(before) = &parked.before_board
+            && self.board != *before
+        {
+            for saved in parked_boards {
+                if let Some(board) = saved.as_mut() {
+                    board.apply_delta_from(before, &self.board);
+                }
+            }
         }
     }
 
     /// Restores parked frames after a suspension whose own stack is empty again.
-    pub fn resume_frames(&mut self, mut parked: SuspendedScoreFrames) {
+    pub fn resume_frames<'a>(
+        &mut self,
+        mut parked: SuspendedScoreFrames,
+        parked_boards: impl IntoIterator<Item = &'a mut Option<Scoreboard>>,
+    ) {
         self.settle_at_rest();
-        let committed_during = self.committed_team_revision.stamp() != parked.committed_at_suspend;
-        if committed_during {
-            for frame in &mut parked.frames {
-                frame.suspended_committed = true;
-            }
-        }
+        self.rebase_suspended_boards(&parked, parked_boards);
         let now = self.board_rev();
         if let Some(top) = parked.frames.last_mut() {
             top.start_board_rev = now;
@@ -207,16 +228,16 @@ impl ScoreState {
     }
 
     /// Restores parked frames, nesting any frames left open inside the suspension on top.
-    pub fn resume_frames_extending(&mut self, mut parked: SuspendedScoreFrames) {
+    pub fn resume_frames_extending<'a>(
+        &mut self,
+        parked: SuspendedScoreFrames,
+        parked_boards: impl IntoIterator<Item = &'a mut Option<Scoreboard>>,
+    ) {
         if self.tx_frames.is_empty() {
-            self.resume_frames(parked);
+            self.resume_frames(parked, parked_boards);
             return;
         }
-        if self.committed_team_revision.stamp() != parked.committed_at_suspend {
-            for frame in &mut parked.frames {
-                frame.suspended_committed = true;
-            }
-        }
+        self.rebase_suspended_boards(&parked, parked_boards);
         let inner = std::mem::replace(&mut self.tx_frames, parked.frames);
         self.tx_frames.extend(inner);
     }
@@ -699,15 +720,15 @@ mod tests {
     }
 
     #[test]
-    fn outer_abort_after_suspended_commits_resets_committed_team_epoch() {
+    fn suspended_commits_survive_outer_abort_for_pre_and_post_suspension_outer_writes() {
         let mut score = settled_with_team();
         let (team, rollback) = (score.team_revision(), score.rollback_revision());
         score.open_frame();
-        let outer = saved(&score);
+        let mut outer = saved(&score);
         score.board.add_team("outer_uncommitted");
         assert_eq!(score.team_revision(), team);
 
-        let parked = score.suspend_frames();
+        let parked = score.suspend_frames(outer.is_some());
         assert_eq!(score.team_revision(), team);
 
         score.board.add_team("suspended_at_rest");
@@ -721,20 +742,32 @@ mod tests {
         let after_commit = score.team_revision();
         assert_eq!(after_commit, advanced(after_at_rest, 1));
 
-        score.resume_frames(parked);
+        score.resume_frames(parked, std::iter::once(&mut outer));
         assert_eq!(score.team_revision(), after_commit);
         score.abort_frame(outer);
-        let after_outer_abort = score.team_revision();
-        assert!(score.board.team("suspended_at_rest").is_none());
-        assert!(score.board.team("suspended_committed").is_none());
-        assert_eq!(
-            after_outer_abort,
-            RevisionStamp::new(after_commit.epoch + 1, 0)
-        );
-        assert!(after_outer_abort > after_commit);
+        assert!(score.board.team("outer_uncommitted").is_none());
+        assert!(score.board.team("suspended_at_rest").is_some());
+        assert!(score.board.team("suspended_committed").is_some());
+        assert_eq!(score.team_revision(), after_commit);
         score.settle_at_rest();
-        assert_eq!(score.team_revision(), after_outer_abort);
+        assert_eq!(score.team_revision(), after_commit);
         assert!(score.rollback_revision() > rollback);
+
+        let rollback_2 = score.rollback_revision();
+        score.open_frame();
+        let mut outer_late: Option<Scoreboard> = None;
+        let parked = score.suspend_frames(outer_late.is_some());
+        score.board.add_team("suspended_second");
+        let after_second = score.team_revision();
+        assert_eq!(after_second, advanced(after_commit, 1));
+        score.resume_frames(parked, std::iter::once(&mut outer_late));
+        outer_late = saved(&score);
+        score.board.add_team("outer_after_resume");
+        score.abort_frame(outer_late);
+        assert!(score.board.team("outer_after_resume").is_none());
+        assert!(score.board.team("suspended_second").is_some());
+        assert_eq!(score.team_revision(), after_second);
+        assert!(score.rollback_revision() > rollback_2);
     }
 
     #[test]
@@ -743,11 +776,11 @@ mod tests {
         let team = score.team_revision();
         score.open_frame();
         score.board.add_team("outer_before");
-        let parked = score.suspend_frames();
+        let parked = score.suspend_frames(false);
         score.board.add_team("suspended_edit");
         let during = score.team_revision();
         assert_eq!(during, advanced(team, 1));
-        score.resume_frames(parked);
+        score.resume_frames(parked, std::iter::empty());
         assert_eq!(score.team_revision(), during);
         score.board.add_team("outer_after");
         assert_eq!(score.team_revision(), during);
@@ -760,9 +793,9 @@ mod tests {
         let mut score = settled_with_team();
         score.board.add_team("blue");
         let before = score.team_revision();
-        let parked = score.suspend_frames();
+        let parked = score.suspend_frames(false);
         assert_eq!(score.team_revision(), before);
-        score.resume_frames(parked);
+        score.resume_frames(parked, std::iter::empty());
         assert_eq!(score.team_revision(), before);
     }
 
@@ -772,10 +805,10 @@ mod tests {
         let team = score.team_revision();
         score.open_frame();
         score.board.add_team("outer");
-        let parked = score.suspend_frames();
+        let parked = score.suspend_frames(false);
         score.open_frame();
         score.board.add_team("inner");
-        score.resume_frames_extending(parked);
+        score.resume_frames_extending(parked, std::iter::empty());
         score.commit_frame();
         assert_eq!(score.team_revision(), team);
         score.commit_frame();

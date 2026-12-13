@@ -1008,6 +1008,18 @@ pub(in crate::game) mod tests {
             game.with_turn(|game, lp| {
                 let (boat_id, boat_key) = spawn_boat(game, lp, Vec3::new(0.5, 64.0, 0.5));
                 let (holder_id, _) = spawn_boat(game, lp, Vec3::new(3.5, 64.0, 0.5));
+                let att_index = std::sync::Arc::new(std::sync::Mutex::new(
+                    sunrise_mod_runtime::attachments::index::AttachmentIndex::<u32>::default(),
+                ));
+                let mut att_map = sunrise_mod_runtime::attachments::Attachments::default();
+                lp.common
+                    .lv
+                    .bodies
+                    .boats
+                    .get_mut(boat_key)
+                    .unwrap()
+                    .attachment_lifetime
+                    .bind(&mut att_map, &att_index, boat_id);
                 lp.common.lv.bodies.boats.get_mut(boat_key).unwrap().leash =
                     Some(Holder::Boat(holder_id));
                 lp.common
@@ -1037,10 +1049,10 @@ pub(in crate::game) mod tests {
                     );
                     ((), false)
                 });
-                assert_eq!(
-                    lp.common.lv.bodies.boats.get(boat_key).unwrap().leash,
-                    Some(Holder::Boat(holder_id))
-                );
+                let restored_boat = lp.common.lv.bodies.boats.get(boat_key).unwrap();
+                assert_eq!(restored_boat.leash, Some(Holder::Boat(holder_id)));
+                assert!(restored_boat.attachment_lifetime.is_bound());
+                assert!(att_map.has_index_binding());
                 let feed = lp.common.lv.store.turn_changes();
                 assert_eq!(feed.revisions().stamp(ChangeDomain::Boat), boat_before);
                 assert!(!feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat));

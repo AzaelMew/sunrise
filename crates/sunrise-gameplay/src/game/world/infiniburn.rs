@@ -432,6 +432,19 @@ mod tests {
                         reload_message.contains("load_datapacks must run at a settled boundary"),
                         "unexpected reload panic payload: {reload_message:?}",
                     );
+                    let pack_payload = catch_unwind(AssertUnwindSafe(|| {
+                        let _ = game.apply_pack_change(lp, &[], true);
+                    }))
+                    .expect_err("apply_pack_change must panic inside an active storage_scope");
+                    let pack_message = pack_payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| pack_payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("");
+                    assert!(
+                        pack_message.contains("apply_pack_change must run at a settled boundary"),
+                        "unexpected pack-change panic payload: {pack_message:?}",
+                    );
                     assert_unchanged(game, lp);
                     ((), false)
                 });

@@ -1842,11 +1842,7 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         if !self.common.transactions.is_empty() {
-            for &(key, family) in &keys {
-                if family == Family::Boat {
-                    self.journal_boat(lp, key);
-                }
-            }
+            self.ensure_host_store_scope(lp);
         }
         let mut edit = lp
             .common
@@ -1858,7 +1854,11 @@ impl crate::game::ServerGame<'_> {
         }
         edit.commit();
         for (key, family) in keys {
-            if family == Family::Knot && !self.common.transactions.is_empty() {
+            if family == Family::Boat && !self.common.transactions.is_empty() {
+                if let Some(boat) = lp.common.lv.bodies.boats.remove(key) {
+                    self.journal_removed_boat(lp, key, boat);
+                }
+            } else if family == Family::Knot && !self.common.transactions.is_empty() {
                 if let Some(knot) = lp.common.lv.bodies.knots.remove(key) {
                     self.journal_removed_knot(lp, key, knot);
                 }

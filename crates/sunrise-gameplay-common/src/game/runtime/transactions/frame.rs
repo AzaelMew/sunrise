@@ -329,8 +329,20 @@ impl LevelJournal {
             // ORDER-FREE: keyed merge, each key independent
             self.orbs.entry(key).or_insert(fields);
         }
-        for (key, boat) in child.boats.drain(..) {
-            self.boats.entry(key).or_insert(boat);
+        for (key, mut boat) in child.boats.drain(..) {
+            match self.boats.entry(key) {
+                indexmap::map::Entry::Occupied(mut slot) => {
+                    if !slot.get().attachment_lifetime.is_bound()
+                        && boat.attachment_lifetime.is_bound()
+                    {
+                        slot.get_mut().attachment_lifetime =
+                            std::mem::take(&mut boat.attachment_lifetime);
+                    }
+                }
+                indexmap::map::Entry::Vacant(slot) => {
+                    slot.insert(boat);
+                }
+            }
         }
         for (key, knot) in child.knots.drain(..) {
             self.knots.entry(key).or_insert(knot);

@@ -1660,6 +1660,10 @@ impl crate::game::ServerGame<'_> {
                         enabled.insert(position, name.clone());
                     }
                 }
+                assert!(
+                    self.common.transactions.is_empty(),
+                    "apply_pack_change must run at a settled boundary",
+                );
                 self.feedback(
                     lp,
                     Text::translate(
@@ -1687,6 +1691,10 @@ impl crate::game::ServerGame<'_> {
                 }
                 let vanilla_disabled = name == "vanilla" || self.server.cmds.0.vanilla_disabled;
                 enabled.retain(|p| p != &name);
+                assert!(
+                    self.common.transactions.is_empty(),
+                    "apply_pack_change must run at a settled boundary",
+                );
                 self.feedback(
                     lp,
                     Text::translate(
@@ -1702,12 +1710,16 @@ impl crate::game::ServerGame<'_> {
     /// `ReloadCommand.reloadPacks`: no message of its own. It reloads the
     /// server's data as `/reload` does (`reload_datapacks`), the content
     /// tables with the functions.
-    fn apply_pack_change(
+    pub(in crate::game) fn apply_pack_change(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         enabled: &[String],
         vanilla_disabled: bool,
     ) -> R<()> {
+        assert!(
+            self.common.transactions.is_empty(),
+            "apply_pack_change must run at a settled boundary",
+        );
         // One resolve for the store and the tables, as `/reload`'s is: the
         // timers already in memory stay, and none come back from disk
         // (`ServerFunctionManager` keeps its queue over a pack change).

@@ -1018,6 +1018,35 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
+    /// Keeps a removed boat and its live attachment lifetime so aborting the removal restores both.
+    pub(in crate::game) fn journal_removed_boat(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        mut boat: sunrise_gameplay_common::game::boats_common::Boat,
+    ) {
+        if self.common.transactions.is_empty() {
+            return;
+        }
+        self.ensure_host_store_scope(lp);
+        let level = LevelKey::of(&lp.common.lv);
+        if let Some(journal) = self.common.transactions.level_mut(level) {
+            match journal.boats.entry(key) {
+                indexmap::map::Entry::Occupied(mut slot) => {
+                    if !slot.get().attachment_lifetime.is_bound()
+                        && boat.attachment_lifetime.is_bound()
+                    {
+                        slot.get_mut().attachment_lifetime =
+                            std::mem::take(&mut boat.attachment_lifetime);
+                    }
+                }
+                indexmap::map::Entry::Vacant(slot) => {
+                    slot.insert(boat);
+                }
+            }
+        }
+    }
+
     /// Keeps a borrowed `boat` snapshot and opens the level's store journal scope on the first write in an open transaction.
     #[allow(dead_code)]
     pub(in crate::game) fn journal_boat_snapshot(
@@ -2350,8 +2379,11 @@ impl crate::game::ServerGame<'_> {
                 (orb.value, orb.count, orb.age) = kept;
             }
         }
-        for (key, boat) in journal.boats.drain(..) {
+        for (key, mut boat) in journal.boats.drain(..) {
             if let Some(slot) = level.bodies.boats.get_mut(key) {
+                if !boat.attachment_lifetime.is_bound() {
+                    boat.attachment_lifetime = std::mem::take(&mut slot.attachment_lifetime);
+                }
                 *slot = boat;
             } else if level.store.base(key).is_some_and(|b| !b.is_removed()) {
                 level.bodies.boats.insert(key, boat);

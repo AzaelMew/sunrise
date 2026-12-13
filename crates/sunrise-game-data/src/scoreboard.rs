@@ -903,6 +903,136 @@ impl Scoreboard {
         self.team_revision = TeamRevision(rev);
         self.team_index.invalidate();
     }
+    /// Applies every edit made between `before` and `after` onto this board, preserving unrelated state.
+    pub fn apply_delta_from(&mut self, before: &Scoreboard, after: &Scoreboard) {
+        for obj in &before.objectives {
+            if after.objective(&obj.name).is_none() {
+                self.remove_objective(&obj.name);
+            }
+        }
+        for obj in after.objectives_streamed() {
+            if before.objective(&obj.name) == Some(obj) {
+                continue;
+            }
+            if let Some(existing) = self.objective_mut(&obj.name) {
+                let old_criteria = existing.criteria.clone();
+                *existing = obj.clone();
+                if old_criteria != obj.criteria {
+                    if let Some(list) = self.by_criteria.get_mut(&old_criteria) {
+                        list.retain(|n| n != &obj.name);
+                    }
+                    self.by_criteria
+                        .entry(obj.criteria.clone())
+                        .or_default()
+                        .push(obj.name.clone());
+                }
+            } else {
+                self.add_objective(
+                    &obj.name,
+                    &obj.criteria,
+                    obj.display_name.clone(),
+                    obj.render_type,
+                    obj.display_auto_update,
+                    obj.number_format.clone(),
+                );
+                if let Some(added) = self.objective_mut(&obj.name) {
+                    added.identity = obj.identity;
+                }
+            }
+        }
+        // ORDER-FREE: sorted BTreeMap keys, independent display slots
+        for slot in before.display.keys() {
+            if !after.display.contains_key(slot) {
+                self.set_display_objective(slot, None);
+            }
+        }
+        // ORDER-FREE: sorted BTreeMap keys, independent display slots
+        for (slot, obj) in &after.display {
+            if before.display.get(slot) != Some(obj) {
+                self.set_display_objective(slot, Some(obj));
+            }
+        }
+        for holder in before.holder_order.iter() {
+            let Some(before_scores) = before.scores.get(holder) else {
+                continue;
+            };
+            match after.scores.get(holder) {
+                None => self.reset_all(holder),
+                Some(after_scores) => {
+                    for obj in before_scores.keys() {
+                        if !after_scores.contains_key(obj) {
+                            self.reset_one(holder, obj);
+                        }
+                    }
+                }
+            }
+        }
+        for holder in after.holder_order.iter() {
+            let Some(after_scores) = after.scores.get(holder) else {
+                continue;
+            };
+            for (obj, score) in after_scores {
+                if before.score(holder, obj) != Some(score) {
+                    *self.score_mut(holder, obj) = score.clone();
+                }
+            }
+        }
+        for team in &before.teams {
+            if after.team(&team.name).is_none() {
+                self.remove_team(&team.name);
+            }
+        }
+        for team in after.teams_streamed() {
+            let before_team = before.team(&team.name);
+            let settings_changed = before_team.is_none_or(|old| {
+                old.display_name != team.display_name
+                    || old.prefix != team.prefix
+                    || old.suffix != team.suffix
+                    || old.allow_friendly_fire != team.allow_friendly_fire
+                    || old.see_friendly_invisibles != team.see_friendly_invisibles
+                    || old.nametag_visibility != team.nametag_visibility
+                    || old.death_message_visibility != team.death_message_visibility
+                    || old.color != team.color
+                    || old.collision_rule != team.collision_rule
+            });
+            if !settings_changed {
+                continue;
+            }
+            if self.team(&team.name).is_none() {
+                self.add_team(&team.name);
+            }
+            if let Some(dst) = self.team_mut(&team.name) {
+                dst.identity = team.identity;
+                dst.display_name = team.display_name.clone();
+                dst.prefix = team.prefix.clone();
+                dst.suffix = team.suffix.clone();
+                dst.allow_friendly_fire = team.allow_friendly_fire;
+                dst.see_friendly_invisibles = team.see_friendly_invisibles;
+                dst.nametag_visibility = team.nametag_visibility;
+                dst.death_message_visibility = team.death_message_visibility;
+                dst.color = team.color.clone();
+                dst.collision_rule = team.collision_rule;
+            }
+        }
+        for team in before.teams_streamed() {
+            for player in team.players.iter() {
+                if !after.team_of.contains_key(player) {
+                    self.remove_from_team(player);
+                }
+            }
+        }
+        for team in after.teams_streamed() {
+            for player in team.players.iter() {
+                if before.team_of.get(player).map(String::as_str) != Some(team.name.as_str())
+                    && self.team(&team.name).is_some()
+                {
+                    self.add_to_team(player, &team.name);
+                }
+            }
+        }
+        self.next_identity = Identity(self.next_identity.0.max(after.next_identity.0));
+        self.team_index.invalidate();
+    }
     pub fn team_by_identity(&self, identity: u64) -> Option<&Team> {
         self.teams.iter().find(|t| t.identity.0 == identity)
     }

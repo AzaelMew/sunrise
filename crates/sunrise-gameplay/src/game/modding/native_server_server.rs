@@ -984,16 +984,27 @@ impl crate::game::ServerGame<'_> {
         if self.common.transactions.is_empty() {
             return act(self, lp);
         }
-        let frames = std::mem::take(&mut self.common.transactions.frames);
-        let parked_score = self.common.score.suspend_frames();
+        let has_saved_boards = self
+            .common
+            .transactions
+            .open_frames()
+            .any(|frame| frame.board.is_some());
+        let mut frames = std::mem::take(&mut self.common.transactions.frames);
+        let parked_score = self.common.score.suspend_frames(has_saved_boards);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _outside = LevelTickListeners::mark(false);
             act(self, lp)
         }));
         // Anything the action left open nests in the listener's transaction.
+        self.common.score.resume_frames_extending(
+            parked_score,
+            frames
+                .iter_mut()
+                .chain(self.common.transactions.suspended.iter_mut().flatten())
+                .map(|frame| &mut frame.board),
+        );
         let inner = std::mem::replace(&mut self.common.transactions.frames, frames);
         self.common.transactions.frames.extend(inner);
-        self.common.score.resume_frames_extending(parked_score);
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
