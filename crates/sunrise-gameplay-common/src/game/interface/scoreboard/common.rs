@@ -846,6 +846,39 @@ mod tests {
         assert!(score.board.team_by_identity(old_team_id).is_none());
         assert_eq!(score.board.team("red").unwrap().identity.0, new_team_id);
         assert_eq!(score.board.players_team("Steve").unwrap().name, "red");
+
+        score.board.set_display_objective("sidebar", Some("kills"));
+        score.settle_at_rest();
+        let prev_obj_id = score.board.objective("kills").unwrap().identity.0;
+        let prev_team_id = score.board.team("red").unwrap().identity.0;
+        score.open_frame();
+        let mut outer_delete = saved(&score);
+        score.board.remove_objective("kills");
+        score.board.remove_team("red");
+        let parked = score.suspend_frames(outer_delete.is_some());
+        score.board.add_objective(
+            "kills",
+            sb::CRITERIA_DUMMY,
+            sb::literal("Kills"),
+            sb::RenderType::Integer,
+            false,
+            None,
+        );
+        score.board.add_team("red");
+        let fresh_obj_id = score.board.objective("kills").unwrap().identity.0;
+        let fresh_team_id = score.board.team("red").unwrap().identity.0;
+        score.resume_frames(parked, std::iter::once(&mut outer_delete));
+        score.abort_frame(outer_delete);
+        assert!(score.board.objective_by_identity(prev_obj_id).is_none());
+        assert_eq!(
+            score.board.objective("kills").unwrap().identity.0,
+            fresh_obj_id
+        );
+        assert!(score.board.score("Steve", "kills").is_none());
+        assert!(score.board.display_objective("sidebar").is_none());
+        assert!(score.board.team_by_identity(prev_team_id).is_none());
+        assert_eq!(score.board.team("red").unwrap().identity.0, fresh_team_id);
+        assert!(score.board.players_team("Steve").is_none());
     }
 
     #[test]
