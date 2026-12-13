@@ -469,7 +469,11 @@ impl crate::game::ServerGame<'_> {
         None
     }
 
-    fn retire_console_body(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+    fn retire_console_body(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        stamp_committed: bool,
+    ) {
         let Some(guard) = lp.common.pl.player.current_guard() else {
             return;
         };
@@ -509,7 +513,9 @@ impl crate::game::ServerGame<'_> {
                 },
             );
         }
-        self.server.players.stamp_actor();
+        if stamp_committed {
+            self.server.players.stamp_actor();
+        }
     }
 
     /// Resolves `body`'s live player boxes from the slab or active turn when the guard matches.
@@ -646,7 +652,11 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    fn admit_console_body(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+    fn admit_console_body(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        stamp_committed: bool,
+    ) {
         let Some(guard) = lp.common.pl.player.current_guard() else {
             return;
         };
@@ -699,23 +709,39 @@ impl crate::game::ServerGame<'_> {
             ),
         };
         levels.player_homes_mut().register(home);
-        self.server.players.note_home_settled(prev, home);
+        if stamp_committed {
+            self.server.players.note_home_settled(prev, home);
+        }
         let name = self.acting_player_name(lp).to_owned();
-        self.server.players.sync_identity(
-            PlayerKey::CONSOLE,
-            u32::MAX,
-            uuid,
-            entity_id,
-            false,
-            &name,
-        );
+        if stamp_committed {
+            self.server.players.sync_identity(
+                PlayerKey::CONSOLE,
+                u32::MAX,
+                uuid,
+                entity_id,
+                false,
+                &name,
+            );
+        } else {
+            self.server
+                .players
+                .sync_console_lease_identity(uuid, entity_id, false, &name);
+        }
     }
 
     pub(in crate::game) fn server_remove_local_player_body(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
     ) {
-        self.retire_console_body(lp);
+        self.clear_console_body(lp, true);
+    }
+
+    fn clear_console_body(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        stamp_committed: bool,
+    ) {
+        self.retire_console_body(lp, stamp_committed);
         if let Some(header) = self.server.players.header_mut(PlayerKey::CONSOLE) {
             header.attachments.retire();
         }
@@ -739,10 +765,10 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         body: Box<sunrise_sim::motion::PlayerMotion>,
     ) {
-        self.retire_console_body(lp);
+        self.retire_console_body(lp, true);
         lp.common.pl.player.clear();
         lp.common.pl.player.set_live_boxed(body);
-        self.admit_console_body(lp);
+        self.admit_console_body(lp, true);
         if self.server.players.hold_console() {
             self.server.console_lease_depth += 1;
         }
@@ -1359,7 +1385,7 @@ impl<'s, 'g> ConsoleLease<'s, 'g> {
             "the console already holds a body"
         );
         lp.common.pl.player.set_live_boxed(body);
-        game.admit_console_body(lp);
+        game.admit_console_body(lp, false);
         game.server.console_lease_depth += 1;
         Self { game, lp }
     }
@@ -1378,11 +1404,86 @@ impl Drop for ConsoleLease<'_, '_> {
         if std::thread::panicking() {
             self.game.server.players.console_faulted = true;
         }
-        self.game.server_remove_local_player_body(self.lp);
+        self.game.clear_console_body(self.lp, false);
         let server = &mut self.game.server;
         match server.console_lease_depth.checked_sub(1) {
             Some(depth) => server.console_lease_depth = depth,
             None => server.players.console_faulted = true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "daily"]
+    fn console_lease_keeps_committed_revisions_on_normal_exit_and_unwind() {
+        let mut resources = None;
+        let mut fixture = crate::game::game_tests::tests::server_game(&mut resources);
+        let game = fixture.game_mut();
+        game.with_turn(|game, lp| {
+            let before = (
+                game.server.players.actor_revision(),
+                game.server.players.connection_revision(),
+            );
+            let mut normal_body = sunrise_sim::motion::PlayerMotion::new(
+                game.common.motion,
+                Vec3::new(0.5, 64.0, 0.5),
+            );
+            normal_body.entity_id = 77;
+            let reached = ConsoleLease::begin(game, lp, Box::new(normal_body)).run(|game, lp| {
+                assert!(lp.common.pl.player.is_some());
+                assert_eq!(
+                    game.server
+                        .players
+                        .header(PlayerKey::CONSOLE)
+                        .map(|header| header.identity.entity_id),
+                    Some(77)
+                );
+                assert_eq!(
+                    (
+                        game.server.players.actor_revision(),
+                        game.server.players.connection_revision(),
+                    ),
+                    before
+                );
+                true
+            });
+            assert!(reached);
+            assert!(lp.common.pl.player.is_none());
+            assert!(!game.server.players.console_faulted);
+            assert_eq!(game.check_console_lease(lp), Ok(()));
+            assert_eq!(
+                (
+                    game.server.players.actor_revision(),
+                    game.server.players.connection_revision(),
+                ),
+                before
+            );
+
+            let mut panic_body = sunrise_sim::motion::PlayerMotion::new(
+                game.common.motion,
+                Vec3::new(0.5, 64.0, 0.5),
+            );
+            panic_body.entity_id = 88;
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ConsoleLease::begin(game, lp, Box::new(panic_body)).run(|_game, _lp| {
+                    panic!("console lease unwind");
+                });
+            }));
+            assert!(unwound.is_err());
+            assert!(lp.common.pl.player.is_none());
+            assert!(game.server.players.console_faulted);
+            assert_eq!(game.check_console_lease(lp), Ok(()));
+            assert_eq!(
+                (
+                    game.server.players.actor_revision(),
+                    game.server.players.connection_revision(),
+                ),
+                before
+            );
+        });
     }
 }

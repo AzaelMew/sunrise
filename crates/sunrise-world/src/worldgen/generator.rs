@@ -5272,7 +5272,7 @@ mod tests {
             biome::MultiNoiseBiomeSource,
             climate::{Parameter, ParameterPoint},
         };
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use sunrise_core::{
             density::{CachingDensitySampler, SampleError, graph::DensityCompiler},
             noise::NanRange,
@@ -5295,6 +5295,7 @@ mod tests {
         #[derive(Debug)]
         struct FlakyVolumeSampler {
             fail_volumes: AtomicBool,
+            scalar_calls: AtomicUsize,
             value: f32,
         }
         impl DensitySampler for FlakyVolumeSampler {
@@ -5303,6 +5304,7 @@ mod tests {
                 _: &mut SamplerContext,
                 _: [i32; 3],
             ) -> Result<f32, SampleError> {
+                self.scalar_calls.fetch_add(1, Ordering::Relaxed);
                 Ok(self.value)
             }
             fn sample_volume(
@@ -5344,6 +5346,7 @@ mod tests {
         let biome_def =
             r#"{"temperature":0.8,"downfall":0.4,"has_precipitation":true,"carvers":[]}"#;
         let biomes = BTreeMap::from([
+            ("minecraft:badlands", biome_def),
             ("minecraft:plains", biome_def),
             ("minecraft:desert", biome_def),
         ]);
@@ -5367,8 +5370,12 @@ mod tests {
             fs::write(dir.join(format!("{bundle}.json")), "{}").unwrap();
         }
         let data = GeneratorData::load(&dir, registry).unwrap();
+        let badlands = data.biome_id("minecraft:badlands").unwrap();
         let plains = data.biome_id("minecraft:plains").unwrap();
         let desert = data.biome_id("minecraft:desert").unwrap();
+        assert_eq!(badlands, BiomeId(0));
+        assert_ne!(desert, BiomeId(0));
+        assert_ne!(plains, BiomeId(0));
         assert_ne!(plains, desert);
 
         let mut density_registry =
@@ -5388,6 +5395,7 @@ mod tests {
 
         let flaky = Arc::new(FlakyVolumeSampler {
             fail_volumes: AtomicBool::new(true),
+            scalar_calls: AtomicUsize::new(0),
             value: 1.0,
         });
         let cached_temp: Arc<dyn DensitySampler> =
@@ -5535,6 +5543,7 @@ mod tests {
         assert_eq!(*chunk.noise_biome([0, 0, 0]), desert);
 
         // Failing prepare_volume must reset the retained context before scalar fallback.
+        flaky.scalar_calls.store(0, Ordering::Relaxed);
         flaky.fail_volumes.store(true, Ordering::Relaxed);
         let mut queries = StructureQueries {
             pipeline: &pipeline,
@@ -5542,6 +5551,13 @@ mod tests {
             valid: BTreeSet::from([desert]),
         };
         assert!(queries.column_has_valid_biome(0, 0, 0, 15));
+        assert!(flaky.scalar_calls.load(Ordering::Relaxed) > 0);
+        let mut queries = StructureQueries {
+            pipeline: &pipeline,
+            worker: &mut worker,
+            valid: BTreeSet::from([badlands]),
+        };
+        assert!(!queries.column_has_valid_biome(0, 0, 0, 15));
         let mut queries = StructureQueries {
             pipeline: &pipeline,
             worker: &mut worker,

@@ -398,6 +398,9 @@ impl crate::game::ServerGame<'_> {
             frame.captured_packets.push(packets);
         }
         let root = self.common.transactions.is_empty();
+        if commit {
+            self.common.score.commit_frame();
+        }
         if frame.is_lightweight() {
             if commit {
                 self.common
@@ -424,6 +427,7 @@ impl crate::game::ServerGame<'_> {
                 self.common.transactions.recycle_frame(frame);
                 return;
             }
+            self.common.score.abort_frame(None);
             self.common
                 .transactions
                 .close_retained_originals(frame.frame, false);
@@ -1994,7 +1998,7 @@ impl crate::game::ServerGame<'_> {
         for (journal, out) in journals.iter_mut().zip(&mut restored) {
             self.restore_level_attachments(lp, journal, out);
         }
-        self.restore_global(lp, &mut frame, root);
+        self.restore_global(lp, &mut frame);
         self.common
             .restore_travelled(std::mem::take(&mut frame.travelled));
         let snapshot_panic = snapshot_journals.abort();
@@ -2339,12 +2343,7 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// What an abort restores outside any level: players, menus, scoreboard, streams and the scripted journals.
-    fn restore_global(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-        frame: &mut Frame,
-        root: bool,
-    ) {
+    fn restore_global(&mut self, lp: &mut crate::game::server_side::ServerTurn, frame: &mut Frame) {
         for (window, drag) in std::mem::take(&mut frame.mount_drags) {
             self.restore_mount_drag(window, drag);
         }
@@ -2468,8 +2467,10 @@ impl crate::game::ServerGame<'_> {
             std::mem::take(&mut frame.trades),
             self,
         );
-        if let Some(saved) = frame.board.take() {
-            self.common.score.restore_aborted_board(saved, root);
+        let saved = frame.board.take();
+        let restored = saved.is_some();
+        self.common.score.abort_frame(saved);
+        if restored {
             self.sync_score_registries();
         }
         for (key, kept) in std::mem::take(&mut frame.ender_items) {

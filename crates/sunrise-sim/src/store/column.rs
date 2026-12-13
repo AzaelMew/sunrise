@@ -350,7 +350,7 @@ pub trait ColumnObserver<T>: Send + Sync + std::fmt::Debug {
     fn on_clear(&mut self);
     /// Every `&mut T` handed out earlier has ended: granted rows hold their final values.
     fn on_settle(&mut self, _values: &[T]) {}
-    /// A `visit_dense_slots_mut` over the slots this observer named has ended.
+    /// A `visit_dense_slots_mut` over the slots this observer named has ended, by return or by unwind.
     fn on_visit_end(&mut self, values: &[T]);
     fn clone_box(&self) -> Box<dyn ColumnObserver<T>>;
     fn as_any(&self) -> &dyn std::any::Any;
@@ -398,8 +398,9 @@ impl ColumnChanges {
         self.structural_rev
     }
 
-    pub const fn write_rev(&self) -> u64 {
-        self.write_rev
+    /// Steps once with every write an attached observer hears, so an observer counting those hooks stays level with it.
+    pub const fn write_rev(&self) -> RevisionStamp {
+        RevisionStamp::new(self.epoch, self.write_rev)
     }
 
     pub const fn overflow_count(&self) -> u64 {
@@ -492,7 +493,25 @@ impl ColumnChanges {
 static NEXT_COLUMN_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_column_id() -> u64 {
-    NEXT_COLUMN_ID.fetch_add(1, atomic::Ordering::Relaxed)
+    NEXT_COLUMN_ID
+        .try_update(atomic::Ordering::Relaxed, atomic::Ordering::Relaxed, |id| {
+            id.checked_add(1)
+        })
+        .expect("column ids exhausted")
+}
+
+/// Ends a mutable visit for its observer on every exit, an unwinding visitor included.
+struct VisitEnd<'a, T> {
+    observer: Option<&'a mut (dyn ColumnObserver<T> + 'static)>,
+    values: &'a mut [T],
+}
+
+impl<T> Drop for VisitEnd<'_, T> {
+    fn drop(&mut self) {
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_visit_end(self.values);
+        }
+    }
 }
 
 pub struct SlotColumn<T> {
@@ -710,22 +729,26 @@ impl<T> SlotColumn<T> {
             return false;
         };
         observer.on_settle(&self.values);
-        let Some(typed) = observer.as_any_mut().downcast_mut::<O>() else {
+        let mut end = VisitEnd {
+            observer: Some(observer),
+            values: &mut self.values,
+        };
+        let slots = end
+            .observer
+            .as_deref_mut()
+            .and_then(|observer| observer.as_any_mut().downcast_mut::<O>())
+            .and_then(slots_of);
+        let Some(slots) = slots else {
+            end.observer = None;
             return false;
         };
-        let Some(slots) = slots_of(typed) else {
-            return false;
-        };
-        if !slots.is_empty() {
-            self.changes.advance(false, false);
-        }
+        self.changes.advance(false, false);
         for &slot in slots {
             let dense_idx = slot as usize;
             let key = self.dense_keys[dense_idx];
             self.changes.note_key(key);
-            visit(key, &mut self.values[dense_idx]);
+            visit(key, &mut end.values[dense_idx]);
         }
-        observer.on_visit_end(&self.values);
         true
     }
 
@@ -1281,7 +1304,10 @@ mod tests {
                 Heard::Grant(0, key(0)),
             ]
         );
-        assert_eq!(col.changes().write_rev(), writes + 8);
+        assert_eq!(
+            col.changes().write_rev(),
+            RevisionStamp::new(writes.epoch, writes.rev + 8)
+        );
         assert_eq!(col.dense_values(), &[1, 11, 21]);
     }
 
@@ -1347,7 +1373,7 @@ mod tests {
         col.changes_mut().write_rev = u64::MAX;
         let _ = col.get_mut(key(0)).unwrap();
         assert_eq!(col.changes().epoch(), 1);
-        assert_eq!(col.changes().write_rev(), 0);
+        assert_eq!(col.changes().write_rev(), RevisionStamp::new(1, 0));
         assert_eq!(col.changes().overflow_count(), 1);
         assert!(col.changes().dirty_all());
     }
@@ -1400,6 +1426,41 @@ mod tests {
         assert!(!col.visit_dense_slots_mut::<Recorder>(|_| None, |_, _| unreachable!()));
         assert_eq!(col.key_at_dense(3), Some(key(3)));
         assert_eq!(col.value_at_dense(3), Some(&31));
+    }
+
+    #[test]
+    fn a_visit_ends_for_the_observer_even_when_the_visitor_panics() {
+        let mut col = observed(3);
+        col.observer_mut::<Recorder>().unwrap().hot = vec![2, 0];
+        let writes = col.changes().write_rev();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            col.visit_dense_slots_mut::<Recorder>(
+                |recorder| Some(recorder.hot.as_slice()),
+                |k, value| {
+                    *value += 1;
+                    if k == key(0) {
+                        panic!("visitor failed");
+                    }
+                },
+            )
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(take_log(&mut col), vec![Heard::VisitEnd]);
+        assert_eq!(col.dense_values(), &[1, 10, 21]);
+        assert_eq!(
+            col.changes().write_rev(),
+            RevisionStamp::new(writes.epoch, writes.rev + 1)
+        );
+        col.observer_mut::<Recorder>().unwrap().hot.clear();
+        assert!(col.visit_dense_slots_mut::<Recorder>(
+            |recorder| Some(recorder.hot.as_slice()),
+            |_, _| unreachable!(),
+        ));
+        assert_eq!(take_log(&mut col), vec![Heard::VisitEnd]);
+        assert_eq!(
+            col.changes().write_rev(),
+            RevisionStamp::new(writes.epoch, writes.rev + 2)
+        );
     }
 
     #[test]

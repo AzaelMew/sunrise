@@ -60,6 +60,11 @@ impl ClientGame<'_> {
             .game
             .transactions
             .close_retained_originals(top.frame, commit);
+        if commit {
+            guard.game.common.score.commit_frame();
+        } else {
+            guard.game.common.score.abort_frame(top.board.take());
+        }
         let transactions = &mut guard.game.common.transactions;
         match (commit, transactions.frames.last_mut()) {
             (true, Some(outer)) => {

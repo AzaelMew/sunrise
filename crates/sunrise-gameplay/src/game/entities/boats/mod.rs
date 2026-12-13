@@ -32,11 +32,10 @@ use sunrise_sim::turn_changes::{ChangeDomain, ChangeReason};
 
 /// Records in the level's change feed that the boat `key` moved, steered, changed riders or left.
 fn stamp_boat(lp: &mut crate::game::server_side::ServerTurn, key: EntityKey) {
-    lp.common.lv.store.turn_changes_mut().record_entity(
-        key,
-        ChangeDomain::Boat,
+    lp.common.lv.store.note_change(
         ChangeDomain::Boat,
         ChangeReason::BoatUpdate,
+        Some(ServerOccupant::Entity(key)),
     );
 }
 
@@ -1708,6 +1707,67 @@ pub(in crate::game) mod tests {
                         .turn_changes()
                         .is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat)
                 );
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn boat_stamp_in_a_host_frame_publishes_only_on_commit() {
+        use crate::game::native_entity_refs::tests::with_resident_game;
+        use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
+        use sunrise_sim::turn_changes::ConsumerId;
+
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let pos = Vec3::new(0.5, 64.0, 0.5);
+                let boat = oak(pos);
+                let id = commit_next_entity_id(&mut game.server.next_entity);
+                let base = EntityBase::new(
+                    mod_api::EntityId::new(id).unwrap(),
+                    boat.kind(),
+                    [0, 0, 0, id as i32],
+                    pos,
+                    DEFAULT_MAX_AIR,
+                );
+                let key = game.admit_new_boat(lp, base, ColdBase::new(), boat);
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                let feed = lp.common.lv.store.turn_changes();
+                let boat_before = feed.revisions().stamp(ChangeDomain::Boat);
+                let events_before = feed.changes().events().len();
+                let speculative_before = lp.common.lv.store.speculative_revision();
+
+                game.storage_scope(lp, |game, lp, _| {
+                    game.ensure_host_store_scope(lp);
+                    assert!(lp.common.lv.store.journal().is_open());
+                    stamp_boat(lp, key);
+                    ((), false)
+                });
+                let feed = lp.common.lv.store.turn_changes();
+                assert_eq!(feed.revisions().stamp(ChangeDomain::Boat), boat_before);
+                assert_eq!(feed.changes().events().len(), events_before);
+                assert!(!feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat));
+                assert_ne!(
+                    lp.common.lv.store.speculative_revision(),
+                    speculative_before
+                );
+
+                game.storage_scope(lp, |game, lp, _| {
+                    game.ensure_host_store_scope(lp);
+                    stamp_boat(lp, key);
+                    ((), true)
+                });
+                let feed = lp.common.lv.store.turn_changes();
+                assert_ne!(feed.revisions().stamp(ChangeDomain::Boat), boat_before);
+                assert!(feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat));
+                assert!(feed.pending_for(ConsumerId::Seen).iter().any(|change| {
+                    change.occupant == ServerOccupant::Entity(key)
+                        && change.new_domain == ChangeDomain::Boat
+                }));
             });
         });
     }

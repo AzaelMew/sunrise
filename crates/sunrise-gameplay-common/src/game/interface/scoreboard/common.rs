@@ -51,21 +51,42 @@ pub struct ScoreState {
     pub recorded: Recorded,
     /// The team revision as of the last settlement; it opens a new epoch instead of wrapping and never goes back.
     committed_team_revision: CheckedRevision,
-    /// `board.team_revision()` at the last settlement.
+    /// The board team revision at the last settlement.
     committed_board_team_rev: u64,
     /// Moves on every aborted board restore, for derived caches that saw the discarded board.
     rollback_revision: CheckedRevision,
-    /// Each nested abort still inside an open transaction: the board revision it left and the board steps it discarded.
-    nested_aborts: Vec<(u64, u64)>,
+    /// One entry per open transaction, innermost last.
+    tx_frames: Vec<ScoreFrame>,
+    #[cfg(test)]
+    rev_base: u64,
+}
+
+/// The board team steps an open transaction made, counted in board revision differences so a wrap costs nothing.
+struct ScoreFrame {
+    /// The board team revision this frame counts its own steps from.
+    start_board_rev: u64,
+    /// Steps counted before `start_board_rev`: its own earlier ones and those of its committed children.
+    accumulated: u128,
+}
+
+impl ScoreFrame {
+    /// Moves the steps made since `start_board_rev` into `accumulated` and counts on from `now`.
+    fn take_steps(&mut self, now: u64) {
+        let steps = u128::from(now.wrapping_sub(self.start_board_rev));
+        self.accumulated = self.accumulated.saturating_add(steps);
+        self.start_board_rev = now;
+    }
 }
 
 impl ScoreState {
-    /// The committed team revision, moved on by every team change since the last settlement that no abort discarded.
+    /// The committed team revision: frozen while a transaction is open, else moved on by every team change since the last settlement.
     pub fn team_revision(&self) -> RevisionStamp {
-        advanced(
-            self.committed_team_revision.stamp(),
-            self.pending_team_changes(),
-        )
+        let committed = self.committed_team_revision.stamp();
+        if self.tx_frames.is_empty() {
+            advanced(committed, self.at_rest_changes())
+        } else {
+            committed
+        }
     }
 
     /// Moves on every aborted board restore, so a cache keyed on it drops what a discarded transaction showed.
@@ -73,12 +94,16 @@ impl ScoreState {
         self.rollback_revision.stamp()
     }
 
-    /// Installs `board` in place of the current one and opens a new team revision epoch.
+    /// Installs `board` in place of the current one and opens a new team revision epoch; open frames count on from it.
     pub fn replace_board(&mut self, board: Scoreboard) {
         self.board = board;
         self.committed_team_revision.reset_epoch();
-        self.committed_board_team_rev = self.board.team_revision();
-        self.nested_aborts.clear();
+        let now = self.board_rev();
+        self.committed_board_team_rev = now;
+        for frame in &mut self.tx_frames {
+            frame.start_board_rev = now;
+            frame.accumulated = 0;
+        }
     }
 
     /// World open: everything goes back to a fresh world's state while every revision keeps moving forward.
@@ -90,58 +115,88 @@ impl ScoreState {
         self.replace_board(Scoreboard::default());
     }
 
-    /// Settles every team change since the last settlement into the committed revision; runs once no transaction is open.
+    /// Settles every team change since the last settlement into the committed revision; does nothing while a transaction is open.
     pub fn settle_at_rest(&mut self) {
-        let pending = self.pending_team_changes();
-        self.fold(pending);
-        self.committed_board_team_rev = self.board.team_revision();
-        self.nested_aborts.clear();
-    }
-
-    /// Puts back the board an aborted transaction saved: the committed revision keeps only the changes made before it opened.
-    pub fn restore_aborted_board(&mut self, saved: Scoreboard, root: bool) {
-        let saved_rev = saved.team_revision();
-        if root {
-            let before = saved_rev
-                .wrapping_sub(self.committed_board_team_rev)
-                .wrapping_sub(self.discarded_through(saved_rev));
-            self.fold(before);
-            self.board.restore(saved);
-            self.committed_board_team_rev = self.board.team_revision();
-            self.nested_aborts.clear();
-        } else {
-            self.board.restore(saved);
-            let after = self.board.team_revision();
-            while self
-                .nested_aborts
-                .last()
-                .is_some_and(|&(left, _)| left > saved_rev)
-            {
-                self.nested_aborts.pop();
-            }
-            self.nested_aborts
-                .push((after, after.wrapping_sub(saved_rev)));
+        if self.tx_frames.is_empty() {
+            let pending = self.at_rest_changes();
+            self.fold(u128::from(pending));
+            self.committed_board_team_rev = self.board_rev();
         }
+    }
+
+    /// A transaction opens: the steps before it stay with the committed revision or its parent.
+    pub fn open_frame(&mut self) {
+        let now = self.board_rev();
+        match self.tx_frames.last_mut() {
+            Some(parent) => parent.take_steps(now),
+            None => self.settle_at_rest(),
+        }
+        self.tx_frames.push(ScoreFrame {
+            start_board_rev: now,
+            accumulated: 0,
+        });
+    }
+
+    /// The innermost transaction commits: its steps pass to its parent, or into the committed revision at the root.
+    pub fn commit_frame(&mut self) {
+        let now = self.board_rev();
+        let Some(mut frame) = self.tx_frames.pop() else {
+            self.settle_at_rest();
+            return;
+        };
+        frame.take_steps(now);
+        self.hand_up(frame.accumulated, now);
+    }
+
+    /// The innermost transaction aborts; with the board it `saved`, every step it made is discarded with the board.
+    pub fn abort_frame(&mut self, saved: Option<Scoreboard>) {
+        let Some(saved) = saved else {
+            // Nothing was put back, so the steps it made are still on the board.
+            self.commit_frame();
+            return;
+        };
+        self.board.restore(saved);
         self.rollback_revision.bump();
+        self.tx_frames.pop();
+        let now = self.board_rev();
+        self.hand_up(0, now);
     }
 
-    fn pending_team_changes(&self) -> u64 {
-        self.board
-            .team_revision()
-            .wrapping_sub(self.committed_board_team_rev)
-            .wrapping_sub(self.discarded_through(u64::MAX))
+    /// Gives a closed frame's kept `steps` to its parent, which counts on from `now`, or folds them at the root.
+    fn hand_up(&mut self, steps: u128, now: u64) {
+        match self.tx_frames.last_mut() {
+            Some(parent) => {
+                parent.accumulated = parent.accumulated.saturating_add(steps);
+                parent.start_board_rev = now;
+            }
+            None => {
+                self.fold(steps);
+                self.committed_board_team_rev = now;
+            }
+        }
     }
 
-    /// Board steps that nested aborts left at or before board revision `through` discarded.
-    fn discarded_through(&self, through: u64) -> u64 {
-        self.nested_aborts
-            .iter()
-            .filter(|&&(left, _)| left <= through)
-            .fold(0, |sum, &(_, steps)| sum.wrapping_add(steps))
+    fn at_rest_changes(&self) -> u64 {
+        self.board_rev().wrapping_sub(self.committed_board_team_rev)
     }
 
-    fn fold(&mut self, changes: u64) {
-        self.committed_team_revision.advance(changes);
+    #[cfg(not(test))]
+    fn board_rev(&self) -> u64 {
+        self.board.team_revision()
+    }
+
+    // Tests shift the revision ScoreState sees so it wraps without 2^64 board writes.
+    #[cfg(test)]
+    fn board_rev(&self) -> u64 {
+        self.board.team_revision().wrapping_add(self.rev_base)
+    }
+
+    fn fold(&mut self, mut steps: u128) {
+        while steps > 0 {
+            let chunk = u64::try_from(steps).unwrap_or(u64::MAX);
+            self.committed_team_revision.advance(chunk);
+            steps -= u128::from(chunk);
+        }
     }
 }
 
@@ -289,8 +344,20 @@ mod tests {
         score
     }
 
+    fn settled_at_board_rev(rev: u64) -> ScoreState {
+        let mut score = settled_with_team();
+        score.rev_base = rev.wrapping_sub(score.board.team_revision());
+        score.committed_board_team_rev = rev;
+        assert_eq!(score.board_rev(), rev);
+        score
+    }
+
     fn write_objective(board: &mut Scoreboard) {
         board.score_mut("Steve", "kills").value += 1;
+    }
+
+    fn saved(score: &ScoreState) -> Option<Scoreboard> {
+        Some(score.board.clone())
     }
 
     #[test]
@@ -343,17 +410,44 @@ mod tests {
     }
 
     #[test]
+    fn the_team_revision_is_frozen_inside_a_transaction_and_never_goes_back_on_abort() {
+        let mut score = settled_with_team();
+        let (team, rollback) = (score.team_revision(), score.rollback_revision());
+        score.open_frame();
+        let root = saved(&score);
+        score.board.add_team("blue");
+        assert_eq!(score.team_revision(), team);
+        score.open_frame();
+        score.board.add_to_team("Steve", "blue");
+        assert_eq!(score.team_revision(), team);
+        score.commit_frame();
+        assert_eq!(score.team_revision(), team);
+        score.abort_frame(root);
+        assert_eq!(score.team_revision(), team);
+        score.settle_at_rest();
+        assert_eq!(score.team_revision(), team);
+        assert!(score.rollback_revision() > rollback);
+        assert!(score.board.team("blue").is_none());
+        score.open_frame();
+        score.board.add_team("blue");
+        assert_eq!(score.team_revision(), team);
+        score.commit_frame();
+        assert!(score.team_revision() > team);
+    }
+
+    #[test]
     fn a_root_abort_leaves_the_committed_revision_and_moves_the_rollback_revision() {
         for teams in [true, false] {
             let mut score = settled_with_team();
             let (team, rollback) = (score.team_revision(), score.rollback_revision());
-            let saved = score.board.clone();
+            score.open_frame();
+            let root = saved(&score);
             if teams {
                 score.board.add_team("blue");
             } else {
                 write_objective(&mut score.board);
             }
-            score.restore_aborted_board(saved, true);
+            score.abort_frame(root);
             score.settle_at_rest();
             assert_eq!(score.team_revision(), team, "teams written: {teams}");
             assert!(score.rollback_revision() > rollback);
@@ -366,11 +460,13 @@ mod tests {
     fn a_root_commit_moves_the_committed_revision_only_for_team_changes() {
         let mut score = settled_with_team();
         let team = score.team_revision();
+        score.open_frame();
         write_objective(&mut score.board);
-        score.settle_at_rest();
+        score.commit_frame();
         assert_eq!(score.team_revision(), team);
+        score.open_frame();
         score.board.add_to_team("Steve", "red");
-        score.settle_at_rest();
+        score.commit_frame();
         assert!(score.team_revision() > team);
     }
 
@@ -381,23 +477,23 @@ mod tests {
         {
             let mut score = settled_with_team();
             let team = score.team_revision();
-            let outer = score.board.clone();
+            score.open_frame();
+            let outer = saved(&score);
             if outer_teams {
                 score.board.add_team("blue");
             } else {
                 write_objective(&mut score.board);
             }
-            let in_outer = score.team_revision();
-            let inner = score.board.clone();
+            score.open_frame();
+            let inner = saved(&score);
             score.board.add_to_team("Steve", "red");
-            score.restore_aborted_board(inner, false);
-            assert_eq!(score.team_revision(), in_outer);
+            score.abort_frame(inner);
+            assert_eq!(score.team_revision(), team);
             if outer_commits {
-                score.settle_at_rest();
+                score.commit_frame();
                 assert_eq!(score.team_revision() > team, outer_teams);
             } else {
-                score.restore_aborted_board(outer, true);
-                score.settle_at_rest();
+                score.abort_frame(outer);
                 assert_eq!(score.team_revision(), team);
             }
             assert!(score.board.players_team("Steve").is_none());
@@ -408,23 +504,26 @@ mod tests {
     fn sibling_nested_aborts_leave_the_root_commit_unmoved() {
         let mut score = settled_with_team();
         let (team, rollback) = (score.team_revision(), score.rollback_revision());
+        score.open_frame();
         for name in ["blue", "green"] {
-            let saved = score.board.clone();
+            score.open_frame();
+            let child = saved(&score);
             score.board.add_team(name);
-            score.restore_aborted_board(saved, false);
-            assert_eq!(score.team_revision(), team);
+            score.abort_frame(child);
         }
-        score.settle_at_rest();
+        score.commit_frame();
         assert_eq!(score.team_revision(), team);
         assert!(score.rollback_revision() > rollback);
-        let committed = score.board.clone();
+        score.open_frame();
         score.board.add_team("blue");
-        let child = score.board.clone();
+        score.open_frame();
+        let child = saved(&score);
         score.board.add_team("green");
-        score.restore_aborted_board(child, false);
-        score.settle_at_rest();
+        score.abort_frame(child);
+        score.commit_frame();
         assert!(score.team_revision() > team);
-        assert!(score.board.team("blue").is_some() && committed.team("blue").is_none());
+        assert!(score.board.team("blue").is_some());
+        assert!(score.board.team("green").is_none());
     }
 
     #[test]
@@ -434,16 +533,96 @@ mod tests {
         score.board.add_team("blue");
         let at_rest = score.team_revision();
         assert!(at_rest > settled);
-        let sibling = score.board.clone();
+        score.open_frame();
+        assert_eq!(score.team_revision(), at_rest);
+        let root = saved(&score);
+        score.open_frame();
+        let sibling = saved(&score);
         score.board.add_team("green");
-        score.restore_aborted_board(sibling, false);
-        let root = score.board.clone();
+        score.abort_frame(sibling);
         score.board.add_to_team("Steve", "red");
-        score.restore_aborted_board(root, true);
+        score.abort_frame(root);
         assert_eq!(score.team_revision(), at_rest);
         score.settle_at_rest();
         assert_eq!(score.team_revision(), at_rest);
         assert!(score.board.team("blue").is_some());
         assert!(score.board.team("green").is_none());
+    }
+
+    #[test]
+    fn an_at_rest_team_edit_moves_on_at_once_and_opening_a_frame_keeps_it() {
+        let mut score = settled_with_team();
+        let settled = score.team_revision();
+        score.board.add_team("blue");
+        let at_rest = score.team_revision();
+        assert_eq!(at_rest, advanced(settled, 1));
+        score.board.add_to_team("Steve", "blue");
+        let joined = score.team_revision();
+        assert!(joined > at_rest);
+        score.open_frame();
+        assert_eq!(score.team_revision(), joined);
+        score.commit_frame();
+        assert_eq!(score.team_revision(), joined);
+    }
+
+    #[test]
+    fn an_abort_without_a_saved_board_keeps_the_team_steps_it_left() {
+        let mut score = settled_with_team();
+        let (team, rollback) = (score.team_revision(), score.rollback_revision());
+        score.open_frame();
+        score.board.add_team("blue");
+        score.abort_frame(None);
+        assert_eq!(score.team_revision(), advanced(team, 1));
+        assert_eq!(score.rollback_revision(), rollback);
+        assert!(score.board.team("blue").is_some());
+    }
+
+    #[test]
+    fn nested_and_root_aborts_across_the_board_revision_wrap_add_no_steps() {
+        let mut score = settled_at_board_rev(u64::MAX - 1);
+        let team = score.team_revision();
+        score.open_frame();
+        let root = saved(&score);
+        score.board.add_to_team("Steve", "red");
+        score.open_frame();
+        let child = saved(&score);
+        score.board.add_team("blue");
+        score.board.add_to_team("Alex", "blue");
+        assert!(
+            score.board_rev() < u64::MAX - 1,
+            "the board revision wrapped"
+        );
+        score.abort_frame(child);
+        assert_eq!(score.team_revision(), team);
+        score.abort_frame(root);
+        assert_eq!(score.team_revision(), team);
+        score.settle_at_rest();
+        assert_eq!(score.team_revision(), team);
+        score.board.add_team("green");
+        assert_eq!(score.team_revision(), advanced(team, 1));
+    }
+
+    #[test]
+    fn an_outer_commit_across_the_wrap_keeps_only_its_own_team_steps() {
+        let mut score = settled_at_board_rev(u64::MAX - 1);
+        let team = score.team_revision();
+        score.open_frame();
+        score.board.add_team("blue");
+        score.open_frame();
+        let inner = saved(&score);
+        score.board.add_team("green");
+        score.board.add_to_team("Steve", "green");
+        assert!(
+            score.board_rev() < u64::MAX - 1,
+            "the board revision wrapped"
+        );
+        score.abort_frame(inner);
+        let before_join = score.board_rev();
+        score.board.add_to_team("Alex", "blue");
+        let joined = score.board_rev().wrapping_sub(before_join);
+        score.commit_frame();
+        assert_eq!(score.team_revision(), advanced(team, 1 + joined));
+        assert!(score.board.team("green").is_none());
+        assert!(score.board.players_team("Alex").is_some());
     }
 }

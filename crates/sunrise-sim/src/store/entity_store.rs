@@ -3689,6 +3689,17 @@ impl<O: OccupantKey> EntityStore<O> {
         self.changes.feed.revisions().overall()
     }
 
+    /// Stages a change in any open frame, or publishes it directly to the committed feed at rest.
+    #[inline]
+    pub fn note_change(
+        &mut self,
+        domain: ChangeDomain,
+        reason: ChangeReason,
+        occupant: Option<ServerOccupant>,
+    ) {
+        self.changes.note(occupant, domain, reason);
+    }
+
     fn observe(&mut self, o: O, domain: ChangeDomain, reason: ChangeReason) {
         self.changes.note(o.as_server_occupant(), domain, reason);
     }
@@ -8047,5 +8058,53 @@ mod turn_change_tests {
             D::StoreBounds,
             R::Remove
         ));
+    }
+
+    #[test]
+    fn note_change_stages_in_frames_discards_on_abort_and_publishes_on_commit_or_rest() {
+        let (lives, lifetime, mut store) = level();
+        let mut directory = ServerDirectory::default();
+        let pig = spawn(&lives, lifetime, &mut store, &mut directory, 1, vt::PIG);
+        caught_up(&mut store);
+        let before = snapshot(&store);
+        let mob_before = store.revisions().stamp(D::MobColumn);
+        let spec_before = store.speculative_revision();
+        store.begin_host_scope_pinned(lives.pin(lifetime).unwrap());
+        store.note_change(D::MobColumn, R::MutGrant, Some(entity(pig)));
+        assert_eq!(snapshot(&store), before);
+        assert!(pending(&store).is_empty());
+        let spec_staged = store.speculative_revision();
+        assert!(spec_staged > spec_before);
+        assert!(store.abort_host_scope(&mut directory).is_some());
+        assert_eq!(snapshot(&store), before);
+        assert!(pending(&store).is_empty());
+        assert!(store.speculative_revision() > spec_staged);
+        store.begin_host_scope_pinned(lives.pin(lifetime).unwrap());
+        store.note_change(D::MobColumn, R::MutGrant, Some(entity(pig)));
+        assert_eq!(snapshot(&store), before);
+        assert!(store.commit_host_scope(&mut directory).is_some());
+        assert!(store.store_revision() > before.overall);
+        assert!(store.revisions().stamp(D::MobColumn) > mob_before);
+        assert!(has(
+            &pending(&store),
+            entity(pig),
+            D::MobColumn,
+            R::MutGrant
+        ));
+        caught_up(&mut store);
+        let rest_before = store.store_revision();
+        let world_before = store.revisions().stamp(D::World);
+        let spec_rest = store.speculative_revision();
+        store.note_change(D::StoreBase, R::BaseWrite, Some(entity(pig)));
+        assert!(store.store_revision() > rest_before);
+        assert_eq!(store.speculative_revision(), spec_rest);
+        assert!(has(
+            &pending(&store),
+            entity(pig),
+            D::StoreBase,
+            R::BaseWrite
+        ));
+        store.note_change(D::World, R::BaseWrite, None);
+        assert!(store.revisions().stamp(D::World) > world_before);
     }
 }

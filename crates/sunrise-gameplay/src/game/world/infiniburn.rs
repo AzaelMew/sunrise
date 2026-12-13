@@ -36,8 +36,7 @@ impl crate::game::ServerGame<'_> {
             lp.common
                 .lv
                 .store
-                .turn_changes_mut()
-                .record_domain(ChangeDomain::World, ChangeReason::Replace);
+                .note_change(ChangeDomain::World, ChangeReason::Replace, None);
         }
         let home: Vec<_> = self
             .server
@@ -65,8 +64,7 @@ impl crate::game::ServerGame<'_> {
             if changed {
                 common
                     .store
-                    .turn_changes_mut()
-                    .record_domain(ChangeDomain::World, ChangeReason::Replace);
+                    .note_change(ChangeDomain::World, ChangeReason::Replace, None);
             }
         }
     }

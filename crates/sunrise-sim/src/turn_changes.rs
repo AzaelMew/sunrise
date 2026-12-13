@@ -477,7 +477,7 @@ impl TurnChanges {
             stamp,
         });
         if !recorded {
-            self.discontinuity(ChangeReason::Discontinuity);
+            return self.invalidate_all(ChangeReason::Discontinuity);
         }
         stamp
     }
@@ -770,21 +770,28 @@ mod tests {
         assert!(feed.pending_for(ConsumerId::CapIndex).is_empty());
     }
 
-    fn base_write(feed: &mut TurnChanges, slot: u32) {
+    fn base_write(feed: &mut TurnChanges, slot: u32) -> RevisionStamp {
         feed.record_occupant(
             entity(slot),
             ChangeDomain::StoreBase,
             ChangeDomain::StoreBase,
             ChangeReason::BaseWrite,
-        );
+        )
     }
 
     #[test]
     fn the_event_cap_turns_into_a_full_rebuild_and_stops_growing() {
         let mut feed = caught_up(1);
         feed.changes.max_events = 2;
-        for slot in 0..5 {
-            base_write(&mut feed, slot);
+        let before = feed.revisions().overall();
+        let _ = base_write(&mut feed, 0);
+        let _ = base_write(&mut feed, 1);
+        let returned_stamp = base_write(&mut feed, 2);
+        assert!(returned_stamp.epoch > before.epoch);
+        assert_eq!(returned_stamp, feed.revisions().overall());
+        assert_eq!(feed.discontinuity_count(), 1);
+        for slot in 3..5 {
+            let _ = base_write(&mut feed, slot);
         }
         assert_eq!(feed.discontinuity_count(), 1);
         assert_eq!(feed.last_discontinuity(), Some(ChangeReason::Discontinuity));

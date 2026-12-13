@@ -1094,6 +1094,38 @@ impl Players {
         fake: bool,
         name: &str,
     ) {
+        self.sync_identity_inner(key, conn, uuid, entity_id, fake, name, true);
+    }
+
+    /// Updates the console header's identity for a temporary lease without stamping committed revisions.
+    pub(in crate::game) fn sync_console_lease_identity(
+        &mut self,
+        uuid: u128,
+        entity_id: i32,
+        fake: bool,
+        name: &str,
+    ) {
+        self.sync_identity_inner(
+            PlayerKey::CONSOLE,
+            u32::MAX,
+            uuid,
+            entity_id,
+            fake,
+            name,
+            false,
+        );
+    }
+
+    fn sync_identity_inner(
+        &mut self,
+        key: PlayerKey,
+        conn: u32,
+        uuid: u128,
+        entity_id: i32,
+        fake: bool,
+        name: &str,
+        stamp: bool,
+    ) {
         let Some(header) = self.header_mut(key) else {
             return;
         };
@@ -1109,11 +1141,13 @@ impl Players {
         if identity.name.as_ref() != name {
             identity.name = Box::from(name);
         }
-        if conn_changed {
-            self.stamp_connection();
-        }
-        if actor_changed {
-            self.stamp_actor();
+        if stamp {
+            if conn_changed {
+                self.stamp_connection();
+            }
+            if actor_changed {
+                self.stamp_actor();
+            }
         }
     }
 
@@ -3196,5 +3230,26 @@ mod tests {
         exit(&mut players, ta, &mut seat);
         assert_eq!(players.actor_conn(), Some(99));
         assert!(players.suspensions().next().is_none());
+    }
+
+    #[test]
+    fn console_lease_identity_sync_updates_header_without_stamping_revisions() {
+        let mut players = Players::new();
+        players.sync_identity(PlayerKey::CONSOLE, 9, 1, 2, false, "settled");
+        let (actor, conn) = (players.actor_revision(), players.connection_revision());
+        players.sync_console_lease_identity(42, 7, false, "leased");
+        let id = &players.header(PlayerKey::CONSOLE).unwrap().identity;
+        assert_eq!(id.conn, u32::MAX);
+        assert_eq!(id.uuid, 42);
+        assert_eq!(id.entity_id, 7);
+        assert!(!id.fake);
+        assert_eq!(id.name.as_ref(), "leased");
+        assert_eq!(
+            (players.actor_revision(), players.connection_revision()),
+            (actor, conn)
+        );
+        players.sync_identity(PlayerKey::CONSOLE, u32::MAX, 43, 8, false, "durable");
+        assert!(players.actor_revision() > actor);
+        assert_eq!(players.connection_revision(), conn);
     }
 }

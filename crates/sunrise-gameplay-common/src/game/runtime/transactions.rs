@@ -1162,6 +1162,7 @@ pub trait TransactionsGameExt<'g>: crate::game::SideGame<'g> {
             common
                 .transactions
                 .open_frame(frame, parent_attachment_query_scope);
+            common.score.open_frame();
             for slot in &common.transactions.retained_original_attachments {
                 slot.lock()
                     .unwrap_or_else(|e| e.into_inner())
