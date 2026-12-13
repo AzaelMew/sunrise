@@ -1067,6 +1067,60 @@ pub(in crate::game) mod tests {
                 let feed = lp.common.lv.store.turn_changes();
                 assert_eq!(feed.revisions().stamp(ChangeDomain::Boat), boat_before);
                 assert!(!feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat));
+
+                let fence = [2, 64, 2];
+                let knot_id = game.tie_knot(lp, fence);
+                let knot_key = lp
+                    .common
+                    .lv
+                    .store
+                    .by_id(mod_api::EntityId::new(knot_id).unwrap())
+                    .and_then(sunrise_sim::store::occupant::ServerOccupant::entity_key)
+                    .expect("tie_knot registers the fence knot");
+                {
+                    let boat = lp.common.lv.bodies.boats.get_mut(boat_key).unwrap();
+                    boat.leash = Some(Holder::Knot(fence));
+                    boat.leash_pending = None;
+                }
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                let knot_boat_before = lp
+                    .common
+                    .lv
+                    .store
+                    .turn_changes()
+                    .revisions()
+                    .stamp(ChangeDomain::Boat);
+                game.storage_scope(lp, |game, lp, _| {
+                    game.release_stored_boat_leash(lp, boat_key, false);
+                    assert!(lp.common.lv.bodies.knots.get(knot_key).is_none());
+                    assert!(
+                        lp.common
+                            .lv
+                            .store
+                            .base(knot_key)
+                            .is_none_or(|b| b.is_removed())
+                    );
+                    ((), false)
+                });
+                assert_eq!(
+                    lp.common.lv.bodies.boats.get(boat_key).unwrap().leash,
+                    Some(Holder::Knot(fence)),
+                );
+                assert!(
+                    lp.common
+                        .lv
+                        .store
+                        .base(knot_key)
+                        .is_some_and(|b| !b.is_removed())
+                );
+                assert!(lp.common.lv.bodies.knots.get(knot_key).is_some());
+                let feed = lp.common.lv.store.turn_changes();
+                assert_eq!(feed.revisions().stamp(ChangeDomain::Boat), knot_boat_before);
+                assert!(!feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat));
             });
         });
     }

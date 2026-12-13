@@ -419,6 +419,19 @@ mod tests {
                         message.contains("refresh_infiniburn must run at a settled boundary"),
                         "unexpected panic payload: {message:?}",
                     );
+                    let reload_payload = catch_unwind(AssertUnwindSafe(|| {
+                        let _ = game.reload_datapacks(lp, true, &[]);
+                    }))
+                    .expect_err("reload_datapacks must panic inside an active storage_scope");
+                    let reload_message = reload_payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| reload_payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("");
+                    assert!(
+                        reload_message.contains("load_datapacks must run at a settled boundary"),
+                        "unexpected reload panic payload: {reload_message:?}",
+                    );
                     assert_unchanged(game, lp);
                     ((), false)
                 });

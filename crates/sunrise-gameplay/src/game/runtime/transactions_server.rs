@@ -1036,6 +1036,23 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
+    /// Keeps a removed knot body and opens the level's store journal scope on the first write in an open transaction.
+    pub(in crate::game) fn journal_removed_knot(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        knot: sunrise_gameplay_common::leash_knot::Knot,
+    ) {
+        if self.common.transactions.is_empty() {
+            return;
+        }
+        self.ensure_host_store_scope(lp);
+        let level = LevelKey::of(&lp.common.lv);
+        if let Some(journal) = self.common.transactions.level_mut(level) {
+            journal.knots.entry(key).or_insert(knot);
+        }
+    }
+
     pub(in crate::game) fn journal_mob_health(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -2336,6 +2353,15 @@ impl crate::game::ServerGame<'_> {
         for (key, boat) in journal.boats.drain(..) {
             if let Some(slot) = level.bodies.boats.get_mut(key) {
                 *slot = boat;
+            } else if level.store.base(key).is_some_and(|b| !b.is_removed()) {
+                level.bodies.boats.insert(key, boat);
+            }
+        }
+        for (key, knot) in journal.knots.drain(..) {
+            if let Some(slot) = level.bodies.knots.get_mut(key) {
+                *slot = knot;
+            } else if level.store.base(key).is_some_and(|b| !b.is_removed()) {
+                level.bodies.knots.insert(key, knot);
             }
         }
         out

@@ -19,6 +19,10 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         prepared: PreparedWorldReload,
     ) {
+        assert!(
+            self.common.transactions.is_empty(),
+            "install_world_tables must run at a settled boundary",
+        );
         let PreparedWorldReload {
             structure_spawns,
             tables,

@@ -1057,6 +1057,7 @@ pub(in crate::game) struct CommittedTransfer {
     departures_phase_done: bool,
     post_teleport_cursor: usize,
     post_teleport_phase_done: bool,
+    bodies_settled: bool,
 }
 
 impl CommittedTransfer {
@@ -1109,6 +1110,14 @@ impl CommittedTransfer {
 
     pub(in crate::game) fn transit_outbox(&self) -> &[StagedTransitPackets] {
         &self.transit_outbox[self.transit_cursor..]
+    }
+
+    pub(in crate::game) fn bodies_settled(&self) -> bool {
+        self.bodies_settled
+    }
+
+    pub(in crate::game) fn mark_bodies_settled(&mut self) {
+        self.bodies_settled = true;
     }
 
     pub(in crate::game) fn is_drained(&self) -> bool {
@@ -1943,6 +1952,7 @@ impl<'a, 't> TransferSettlement<'a, 't> {
             departures_phase_done: false,
             post_teleport_cursor: 0,
             post_teleport_phase_done: false,
+            bodies_settled: false,
         });
     }
 }
@@ -2491,7 +2501,10 @@ impl GameTransferSteps<'_, '_> {
     }
 
     /// Callback-free settlement of what lives beside the store: family bodies, portal cooldowns and the root's arrival motion; returns each arrival's taken runtime state by its new id.
-    fn settle(&mut self, committed: &CommittedTransfer) -> Vec<(u32, TransferredEntityState)> {
+    fn settle(&mut self, committed: &mut CommittedTransfer) -> Vec<(u32, TransferredEntityState)> {
+        if committed.bodies_settled() {
+            return Vec::new();
+        }
         let (from, to) = (committed.from(), committed.to());
         let mut moves: Vec<(EntityKey, EntityKey, u32, Option<u32>, Family, u16)> = Vec::new();
         {
@@ -2544,6 +2557,7 @@ impl GameTransferSteps<'_, '_> {
         };
         let mut lifted = Vec::with_capacity(moves.len());
         let mut unleashed = Vec::new();
+        let mut source_boat_stamps = Vec::new();
         let mut player_boat_holders = Vec::new();
         let host_player = self.game.common.level.player_uuid;
         let batch_uuids: Vec<(u32, [i32; 4])> = committed
@@ -2557,11 +2571,13 @@ impl GameTransferSteps<'_, '_> {
         if let Some(source) = level_side(&mut self.game.server.levels.0, self.lp, from) {
             for (&(src, _, old, _, family, _), carried) in moves.iter().zip(carried) {
                 let left = source.portals.entities.remove(&old).map(|s| s.cooldown);
-                if family == Family::Boat {
+                if family == Family::Boat
+                    && let Some(boat) = source.bodies.boats.get(src)
+                {
                     let boat_occ = ServerOccupant::Entity(src);
-                    let old_holder = source.bodies.boats.get(src).and_then(|b| match b.leash? {
+                    let old_holder = boat.leash.and_then(|leash| match leash {
                         Holder::Player => {
-                            if let Some(uuid) = b.leash_player.or(host_player) {
+                            if let Some(uuid) = boat.leash_player.or(host_player) {
                                 player_boat_holders.push(uuid);
                             }
                             None
@@ -2584,19 +2600,11 @@ impl GameTransferSteps<'_, '_> {
                             .find(|(_, knot)| knot.fence == fence)
                             .map(|(key, _)| ServerOccupant::Entity(key)),
                     });
-                    source.store.note_change(
-                        ChangeDomain::Boat,
-                        ChangeReason::BoatUpdate,
-                        Some(boat_occ),
-                    );
+                    source_boat_stamps.push(boat_occ);
                     if let Some(holder) = old_holder
                         && holder != boat_occ
                     {
-                        source.store.note_change(
-                            ChangeDomain::Boat,
-                            ChangeReason::BoatUpdate,
-                            Some(holder),
-                        );
+                        source_boat_stamps.push(holder);
                     }
                 }
                 let store = &*source.store;
@@ -2624,52 +2632,28 @@ impl GameTransferSteps<'_, '_> {
             log::error!("transfer source {from:?} closed before its bodies settled");
             return Vec::new();
         }
-        if !player_boat_holders.is_empty() {
-            let holders: Vec<ServerOccupant> = player_boat_holders
-                .into_iter()
-                .filter_map(|uuid| {
-                    let raw = ints_uuid(uuid);
-                    self.game
-                        .server
-                        .levels
-                        .0
-                        .directory()
-                        .by_uuid(from.instance, raw)
-                        .filter(|occ| matches!(occ, ServerOccupant::Player(_)))
-                        .or_else(|| {
-                            committed
-                                .nodes()
-                                .iter()
-                                .find(|node| {
-                                    node.uuid == raw
-                                        && matches!(node.source_occupant, ServerOccupant::Player(_))
-                                })
-                                .map(|node| node.source_occupant)
+        for uuid in player_boat_holders {
+            let raw = ints_uuid(uuid);
+            let holder = self
+                .game
+                .server
+                .levels
+                .0
+                .directory()
+                .by_uuid(from.instance, raw)
+                .filter(|occ| matches!(occ, ServerOccupant::Player(_)))
+                .or_else(|| {
+                    committed
+                        .nodes()
+                        .iter()
+                        .find(|node| {
+                            node.uuid == raw
+                                && matches!(node.source_occupant, ServerOccupant::Player(_))
                         })
-                })
-                .collect();
-            if !holders.is_empty()
-                && let Some(source) = level_side(&mut self.game.server.levels.0, self.lp, from)
-            {
-                for holder in holders {
-                    source.store.note_change(
-                        ChangeDomain::Boat,
-                        ChangeReason::BoatUpdate,
-                        Some(holder),
-                    );
-                }
-            }
-        }
-        if !unleashed.is_empty() {
-            let notified = dim_of(&self.game.server.levels.0, self.lp, from).and_then(|dim| {
-                in_level(self.game, self.lp, dim, |g, lp| {
-                    for (holder, old) in unleashed {
-                        g.notify_knot_leashee_removed(lp, Some(holder), old);
-                    }
-                })
-            });
-            if notified.is_none() {
-                log::error!("transfer source {from:?} closed before its fence knots were told");
+                        .map(|node| node.source_occupant)
+                });
+            if let Some(holder) = holder {
+                source_boat_stamps.push(holder);
             }
         }
         let root = committed
@@ -2689,13 +2673,13 @@ impl GameTransferSteps<'_, '_> {
             {
                 if let Some(body) = body {
                     body.put(dest.bodies, dst);
-                }
-                if family == Family::Boat {
-                    dest.store.note_change(
-                        ChangeDomain::Boat,
-                        ChangeReason::BoatUpdate,
-                        Some(ServerOccupant::Entity(dst)),
-                    );
+                    if family == Family::Boat {
+                        dest.store.note_change(
+                            ChangeDomain::Boat,
+                            ChangeReason::BoatUpdate,
+                            Some(ServerOccupant::Entity(dst)),
+                        );
+                    }
                 }
                 if let Some(base) = dest.store.base(dst) {
                     sync_settled_body_shadows(dest.bodies, family, dst, base);
@@ -2716,6 +2700,28 @@ impl GameTransferSteps<'_, '_> {
                 if plan_index == 0 {
                     root_dest = Some(dst);
                 }
+            }
+        }
+        if !source_boat_stamps.is_empty()
+            && let Some(source) = level_side(&mut self.game.server.levels.0, self.lp, from)
+        {
+            for occ in source_boat_stamps {
+                source
+                    .store
+                    .note_change(ChangeDomain::Boat, ChangeReason::BoatUpdate, Some(occ));
+            }
+        }
+        committed.mark_bodies_settled();
+        if !unleashed.is_empty() {
+            let notified = dim_of(&self.game.server.levels.0, self.lp, from).and_then(|dim| {
+                in_level(self.game, self.lp, dim, |g, lp| {
+                    for (holder, old) in unleashed {
+                        g.notify_knot_leashee_removed(lp, Some(holder), old);
+                    }
+                })
+            });
+            if notified.is_none() {
+                log::error!("transfer source {from:?} closed before its fence knots were told");
             }
         }
         let arrivals: Vec<(u32, TransferredEntityState)> = moves
@@ -3565,6 +3571,143 @@ mod tests {
                 for key in arrived {
                     assert!(dest_stamps.contains(&ServerOccupant::Entity(key)));
                 }
+
+                let (boat_c_id, boat_c_key) = spawn_boat(game, lp, Vec3::new(9.5, 64.0, 0.5));
+                assert!(game.set_leash(lp, Target::Boat(boat_c_id), Holder::Boat(holder_id), None));
+                assert!(game.teleport_to_level(
+                    lp,
+                    Target::Boat(boat_c_id),
+                    Dim::Nether,
+                    [7.5, 70.0, 1.5],
+                    None,
+                ));
+
+                struct FaultAfterSettle<'s, 'g> {
+                    inner: GameTransferSteps<'s, 'g>,
+                }
+                impl TransferOuterSteps for FaultAfterSettle<'_, '_> {
+                    fn open_scopes(&self) -> OpenScopes {
+                        self.inner.open_scopes()
+                    }
+                    fn stage(&mut self, intent: &TransferIntent) -> Option<TransferPlan> {
+                        self.inner.stage(intent)
+                    }
+                    fn veto(
+                        &mut self,
+                        plan: &mut TransferPlan,
+                        queue: &mut PublishQueue<'_>,
+                    ) -> TransferVetoResult {
+                        self.inner.veto(plan, queue)
+                    }
+                    fn sync_before_commit(&mut self, plan: &TransferPlan) {
+                        self.inner.sync_before_commit(plan);
+                    }
+                    fn commit_operand(
+                        &mut self,
+                        from: LevelLifetime,
+                        to: LevelLifetime,
+                    ) -> Option<TransferCommitOperand<'_>> {
+                        self.inner.commit_operand(from, to)
+                    }
+                    fn players_rehomed(&mut self) {
+                        self.inner.players_rehomed();
+                    }
+                    fn publish(
+                        &mut self,
+                        committed: &mut CommittedTransfer,
+                        _: &mut PublishQueue<'_>,
+                    ) {
+                        let _ = self.inner.settle(committed);
+                        panic!("injected publication fault after settlement");
+                    }
+                    fn release(&mut self, plan: TransferPlan, why: TransferRefusal) {
+                        self.inner.release(plan, why);
+                    }
+                }
+
+                let mut boundary = game.server.levels.0.take_transfer_boundary();
+                let faulted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    boundary.drain_at_outer_boundary(&mut FaultAfterSettle {
+                        inner: GameTransferSteps {
+                            game,
+                            lp,
+                            staging: None,
+                        },
+                    })
+                }));
+                assert!(faulted.is_err());
+                assert!(!boundary.is_empty());
+                game.server.levels.0.restore_transfer_boundary(boundary);
+
+                let source_stamps_c: Vec<ServerOccupant> = lp
+                    .common
+                    .lv
+                    .store
+                    .turn_changes()
+                    .pending_for(ConsumerId::Seen)
+                    .iter()
+                    .filter(|c| c.new_domain == ChangeDomain::Boat)
+                    .map(|c| c.occupant)
+                    .collect();
+                assert!(source_stamps_c.contains(&ServerOccupant::Entity(boat_c_key)));
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                let src_rev_after_settle = lp
+                    .common
+                    .lv
+                    .store
+                    .turn_changes()
+                    .revisions()
+                    .stamp(ChangeDomain::Boat);
+                let dst_rev_after_settle = {
+                    let nether = &mut game.server.levels.0.home_mut(Dim::Nether).unwrap().common;
+                    nether
+                        .store
+                        .turn_changes_mut()
+                        .ack_consumer(ConsumerId::Seen);
+                    nether
+                        .store
+                        .turn_changes()
+                        .revisions()
+                        .stamp(ChangeDomain::Boat)
+                };
+
+                game.drain_transfers(lp);
+                assert!(game.server.levels.0.transfer_boundary().is_empty());
+                assert_eq!(
+                    lp.common
+                        .lv
+                        .store
+                        .turn_changes()
+                        .revisions()
+                        .stamp(ChangeDomain::Boat),
+                    src_rev_after_settle,
+                );
+                assert!(
+                    !lp.common
+                        .lv
+                        .store
+                        .turn_changes()
+                        .is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat),
+                );
+                let nether = &game.server.levels.0.home(Dim::Nether).unwrap().common;
+                assert_eq!(
+                    nether
+                        .store
+                        .turn_changes()
+                        .revisions()
+                        .stamp(ChangeDomain::Boat),
+                    dst_rev_after_settle,
+                );
+                assert!(
+                    !nether
+                        .store
+                        .turn_changes()
+                        .is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat),
+                );
             });
         });
     }

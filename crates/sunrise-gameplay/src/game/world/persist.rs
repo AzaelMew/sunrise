@@ -1841,6 +1841,13 @@ impl crate::game::ServerGame<'_> {
         else {
             return;
         };
+        if !self.common.transactions.is_empty() {
+            for &(key, family) in &keys {
+                if family == Family::Boat {
+                    self.journal_boat(lp, key);
+                }
+            }
+        }
         let mut edit = lp
             .common
             .lv
@@ -1851,7 +1858,13 @@ impl crate::game::ServerGame<'_> {
         }
         edit.commit();
         for (key, family) in keys {
-            lp.common.lv.bodies.remove(family, key);
+            if family == Family::Knot && !self.common.transactions.is_empty() {
+                if let Some(knot) = lp.common.lv.bodies.knots.remove(key) {
+                    self.journal_removed_knot(lp, key, knot);
+                }
+            } else {
+                lp.common.lv.bodies.remove(family, key);
+            }
         }
     }
     /// The vehicle with this UUID, among the ones in the world.

@@ -240,6 +240,10 @@ impl crate::game::ServerGame<'_> {
         enabled_features: &[String],
         opening: Option<&mut super::world_loading::PreparedWorld>,
     ) -> Result<(PackStack, Option<super::world_loading::PreparedTerrain>), ReloadStageError> {
+        assert!(
+            self.common.transactions.is_empty(),
+            "load_datapacks must run at a settled boundary",
+        );
         let opening_world = !run_load;
         sunrise_sim::mod_content::check_jars(
             &self.common.options.resources,
@@ -1323,6 +1327,10 @@ impl crate::game::ServerGame<'_> {
     }
     /// ReloadCommand: the message, then the (asynchronous) reload; returns 0.
     pub fn cmd_reload(&mut self, lp: &mut crate::game::server_side::ServerTurn) -> R<i32> {
+        assert!(
+            self.common.transactions.is_empty(),
+            "cmd_reload must run at a settled boundary",
+        );
         self.feedback(lp, Text::translate("commands.reload.success", &[]));
         self.reload_datapacks(lp, true, &self.common.level.enabled_features.clone())
             .map_err(Self::reload_failure)?;

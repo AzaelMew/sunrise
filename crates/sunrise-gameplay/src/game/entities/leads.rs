@@ -12,6 +12,7 @@ use sunrise_core::nbt::Tag;
 use sunrise_core::position::BlockPos;
 use sunrise_gameplay_common::game::item_abilities::ability::SHEARS_HARVEST;
 use sunrise_gameplay_common::game::pick_entity_common::knot_bounds;
+use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
 #[allow(unused_imports)]
 pub(in crate::game) use sunrise_gameplay_common::leash_knot::{
     Knot, PendingLeash, held_by_acting_player, resolve_pending_leash, settle_pending_leash,
@@ -169,8 +170,18 @@ impl crate::game::ServerGame<'_> {
                 "discarded"
             })
         );
+        if !self.common.transactions.is_empty() {
+            self.ensure_host_store_scope(lp);
+            self.journal_scoreboard();
+        }
         self.edit_server(lp).remove(key, reason);
-        lp.common.lv.bodies.remove(family, key);
+        if family == Family::Knot && !self.common.transactions.is_empty() {
+            if let Some(knot) = lp.common.lv.bodies.knots.remove(key) {
+                self.journal_removed_knot(lp, key, knot);
+            }
+        } else {
+            lp.common.lv.bodies.remove(family, key);
+        }
         self.common
             .score
             .board
@@ -1226,7 +1237,6 @@ mod boat_leash_change_tests {
     use crate::game::native_entity_refs::tests::with_game;
     use crate::game::server_side::lan_entities::commit_next_entity_id;
     use sunrise_gameplay_common::game::boats_common::Boat;
-    use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
     use sunrise_sim::store::occupant::ServerOccupant;
     use sunrise_sim::turn_changes::{ChangeDomain, ConsumerId};
 
