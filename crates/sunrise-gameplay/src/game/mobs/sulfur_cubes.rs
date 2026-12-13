@@ -232,15 +232,7 @@ impl ServerGame<'_> {
         {
             return;
         }
-        let keys: Vec<EntityKey> = lp
-            .common
-            .lv
-            .bodies
-            .mobs
-            .iter()
-            .filter(|(_, m)| m.species() == Species::SulfurCube)
-            .map(|(key, _)| key)
-            .collect();
+        let keys: Vec<EntityKey> = lp.common.lv.bodies.mobs.species_keys(Species::SulfurCube);
         for key in keys {
             let Some((m, base)) = mob_body(lp, key) else {
                 continue;
@@ -283,15 +275,7 @@ impl ServerGame<'_> {
             .ui
             .rules
             .bool_at(sunrise_game_data::gamerules::vanilla::MOB_GRIEFING);
-        let keys: Vec<EntityKey> = lp
-            .common
-            .lv
-            .bodies
-            .mobs
-            .iter()
-            .filter(|(_, m)| m.species() == Species::SulfurCube)
-            .map(|(key, _)| key)
-            .collect();
+        let keys: Vec<EntityKey> = lp.common.lv.bodies.mobs.species_keys(Species::SulfurCube);
         for key in keys {
             let Some((m, base)) = mob_body(lp, key) else {
                 continue;

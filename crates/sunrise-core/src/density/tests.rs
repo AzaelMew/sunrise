@@ -873,7 +873,14 @@ fn reset_retains_scratch_but_discards_graph_caches_and_world_bindings() {
     let capacity = context.scratch[0].capacity();
     context.reset();
     assert!(lifetime.upgrade().is_none());
-    assert!(context.caches.as_ref().unwrap().is_empty());
+    assert!(
+        context
+            .caches
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(cache::CacheCell::is_cleared)
+    );
     assert_eq!(context.scratch[0].as_ptr(), allocation);
     assert_eq!(context.scratch[0].capacity(), capacity);
     // Same coordinates and cache ID must resolve the new context's fallback.

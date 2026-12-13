@@ -159,7 +159,7 @@ impl crate::game::ClientGame<'_> {
         self.common.adv = Default::default();
         lp.common.pl.reset_advancements();
         lp.common.pl.stats = Default::default();
-        self.common.score.board = Default::default();
+        self.common.score.replace_board(Default::default());
         self.common.server_items = None;
         self.common.recipe_tables.clear_session();
         self.reset_client_recipe_book(lp);
@@ -177,7 +177,7 @@ impl crate::game::ClientGame<'_> {
         lp.common.pl.sleep_timer = 0;
         self.client_clear_entities(lp);
         self.reset_replicas(lp, LevelKey::OVERWORLD.id());
-        self.common.score.board = Default::default();
+        self.common.score.replace_board(Default::default());
         self.client.tab_list.0 = Default::default();
         lp.common.lv.border = Default::default();
         self.set_screen(lp, Screen::Playing);

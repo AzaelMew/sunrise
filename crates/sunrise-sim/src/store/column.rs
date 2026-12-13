@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::fmt;
 
 use crate::lan::player_record::PlayerBody;
 
@@ -331,14 +332,193 @@ impl<T> Column<T> {
     }
 }
 
-#[derive(Clone, Debug)]
+/// A derivation kept in step with a `SlotColumn`: it hears every write before any `&mut T` is handed out.
+pub trait ColumnObserver<T>: Send + Sync + std::fmt::Debug {
+    fn on_insert(&mut self, dense_idx: usize, key: EntityKey, value: &T);
+    fn on_replace(&mut self, dense_idx: usize, key: EntityKey, old: &T, new: &T);
+    fn on_swap_remove(
+        &mut self,
+        removed_dense: usize,
+        removed_key: EntityKey,
+        removed_value: &T,
+        moved_tail: Option<(usize, EntityKey, &T)>,
+    );
+    fn on_grant_mut(&mut self, dense_idx: usize, key: EntityKey);
+    fn on_grant_all_mut(&mut self, len: usize);
+    fn on_clear(&mut self);
+    fn clone_box(&self) -> Box<dyn ColumnObserver<T>>;
+    fn as_any(&self) -> &dyn std::any::Any;
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+
+const DIRTY_KEY_CAP: usize = 4096;
+
+/// A column's revisions and dirty keys; revisions open a new epoch instead of wrapping.
+#[derive(Clone, Debug, Default)]
+pub struct ColumnChanges {
+    epoch: u64,
+    order_rev: u64,
+    structural_rev: u64,
+    write_rev: u64,
+    overflow_count: u64,
+    recording: bool,
+    dirty_all: bool,
+    dirty_keys: Vec<EntityKey>,
+}
+
+impl ColumnChanges {
+    pub const fn new() -> Self {
+        Self {
+            epoch: 0,
+            order_rev: 0,
+            structural_rev: 0,
+            write_rev: 0,
+            overflow_count: 0,
+            recording: false,
+            dirty_all: false,
+            dirty_keys: Vec::new(),
+        }
+    }
+
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub const fn order_rev(&self) -> u64 {
+        self.order_rev
+    }
+
+    pub const fn structural_rev(&self) -> u64 {
+        self.structural_rev
+    }
+
+    pub const fn write_rev(&self) -> u64 {
+        self.write_rev
+    }
+
+    pub const fn overflow_count(&self) -> u64 {
+        self.overflow_count
+    }
+
+    pub const fn is_recording(&self) -> bool {
+        self.recording
+    }
+
+    /// Switching recording either way leaves the dirty keys incomplete, so it marks everything dirty.
+    pub fn set_recording(&mut self, enabled: bool) {
+        if self.recording != enabled {
+            self.recording = enabled;
+            self.mark_all();
+        }
+    }
+
+    pub const fn dirty_all(&self) -> bool {
+        self.dirty_all
+    }
+
+    pub fn dirty_keys(&self) -> &[EntityKey] {
+        &self.dirty_keys
+    }
+
+    pub fn clear_dirty(&mut self) {
+        self.dirty_keys.clear();
+        self.dirty_all = false;
+    }
+
+    /// Opens a new epoch and moves every revision forward, so no stamp from before compares equal.
+    pub fn note_discontinuity(&mut self) {
+        self.open_epoch();
+        self.advance(true, true);
+    }
+
+    fn advance(&mut self, order: bool, structural: bool) {
+        let order_rev = if order {
+            self.order_rev.checked_add(1)
+        } else {
+            Some(self.order_rev)
+        };
+        let structural_rev = if structural {
+            self.structural_rev.checked_add(1)
+        } else {
+            Some(self.structural_rev)
+        };
+        match (order_rev, structural_rev, self.write_rev.checked_add(1)) {
+            (Some(order_rev), Some(structural_rev), Some(write_rev)) => {
+                self.order_rev = order_rev;
+                self.structural_rev = structural_rev;
+                self.write_rev = write_rev;
+            }
+            _ => {
+                self.open_epoch();
+                self.order_rev = 0;
+                self.structural_rev = 0;
+                self.write_rev = 0;
+            }
+        }
+    }
+
+    fn open_epoch(&mut self) {
+        self.epoch = self
+            .epoch
+            .checked_add(1)
+            .expect("column revision epoch exhausted");
+        self.overflow_count = self.overflow_count.saturating_add(1);
+        self.mark_all();
+    }
+
+    fn note_key(&mut self, key: EntityKey) {
+        if !self.recording || self.dirty_all || self.dirty_keys.last() == Some(&key) {
+            return;
+        }
+        if self.dirty_keys.len() >= DIRTY_KEY_CAP {
+            self.mark_all();
+            return;
+        }
+        self.dirty_keys.push(key);
+    }
+
+    fn mark_all(&mut self) {
+        self.dirty_all = true;
+        self.dirty_keys.clear();
+    }
+}
+
 pub struct SlotColumn<T> {
     sparse_dense: Vec<u32>,
     sparse_gen: Vec<u32>,
     values: Vec<T>,
     dense_keys: Vec<EntityKey>,
     len: usize,
-    order_epoch: u64,
+    changes: ColumnChanges,
+    observer: Option<Box<dyn ColumnObserver<T>>>,
+}
+
+impl<T: Clone> Clone for SlotColumn<T> {
+    fn clone(&self) -> Self {
+        Self {
+            sparse_dense: self.sparse_dense.clone(),
+            sparse_gen: self.sparse_gen.clone(),
+            values: self.values.clone(),
+            dense_keys: self.dense_keys.clone(),
+            len: self.len,
+            changes: self.changes.clone(),
+            observer: self.observer.as_ref().map(|observer| observer.clone_box()),
+        }
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for SlotColumn<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlotColumn")
+            .field("sparse_dense", &self.sparse_dense)
+            .field("sparse_gen", &self.sparse_gen)
+            .field("values", &self.values)
+            .field("dense_keys", &self.dense_keys)
+            .field("len", &self.len)
+            .field("changes", &self.changes)
+            .field("observer", &self.observer)
+            .finish()
+    }
 }
 
 pub struct ColumnRest<'a, T> {
@@ -402,7 +582,8 @@ impl<T> SlotColumn<T> {
             values: Vec::new(),
             dense_keys: Vec::new(),
             len: 0,
-            order_epoch: 0,
+            changes: ColumnChanges::new(),
+            observer: None,
         }
     }
 
@@ -413,13 +594,127 @@ impl<T> SlotColumn<T> {
             values: Vec::with_capacity(capacity),
             dense_keys: Vec::with_capacity(capacity),
             len: 0,
-            order_epoch: 0,
+            changes: ColumnChanges::new(),
+            observer: None,
         }
     }
 
+    /// Moves whenever dense order may have changed: a remove, a clear or a discontinuity.
     #[inline]
     pub const fn order_epoch(&self) -> u64 {
-        self.order_epoch
+        self.changes.order_rev()
+    }
+
+    #[inline]
+    pub const fn changes(&self) -> &ColumnChanges {
+        &self.changes
+    }
+
+    #[inline]
+    pub fn changes_mut(&mut self) -> &mut ColumnChanges {
+        &mut self.changes
+    }
+
+    /// Installs `observer` and replays the current contents to it as a clear followed by one insert per row.
+    pub fn attach_observer(&mut self, mut observer: Box<dyn ColumnObserver<T>>) {
+        observer.on_clear();
+        for (dense_idx, (&key, value)) in self.dense_keys.iter().zip(&self.values).enumerate() {
+            observer.on_insert(dense_idx, key, value);
+        }
+        self.observer = Some(observer);
+    }
+
+    #[inline]
+    pub fn has_observer(&self) -> bool {
+        self.observer.is_some()
+    }
+
+    pub fn observer_ref<O: 'static>(&self) -> Option<&O> {
+        self.observer.as_deref()?.as_any().downcast_ref::<O>()
+    }
+
+    pub fn observer_mut<O: 'static>(&mut self) -> Option<&mut O> {
+        self.observer
+            .as_deref_mut()?
+            .as_any_mut()
+            .downcast_mut::<O>()
+    }
+
+    #[inline]
+    pub fn dense_keys(&self) -> &[EntityKey] {
+        &self.dense_keys
+    }
+
+    #[inline]
+    pub fn dense_values(&self) -> &[T] {
+        &self.values
+    }
+
+    #[inline]
+    pub fn key_at_dense(&self, dense_idx: usize) -> Option<EntityKey> {
+        self.dense_keys.get(dense_idx).copied()
+    }
+
+    #[inline]
+    pub fn value_at_dense(&self, dense_idx: usize) -> Option<&T> {
+        self.values.get(dense_idx)
+    }
+
+    pub fn value_at_dense_mut(&mut self, dense_idx: usize) -> Option<&mut T> {
+        if dense_idx >= self.values.len() {
+            return None;
+        }
+        self.grant(dense_idx);
+        self.values.get_mut(dense_idx)
+    }
+
+    /// Hands out the rows the observer of type `O` names by dense index; `false` when no such observer named any.
+    pub fn visit_dense_slots_mut<O: 'static>(
+        &mut self,
+        slots_of: impl FnOnce(&O) -> Option<&[u32]>,
+        mut visit: impl FnMut(EntityKey, &mut T),
+    ) -> bool {
+        let Some(observer) = self.observer.as_deref() else {
+            return false;
+        };
+        let Some(typed) = observer.as_any().downcast_ref::<O>() else {
+            return false;
+        };
+        let Some(slots) = slots_of(typed) else {
+            return false;
+        };
+        if !slots.is_empty() {
+            self.changes.advance(false, false);
+        }
+        for &slot in slots {
+            let dense_idx = slot as usize;
+            let key = self.dense_keys[dense_idx];
+            self.changes.note_key(key);
+            visit(key, &mut self.values[dense_idx]);
+        }
+        true
+    }
+
+    fn grant(&mut self, dense_idx: usize) {
+        let key = self.dense_keys[dense_idx];
+        self.changes.advance(false, false);
+        self.changes.note_key(key);
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_grant_mut(dense_idx, key);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.sparse_dense.clear();
+        self.sparse_gen.clear();
+        self.values.clear();
+        self.dense_keys.clear();
+        self.len = 0;
+        self.changes.advance(true, true);
+        self.changes.mark_all();
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_clear();
+        }
     }
 
     #[inline]
@@ -457,9 +752,16 @@ impl<T> SlotColumn<T> {
         if existing_dense != NOT_DENSE {
             let pos = existing_dense as usize;
             let prev_same_gen = self.sparse_gen[idx] == key.r#gen();
+            let prev_key = self.dense_keys[pos];
             self.sparse_gen[idx] = key.r#gen();
             self.dense_keys[pos] = key;
             let prev = std::mem::replace(&mut self.values[pos], value);
+            self.changes.advance(false, true);
+            self.changes.note_key(prev_key);
+            self.changes.note_key(key);
+            if let Some(observer) = self.observer.as_deref_mut() {
+                observer.on_replace(pos, key, &prev, &self.values[pos]);
+            }
             if prev_same_gen { Some(prev) } else { None }
         } else {
             let dense_idx =
@@ -469,6 +771,12 @@ impl<T> SlotColumn<T> {
             self.values.push(value);
             self.dense_keys.push(key);
             self.len += 1;
+            let pos = dense_idx as usize;
+            self.changes.advance(false, true);
+            self.changes.note_key(key);
+            if let Some(observer) = self.observer.as_deref_mut() {
+                observer.on_insert(pos, key, &self.values[pos]);
+            }
             None
         }
     }
@@ -487,6 +795,7 @@ impl<T> SlotColumn<T> {
     #[inline]
     pub fn get_mut(&mut self, key: EntityKey) -> Option<&mut T> {
         let pos = self.dense_index(key)?;
+        self.grant(pos);
         self.values.get_mut(pos)
     }
 
@@ -501,9 +810,12 @@ impl<T> SlotColumn<T> {
     #[inline]
     pub fn get_by_slot_mut(&mut self, slot: u32) -> Option<&mut T> {
         let &dense = self.sparse_dense.get(slot as usize)?;
-        (dense != NOT_DENSE)
-            .then(|| self.values.get_mut(dense as usize))
-            .flatten()
+        if dense == NOT_DENSE || dense as usize >= self.values.len() {
+            return None;
+        }
+        let pos = dense as usize;
+        self.grant(pos);
+        self.values.get_mut(pos)
     }
 
     pub fn get_pair_mut(&mut self, a: EntityKey, b: EntityKey) -> Option<(&mut T, &mut T)> {
@@ -512,16 +824,17 @@ impl<T> SlotColumn<T> {
         }
         let da = self.dense_index(a)?;
         let db = self.dense_index(b)?;
-        match da.cmp(&db) {
-            Ordering::Less => {
-                let (left, right) = self.values.split_at_mut(db);
-                Some((&mut left[da], &mut right[0]))
-            }
-            Ordering::Greater => {
-                let (left, right) = self.values.split_at_mut(da);
-                Some((&mut right[0], &mut left[db]))
-            }
-            Ordering::Equal => None,
+        if da == db {
+            return None;
+        }
+        self.grant(da);
+        self.grant(db);
+        if da < db {
+            let (left, right) = self.values.split_at_mut(db);
+            Some((&mut left[da], &mut right[0]))
+        } else {
+            let (left, right) = self.values.split_at_mut(da);
+            Some((&mut right[0], &mut left[db]))
         }
     }
 
@@ -538,6 +851,10 @@ impl<T> SlotColumn<T> {
             Some(key) => Some(self.dense_index(key)?),
             None => None,
         };
+        self.grant(da);
+        if let Some(db) = db {
+            self.grant(db);
+        }
         let len = self.values.len();
         let (hole_a, hole_b, segments) = match db {
             None => {
@@ -580,15 +897,24 @@ impl<T> SlotColumn<T> {
             return None;
         }
         let pos = dense as usize;
+        let old_tail = self.values.len() - 1;
         let removed = self.values.swap_remove(pos);
         self.dense_keys.swap_remove(pos);
-        if pos < self.dense_keys.len() {
-            let moved_key = self.dense_keys[pos];
+        let moved_key = (pos < self.dense_keys.len()).then(|| self.dense_keys[pos]);
+        if let Some(moved_key) = moved_key {
             self.sparse_dense[moved_key.slot() as usize] = dense;
         }
         self.sparse_dense[idx] = NOT_DENSE;
         self.len -= 1;
-        self.order_epoch = self.order_epoch.wrapping_add(1);
+        self.changes.advance(true, true);
+        self.changes.note_key(key);
+        if let Some(moved_key) = moved_key {
+            self.changes.note_key(moved_key);
+        }
+        if let Some(observer) = self.observer.as_deref_mut() {
+            let moved_tail = moved_key.map(|moved_key| (old_tail, moved_key, &self.values[pos]));
+            observer.on_swap_remove(pos, key, &removed, moved_tail);
+        }
         Some(removed)
     }
 
@@ -614,7 +940,13 @@ impl<T> SlotColumn<T> {
         self.dense_keys.iter().copied().zip(self.values.iter())
     }
 
+    /// Counts as a grant of every row up front, so a caller that stops early still leaves the column all dirty.
     pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = (EntityKey, &mut T)> {
+        self.changes.advance(false, false);
+        self.changes.mark_all();
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_grant_all_mut(self.values.len());
+        }
         self.dense_keys.iter().copied().zip(self.values.iter_mut())
     }
 }
@@ -744,5 +1076,281 @@ mod tests {
         assert_eq!(col.order_epoch(), 2);
         let _ = col.compact(&StoreBarrier::default());
         assert_eq!(col.order_epoch(), 2);
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Heard {
+        Insert(usize, EntityKey, u32),
+        Replace(usize, EntityKey, u32, u32),
+        SwapRemove(usize, EntityKey, u32, Option<(usize, EntityKey, u32)>),
+        Grant(usize, EntityKey),
+        GrantAll(usize),
+        Clear,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct Recorder {
+        log: Vec<Heard>,
+        hot: Vec<u32>,
+    }
+
+    impl ColumnObserver<u32> for Recorder {
+        fn on_insert(&mut self, dense_idx: usize, key: EntityKey, value: &u32) {
+            self.log.push(Heard::Insert(dense_idx, key, *value));
+        }
+
+        fn on_replace(&mut self, dense_idx: usize, key: EntityKey, old: &u32, new: &u32) {
+            self.log.push(Heard::Replace(dense_idx, key, *old, *new));
+        }
+
+        fn on_swap_remove(
+            &mut self,
+            removed_dense: usize,
+            removed_key: EntityKey,
+            removed_value: &u32,
+            moved_tail: Option<(usize, EntityKey, &u32)>,
+        ) {
+            let moved_tail = moved_tail.map(|(from, key, value)| (from, key, *value));
+            self.log.push(Heard::SwapRemove(
+                removed_dense,
+                removed_key,
+                *removed_value,
+                moved_tail,
+            ));
+        }
+
+        fn on_grant_mut(&mut self, dense_idx: usize, key: EntityKey) {
+            self.log.push(Heard::Grant(dense_idx, key));
+        }
+
+        fn on_grant_all_mut(&mut self, len: usize) {
+            self.log.push(Heard::GrantAll(len));
+        }
+
+        fn on_clear(&mut self) {
+            self.log.push(Heard::Clear);
+        }
+
+        fn clone_box(&self) -> Box<dyn ColumnObserver<u32>> {
+            Box::new(self.clone())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    fn observed(count: u32) -> SlotColumn<u32> {
+        let mut col = column(count);
+        col.attach_observer(Box::new(Recorder::default()));
+        col.observer_mut::<Recorder>().unwrap().log.clear();
+        col
+    }
+
+    fn take_log(col: &mut SlotColumn<u32>) -> Vec<Heard> {
+        std::mem::take(&mut col.observer_mut::<Recorder>().unwrap().log)
+    }
+
+    #[test]
+    fn attaching_replays_current_rows() {
+        let mut col = column(2);
+        col.attach_observer(Box::new(Recorder::default()));
+        assert!(col.has_observer());
+        assert_eq!(
+            take_log(&mut col),
+            vec![
+                Heard::Clear,
+                Heard::Insert(0, key(0), 0),
+                Heard::Insert(1, key(1), 10)
+            ]
+        );
+    }
+
+    #[test]
+    fn observer_hears_inserts_and_replacements() {
+        let mut col = observed(0);
+        let before = col.changes().structural_rev();
+        col.insert(key(0), 0);
+        col.insert(key(1), 10);
+        assert_eq!(col.insert(key(1), 11), Some(10));
+        assert_eq!(col.insert(EntityKey::from_parts(0, 2), 5), None);
+        assert_eq!(
+            take_log(&mut col),
+            vec![
+                Heard::Insert(0, key(0), 0),
+                Heard::Insert(1, key(1), 10),
+                Heard::Replace(1, key(1), 10, 11),
+                Heard::Replace(0, EntityKey::from_parts(0, 2), 0, 5),
+            ]
+        );
+        assert_eq!(col.changes().structural_rev(), before + 4);
+        assert_eq!(col.order_epoch(), 0);
+    }
+
+    #[test]
+    fn observer_hears_swap_removes_with_and_without_a_moved_tail() {
+        let mut col = observed(3);
+        assert_eq!(col.remove(key(0)), Some(0));
+        assert_eq!(col.remove(key(1)), Some(10));
+        assert!(col.remove(key(1)).is_none());
+        assert_eq!(
+            take_log(&mut col),
+            vec![
+                Heard::SwapRemove(0, key(0), 0, Some((2, key(2), 20))),
+                Heard::SwapRemove(1, key(1), 10, None),
+            ]
+        );
+        assert_eq!(col.dense_keys(), &[key(2)]);
+        assert_eq!(col.order_epoch(), 2);
+    }
+
+    #[test]
+    fn every_mutable_borrow_is_announced_first() {
+        let mut col = observed(3);
+        let writes = col.changes().write_rev();
+        *col.get_mut(key(1)).unwrap() += 1;
+        *col.get_by_slot_mut(2).unwrap() += 1;
+        let _ = col.get_pair_mut(key(0), key(2)).unwrap();
+        let _ = col.split_out(key(2), Some(key(0))).unwrap();
+        let _ = col.split_out(key(1), None).unwrap();
+        *col.value_at_dense_mut(0).unwrap() += 1;
+        assert!(col.get_mut(key(9)).is_none());
+        assert!(col.get_pair_mut(key(0), key(9)).is_none());
+        assert!(col.value_at_dense_mut(3).is_none());
+        assert_eq!(
+            take_log(&mut col),
+            vec![
+                Heard::Grant(1, key(1)),
+                Heard::Grant(2, key(2)),
+                Heard::Grant(0, key(0)),
+                Heard::Grant(2, key(2)),
+                Heard::Grant(2, key(2)),
+                Heard::Grant(0, key(0)),
+                Heard::Grant(1, key(1)),
+                Heard::Grant(0, key(0)),
+            ]
+        );
+        assert_eq!(col.changes().write_rev(), writes + 8);
+        assert_eq!(col.dense_values(), &[1, 11, 21]);
+    }
+
+    #[test]
+    fn iter_mut_marks_everything_dirty_even_when_stopped_early() {
+        let mut col = observed(3);
+        col.changes_mut().set_recording(true);
+        col.changes_mut().clear_dirty();
+        let first = col.iter_mut().next().map(|(k, _)| k);
+        assert_eq!(first, Some(key(0)));
+        assert!(col.changes().dirty_all());
+        assert_eq!(take_log(&mut col), vec![Heard::GrantAll(3)]);
+    }
+
+    #[test]
+    fn clear_empties_the_column_and_tells_the_observer() {
+        let mut col = observed(3);
+        col.clear();
+        assert!(col.is_empty());
+        assert_eq!(col.get(key(0)), None);
+        assert_eq!(col.order_epoch(), 1);
+        assert!(col.changes().dirty_all());
+        assert_eq!(take_log(&mut col), vec![Heard::Clear]);
+        col.insert(key(0), 7);
+        assert_eq!(col.get(key(0)), Some(&7));
+    }
+
+    #[test]
+    fn dirty_keys_are_kept_only_while_recording_and_promote_past_the_cap() {
+        let mut col = column(3);
+        *col.get_mut(key(1)).unwrap() += 1;
+        assert!(col.changes().dirty_keys().is_empty());
+        assert_eq!(col.changes().dirty_keys.capacity(), 0);
+        col.changes_mut().set_recording(true);
+        col.changes_mut().clear_dirty();
+        *col.get_mut(key(1)).unwrap() += 1;
+        *col.get_mut(key(1)).unwrap() += 1;
+        *col.get_mut(key(2)).unwrap() += 1;
+        assert_eq!(col.changes().dirty_keys(), &[key(1), key(2)]);
+        assert!(!col.changes().dirty_all());
+        col.changes_mut().clear_dirty();
+        for slot in 0..=DIRTY_KEY_CAP as u32 {
+            col.insert(key(slot + 3), slot);
+        }
+        assert!(col.changes().dirty_all());
+        assert!(col.changes().dirty_keys().is_empty());
+    }
+
+    #[test]
+    fn a_discontinuity_opens_an_epoch_and_moves_the_order_epoch() {
+        let mut col = column(2);
+        let order = col.order_epoch();
+        col.changes_mut().note_discontinuity();
+        assert_eq!(col.changes().epoch(), 1);
+        assert_eq!(col.changes().overflow_count(), 1);
+        assert!(col.order_epoch() > order);
+        assert!(col.changes().dirty_all());
+    }
+
+    #[test]
+    fn a_revision_at_max_opens_an_epoch_instead_of_wrapping() {
+        let mut col = column(2);
+        col.changes_mut().write_rev = u64::MAX;
+        let _ = col.get_mut(key(0)).unwrap();
+        assert_eq!(col.changes().epoch(), 1);
+        assert_eq!(col.changes().write_rev(), 0);
+        assert_eq!(col.changes().overflow_count(), 1);
+        assert!(col.changes().dirty_all());
+    }
+
+    #[test]
+    fn moving_and_cloning_keep_the_observer_and_revisions() {
+        let mut col = observed(2);
+        col.remove(key(0));
+        let revisions = (col.changes().order_rev(), col.changes().write_rev());
+        let moved = Box::new(col);
+        assert_eq!(
+            moved.observer_ref::<Recorder>().unwrap().log,
+            vec![Heard::SwapRemove(0, key(0), 0, Some((1, key(1), 10)))]
+        );
+        assert_eq!(
+            (moved.changes().order_rev(), moved.changes().write_rev()),
+            revisions
+        );
+        let mut copy = (*moved).clone();
+        assert_eq!(
+            copy.observer_ref::<Recorder>().unwrap().log,
+            moved.observer_ref::<Recorder>().unwrap().log
+        );
+        let _ = copy.get_mut(key(1));
+        assert_eq!(copy.observer_ref::<Recorder>().unwrap().log.len(), 2);
+        assert_eq!(moved.observer_ref::<Recorder>().unwrap().log.len(), 1);
+        assert!(moved.observer_ref::<String>().is_none());
+    }
+
+    #[test]
+    fn visit_dense_slots_mut_hands_out_the_rows_the_observer_names() {
+        let mut col = observed(4);
+        col.changes_mut().set_recording(true);
+        col.changes_mut().clear_dirty();
+        col.observer_mut::<Recorder>().unwrap().hot = vec![3, 1];
+        let mut seen = Vec::new();
+        let matched = col.visit_dense_slots_mut::<Recorder>(
+            |recorder| Some(recorder.hot.as_slice()),
+            |k, value| {
+                seen.push(k);
+                *value += 1;
+            },
+        );
+        assert!(matched);
+        assert_eq!(seen, vec![key(3), key(1)]);
+        assert_eq!(col.dense_values(), &[0, 11, 20, 31]);
+        assert_eq!(col.changes().dirty_keys(), &[key(3), key(1)]);
+        assert!(!col.visit_dense_slots_mut::<String>(|_| None, |_, _| unreachable!()));
+        assert!(!col.visit_dense_slots_mut::<Recorder>(|_| None, |_, _| unreachable!()));
+        assert_eq!(col.key_at_dense(3), Some(key(3)));
+        assert_eq!(col.value_at_dense(3), Some(&31));
     }
 }

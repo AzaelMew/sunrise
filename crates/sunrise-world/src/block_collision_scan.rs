@@ -154,6 +154,9 @@ struct SectionFacts {
     reaches: bool,
 }
 
+/// Columns a scan whose missing chunks stay missing remembers as missing: a box over 2 x 2 columns.
+const MISSING_COLUMNS: usize = 4;
+
 /// Entries of the per-thread cache of moved full cubes.
 const MOVED_BLOCKS: usize = 256;
 type MovedBlocks = [Option<(BlockPos, VoxelShape)>; MOVED_BLOCKS];
@@ -208,6 +211,9 @@ pub struct BlockCollisionScan<'w, 'c, W: BlockCollisionWorld> {
     /// row, so one remembered section is asked again at each crossing.
     sections: [Option<SectionFacts>; REACH_SECTIONS],
     sections_next: usize,
+    /// With `missing_stays`, the columns `collision_chunk` reported missing, replaced in turn.
+    missing: [Option<ChunkPos>; MISSING_COLUMNS],
+    missing_next: usize,
     /// `missing_chunks_stay_missing`, asked once.
     missing_stays: bool,
     failed: bool,
@@ -243,6 +249,8 @@ impl<'w, 'c, W: BlockCollisionWorld> BlockCollisionScan<'w, 'c, W> {
             there: None,
             sections: [None; REACH_SECTIONS],
             sections_next: 0,
+            missing: [None; MISSING_COLUMNS],
+            missing_next: 0,
             missing_stays,
             failed: false,
         })
@@ -345,6 +353,7 @@ impl<'w, 'c, W: BlockCollisionWorld> BlockCollisionScan<'w, 'c, W> {
         }
         let chunk = match self.here {
             Some((chunk, facts)) if facts.at == at => chunk,
+            _ if self.missing_stays && self.missing.contains(&Some(at)) => return Ok(None),
             _ => match self
                 .world
                 .collision_chunk(at)
@@ -357,6 +366,9 @@ impl<'w, 'c, W: BlockCollisionWorld> BlockCollisionScan<'w, 'c, W> {
                     // missing chunk matches it.
                     if !self.missing_stays {
                         self.here = None;
+                    } else {
+                        self.missing[self.missing_next] = Some(at);
+                        self.missing_next = (self.missing_next + 1) % MISSING_COLUMNS;
                     }
                     return Ok(None);
                 }
@@ -701,5 +713,93 @@ mod tests {
             Err(CollisionScanError::VisitBudget)
         ));
         assert!(limited.next_at().unwrap().is_none());
+    }
+
+    /// Columns at negative chunk x are missing; one block at `solid` collides.
+    struct HalfLoaded {
+        stays: bool,
+        asked: Vec<ChunkPos>,
+        solid: BlockPos,
+    }
+
+    impl BlockCollisionWorld for HalfLoaded {
+        type Error = Infallible;
+        type Chunk = ChunkPos;
+        fn collision_chunk(&mut self, p: ChunkPos) -> Result<Option<ChunkPos>, Infallible> {
+            self.asked.push(p);
+            Ok((p.x >= 0).then_some(p))
+        }
+        fn collision_block(
+            &mut self,
+            _: ChunkPos,
+            position: BlockPos,
+        ) -> Result<CollisionBlock, Infallible> {
+            Ok(CollisionBlock {
+                state: BlockStateId(1),
+                large_collision_shape: false,
+                moving_piston: false,
+                empty_shape: position != self.solid,
+            })
+        }
+        fn is_suffocating(
+            &mut self,
+            _: ChunkPos,
+            _: CollisionBlock,
+            _: BlockPos,
+        ) -> Result<bool, Infallible> {
+            Ok(false)
+        }
+        fn context_shape(
+            &mut self,
+            _: CollisionBlock,
+            _: BlockPos,
+            _: &CollisionContext<'_>,
+        ) -> Result<VoxelShape, Infallible> {
+            Ok(VoxelShape::block())
+        }
+        fn missing_chunks_stay_missing(&self) -> bool {
+            self.stays
+        }
+    }
+
+    #[test]
+    fn a_missing_column_that_stays_missing_is_asked_for_once() {
+        let bounds = Aabb::new(Vec3::new(-3.5, 0.5, 0.5), Vec3::new(3.5, 6.5, 3.5));
+        let scan = |stays: bool, budget: usize| {
+            let mut world = HalfLoaded {
+                stays,
+                asked: Vec::new(),
+                solid: BlockPos::new(1, 3, 2),
+            };
+            let hits: Vec<_> = BlockCollisionScan::new(
+                &mut world,
+                CollisionContext::empty(false),
+                bounds,
+                false,
+                budget,
+            )
+            .unwrap()
+            .map(|hit| {
+                hit.map(|hit| hit.position)
+                    .map_err(|error| error.to_string())
+            })
+            .collect();
+            (hits, world.asked)
+        };
+        let (vanilla, vanilla_asked) = scan(false, 1000);
+        let (staying, staying_asked) = scan(true, 1000);
+        assert_eq!(vanilla, [Ok(BlockPos::new(1, 3, 2))]);
+        assert_eq!(staying, vanilla);
+        for missing in [ChunkPos::new(-1, -1), ChunkPos::new(-1, 0)] {
+            assert_eq!(staying_asked.iter().filter(|&&p| p == missing).count(), 1);
+            assert!(vanilla_asked.iter().filter(|&&p| p == missing).count() > 1);
+        }
+        for budget in [0, 7, 40, 150] {
+            assert_eq!(
+                scan(true, budget).0,
+                scan(false, budget).0,
+                "budget {budget}"
+            );
+        }
     }
 }

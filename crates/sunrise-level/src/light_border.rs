@@ -186,6 +186,7 @@ impl World {
         if current == before {
             return;
         }
+        self.chunks.bump_content_revision();
         self.publish_saved_neighbour_support(key, current & !before);
         self.expire_saved_neighbour_support(key, before & !current);
         for near in neighbours(key).filter(|near| self.chunks.resident_get(near).is_none()) {

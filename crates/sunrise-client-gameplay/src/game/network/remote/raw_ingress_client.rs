@@ -506,7 +506,7 @@ impl crate::game::ClientGame<'_> {
                 }
                 self.clear_narrator();
                 self.hud_disconnected();
-                self.common.score.board = Default::default();
+                self.common.score.replace_board(Default::default());
                 self.clear_waypoints();
                 if let Some(r) = self.client.remote.as_mut() {
                     r.client_data_maps = Default::default();

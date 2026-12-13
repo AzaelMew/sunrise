@@ -7000,7 +7000,8 @@ impl crate::game::ServerGame<'_> {
             lp.common.lv.store.view(),
             self.server.levels.0.directory(),
             &self.server.players,
-        );
+        )
+        .with_known_key(base.id.get(), key);
         let world = MobWorld {
             mob_maps: self.mob_maps(),
             professions: self.stations().professions.as_ref(),
@@ -7086,6 +7087,7 @@ impl crate::game::ServerGame<'_> {
             who_lookup: None,
             border: Some(lp.common.lv.border.geometry()),
             section_writer: None,
+            chunk_cursor: None,
         };
         let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
             return true;

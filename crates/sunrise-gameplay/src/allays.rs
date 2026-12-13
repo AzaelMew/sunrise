@@ -61,13 +61,7 @@ pub trait AllayLevel: MobLevel {
 
 pub fn tick_allays(level: &mut impl AllayLevel) {
     let griefing = level.mob_griefing();
-    let allays: Vec<EntityKey> = level
-        .parts()
-        .mobs
-        .iter()
-        .filter(|(_, m)| m.species() == Species::Allay)
-        .map(|(key, _)| key)
-        .collect();
+    let allays: Vec<EntityKey> = level.parts().mobs.species_keys(Species::Allay);
     for key in allays {
         let (id, pos, held, loots, no_ai, bounds, eye_y) = {
             let p = level.parts();

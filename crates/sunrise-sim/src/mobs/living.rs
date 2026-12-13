@@ -6,7 +6,7 @@ use super::{Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobWorld};
 use crate::health::DamageLevel;
 use crate::items::BlockTagFlags;
 use crate::store::base::EntityBase;
-use crate::{blocks::Fluid, collisions::SceneCollisions};
+use crate::{blocks::Fluid, collisions::CursorSceneCollisions};
 use std::ops::ControlFlow;
 use sunrise_core::{
     geometry::{Aabb, Axis, Vec3, trig},
@@ -91,10 +91,10 @@ impl FluidFlowWorld for FlowScene<'_, '_> {
     type Error = std::convert::Infallible;
     type Block = BlockStateId;
     fn fluid(&mut self, p: BlockPos) -> Result<FluidState, Self::Error> {
-        Ok(self.0.fluid_tables.fluid(self.0.world.block(p.x, p.y, p.z)))
+        Ok(self.0.fluid_tables.fluid(self.0.block_at(p.x, p.y, p.z)))
     }
     fn block(&mut self, p: BlockPos) -> Result<BlockStateId, Self::Error> {
-        Ok(self.0.world.block(p.x, p.y, p.z))
+        Ok(self.0.block_at(p.x, p.y, p.z))
     }
     fn blocks_fluid_flow(&self, s: BlockStateId) -> bool {
         self.0.fluid_tables.blocks_flow(s)
@@ -168,27 +168,24 @@ pub fn player_body_yaw(
     body
 }
 
-/// `BlockState.getCollisionShape(level, pos)` with the empty collision context.
-fn block_shape_in(
-    world: &crate::world::World,
+/// `BlockState.getCollisionShape(level, pos)` of `state` with the empty collision context, as boxes in the world.
+fn collision_boxes_of(
+    scene: &mut CursorSceneCollisions<'_, '_, '_>,
     collision: &sunrise_world::block_collision::BlockCollisionRegistry,
+    state: BlockStateId,
     x: i32,
     y: i32,
     z: i32,
-) -> Option<sunrise_core::geometry::VoxelShape> {
-    let mut scene = SceneCollisions {
-        world,
-        binding: collision,
-        subject: None,
-    };
-    let state = world.block(x, y, z);
-    let at = sunrise_core::position::BlockPos::new(x, y, z);
+) -> Vec<Aabb> {
+    let at = BlockPos::new(x, y, z);
     let context = sunrise_world::collision_context::CollisionContext::empty(false);
+    let offset = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
     collision
-        .collision_shape_with_context(&mut scene, state, at, &context)
-        .ok()
+        .collision_shape_with_context(scene, state, at, &context)
+        .map(|shape| shape.boxes().iter().map(|b| b.move_by(offset)).collect())
+        .unwrap_or_default()
 }
-/// [`block_shape_in`] as boxes in the world.
+/// [`collision_boxes_of`] for the block at `(x, y, z)` of `world`.
 pub fn collision_boxes_in(
     world: &crate::world::World,
     collision: &sunrise_world::block_collision::BlockCollisionRegistry,
@@ -196,10 +193,8 @@ pub fn collision_boxes_in(
     y: i32,
     z: i32,
 ) -> Vec<Aabb> {
-    let offset = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
-    block_shape_in(world, collision, x, y, z)
-        .map(|shape| shape.boxes().iter().map(|b| b.move_by(offset)).collect())
-        .unwrap_or_default()
+    let mut scene = CursorSceneCollisions::with_optional_cursor(world, None, collision, None);
+    collision_boxes_of(&mut scene, collision, world.block(x, y, z), x, y, z)
 }
 impl MobWorld<'_> {
     /// Entity.updateFluidHeightAndDoFluidPushing's currents over the deflated
@@ -215,7 +210,7 @@ impl MobWorld<'_> {
             for y in lo.y.floor() as i32..=(hi.y.ceil() as i32 - 1) {
                 for z in lo.z.floor() as i32..=(hi.z.ceil() as i32 - 1) {
                     let p = BlockPos::new(x, y, z);
-                    let state = self.fluid_tables.fluid(self.world.block(x, y, z));
+                    let state = self.fluid_tables.fluid(self.block_at(x, y, z));
                     let current = match state.kind() {
                         // A mod's fluid is in neither tag, so it pushes no entity.
                         FluidKind::Empty | FluidKind::Mod(_) | FluidKind::ModFlowing(_) => continue,
@@ -261,15 +256,11 @@ impl MobWorld<'_> {
     /// `BlockState.getCollisionShape(level, pos)` (the empty collision
     /// context) as boxes in the world.
     pub fn block_collision_boxes(&self, x: i32, y: i32, z: i32) -> Vec<Aabb> {
-        collision_boxes_in(self.world, self.collision, x, y, z)
+        let mut scene = self.collision_scene(None);
+        collision_boxes_of(&mut scene, self.collision, self.block_at(x, y, z), x, y, z)
     }
     pub fn no_collision(&self, b: Aabb) -> bool {
-        let mut scene = SceneCollisions {
-            world: self.world,
-            binding: self.collision,
-            subject: None,
-        };
-        scene.unobstructed(b).unwrap_or(false)
+        self.collision_scene(None).unobstructed(b).unwrap_or(false)
     }
     /// `LevelReader.containsAnyLiquid`: the blocks from the box's minimum
     /// corner to the block holding its maximum corner.
@@ -287,7 +278,7 @@ impl MobWorld<'_> {
         );
         (x0..=x1).any(|x| {
             (y0..=y1).any(|y| {
-                (z0..=z1).any(|z| self.facts.get(self.world.block(x, y, z)).fluid != Fluid::None)
+                (z0..=z1).any(|z| self.facts.get(self.block_at(x, y, z)).fluid != Fluid::None)
             })
         })
     }
@@ -1004,29 +995,33 @@ impl Mob {
         }
         let step = self.kind.step_height as f32;
         let from = base.position();
-        let scene = SceneCollisions {
-            world: w.world,
-            binding: w.collision,
-            subject: Some(
-                self.collision_subject(w.items.map(|items| items.entity_type_tags.as_ref())),
-            ),
-        };
+        let bounds = self.bounds(base);
         // Entity.collide: the world border's walls stop the mob too, and so
         // do the entities it may not pass through.
         let border = w
             .border
             .map(|b| (b, [base.position().x, base.position().z]));
         let entities = self.entity_collisions(base, w, wanted);
-        let moved = crate::move_gate::scene_resolve_in_border_with(
-            gate,
-            scene,
-            self.bounds(base),
-            wanted,
-            step,
-            self.ground.on_ground,
-            border,
-            &entities,
-        )
+        let moved = {
+            let scene = w.collision_scene(Some(
+                self.collision_subject(w.items.map(|items| items.entity_type_tags.as_ref())),
+            ));
+            let context = scene.context(bounds);
+            let mut collisions = crate::collisions::EntityCollisions {
+                blocks: scene,
+                entities: &entities,
+                border,
+            };
+            crate::move_gate::entities_resolve_with_context(
+                gate,
+                &mut collisions,
+                bounds,
+                wanted,
+                step,
+                self.ground.on_ground,
+                context,
+            )
+        }
         .unwrap_or(Vec3::ZERO);
         let length = moved.x * moved.x + moved.y * moved.y + moved.z * moved.z;
         let wanted_length = wanted.x * wanted.x + wanted.y * wanted.y + wanted.z * wanted.z;
@@ -1132,7 +1127,7 @@ impl Mob {
     }
     fn restitution_contact(&self, base: &EntityBase, w: &MobWorld) -> (BlockPos, BlockStateId) {
         let [x, y, z] = self.block_on_legacy(base, w);
-        (BlockPos::new(x, y, z), w.world.block(x, y, z))
+        (BlockPos::new(x, y, z), w.block_at(x, y, z))
     }
     fn restitute_captured(
         &mut self,
@@ -1412,7 +1407,7 @@ impl Mob {
             ((moved.x * moved.x + moved.z * moved.z).sqrt() * f64::from(0.6_f32)) as f32;
         let supporting = self.ground.supporting_block;
         let on = self.supported_on_pos(base, w, supporting, 1.0e-5);
-        let state = w.world.block(on[0], on[1], on[2]);
+        let state = w.block_at(on[0], on[1], on[2]);
         let climbable = w.facts.get(state).name.as_ref() == "minecraft:powder_snow"
             || w.state_flag(state, BlockTagFlags::CLIMBABLE);
         let steps = &mut self.ai.steps;
@@ -1420,7 +1415,7 @@ impl Mob {
         steps.fly_dist += full;
         if steps.move_dist > steps.next_step && !w.facts.is_air(state) {
             let legacy = self.supported_on_pos(base, w, supporting, 0.2);
-            let legacy_state = w.world.block(legacy[0], legacy[1], legacy[2]);
+            let legacy_state = w.block_at(legacy[0], legacy[1], legacy[2]);
             let produced = !w.facts.is_air(legacy_state)
                 && (self.ground.on_ground || climbable)
                 && !self.fluids_swimming();
@@ -1535,11 +1530,7 @@ impl Mob {
         let mut ground = self.ground;
         let (context, subject) =
             self.support_collision(base, w.items.map(|items| items.entity_type_tags.as_ref()));
-        let mut scene = SceneCollisions {
-            world: w.world,
-            binding: w.collision,
-            subject: Some(subject),
-        };
+        let mut scene = w.collision_scene(Some(subject));
         let _ = scene.update_ground_support(
             &mut ground,
             base.position(),
@@ -1573,7 +1564,7 @@ impl Mob {
         if offset > 0.5 || fallback_y == p.y {
             return [p.x, fallback_y, p.z];
         }
-        let name = &w.facts.get(w.world.block(p.x, p.y, p.z)).name;
+        let name = &w.facts.get(w.block_at(p.x, p.y, p.z)).name;
         let tall = [
             "minecraft:fences",
             "minecraft:walls",
@@ -1796,7 +1787,7 @@ impl Mob {
                 crate::block_contact::Contact {
                     entity: base.id.get() as i32,
                     kind: &self.kind.id,
-                    state: w.world.block(p[0], p[1], p[2]),
+                    state: w.block_at(p[0], p[1], p[2]),
                     position: sunrise_core::position::BlockPos::new(p[0], p[1], p[2]),
                 },
                 distance,
@@ -2099,7 +2090,7 @@ impl Mob {
         }
         if let Some((w, _)) = contact {
             let pos = self.on_pos(base, 0.2);
-            let state = w.world.block(pos[0], pos[1], pos[2]);
+            let state = w.block_at(pos[0], pos[1], pos[2]);
             if !w.facts.is_air(state) {
                 let sounds =
                     w.block_sound_type(self, base, pos, state, mod_api::BlockSoundCause::Fall);
@@ -3215,7 +3206,7 @@ pub fn random_teleport(
         None => (target.x, target.z),
     };
     let (bx, bz) = (x.floor() as i32, z.floor() as i32);
-    if !w.world.loaded(bx, bz) {
+    if w.chunk_at(bx >> 4, bz >> 4).is_none() {
         return false;
     }
     let refused = |name: &str| avoid.is_some_and(|tag| w.has_tag(tag, name));
@@ -3488,6 +3479,7 @@ mod tests {
                 professions: crate::mobs::villager::profession_table(),
                 loop_context: crate::test_resources::server_loop_context(),
                 world: &world,
+                chunk_cursor: None,
                 registry,
                 facts: &facts,
                 fluid_tables: &motion.fluids,
@@ -3646,6 +3638,7 @@ mod tests {
                 professions: crate::mobs::villager::profession_table(),
                 loop_context: crate::test_resources::server_loop_context(),
                 world: &world,
+                chunk_cursor: None,
                 registry,
                 facts: &facts,
                 fluid_tables: &motion.fluids,
@@ -3801,6 +3794,7 @@ mod tests {
             professions: crate::mobs::villager::profession_table(),
             loop_context: crate::test_resources::server_loop_context(),
             world: &world,
+            chunk_cursor: None,
             registry,
             facts: &facts,
             fluid_tables: &motion.fluids,
@@ -3978,6 +3972,7 @@ mod tests {
                     asks_baby_spawn: false,
                     teams: crate::mobs::TeamsView::empty(),
                     world: &world,
+                    chunk_cursor: None,
                     registry,
                     facts: &facts,
                     fluid_tables: &motion.fluids,
@@ -5420,7 +5415,7 @@ fn fall_reset_hit(w: &MobWorld, from: Vec3, moved: Vec3) -> bool {
         w.world,
         w.fluid_tables,
         |p| {
-            let name = &w.facts.get(w.world.block(p.x, p.y, p.z)).name;
+            let name = &w.facts.get(w.block_at(p.x, p.y, p.z)).name;
             reset.is_some_and(|t| t.contains(&**name))
         },
         from,

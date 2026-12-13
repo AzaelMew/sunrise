@@ -302,29 +302,33 @@ impl ServerGame<'_> {
         self.fill_level_players(lp, &mut players);
         players.retain(|p| p.alive && !p.spectator);
         let mut sprung = Vec::new();
-        for (key, m) in lp.common.lv.bodies.mobs.iter_mut() {
-            let Some(base) = lp.common.lv.store.base(key) else {
-                continue;
-            };
-            let alive = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)
-                .is_some_and(|s| s.alive());
-            if m.species() != Species::SkeletonHorse || !m.extra.trap || !alive {
-                continue;
-            }
-            if !m.persistent {
-                m.extra.trap_time += 1;
-                if m.extra.trap_time > TRAP_LIFETIME {
-                    m.removed = true;
-                    continue;
+        let lv = &mut lp.common.lv;
+        let store = &lv.store;
+        lv.bodies
+            .mobs
+            .for_each_species_mut(Species::SkeletonHorse, |key, m| {
+                let Some(base) = store.base(key) else {
+                    return;
+                };
+                let alive =
+                    sunrise_sim::mobs::mob_synced_ref(store, key).is_some_and(|s| s.alive());
+                if !m.extra.trap || !alive {
+                    return;
                 }
-            }
-            if players
-                .iter()
-                .any(|p| m.distance_sqr(base, p.position) < TRAP_RANGE * TRAP_RANGE)
-            {
-                sprung.push(base.id.get());
-            }
-        }
+                if !m.persistent {
+                    m.extra.trap_time += 1;
+                    if m.extra.trap_time > TRAP_LIFETIME {
+                        m.removed = true;
+                        return;
+                    }
+                }
+                if players
+                    .iter()
+                    .any(|p| m.distance_sqr(base, p.position) < TRAP_RANGE * TRAP_RANGE)
+                {
+                    sprung.push(base.id.get());
+                }
+            });
         players.clear();
         self.server.level_players_scratch.set(players);
         for id in sprung {

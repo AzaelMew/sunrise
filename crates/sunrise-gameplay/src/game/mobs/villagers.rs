@@ -360,21 +360,22 @@ impl ServerGame<'_> {
         let mut due = Vec::new();
         {
             let lv = &mut lp.common.lv;
-            for (key, m) in lv.bodies.mobs.iter_mut() {
-                let Some(base) = lv.store.base(key) else {
-                    continue;
-                };
-                if m.species() == Species::Villager
-                    && self.common.creatures.ticked.contains(&base.id.get())
-                    && villager_brain::take_item_scan(m)
-                {
-                    if no_items {
-                        villager_brain::set_wanted_item(m, None);
-                    } else {
-                        due.push(key);
+            let store = &lv.store;
+            let ticked = &self.common.creatures.ticked;
+            lv.bodies
+                .mobs
+                .for_each_species_mut(Species::Villager, |key, m| {
+                    let Some(base) = store.base(key) else {
+                        return;
+                    };
+                    if ticked.contains(&base.id.get()) && villager_brain::take_item_scan(m) {
+                        if no_items {
+                            villager_brain::set_wanted_item(m, None);
+                        } else {
+                            due.push(key);
+                        }
                     }
-                }
-            }
+                });
         }
         if due.is_empty() {
             return;

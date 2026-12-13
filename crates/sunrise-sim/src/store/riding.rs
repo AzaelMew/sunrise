@@ -1,11 +1,16 @@
+use super::column::OccupantKey;
 use super::key::{EntityKey, Occupant};
 use super::occupant::{ClientOccupant, ServerOccupant};
 pub use super::riding_authority as authority;
 use super::riding_authority::{ControlFacts, RidingView, Side};
 use crate::fast_hash::FxHashMap;
+use crate::turn_changes::{
+    ChangeDomain, ChangeReason, CheckedRevision, RevisionStamp, TurnChanges,
+};
 
 const MAX_RIDE_DEPTH: usize = 1024;
 const MAX_JUMP_POWER: u8 = 100;
+const MAX_PENDING_RIDE_CHANGES: usize = 4096;
 
 const fn no_passengers<'a, O>() -> &'a [O] {
     &[]
@@ -88,6 +93,13 @@ impl<O> RideUndo<O> {
     }
 }
 
+/// One occupant whose riding facts (vehicle, seat, root, passengers or control latch) changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RidingChange<O> {
+    pub occupant: O,
+    pub reason: ChangeReason,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct UpSlot<O> {
     owner: O,
@@ -131,6 +143,9 @@ pub struct RidingGraph<O: RideAddress> {
     down: Vec<DownSlot<O>>,
     other: FxHashMap<O, Links<O>>,
     state: FxHashMap<O, RideState>,
+    revision: CheckedRevision,
+    pending: Vec<RidingChange<O>>,
+    pending_overflowed: bool,
 }
 
 impl<O: RideAddress> Default for RidingGraph<O> {
@@ -140,6 +155,9 @@ impl<O: RideAddress> Default for RidingGraph<O> {
             down: Vec::new(),
             other: FxHashMap::default(),
             state: FxHashMap::default(),
+            revision: CheckedRevision::new(),
+            pending: Vec::new(),
+            pending_overflowed: false,
         }
     }
 }
@@ -381,6 +399,11 @@ impl<O: RideAddress> RidingGraph<O> {
         } else {
             None
         };
+        self.note_edge(rider, vehicle, ChangeReason::RideAttach);
+        if state.is_some() {
+            self.note_control(vehicle);
+        }
+        self.revision.bump();
         Ok(RideUndo {
             rider,
             was: None,
@@ -404,6 +427,11 @@ impl<O: RideAddress> RidingGraph<O> {
         } else {
             None
         };
+        self.note_edge(rider, vehicle, ChangeReason::RideDetach);
+        if state.is_some() {
+            self.note_control(vehicle);
+        }
+        self.revision.bump();
         Some(RideUndo {
             rider,
             was: Some((vehicle, seat.unwrap_or(0))),
@@ -440,16 +468,20 @@ impl<O: RideAddress> RidingGraph<O> {
                 let at = usize::from(seat).min(seats.len());
                 seats.insert(at, undo.rider);
                 self.set_up(undo.rider, Some(vehicle));
+                self.note_edge(undo.rider, vehicle, ChangeReason::RideReseat);
                 if let Some(state) = undo.state {
                     self.state.insert(vehicle, state);
+                    self.note_control(vehicle);
                 }
             }
             None => {
                 if let (Some(vehicle), Some(state)) = (prev_vehicle, undo.state) {
                     self.state.insert(vehicle, state);
+                    self.note_control(vehicle);
                 }
             }
         }
+        self.revision.bump();
     }
 
     pub fn ride_state(&self, vehicle: O) -> RideState {
@@ -461,6 +493,9 @@ impl<O: RideAddress> RidingGraph<O> {
     }
 
     pub fn restore_ride_state(&mut self, vehicle: O, was: Option<RideState>) {
+        if self.state.get(&vehicle).copied() == was {
+            return;
+        }
         match was {
             Some(state) => {
                 self.state.insert(vehicle, state);
@@ -469,6 +504,8 @@ impl<O: RideAddress> RidingGraph<O> {
                 self.state.remove(&vehicle);
             }
         }
+        self.note_control(vehicle);
+        self.revision.bump();
     }
 
     /// Latches a jump power from an input turn; false for zero power or a vehicle with no rider.
@@ -477,6 +514,8 @@ impl<O: RideAddress> RidingGraph<O> {
             return false;
         }
         self.state.entry(vehicle).or_default().pending_jump = Some(power.min(MAX_JUMP_POWER));
+        self.note_control(vehicle);
+        self.revision.bump();
         true
     }
 
@@ -484,6 +523,8 @@ impl<O: RideAddress> RidingGraph<O> {
     pub fn take_jump(&mut self, vehicle: O) -> Option<u8> {
         let power = self.state.get_mut(&vehicle)?.pending_jump.take();
         self.state.remove(&vehicle);
+        self.note_control(vehicle);
+        self.revision.bump();
         power
     }
 
@@ -535,6 +576,107 @@ impl<O: RideAddress> RidingGraph<O> {
     pub fn seat_count(&self, vehicle: O) -> usize {
         self.down_of(vehicle).len()
     }
+
+    /// Advances on every topology or control-latch change, undo and restore included.
+    pub fn revision(&self) -> RevisionStamp {
+        self.revision.stamp()
+    }
+
+    pub fn has_pending_changes(&self) -> bool {
+        self.pending_overflowed || !self.pending.is_empty()
+    }
+
+    /// Hands every pending change to `each` and empties the log; `true` means it overflowed and every occupant counts as changed.
+    pub fn drain_changes(&mut self, mut each: impl FnMut(RidingChange<O>)) -> bool {
+        for change in self.pending.drain(..) {
+            each(change);
+        }
+        std::mem::take(&mut self.pending_overflowed)
+    }
+
+    /// Drains the pending changes into `feed` as `Riding` changes; an overflowed log invalidates every derivation.
+    pub fn drain_changes_into(&mut self, feed: &mut TurnChanges)
+    where
+        O: OccupantKey,
+    {
+        let overflowed = self.drain_changes(|change| {
+            match change.occupant.as_server_occupant() {
+                Some(at) => feed.record_occupant(
+                    at,
+                    ChangeDomain::Riding,
+                    ChangeDomain::Riding,
+                    change.reason,
+                ),
+                None => feed.record_domain(ChangeDomain::Riding, change.reason),
+            };
+        });
+        if overflowed {
+            feed.invalidate_all(ChangeReason::Discontinuity);
+        }
+    }
+
+    fn note(&mut self, occupant: O, reason: ChangeReason) {
+        if self.pending_overflowed {
+            return;
+        }
+        let change = RidingChange { occupant, reason };
+        if self.pending.last() == Some(&change) {
+            return;
+        }
+        if self.pending.len() >= MAX_PENDING_RIDE_CHANGES {
+            self.overflow_pending();
+            return;
+        }
+        self.pending.push(change);
+    }
+
+    fn overflow_pending(&mut self) {
+        self.pending_overflowed = true;
+        self.pending.clear();
+    }
+
+    /// The rider and every rider below it, the vehicle with each of its seats, and the vehicle's chain up to its root.
+    fn note_edge(&mut self, rider: O, vehicle: O, reason: ChangeReason) {
+        self.note_subtree(rider, reason);
+        self.note(vehicle, reason);
+        let mut seat = 0;
+        while let Some(&passenger) = self.down_of(vehicle).get(seat) {
+            self.note(passenger, reason);
+            seat += 1;
+        }
+        let mut cur = vehicle;
+        for _ in 0..MAX_RIDE_DEPTH {
+            let Some(parent) = self.up_of(cur) else {
+                return;
+            };
+            self.note(parent, reason);
+            cur = parent;
+        }
+        self.overflow_pending();
+    }
+
+    fn note_subtree(&mut self, top: O, reason: ChangeReason) {
+        self.note(top, reason);
+        let mut next = self.first_passenger(top);
+        let mut steps = 0;
+        while let Some(o) = next {
+            if steps >= MAX_PENDING_RIDE_CHANGES {
+                self.overflow_pending();
+                return;
+            }
+            self.note(o, reason);
+            next = self.next_preorder(top, o);
+            steps += 1;
+        }
+    }
+
+    /// A latch change: the vehicle and the first passenger that would control it.
+    fn note_control(&mut self, vehicle: O) {
+        self.note(vehicle, ChangeReason::RideControl);
+        if let Some(first) = self.first_passenger(vehicle) {
+            self.note(first, ChangeReason::RideControl);
+        }
+    }
 }
 
 impl<O: RideAddress> RidingView<O> for RidingGraph<O> {
@@ -544,5 +686,185 @@ impl<O: RideAddress> RidingView<O> for RidingGraph<O> {
 
     fn passengers(&self, o: O) -> &[O] {
         self.down_of(o)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lan::PlayerKey;
+    use crate::lan::player_record::{BodyGuard, PlayerBody};
+    use std::num::NonZeroU32;
+
+    struct Open;
+
+    impl RideRules<ServerOccupant> for Open {
+        fn side(&self) -> Side {
+            Side::Server
+        }
+
+        fn is_player(&self, o: ServerOccupant) -> bool {
+            o.player().is_some()
+        }
+
+        fn same_level(&self, _rider: ServerOccupant, _vehicle: ServerOccupant) -> bool {
+            true
+        }
+
+        fn accepts_passengers(&self, _vehicle: ServerOccupant) -> bool {
+            true
+        }
+
+        fn can_ride(&self, _rider: ServerOccupant, _vehicle: ServerOccupant) -> bool {
+            true
+        }
+
+        fn can_add_passenger(
+            &self,
+            _graph: &RidingGraph<ServerOccupant>,
+            _vehicle: ServerOccupant,
+            _rider: ServerOccupant,
+        ) -> bool {
+            true
+        }
+    }
+
+    fn entity(slot: u32) -> ServerOccupant {
+        ServerOccupant::Entity(EntityKey::from_parts(slot, 1))
+    }
+
+    fn player(index: u32) -> ServerOccupant {
+        ServerOccupant::Player(PlayerBody {
+            key: PlayerKey::from_parts(index, NonZeroU32::MIN),
+            guard: BodyGuard::FIRST,
+        })
+    }
+
+    fn drained(graph: &mut RidingGraph<ServerOccupant>) -> Vec<(ServerOccupant, ChangeReason)> {
+        let mut out = Vec::new();
+        assert!(!graph.drain_changes(|c| out.push((c.occupant, c.reason))));
+        assert!(!graph.has_pending_changes());
+        out
+    }
+
+    fn has(changes: &[(ServerOccupant, ChangeReason)], o: ServerOccupant, r: ChangeReason) -> bool {
+        changes.contains(&(o, r))
+    }
+
+    #[test]
+    fn a_player_boarding_ahead_records_rider_shifted_seat_root_chain_and_cleared_latch() {
+        let mut graph = RidingGraph::new();
+        let (root, mid, cargo, rider) = (entity(1), entity(2), entity(3), player(0));
+        graph.start_riding(mid, root, false, &Open).unwrap();
+        graph.start_riding(cargo, mid, false, &Open).unwrap();
+        assert!(graph.latch_jump(mid, 7));
+        drained(&mut graph);
+        let before = graph.revision();
+        let undo = graph.start_riding(rider, mid, false, &Open).unwrap();
+        assert_eq!(undo.state, Some(RideState::new(Some(7))));
+        assert!(graph.revision() > before);
+        let changes = drained(&mut graph);
+        for o in [rider, mid, cargo, root] {
+            assert!(has(&changes, o, ChangeReason::RideAttach), "{o:?}");
+        }
+        assert!(has(&changes, mid, ChangeReason::RideControl));
+        assert!(has(&changes, rider, ChangeReason::RideControl));
+    }
+
+    #[test]
+    fn reseating_a_vehicle_marks_its_indirect_riders_and_eject_detaches_them() {
+        let mut graph = RidingGraph::new();
+        let (boat, horse, rider, other) = (entity(1), entity(2), player(0), entity(9));
+        graph.start_riding(rider, horse, false, &Open).unwrap();
+        graph.start_riding(other, boat, false, &Open).unwrap();
+        drained(&mut graph);
+        graph.start_riding(horse, boat, false, &Open).unwrap();
+        let attached = drained(&mut graph);
+        for o in [horse, rider, boat, other] {
+            assert!(has(&attached, o, ChangeReason::RideAttach), "{o:?}");
+        }
+        let before = graph.revision();
+        assert_eq!(graph.eject_passengers(boat).len(), 2);
+        assert!(graph.revision() > before);
+        let ejected = drained(&mut graph);
+        for o in [horse, rider, other, boat] {
+            assert!(has(&ejected, o, ChangeReason::RideDetach), "{o:?}");
+        }
+        assert_eq!(graph.vehicle_of(rider), Some(horse));
+    }
+
+    #[test]
+    fn undo_and_detach_all_record_both_ends() {
+        let mut graph = RidingGraph::new();
+        let (vehicle, front, back, top) = (entity(1), player(0), entity(2), entity(3));
+        graph.start_riding(back, vehicle, false, &Open).unwrap();
+        graph.start_riding(front, vehicle, false, &Open).unwrap();
+        graph.start_riding(top, front, false, &Open).unwrap();
+        drained(&mut graph);
+        let undo = graph.stop_riding(front).unwrap();
+        let stopped = drained(&mut graph);
+        for o in [front, top, vehicle, back] {
+            assert!(has(&stopped, o, ChangeReason::RideDetach), "{o:?}");
+        }
+        let before = graph.revision();
+        graph.undo(undo);
+        assert!(graph.revision() > before);
+        assert_eq!(graph.seat_of(front), Some(0));
+        let restored = drained(&mut graph);
+        for o in [front, top, vehicle, back] {
+            assert!(has(&restored, o, ChangeReason::RideReseat), "{o:?}");
+        }
+        let undos = graph.detach_all(front);
+        assert_eq!(undos.len(), 2);
+        let detached = drained(&mut graph);
+        for o in [front, top, vehicle, back] {
+            assert!(has(&detached, o, ChangeReason::RideDetach), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn control_latches_advance_only_when_the_state_changes() {
+        let mut graph = RidingGraph::new();
+        let (horse, rider) = (entity(1), player(0));
+        let before = graph.revision();
+        assert!(!graph.latch_jump(horse, 5));
+        assert_eq!(graph.take_jump(horse), None);
+        graph.restore_ride_state(horse, None);
+        assert_eq!(graph.revision(), before);
+        assert!(!graph.has_pending_changes());
+        graph.start_riding(rider, horse, false, &Open).unwrap();
+        drained(&mut graph);
+        assert!(graph.latch_jump(horse, 5));
+        let latched = drained(&mut graph);
+        assert!(has(&latched, horse, ChangeReason::RideControl));
+        assert!(has(&latched, rider, ChangeReason::RideControl));
+        let before = graph.revision();
+        assert_eq!(graph.take_jump(horse), Some(5));
+        assert!(graph.revision() > before);
+        assert!(has(&drained(&mut graph), horse, ChangeReason::RideControl));
+        graph.restore_ride_state(horse, Some(RideState::new(Some(5))));
+        assert!(has(&drained(&mut graph), rider, ChangeReason::RideControl));
+    }
+
+    #[test]
+    fn drain_into_a_feed_records_occupants_and_an_overflow_invalidates_it() {
+        let mut graph = RidingGraph::new();
+        let (horse, rider) = (entity(1), player(0));
+        graph.start_riding(rider, horse, false, &Open).unwrap();
+        let mut feed = TurnChanges::new(None);
+        feed.ack_consumer(crate::turn_changes::ConsumerId::Seen);
+        graph.drain_changes_into(&mut feed);
+        assert!(feed.changes().dirty_occupants().contains(&rider));
+        assert!(feed.changes().dirty_occupants().contains(&horse));
+        assert_eq!(feed.discontinuity_count(), 0);
+        for _ in 0..MAX_PENDING_RIDE_CHANGES {
+            graph.latch_jump(horse, 1);
+            graph.take_jump(horse);
+        }
+        assert!(graph.has_pending_changes());
+        graph.drain_changes_into(&mut feed);
+        assert_eq!(feed.discontinuity_count(), 1);
+        assert!(feed.consumer_needs_rebuild(crate::turn_changes::ConsumerId::Seen));
+        assert!(!graph.has_pending_changes());
     }
 }

@@ -1513,6 +1513,7 @@ pub fn main() -> sunrise_client::Result<()> {
                     professions: sunrise_client::mobs::villager::profession_table(),
                     loop_context: crate::test_resources::server_loop_context(),
                     world: &world,
+                    chunk_cursor: None,
                     registry,
                     facts: &facts,
                     fluid_tables: &motion.fluids,

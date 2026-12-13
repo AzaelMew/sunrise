@@ -395,19 +395,9 @@ impl Decoration {
         let mut biomes = Vec::with_capacity(9);
         let (min_y, height) = (region[4].terrain.min_y(), region[4].terrain.height());
         for chunk in region.iter_mut() {
-            // A one-section stand-in while the region holds the terrain: it
-            // is swapped back below, and allocating the full height for nine
-            // stand-ins per region cost more than some features.
-            let empty = super::terrain::TerrainChunk::new(
-                chunk.position(),
-                min_y,
-                16,
-                data.registry(),
-                data.block_states().clone(),
-            )
-            .map_err(|e| resource(e.to_string()))?;
+            let empty = chunk.terrain.empty_standin();
             chunks.push(std::mem::replace(&mut chunk.terrain, empty));
-            biomes.push(chunk.biomes().clone());
+            biomes.push(chunk.biomes_arc());
         }
         let terrain = TerrainRegion::new(chunks, generation)
             .and_then(|region| region.with_block_bindings(&self.bindings))
@@ -440,7 +430,7 @@ impl Decoration {
                 .as_ref()
                 .and_then(|r| r.blocks.as_ref()),
             region: terrain,
-            biomes: BiomeRegion::new(biomes, obfuscate_seed(seed))
+            biomes: BiomeRegion::from_shared(biomes, obfuscate_seed(seed))
                 .map_err(|e| resource(e.to_string()))?,
             zone: GenerationWriteZone::new(center, FEATURES_WRITE_RADIUS),
             center,
@@ -457,6 +447,7 @@ impl Decoration {
             shape_capture: std::cell::RefCell::new(Vec::new()),
             full,
             dependencies,
+            ore_scratch: Some(std::mem::take(&mut worker.ore_scratch)),
         };
         let mut stats = DecorateStats::default();
         let blocks = self.blocks;
@@ -536,6 +527,9 @@ impl Decoration {
                 Ok(placed.unwrap_or(false))
             },
         );
+        if let Some(scratch) = world.ore_scratch.take() {
+            worker.ore_scratch = scratch;
+        }
         // `FillLayerFeature.place` for the chunk: air at the layer's Y becomes the layer.
         if result.is_ok() && !structures_only {
             for &(y, state) in &self.top_layers {
@@ -733,6 +727,8 @@ struct World<'a> {
     floor_bounds: [Option<i32>; 9],
     /// Reusable capture storage for shape updates in this decoration region.
     shape_capture: std::cell::RefCell<Vec<crate::level::ticks::CapturedTick>>,
+    /// The worker's ore buffers, lent to ore placements and handed back after the region.
+    ore_scratch: Option<super::ore_feature::OreScratch>,
 }
 /// Read-only `LevelAccess` view of the decoration region for
 /// `BlockState.updateShape` (writes go through `World::set_block`).
@@ -1005,6 +1001,12 @@ impl World<'_> {
 }
 impl FeatureWorld for World<'_> {
     type Error = RegionError;
+    fn take_ore_scratch(&mut self) -> Option<super::ore_feature::OreScratch> {
+        self.ore_scratch.take()
+    }
+    fn put_ore_scratch(&mut self, scratch: super::ore_feature::OreScratch) {
+        self.ore_scratch = Some(scratch);
+    }
     #[inline]
     fn block(&mut self, position: [i32; 3]) -> Result<BlockStateId, RegionError> {
         self.read_block(position)
@@ -2040,6 +2042,7 @@ mod tests {
             last_tag: None,
             floor_bounds: [None; 9],
             shape_capture: Default::default(),
+            ore_scratch: None,
         };
         let retrogen = BelowZeroRetrogen::new(ChunkStatus::Features, Vec::new()).unwrap();
         world
@@ -2203,6 +2206,7 @@ mod tests {
             last_tag: None,
             floor_bounds: [None; 9],
             shape_capture: Default::default(),
+            ore_scratch: None,
         };
 
         // Distance 2 and distance 8 with no resident proto or full column:

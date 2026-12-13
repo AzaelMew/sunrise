@@ -72,6 +72,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         loop_context: &sunrise_gameplay_common::game::test_server_load()
             .loop_context(sunrise_world::native_load_context::LoopSide::Server, []),
         world: &world,
+        chunk_cursor: None,
         registry,
         facts: &facts,
         fluid_tables: &motion.fluids,

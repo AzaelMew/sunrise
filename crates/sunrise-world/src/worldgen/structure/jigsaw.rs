@@ -20,6 +20,7 @@ use {
             PieceContext, PieceDraws, PieceRandom, PieceWorld, Result as LegacyResult, SolidRender,
         },
         processor::{PlaceSettings, Processor, ProcessorList, ProcessorRandom, place_in_world},
+        template::JigsawState,
     },
     sunrise_core::bounding_box::BoundingBox,
 };
@@ -357,12 +358,26 @@ impl PoolElement {
         rotation: Rotation,
         random: &mut dyn PieceDraws,
     ) -> Vec<Jigsaw<'a>> {
+        let mut out = Vec::new();
+        self.shuffled_jigsaws_into(resources, position, rotation, random, &mut out);
+        out
+    }
+    /// [`shuffled_jigsaws`](Self::shuffled_jigsaws) into `out`, which it clears first, so one buffer serves many calls.
+    pub fn shuffled_jigsaws_into<'a>(
+        &'a self,
+        resources: &StructureResources,
+        position: [i32; 3],
+        rotation: Rotation,
+        random: &mut dyn PieceDraws,
+        out: &mut Vec<Jigsaw<'a>>,
+    ) {
+        out.clear();
         match self {
-            Self::Empty => Vec::new(),
+            Self::Empty => {}
             Self::Mod { element, .. } => {
-                element.shuffled_jigsaws(resources, position, rotation, random)
+                out.extend(element.shuffled_jigsaws(resources, position, rotation, random));
             }
-            Self::Feature { .. } => vec![Jigsaw {
+            Self::Feature { .. } => out.push(Jigsaw {
                 pos: position,
                 front: Direction::Down,
                 top: Direction::South,
@@ -372,16 +387,16 @@ impl PoolElement {
                 target: "minecraft:empty".into(),
                 placement_priority: 0,
                 selection_priority: 0,
-            }],
-            Self::List { elements, .. } => elements
-                .first()
-                .map(|e| e.shuffled_jigsaws(resources, position, rotation, random))
-                .unwrap_or_default(),
+            }),
+            Self::List { elements, .. } => {
+                if let Some(first) = elements.first() {
+                    first.shuffled_jigsaws_into(resources, position, rotation, random, out);
+                }
+            }
             Self::Single { template, .. } => {
-                let mut jigsaws = template_jigsaws(resources, template, position, rotation);
-                shuffle(&mut jigsaws, random);
-                jigsaws.sort_by_key(|j| std::cmp::Reverse(j.selection_priority));
-                jigsaws
+                let uniform = template_jigsaws_into(resources, template, position, rotation, out);
+                shuffle(out.as_mut_slice(), random);
+                sort_by_selection_priority(out.as_mut_slice(), uniform);
             }
         }
     }
@@ -401,16 +416,58 @@ impl PoolElement {
         }
     }
 }
-/// `StructureTemplate.getJigsaws`: palette chosen by a position-seeded random.
-/// Connector states use plain `BlockState.rotate`, not the placement-only rotate Part.
-fn template_jigsaws<'a>(
+/// Vanilla's stable sort by descending `selection_priority`, a no-op when `uniform` says every key is equal.
+fn sort_by_selection_priority(jigsaws: &mut [Jigsaw<'_>], uniform: bool) {
+    if uniform || jigsaws.len() <= 1 {
+        return;
+    }
+    if jigsaws.len() > INSERTION_SORT_LIMIT {
+        jigsaws.sort_by_key(|j| std::cmp::Reverse(j.selection_priority));
+        return;
+    }
+    for i in 1..jigsaws.len() {
+        let mut at = i;
+        while at > 0 && jigsaws[at - 1].selection_priority < jigsaws[at].selection_priority {
+            jigsaws.swap(at - 1, at);
+            at -= 1;
+        }
+    }
+}
+const INSERTION_SORT_LIMIT: usize = 32;
+/// A jigsaw state's `(front, top)` from its `orientation` property, north and up when it has none.
+fn orientation(resources: &StructureResources, state: BlockStateId) -> (Direction, Direction) {
+    let text = resources
+        .registry
+        .state(state)
+        .and_then(|s| s.properties.get("orientation").map(String::as_str))
+        .unwrap_or_default();
+    let (front, top) = text.split_once('_').unwrap_or(("north", "up"));
+    (direction(front), direction(top))
+}
+/// A jigsaw state's orientation under each rotation, by plain `BlockState.rotate` and not the placement-only rotate Part.
+fn orientations(
+    resources: &StructureResources,
+    state: BlockStateId,
+) -> [(Direction, Direction); 4] {
+    Rotation::ALL
+        .map(|rotation| orientation(resources, resources.transforms.rotate(state, rotation)))
+}
+fn jigsaw_state(resources: &StructureResources, state: BlockStateId) -> Option<JigsawState> {
+    Some(JigsawState {
+        horizontal: resources.jigsaw_horizontal(state)?,
+        orientations: orientations(resources, state),
+    })
+}
+/// `StructureTemplate.getJigsaws` (palette by a position-seeded random) into `out`; true when its selection priorities are all equal.
+fn template_jigsaws_into<'a>(
     resources: &StructureResources,
     template: &'a StructureTemplate,
     position: [i32; 3],
     rotation: Rotation,
-) -> Vec<Jigsaw<'a>> {
+    out: &mut Vec<Jigsaw<'a>>,
+) -> bool {
     if template.palettes().is_empty() {
-        return Vec::new();
+        return true;
     }
     let palette = LegacyRandom::new(position_seed(BlockPos::new(
         position[0],
@@ -419,32 +476,24 @@ fn template_jigsaws<'a>(
     )))
     .next_int_bound(template.palettes().len() as i32)
     .unwrap_or(0) as usize;
-    template
-        .jigsaws(palette, &|state| resources.jigsaw_horizontal(state))
-        .iter()
-        .map(|j| {
-            let relative = StructureTemplate::transform(j.info.pos, Mirror::None, rotation, [0; 3]);
-            let pos = std::array::from_fn(|i| relative[i].wrapping_add(position[i]));
-            let state = resources.transforms.rotate(j.info.state, rotation);
-            let orientation = resources
-                .registry
-                .state(state)
-                .and_then(|s| s.properties.get("orientation").map(String::as_str))
-                .unwrap_or_default();
-            let (front, top) = orientation.split_once('_').unwrap_or(("north", "up"));
-            Jigsaw {
-                pos,
-                front: direction(front),
-                top: direction(top),
-                rollable: j.rollable,
-                name: Some(std::borrow::Cow::Borrowed(&j.name)),
-                pool: std::borrow::Cow::Borrowed(&j.pool),
-                target: std::borrow::Cow::Borrowed(&j.target),
-                placement_priority: j.placement_priority,
-                selection_priority: j.selection_priority,
-            }
-        })
-        .collect()
+    let set = template.jigsaws(palette, &|state| jigsaw_state(resources, state));
+    out.extend(set.blocks.iter().map(|j| {
+        let relative = StructureTemplate::transform(j.info.pos, Mirror::None, rotation, [0; 3]);
+        let pos = std::array::from_fn(|i| relative[i].wrapping_add(position[i]));
+        let (front, top) = j.orientations[rotation as usize];
+        Jigsaw {
+            pos,
+            front,
+            top,
+            rollable: j.rollable,
+            name: Some(std::borrow::Cow::Borrowed(&j.name)),
+            pool: std::borrow::Cow::Borrowed(&j.pool),
+            target: std::borrow::Cow::Borrowed(&j.target),
+            placement_priority: j.placement_priority,
+            selection_priority: j.selection_priority,
+        }
+    }));
+    set.uniform_selection_priority
 }
 pub(super) fn can_attach(source: &Jigsaw, target: &Jigsaw) -> bool {
     source.front == opposite(target.front)
@@ -1306,8 +1355,9 @@ pub fn attach<C: JigsawContext>(
     };
     let mut rotations = Rotation::ALL;
     shuffle(&mut rotations, random);
+    let mut target_jigsaws = Vec::new();
     for rotation in rotations {
-        let target_jigsaws = target.shuffled_jigsaws(resources, [0; 3], rotation, random);
+        target.shuffled_jigsaws_into(resources, [0; 3], rotation, random, &mut target_jigsaws);
         let hack_box = target.bounding_box(resources, [0; 3], rotation);
         let expand_to = if use_expansion_hack && hack_box.span()[1] <= 16 {
             target_jigsaws
@@ -1780,5 +1830,139 @@ mod tests {
             assert!(pools.get("test:unknown", &resources, &bindings).is_none());
             assert!(pools.get("test:refused", &resources, &bindings).is_none());
         });
+    }
+
+    fn jig(id: i32, selection_priority: i32) -> Jigsaw<'static> {
+        Jigsaw {
+            pos: [id, 0, 0],
+            front: Direction::North,
+            top: Direction::Up,
+            rollable: false,
+            name: None,
+            pool: "minecraft:empty".into(),
+            target: "minecraft:empty".into(),
+            placement_priority: 0,
+            selection_priority,
+        }
+    }
+    fn ids(jigsaws: &[Jigsaw<'_>]) -> Vec<i32> {
+        jigsaws.iter().map(|j| j.pos[0]).collect()
+    }
+    fn shuffled(priorities: &[i32], random: &mut LegacyRandom) -> Vec<Jigsaw<'static>> {
+        let mut jigsaws: Vec<_> = priorities
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| jig(i as i32, p))
+            .collect();
+        shuffle(&mut jigsaws, random);
+        jigsaws
+    }
+
+    #[test]
+    fn a_uniform_priority_skips_the_sort_and_keeps_the_draws() {
+        for len in [0, 1, 2, 7, 40] {
+            let priorities = vec![3; len];
+            let mut skipped_random = LegacyRandom::new(11);
+            let mut sorted_random = LegacyRandom::new(11);
+            let mut skipped = shuffled(&priorities, &mut skipped_random);
+            let mut sorted = shuffled(&priorities, &mut sorted_random);
+            sort_by_selection_priority(&mut skipped, true);
+            sorted.sort_by_key(|j| std::cmp::Reverse(j.selection_priority));
+            assert_eq!(ids(&skipped), ids(&sorted), "len {len}");
+            assert_eq!(
+                skipped_random.next_int_bound(1000).unwrap_or(-1),
+                sorted_random.next_int_bound(1000).unwrap_or(-1)
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_priorities_sort_stably_from_the_highest() {
+        for len in [0, 1, 2, 5, 16, 32, 33, 64, 100] {
+            let priorities: Vec<i32> = (0..len).map(|i| (i * 5 + len) % 7 - 3).collect();
+            let mut mine_random = LegacyRandom::new(5);
+            let mut expected_random = LegacyRandom::new(5);
+            let mut mine = shuffled(&priorities, &mut mine_random);
+            let mut expected = shuffled(&priorities, &mut expected_random);
+            sort_by_selection_priority(&mut mine, false);
+            expected.sort_by_key(|j| std::cmp::Reverse(j.selection_priority));
+            assert_eq!(ids(&mine), ids(&expected), "len {len}");
+            assert!(
+                mine.windows(2)
+                    .all(|w| w[0].selection_priority >= w[1].selection_priority)
+            );
+        }
+    }
+
+    #[test]
+    fn orientations_are_the_state_turned_by_each_rotation() {
+        use Direction::{Down, East, North, South, Up, West};
+        let vanilla = [
+            ("down_east", (Down, East)),
+            ("down_north", (Down, North)),
+            ("down_south", (Down, South)),
+            ("down_west", (Down, West)),
+            ("up_east", (Up, East)),
+            ("up_north", (Up, North)),
+            ("up_south", (Up, South)),
+            ("up_west", (Up, West)),
+            ("west_up", (West, Up)),
+            ("east_up", (East, Up)),
+            ("north_up", (North, Up)),
+            ("south_up", (South, Up)),
+        ];
+        let mut rows: Vec<Value> = vanilla
+            .iter()
+            .map(|(name, _)| {
+                json!(["minecraft:jigsaw", false, false, "", {"id": "minecraft:jigsaw",
+                    "properties": {"orientation": name}}])
+            })
+            .collect();
+        rows.push(
+            json!(["minecraft:air", true, false, "", {"id": "minecraft:air", "properties": {}}]),
+        );
+        let facts = json!({"states": rows,
+            "defaults": {"minecraft:jigsaw": 0, "minecraft:air": 12}});
+        let registry: &'static _ = Box::leak(Box::new(
+            crate::registry::BlockRegistry::from_facts_json(facts.to_string().as_bytes()).unwrap(),
+        ));
+        let turned = |i: usize| [(i + 1) % 12, (i + 5) % 12, (i + 7) % 12];
+        let rotate: Vec<_> = (0..13)
+            .map(|i| {
+                if i < 12 {
+                    turned(i).to_vec()
+                } else {
+                    vec![12; 3]
+                }
+            })
+            .collect();
+        let tables = json!({"rotate": rotate, "mirror": vec![[0, 0]; 13],
+            "full_block": vec![false; 13], "loot_containers": [], "block_entities": {}});
+        let resources = StructureResources::new(
+            registry,
+            super::super::StateTransforms::from_json(&tables.to_string(), 13).unwrap(),
+            std::path::Path::new("/nonexistent"),
+            BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        for (i, (_, own)) in vanilla.iter().enumerate() {
+            let [cw90, cw180, ccw90] = turned(i);
+            assert_eq!(
+                orientations(&resources, BlockStateId(i as u32)),
+                [*own, vanilla[cw90].1, vanilla[cw180].1, vanilla[ccw90].1],
+                "{}",
+                vanilla[i].0
+            );
+        }
+        assert_eq!(
+            orientations(&resources, BlockStateId(12)),
+            [(North, Up); 4],
+            "a state with no orientation"
+        );
+        assert_eq!(
+            orientations(&resources, BlockStateId(99)),
+            [(North, Up); 4],
+            "a state outside the registry"
+        );
     }
 }

@@ -46,6 +46,7 @@ pub mod brewing;
 pub mod camera_math;
 pub mod carrier_fences;
 pub mod chunk;
+pub mod chunk_cursor;
 pub mod chunk_map;
 pub mod chunk_streamer;
 pub mod collisions;

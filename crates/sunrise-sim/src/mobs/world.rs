@@ -2,17 +2,17 @@
 //! sight (`ClipContext.Block.COLLIDER`), sky visibility, light-dependent
 //! values and the positions of other entities.
 use super::{MobWorld, Seen, Who, data};
-use crate::{
-    blocks::{BlockFacts, Fluid, VisualShape},
-    collisions::SceneCollisions,
-};
+use crate::blocks::{BlockFacts, Fluid, VisualShape};
 use std::sync::LazyLock;
 use sunrise_core::{
     biome::BiomeZoom,
     geometry::{Aabb, ShapeOp, Vec3, VoxelShape, block_floor_height, traverse_blocks},
     position::BlockPos,
 };
-use sunrise_level::environment::{Environment, Sample};
+use sunrise_level::{
+    collisions::{CursorSceneCollisions, PowderSnowSubject},
+    environment::{Environment, Sample},
+};
 use sunrise_world::{
     block_collision::{BlockCollisionRegistry, DynamicCollisionWorld},
     clock_layout::ClockValues,
@@ -272,7 +272,8 @@ impl<'b> RaycastBlockCache<'b> {
     }
 
     #[inline]
-    fn block(&mut self, world: &'b crate::world::World, x: i32, y: i32, z: i32) -> BlockStateId {
+    fn block(&mut self, w: &MobWorld<'b>, x: i32, y: i32, z: i32) -> BlockStateId {
+        let world = w.world;
         let (cx, cy, cz) = (x >> 4, y >> 4, z >> 4);
         if (cx, cy, cz) == self.section_key {
             if self.section_uniform_air {
@@ -289,7 +290,7 @@ impl<'b> RaycastBlockCache<'b> {
         let chunk = match self.chunks[slot] {
             Some(((ccx, ccz), c)) if ccx == cx && ccz == cz => c,
             _ => {
-                let c = world.chunks.get(&(cx, cz)).map(|c| c.as_ref());
+                let c = w.chunk_at(cx, cz);
                 self.chunks[slot] = Some(((cx, cz), c));
                 c
             }
@@ -337,7 +338,7 @@ impl sunrise_world::level::weather::PrecipitationReads for MobWorld<'_> {
     /// precipitation, else snow below 0.15.
     fn biome_precipitation(&self, pos: BlockPos) -> sunrise_world::level::PrecipitationKind {
         use sunrise_world::level::PrecipitationKind;
-        let Some(chunk) = self.world.chunks.get(&(pos.x >> 4, pos.z >> 4)) else {
+        let Some(chunk) = self.chunk_at(pos.x >> 4, pos.z >> 4) else {
             return PrecipitationKind::None;
         };
         let biome = self.biomes.get(chunk.biome(pos.x, pos.y, pos.z));
@@ -348,6 +349,75 @@ impl sunrise_world::level::weather::PrecipitationReads for MobWorld<'_> {
         } else {
             PrecipitationKind::Snow
         }
+    }
+}
+
+impl<'a> MobWorld<'a> {
+    /// The loaded chunk at chunk coordinates, through the tick's cursor when one is bound.
+    #[inline]
+    pub fn chunk_at(&self, cx: i32, cz: i32) -> Option<&'a crate::chunk::Chunk> {
+        match self.chunk_cursor {
+            Some(cursor) => cursor.chunk(cx, cz),
+            None => self.world.chunk_at(cx, cz),
+        }
+    }
+    /// `BlockGetter.getBlockState`: air in a column not loaded.
+    #[inline]
+    pub fn block_at(&self, x: i32, y: i32, z: i32) -> BlockStateId {
+        match self.chunk_cursor {
+            Some(cursor) => cursor.block(x, y, z),
+            None => self.world.block(x, y, z),
+        }
+    }
+    /// The published light at a block, `sky << 4 | block`.
+    #[inline]
+    pub fn light_at(&self, x: i32, y: i32, z: i32) -> u8 {
+        match self.chunk_cursor {
+            Some(cursor) => cursor.light(x, y, z),
+            None => self.world.light(x, y, z),
+        }
+    }
+    /// `ChunkAccess.getNoiseBiome` at a block: `None` where the chunk isn't loaded.
+    #[inline]
+    pub fn noise_biome_at(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        match self.chunk_cursor {
+            Some(cursor) => cursor.noise_biome(x, y, z),
+            None => self.world.noise_biome(x, y, z),
+        }
+    }
+    /// `LevelReader.getBiome` through `zoom`: `None` where the picked cell's chunk isn't loaded.
+    #[inline]
+    pub fn biome_at(&self, zoom: BiomeZoom, x: i32, y: i32, z: i32) -> Option<u16> {
+        match self.chunk_cursor {
+            Some(cursor) => cursor.biome_at(zoom, x, y, z),
+            None => self.world.biome_at(zoom, x, y, z),
+        }
+    }
+    /// Whether a block of the box `lo..=hi` may match, from the section palettes it reaches.
+    #[inline]
+    pub fn may_hold(
+        &self,
+        lo: [i32; 3],
+        hi: [i32; 3],
+        matches: impl FnMut(BlockStateId) -> bool,
+    ) -> bool {
+        match self.chunk_cursor {
+            Some(cursor) => cursor.may_hold(lo, hi, matches),
+            None => self.world.may_hold(lo, hi, matches),
+        }
+    }
+    /// The block collision scene over this level, colliding as `subject` for powder snow.
+    #[inline]
+    pub fn collision_scene<'c>(
+        &'c self,
+        subject: Option<PowderSnowSubject<'c>>,
+    ) -> CursorSceneCollisions<'c, 'a, 'a> {
+        CursorSceneCollisions::with_optional_cursor(
+            self.world,
+            self.chunk_cursor,
+            self.collision,
+            subject,
+        )
     }
 }
 
@@ -362,7 +432,7 @@ impl MobWorld<'_> {
     /// same part selection and outline-height math as Game's bed route.
     pub(super) fn sleeping_position(&self, head: [i32; 3]) -> Option<Vec3> {
         use crate::bed_geometry::{SleepOn, pos_to_bed, shape_top, slept_on};
-        let state = self.world.block(head[0], head[1], head[2]);
+        let state = self.block_at(head[0], head[1], head[2]);
         let facts = self.facts.get(state);
         if !facts.has_class("AbstractBedBlock") {
             return None;
@@ -389,7 +459,7 @@ impl MobWorld<'_> {
             SleepOn::Head => head,
             SleepOn::Foot => foot,
         };
-        let outline = self.facts.get(self.world.block(at[0], at[1], at[2]));
+        let outline = self.facts.get(self.block_at(at[0], at[1], at[2]));
         // Bed outlines are static. Without an offset context, do not invent
         // a position for a custom outline that requires one.
         if outline.outline_offset {
@@ -404,38 +474,33 @@ impl MobWorld<'_> {
     }
     /// The biome's base temperature at a position.
     pub fn temperature(&self, x: i32, y: i32, z: i32) -> f32 {
-        self.world
-            .chunks
-            .get(&(x >> 4, z >> 4))
+        self.chunk_at(x >> 4, z >> 4)
             .map_or(0.8, |c| self.biomes.get(c.biome(x, y, z)).temperature)
     }
     /// `Heightmap.Types.MOTION_BLOCKING`: above the highest blocking block.
     pub fn motion_blocking_height(&self, x: i32, z: i32) -> i32 {
         let top = self.world.top_y();
+        let chunk = self.chunk_at(x >> 4, z >> 4);
         (self.world.bottom_y()..top)
             .rev()
             .find(|&y| {
-                let f = self.facts.get(self.world.block(x, y, z));
+                let f = self.facts.get(self.world.block_with_chunk(x, y, z, chunk));
                 f.full_collision || f.fluid != crate::blocks::Fluid::None
             })
             .map_or(self.world.bottom_y(), |y| y + 1)
     }
     /// BlockState.isSolid (the legacy solid flag).
     pub fn solid(&self, x: i32, y: i32, z: i32) -> bool {
-        self.data.state(self.world.block(x, y, z)).flags & data::SOLID != 0
+        self.data.state(self.block_at(x, y, z)).flags & data::SOLID != 0
     }
     /// `BlockGetter.getBlockFloorHeight(pos)`: how high the block's collision
     /// shape stands, or how far into it the block below reaches up, minus one
     /// (negative infinity with neither).
     pub fn block_floor_height(&self, x: i32, y: i32, z: i32) -> f64 {
-        let mut scene = SceneCollisions {
-            world: self.world,
-            binding: self.collision,
-            subject: None,
-        };
+        let mut scene = self.collision_scene(None);
         let mut shape = |y: i32| {
             self.collision
-                .collision_shape(&mut scene, self.world.block(x, y, z), [x, y, z])
+                .collision_shape(&mut scene, self.block_at(x, y, z), [x, y, z])
                 .unwrap_or_else(|_| VoxelShape::empty())
         };
         let here = shape(y);
@@ -443,15 +508,15 @@ impl MobWorld<'_> {
         block_floor_height(&here, || &below)
     }
     pub fn fluid(&self, x: i32, y: i32, z: i32) -> Fluid {
-        self.facts.get(self.world.block(x, y, z)).fluid
+        self.facts.get(self.block_at(x, y, z)).fluid
     }
     pub fn block_name(&self, x: i32, y: i32, z: i32) -> &str {
-        &self.facts.get(self.world.block(x, y, z)).name
+        &self.facts.get(self.block_at(x, y, z)).name
     }
     /// A block state property's value.
     pub fn prop(&self, x: i32, y: i32, z: i32, key: &str) -> Option<&str> {
         self.registry
-            .state(self.world.block(x, y, z))
+            .state(self.block_at(x, y, z))
             .and_then(|s| s.properties.get(key))
             .map(String::as_str)
     }
@@ -515,7 +580,7 @@ impl MobWorld<'_> {
     /// hash.
     #[inline]
     pub(crate) fn block_flag(&self, x: i32, y: i32, z: i32, flag: u16) -> bool {
-        self.state_flag(self.world.block(x, y, z), flag)
+        self.state_flag(self.block_at(x, y, z), flag)
     }
     /// `findBlocksInBoxByManhattanDistance(at, range_xz, range_y).filterState(..).findFirst()`:
     /// the first block `matches` accepts (given its position and name), going
@@ -537,7 +602,7 @@ impl MobWorld<'_> {
                         continue;
                     }
                     let p = [at[0] + dx, at[1] + dy, at[2] + dz];
-                    let state = self.world.block(p[0], p[1], p[2]);
+                    let state = self.block_at(p[0], p[1], p[2]);
                     if !self.facts.is_air(state) && matches(p, &self.facts.get(state).name) {
                         best = Some((key, p));
                     }
@@ -561,14 +626,10 @@ impl MobWorld<'_> {
         fluids_block: bool,
     ) -> bool {
         let context = feet_y.map(sunrise_world::collision_context::CollisionContext::position);
-        let mut scene = SceneCollisions {
-            world: self.world,
-            binding: self.collision,
-            subject: None,
-        };
+        let mut scene = self.collision_scene(None);
         let mut cache = RaycastBlockCache::new();
         let result = traverse_blocks(from, to, 512, |p: BlockPos| {
-            let state = cache.block(self.world, p.x, p.y, p.z);
+            let state = cache.block(self, p.x, p.y, p.z);
             if fluids_block && self.facts.get(state).fluid != Fluid::None {
                 return Some(());
             }
@@ -604,7 +665,7 @@ impl MobWorld<'_> {
         use sunrise_world::collision_context::EntityContextKind;
         let mut cache = RaycastBlockCache::new();
         let result = traverse_blocks(from, to, 512, |p: BlockPos| {
-            let state = cache.block(self.world, p.x, p.y, p.z);
+            let state = cache.block(self, p.x, p.y, p.z);
             if cache.section_uniform_air || self.facts.is_air(state) {
                 return None;
             }
@@ -663,26 +724,18 @@ impl MobWorld<'_> {
         self.visual_clip(from, to).flatten()
     }
     fn visual_clip(&self, from: Vec3, to: Vec3) -> Option<Option<[i32; 3]>> {
-        let mut scene = SceneCollisions {
-            world: self.world,
-            binding: self.collision,
-            subject: None,
-        };
+        let mut scene = self.collision_scene(None);
         let cache = std::cell::RefCell::new(RaycastBlockCache::new());
-        let state = |x, y, z| cache.borrow_mut().block(self.world, x, y, z);
+        let state = |x, y, z| cache.borrow_mut().block(self, x, y, z);
         visual_clip(self.facts, self.collision, &mut scene, &state, from, to)
     }
     /// Level.clip with COLLIDER shapes and no fluids: where the segment
     /// first hits a block, if it does.
     pub(crate) fn clip_block(&self, from: Vec3, to: Vec3) -> Option<Vec3> {
-        let mut scene = SceneCollisions {
-            world: self.world,
-            binding: self.collision,
-            subject: None,
-        };
+        let mut scene = self.collision_scene(None);
         let mut cache = RaycastBlockCache::new();
         let result = traverse_blocks(from, to, 512, |p: BlockPos| {
-            let state = cache.block(self.world, p.x, p.y, p.z);
+            let state = cache.block(self, p.x, p.y, p.z);
             if cache.section_uniform_air || self.facts.is_air(state) {
                 return None;
             }
@@ -703,14 +756,10 @@ impl MobWorld<'_> {
     /// Level.clip with COLLIDER shapes and no fluids: the block the segment
     /// first hits, if it does.
     pub(crate) fn clip_block_at(&self, from: Vec3, to: Vec3) -> Option<[i32; 3]> {
-        let mut scene = SceneCollisions {
-            world: self.world,
-            binding: self.collision,
-            subject: None,
-        };
+        let mut scene = self.collision_scene(None);
         let mut cache = RaycastBlockCache::new();
         let result = traverse_blocks(from, to, 512, |p: BlockPos| {
-            let state = cache.block(self.world, p.x, p.y, p.z);
+            let state = cache.block(self, p.x, p.y, p.z);
             if cache.section_uniform_air || self.facts.is_air(state) {
                 return None;
             }
@@ -730,7 +779,7 @@ impl MobWorld<'_> {
     }
     /// The bounds of the block's collision shape, relative to the block.
     pub(crate) fn collision_bounds(&self, p: [i32; 3]) -> Option<sunrise_core::geometry::Aabb> {
-        self.collision_bounds_of(self.world.block(p[0], p[1], p[2]), p)
+        self.collision_bounds_of(self.block_at(p[0], p[1], p[2]), p)
     }
     /// The same for `state` standing at `p` (a block that was there).
     pub(crate) fn collision_bounds_of(
@@ -738,11 +787,7 @@ impl MobWorld<'_> {
         state: sunrise_world::registry::BlockStateId,
         p: [i32; 3],
     ) -> Option<sunrise_core::geometry::Aabb> {
-        let mut scene = SceneCollisions {
-            world: self.world,
-            binding: self.collision,
-            subject: None,
-        };
+        let mut scene = self.collision_scene(None);
         self.collision
             .collision_shape(&mut scene, state, p)
             .ok()?
@@ -752,15 +797,11 @@ impl MobWorld<'_> {
     /// the state at `p` covers its whole top face, as a full block does, as a
     /// top slab and upside-down stairs do, and as a 14/16 snow layer does not.
     pub fn top_face_full(&self, p: [i32; 3]) -> bool {
-        let state = self.world.block(p[0], p[1], p[2]);
+        let state = self.block_at(p[0], p[1], p[2]);
         if self.facts.get(state).full_collision && !self.collision.publishes_shapes(state) {
             return true;
         }
-        let mut scene = SceneCollisions {
-            world: self.world,
-            binding: self.collision,
-            subject: None,
-        };
+        let mut scene = self.collision_scene(None);
         let Ok(shape) = self.collision.collision_shape(&mut scene, state, p) else {
             return false;
         };
@@ -807,10 +848,10 @@ impl MobWorld<'_> {
         let biome_id = if attr.full_resolution_biomes() {
             inputs
                 .biome_zoom
-                .and_then(|zoom| self.world.biome_at(zoom, x, y, z))
-                .or_else(|| self.world.noise_biome(x, y, z))
+                .and_then(|zoom| self.biome_at(zoom, x, y, z))
+                .or_else(|| self.noise_biome_at(x, y, z))
         } else {
-            self.world.noise_biome(x, y, z)
+            self.noise_biome_at(x, y, z)
         };
         let (biome, post_biome) = match biome_id {
             Some(id) => {
@@ -839,7 +880,7 @@ impl MobWorld<'_> {
         if !self.has_skylight() {
             return 0;
         }
-        self.world.light(at.x, at.y, at.z) >> 4
+        self.light_at(at.x, at.y, at.z) >> 4
     }
     /// `Level.isBrightOutside`: bright sky in a dimension without fixed time.
     pub fn is_bright_outside(&self) -> bool {
@@ -884,7 +925,7 @@ impl MobWorld<'_> {
     }
     /// `Level.getLightLevelDependentMagicValue`: dimension brightness curve at the raw light level.
     pub fn brightness(&self, x: i32, y: i32, z: i32) -> f32 {
-        let light = self.world.light(x, y, z);
+        let light = self.light_at(x, y, z);
         let sky = if self.has_skylight() {
             i32::from(light >> 4) - self.sky_darken()
         } else {
@@ -1290,6 +1331,7 @@ fn run_test_world(
         professions: crate::mobs::villager::profession_table(),
         loop_context: crate::test_resources::server_loop_context(),
         world: &world,
+        chunk_cursor: None,
         registry,
         facts,
         fluid_tables: &motion.fluids,

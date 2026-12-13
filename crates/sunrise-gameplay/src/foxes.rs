@@ -13,13 +13,7 @@ use sunrise_sim::{
 
 /// The keys of the level's mobs of one species, as they are before this tick's pickups.
 fn mobs_of(level: &mut impl MobLevel, species: Species) -> Vec<EntityKey> {
-    level
-        .parts()
-        .mobs
-        .iter()
-        .filter(|(_, m)| m.species() == species)
-        .map(|(key, _)| key)
-        .collect()
+    level.parts().mobs.species_keys(species)
 }
 
 /// A ticked, living, kept mob's wire id, its pickup reach (`Mob.aiStep`: its box grown by (1, 0, 1)) and `canPickUpLoot`.

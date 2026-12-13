@@ -248,6 +248,8 @@ pub trait SyncedHost<O: Occupant> {
     fn journal(&mut self) -> Option<&mut dyn SyncedJournalSink<O>>;
     /// Runs the slot's `on_set` effects through the same edit, each recording its own inverse.
     fn run_on_set(&mut self, occupant: O, index: u8);
+    /// Hears every write before it lands (`bypass` for a held-value grant); restores never reach it.
+    fn observe_write(&mut self, _occupant: O, _index: u8, _bypass: bool) {}
 }
 
 fn missing_slot(index: u8) -> ! {
@@ -280,20 +282,44 @@ pub fn identified_mut<O: Occupant, T: IdentitySlotValue>(
         .unwrap_or_else(|| missing_slot(index))
 }
 
+/// What one `SyncedMut` scope wrote: any slot write at all, and whether a held value was handed out in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncedWriteSummary {
+    pub wrote: bool,
+    pub bypassed: bool,
+}
+
 pub struct SyncedMut<'a, O: Occupant> {
     host: &'a mut dyn SyncedHost<O>,
     at: O,
+    summary: SyncedWriteSummary,
 }
 
 impl<'a, O: Occupant> SyncedMut<'a, O> {
     /// `None` when the occupant is gone.
     pub fn new(host: &'a mut dyn SyncedHost<O>, at: O) -> Option<Self> {
         host.has_class(at, ClassId::Entity)?;
-        Some(Self { host, at })
+        Some(Self {
+            host,
+            at,
+            summary: SyncedWriteSummary::default(),
+        })
     }
 
     pub fn occupant(&self) -> O {
         self.at
+    }
+
+    pub const fn summary(&self) -> SyncedWriteSummary {
+        self.summary
+    }
+
+    pub const fn observed_write(&self) -> bool {
+        self.summary.wrote
+    }
+
+    pub const fn observed_bypass(&self) -> bool {
+        self.summary.bypassed
     }
 
     /// `Some` iff the occupant's kind lineage contains `C`.
@@ -302,6 +328,7 @@ impl<'a, O: Occupant> SyncedMut<'a, O> {
             Some(ViewMut {
                 host: &mut *self.host,
                 at: self.at,
+                summary: &mut self.summary,
                 _class: PhantomData,
             })
         } else {
@@ -313,10 +340,19 @@ impl<'a, O: Occupant> SyncedMut<'a, O> {
 pub struct ViewMut<'a, O: Occupant, C: Class> {
     host: &'a mut dyn SyncedHost<O>,
     at: O,
+    summary: &'a mut SyncedWriteSummary,
     _class: PhantomData<fn() -> C>,
 }
 
 impl<O: Occupant, C: Class> ViewMut<'_, O, C> {
+    pub const fn observed_write(&self) -> bool {
+        self.summary.wrote
+    }
+
+    pub const fn observed_bypass(&self) -> bool {
+        self.summary.bypassed
+    }
+
     pub fn get<T: SlotValue, D: Ancestor<C>>(&self, a: Accessor<T, D>) -> T {
         slot_value::<O, T>(&*self.host, self.at, a.index())
     }
@@ -352,6 +388,7 @@ impl<O: Occupant, C: Class> ViewMut<'_, O, C> {
         if !identified_ref::<O, T>(&*self.host, self.at, index).would_change(&m) {
             return Changed::Unchanged;
         }
+        self.observe(index, false);
         let capture = self.begin_capture(index);
         let replaced = identified_mut::<O, T>(&mut *self.host, self.at, index).replace_with(m);
         if let (Some(was_dirty), Some((value, identity))) = (capture, replaced) {
@@ -368,6 +405,7 @@ impl<O: Occupant, C: Class> ViewMut<'_, O, C> {
         f: impl FnOnce(&mut T) -> R,
     ) -> R {
         let index = a.index();
+        self.observe(index, true);
         if let Some(was_dirty) = self.begin_capture(index) {
             let held = identified_ref::<O, T>(&*self.host, self.at, index);
             let was = held.value().to_snapshot(held.identity());
@@ -383,6 +421,7 @@ impl<O: Occupant, C: Class> ViewMut<'_, O, C> {
                 return Changed::Unchanged;
             }
         }
+        self.observe(index, false);
         let capture = self.begin_capture(index);
         let old = self
             .host
@@ -393,6 +432,12 @@ impl<O: Occupant, C: Class> ViewMut<'_, O, C> {
         }
         self.finish(index);
         Changed::Changed
+    }
+
+    fn observe(&mut self, index: u8, bypass: bool) {
+        self.summary.wrote = true;
+        self.summary.bypassed |= bypass;
+        self.host.observe_write(self.at, index, bypass);
     }
 
     /// `Some(was_dirty)` iff a journal is open and this scope has not captured `(at, index)` yet.

@@ -2007,6 +2007,14 @@ impl crate::game::ServerGame<'_> {
             let seen = &lp.lv.seen;
             let dimension_type = self.dimension_type(lp);
             let hooks_asked = |asked: bool| inputs.authoritative && asked;
+            // Lives only for this stretch: the world's writes come after the block ends.
+            let chunk_cursor = lp.common.lv.store.base(key).map(|base| {
+                let at = base.position();
+                lp.common.lv.world.chunk_cursor(
+                    sunrise_core::mth::floor(at.x) >> 4,
+                    sunrise_core::mth::floor(at.z) >> 4,
+                )
+            });
             let w = MobWorld {
                 side: at,
                 variant_tables: Some(self.world_variants()),
@@ -2016,6 +2024,7 @@ impl crate::game::ServerGame<'_> {
                 professions: self.stations().professions.as_ref(),
                 loop_context: &self.common.loop_context,
                 world: &lp.common.lv.world,
+                chunk_cursor: chunk_cursor.as_ref(),
                 registry: self.common.pack.assets.registry,
                 facts: self.common.res.facts(),
                 fluid_tables: &self.common.motion.fluids,

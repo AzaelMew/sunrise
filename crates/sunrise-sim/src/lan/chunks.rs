@@ -178,12 +178,12 @@ type Entities = Arc<[(u16, u32)]>;
 /// and each entry's index in it, from a list palette's stored ids (`raw`
 /// indexes `list`), with how many entries use each stored id. A value the
 /// stored palette holds twice still gets one network index.
-fn network_palette(list: &[u32], raw: &[u16]) -> (Vec<i32>, Vec<u32>, Vec<i16>) {
+fn network_palette(list: &[u32], raw: &[u16], ids: &mut [u32]) -> (Vec<i32>, Vec<i16>) {
+    assert_eq!(ids.len(), raw.len());
     let mut map = vec![u32::MAX; list.len()];
     let mut uses = vec![0i16; list.len()];
     let mut palette: Vec<i32> = Vec::with_capacity(list.len());
-    let mut ids = Vec::with_capacity(raw.len());
-    for &r in raw {
+    for (&r, id) in raw.iter().zip(ids.iter_mut()) {
         let r = usize::from(r);
         uses[r] += 1;
         if map[r] == u32::MAX {
@@ -196,9 +196,9 @@ fn network_palette(list: &[u32], raw: &[u16]) -> (Vec<i32>, Vec<u32>, Vec<i16>) 
                 }
             };
         }
-        ids.push(map[r]);
+        *id = map[r];
     }
-    (palette, ids, uses)
+    (palette, uses)
 }
 
 impl SectionCoder {
@@ -238,7 +238,8 @@ impl SectionCoder {
         } else if let Some(list) = section.blocks.unpack_ids(&mut raw) {
             // The stored palette's ids, renumbered in first-seen order: the
             // palette from_values would find in the values, without them.
-            let (palette, ids, uses) = network_palette(list, &raw);
+            let mut ids = [0u32; BLOCKS];
+            let (palette, uses) = network_palette(list, &raw, &mut ids);
             let mut any_entity = false;
             for (&v, &n) in list.iter().zip(&uses) {
                 if n > 0 {
@@ -2760,7 +2761,8 @@ mod tests {
             let used = (len - 1).max(1) as u64;
             let raw: Vec<u16> = (0..BLOCKS).map(|_| next(used) as u16).collect();
             let values: Vec<i32> = raw.iter().map(|&r| list[usize::from(r)] as i32).collect();
-            let (palette, ids, uses) = network_palette(&list, &raw);
+            let mut ids = vec![0u32; BLOCKS];
+            let (palette, uses) = network_palette(&list, &raw, &mut ids);
             assert_eq!(
                 Paletted::from_palette(palette, &ids, Strategy::Blocks, 15),
                 Paletted::from_values(&values, Strategy::Blocks, 15),

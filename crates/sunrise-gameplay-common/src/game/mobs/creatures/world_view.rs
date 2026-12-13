@@ -100,6 +100,7 @@ pub trait WorldViewExt<'__sg>: crate::game::SideGame<'__sg> {
             professions: self.stations().professions.as_ref(),
             loop_context: &self.loop_context,
             world: &lp.common.lv.world,
+            chunk_cursor: None,
             registry: self.pack.assets.registry,
             facts: self.res.facts(),
             fluid_tables: &self.motion.fluids,

@@ -2,7 +2,7 @@
 //! aquifers, surface rules, carvers and placed features) to chunk streaming.
 use crate::{
     biome::Biomes,
-    chunk::{BIOME_STRATEGY, Chunk, ColumnLayout, Section},
+    chunk::{BIOME_STRATEGY, Chunk, ColumnLayout, Section, block_strategy},
     save::SavedProto,
 };
 use std::{path::Path, sync::Arc};
@@ -15,6 +15,7 @@ use sunrise_level::chunk_streamer::{ChunkGenerator, Proto};
 use {
     sunrise_core::nbt::Tag,
     sunrise_world::{
+        chunk::SectionColumnParts,
         heightmap::{HeightmapState, HeightmapType},
         item_defaults::ItemData,
         registry::{BlockRegistry, BlockStateId},
@@ -219,6 +220,48 @@ impl ResidentProto {
             saved.apply(&mut column);
         }
         column
+    }
+    /// [`column`](Self::column) moving the blocks out: the proto reads as air afterwards.
+    fn into_column(mut self, terrain: &VanillaTerrain) -> Chunk {
+        let mut column = terrain.build_column(&mut self.terrain_chunk);
+        if let Some(saved) = &self.saved_biomes {
+            saved.apply(&mut column);
+        }
+        column
+    }
+}
+/// Where a column's blocks come from: copied from a proto, or moved out of it.
+enum ProtoBlocks<'a> {
+    Shared(&'a ProtoChunk),
+    Adopted(&'a mut ProtoChunk),
+}
+impl ProtoBlocks<'_> {
+    fn chunk(&self) -> &ProtoChunk {
+        match self {
+            Self::Shared(chunk) => chunk,
+            Self::Adopted(chunk) => chunk,
+        }
+    }
+    fn adopts(&self) -> bool {
+        matches!(self, Self::Adopted(_))
+    }
+    fn parts(&mut self, base: i32) -> Option<SectionColumnParts> {
+        match self {
+            Self::Shared(chunk) => chunk.terrain.clone_section_column_parts(base),
+            Self::Adopted(chunk) => chunk.terrain.take_section_column_parts(base),
+        }
+    }
+}
+/// A proto section's blocks as a column section's, or `None` when they must be unpacked.
+fn blocks_from_parts(parts: SectionColumnParts) -> Option<PalettedContainer> {
+    match parts {
+        SectionColumnParts::Uniform(state) => Some(PalettedContainer::new(block_strategy(), state)),
+        SectionColumnParts::List {
+            palette,
+            bits,
+            words,
+        } => PalettedContainer::from_list_words(block_strategy(), palette, bits, words),
+        SectionColumnParts::Fallback => None,
     }
 }
 /// WorldGenRegion.setBlock gives every block with a block entity a new
@@ -595,45 +638,83 @@ impl VanillaTerrain {
     /// A proto chunk's blocks alone as a column: what a light job reads of
     /// its neighbours.
     fn block_column(&self, chunk: &ProtoChunk) -> Chunk {
-        let pos = chunk.position();
+        self.column_blocks(ProtoBlocks::Shared(chunk))
+    }
+    /// [`block_column`](Self::block_column) moving the proto's packed sections into the column: the proto's blocks read as air afterwards.
+    fn build_block_column(&self, chunk: &mut ProtoChunk) -> Chunk {
+        self.column_blocks(ProtoBlocks::Adopted(chunk))
+    }
+    fn column_blocks(&self, mut source: ProtoBlocks<'_>) -> Chunk {
+        let pos = source.chunk().position();
         let mut out = Chunk::with_layout(pos.x, pos.z, self.layout());
-        let (bx, bz) = (pos.x * 16, pos.z * 16);
-        let (lo, hi) = Self::generated_range(chunk, &out);
-        let mut values = Box::new([0u32; 4096]);
+        let (lo, hi) = Self::generated_range(source.chunk(), &out);
+        let mut buffer: Option<Box<[u32; 4096]>> = None;
         for si in 0..out.sections.len() as i32 {
             let base = out.min_y() + si * 16;
             if base + 16 <= lo || base >= hi {
                 continue;
             }
-            let mut any = false;
-            // A whole generated section is read in one pass (it runs on the
-            // server thread for every light view); a partly generated one
-            // block by block.
-            if base >= lo && base + 16 <= hi && chunk.terrain.section_states(base, &mut values) {
-                any = values.iter().any(|&id| id != 0);
-            } else {
-                values.fill(0);
-                for y in base.max(lo)..(base + 16).min(hi) {
-                    for z in 0..16 {
-                        for x in 0..16 {
-                            let id = chunk.block(bx + x, y, bz + z).0;
-                            values[((y & 15) << 8 | z << 4 | x) as usize] = id;
-                            any |= id != 0;
+            if base >= lo && base + 16 <= hi {
+                match source.parts(base) {
+                    Some(SectionColumnParts::Uniform(0)) => continue,
+                    Some(parts) => {
+                        let list = matches!(parts, SectionColumnParts::List { .. });
+                        if let Some(blocks) = blocks_from_parts(parts) {
+                            Arc::make_mut(&mut out.sections[si as usize]).blocks = blocks;
+                            continue;
                         }
+                        assert!(
+                            !(list && source.adopts()),
+                            "a proto section's list palette is not a valid column palette"
+                        );
                     }
+                    None => {}
                 }
             }
-            if any {
-                Arc::make_mut(&mut out.sections[si as usize]).blocks =
-                    Section::from_blocks(&values);
+            let values = buffer.get_or_insert_with(|| Box::new([0u32; 4096]));
+            if Self::section_values(source.chunk(), base, (lo, hi), values) {
+                Arc::make_mut(&mut out.sections[si as usize]).blocks = Section::from_blocks(values);
             }
         }
         out
     }
+    /// Reads a generated section's states into `values` (a whole one in one pass, a partly generated one block by block); whether any is not air.
+    fn section_values(
+        chunk: &ProtoChunk,
+        base: i32,
+        (lo, hi): (i32, i32),
+        values: &mut [u32; 4096],
+    ) -> bool {
+        if base >= lo && base + 16 <= hi && chunk.terrain.section_states(base, values) {
+            return values.iter().any(|&id| id != 0);
+        }
+        let pos = chunk.position();
+        let (bx, bz) = (pos.x * 16, pos.z * 16);
+        let mut any = false;
+        values.fill(0);
+        for y in base.max(lo)..(base + 16).min(hi) {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let id = chunk.block(bx + x, y, bz + z).0;
+                    values[((y & 15) << 8 | z << 4 | x) as usize] = id;
+                    any |= id != 0;
+                }
+            }
+        }
+        any
+    }
     /// A proto chunk's blocks, biomes, scheduled ticks and post-processing
     /// marks as a column.
     fn column(&self, chunk: &ProtoChunk) -> Chunk {
-        let mut out = self.block_column(chunk);
+        let out = self.block_column(chunk);
+        self.column_extras(chunk, out)
+    }
+    /// [`column`](Self::column) moving the blocks out of `chunk`, which reads as air afterwards.
+    fn build_column(&self, chunk: &mut ProtoChunk) -> Chunk {
+        let out = self.build_block_column(chunk);
+        self.column_extras(chunk, out)
+    }
+    fn column_extras(&self, chunk: &ProtoChunk, mut out: Chunk) -> Chunk {
         let pos = chunk.position();
         let (bx, bz) = (pos.x * 16, pos.z * 16);
         let (lo, hi) = Self::generated_range(chunk, &out);
@@ -1507,7 +1588,6 @@ impl ChunkGenerator for VanillaTerrain {
             VanillaProto::Ready(c) => c,
             VanillaProto::Failed(x, z) => return Chunk::with_layout(x, z, self.layout()),
         };
-        let mut out = chunk.column(self);
         let crate::structure_blocks::Promoted {
             modelled,
             pending_loot,
@@ -1515,6 +1595,8 @@ impl ChunkGenerator for VanillaTerrain {
         } = crate::structure_blocks::promote(&chunk.block_entities, |[x, y, z]| {
             chunk.block_name(x, y, z)
         });
+        let entities = std::mem::take(&mut chunk.entities);
+        let mut out = chunk.into_column(self);
         out.block_entities = modelled;
         add_default_block_entities(&self.block_entity_types, &mut out, &mut unmodelled);
         if !unmodelled.is_empty() || !pending_loot.is_empty() {
@@ -1527,7 +1609,6 @@ impl ChunkGenerator for VanillaTerrain {
             extras.pending_loot = pending_loot;
             out.saved = Some(Arc::new(extras));
         }
-        let entities = std::mem::take(&mut chunk.entities);
         // Chest minecarts keep their loot table until first inventory access.
         out.entities = entities
             .into_iter()
@@ -1571,6 +1652,82 @@ mod default_block_entity_tests {
             (2, 0),
             "a placed block entity is kept, not doubled"
         );
+    }
+}
+
+#[cfg(test)]
+mod column_adoption_tests {
+    use super::*;
+
+    fn states(distinct: u32) -> [u32; 4096] {
+        std::array::from_fn(|i| (i as u32 * 7 + (i as u32 >> 5)) % distinct * 3 + 1)
+    }
+
+    fn list_parts(values: &[u32; 4096], bits: u8) -> SectionColumnParts {
+        let mut palette: Vec<u32> = Vec::new();
+        for &value in values.iter().rev() {
+            if !palette.contains(&value) {
+                palette.push(value);
+            }
+        }
+        let per = 64 / usize::from(bits);
+        let mut words = vec![0u64; 4096usize.div_ceil(per)];
+        for (i, value) in values.iter().enumerate() {
+            let id = palette.iter().position(|p| p == value).unwrap() as u64;
+            words[i / per] |= id << (i % per * usize::from(bits));
+        }
+        SectionColumnParts::List {
+            palette,
+            bits,
+            words,
+        }
+    }
+
+    fn unpacked(blocks: &PalettedContainer) -> [u32; 4096] {
+        let mut out = [0u32; 4096];
+        blocks.unpack(&mut out);
+        out
+    }
+
+    #[test]
+    fn adopted_sections_hold_the_blocks_from_blocks_would() {
+        for state in [0, 1, 9] {
+            let adopted = blocks_from_parts(SectionColumnParts::Uniform(state)).unwrap();
+            assert_eq!(unpacked(&adopted), [state; 4096], "uniform {state}");
+        }
+        for (distinct, bits) in [(2, 4), (16, 4), (17, 5), (100, 7), (256, 8)] {
+            let values = states(distinct);
+            let adopted = blocks_from_parts(list_parts(&values, bits)).unwrap();
+            assert_eq!(
+                unpacked(&adopted),
+                values,
+                "{distinct} states in {bits} bits"
+            );
+            assert_eq!(
+                unpacked(&adopted),
+                unpacked(&Section::from_blocks(&values)),
+                "{distinct} states in {bits} bits"
+            );
+        }
+    }
+
+    #[test]
+    fn sections_that_are_not_lists_are_unpacked() {
+        assert!(blocks_from_parts(SectionColumnParts::Fallback).is_none());
+    }
+
+    #[test]
+    fn a_list_that_does_not_fit_its_palette_is_refused_not_adopted() {
+        let values = states(5);
+        let SectionColumnParts::List { palette, words, .. } = list_parts(&values, 4) else {
+            unreachable!()
+        };
+        let parts = SectionColumnParts::List {
+            palette,
+            bits: 9,
+            words,
+        };
+        assert!(blocks_from_parts(parts).is_none());
     }
 }
 

@@ -54,15 +54,7 @@ impl ServerGame<'_> {
             return;
         }
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let sniffers: Vec<EntityKey> = lp
-                .common
-                .lv
-                .bodies
-                .mobs
-                .iter()
-                .filter(|(_, m)| m.species() == Species::Sniffer)
-                .map(|(key, _)| key)
-                .collect();
+            let sniffers: Vec<EntityKey> = lp.common.lv.bodies.mobs.species_keys(Species::Sniffer);
             for key in sniffers {
                 let lv = &lp.common.lv;
                 let (Some(m), Some(base), Some(synced)) = (

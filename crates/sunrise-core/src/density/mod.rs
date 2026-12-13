@@ -120,14 +120,12 @@ impl SamplerContext {
         self.scratch.push(buffer);
         result
     }
-    /// Start an independent evaluation, retaining only temporary scratch buffers.
-    /// Cached scalar/volume results and world bindings must not cross chunks or
-    /// graphs, whose cache IDs can refer to different functions.
+    /// Start an independent evaluation: drop cached results and world bindings, keep buffer capacity.
     pub fn reset(&mut self) {
-        self.caches = self.caches.as_ref().map(|_| Vec::new());
+        self.clear_caches();
         self.fields = WorldFields::default();
         self.capture = None;
-        self.lattice = Vec::new();
+        self.lattice.clear();
     }
     /// Keep the input samples of interpolated samplers sampled on their own
     /// cell lattice from now until [`Self::take_lattice_capture`].
@@ -148,6 +146,9 @@ impl SamplerContext {
     /// Release retained storage between worlds or after unusually large work.
     pub fn clear_scratch(&mut self) {
         self.scratch.clear();
+        if let Some(caches) = &mut self.caches {
+            caches.clear();
+        }
     }
     /// Runs `f` with a fresh cache table while keeping fields, sparsity, lattice and scratch.
     pub fn with_isolated_caches<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {

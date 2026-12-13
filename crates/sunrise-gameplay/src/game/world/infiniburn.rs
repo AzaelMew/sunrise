@@ -71,6 +71,7 @@ impl crate::game::ServerGame<'_> {
             .levels
             .0
             .adopt_turn(dim, lp.common.lv.instance_id());
+        lp.lv.sync_turn_changes_level(lp.common.lv.store.instance());
         if let (Some(host), Some(prepared)) = (self.server.lan.as_mut(), prepared) {
             let hub = &mut host.hub;
             let old_row = hub.level_of(old_dim.id()).filter(|&row| {
@@ -112,6 +113,7 @@ impl crate::game::ServerGame<'_> {
             .levels
             .0
             .adopt_turn(dim, lp.common.lv.instance_id());
+        lp.lv.sync_turn_changes_level(lp.common.lv.store.instance());
         if let Some(host) = self.server.lan.as_mut() {
             let id =
                 Self::hub_register_fixture_level(&mut host.hub, &self.common.ui.clocks, dim, clock);
@@ -138,6 +140,7 @@ impl crate::game::ServerGame<'_> {
             .levels
             .0
             .adopt_turn(dim, lp.common.lv.instance_id());
+        lp.lv.sync_turn_changes_level(lp.common.lv.store.instance());
         if let Some(host) = self.server.lan.as_mut() {
             let id =
                 Self::hub_register_fixture_level(&mut host.hub, &self.common.ui.clocks, dim, clock);

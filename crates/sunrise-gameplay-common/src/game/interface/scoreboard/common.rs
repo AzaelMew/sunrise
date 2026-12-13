@@ -1,5 +1,6 @@
 use crate::game::commands_common::Target;
 use sunrise_game_data::scoreboard::{self as sb, Scoreboard};
+use sunrise_sim::turn_changes::{CheckedRevision, RevisionStamp};
 use sunrise_sim::{lan::playerdata::ints_uuid, save::uuid_text, store::base::EntityBase};
 
 /// What `ServerPlayer` last recorded for the criteria that follow the player.
@@ -48,6 +49,21 @@ pub struct ScoreState {
     pub stopwatches: sunrise_sim::stopwatches::Stopwatches,
     pub loaded: bool,
     pub recorded: Recorded,
+    /// Opens a new epoch each time `board` is replaced whole, whose own team revision starts again.
+    board_epoch: CheckedRevision,
+}
+
+impl ScoreState {
+    /// The board's team revision, in an epoch a replaced board closes, so it never goes back.
+    pub fn team_revision(&self) -> RevisionStamp {
+        RevisionStamp::new(self.board_epoch.epoch(), self.board.team_revision())
+    }
+
+    /// Installs `board` in place of the current one and opens a new team revision epoch.
+    pub fn replace_board(&mut self, board: Scoreboard) {
+        self.board = board;
+        self.board_epoch.reset_epoch();
+    }
 }
 
 /// `TamableAnimal.getTeam`: a pet's own team, else, when it is tamed, its root
@@ -168,3 +184,20 @@ impl<'__sg, G: crate::game::SideGame<'__sg>> CommonGameExt1<'__sg> for G {}
 
 use crate::game::commands_common::CommandsCommonGameExt2 as _;
 use crate::game::side_ops::modapi_modding::ModapiModdingSideGameExt as _;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_board_keeps_the_team_revision_moving_forward() {
+        let mut score = ScoreState::default();
+        score.board.add_team("red");
+        let before = score.team_revision();
+        score.replace_board(Scoreboard::default());
+        assert_eq!(score.board.team_revision(), 0);
+        assert!(score.team_revision() > before);
+        score.board.add_to_team("Steve", "red");
+        assert!(score.team_revision() > before);
+    }
+}

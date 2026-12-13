@@ -702,6 +702,26 @@ impl World {
     pub fn chunk_at(&self, cx: i32, cz: i32) -> Option<&Chunk> {
         self.chunks.get(&(cx, cz)).map(Arc::as_ref)
     }
+    /// The revision of what the level's columns hold (blocks, light, biomes, saved extras).
+    #[inline]
+    pub fn content_revision(&self) -> u64 {
+        self.chunks.content_revision()
+    }
+    /// The revision of which of the level's columns are lit and surrounded.
+    #[inline]
+    pub fn readiness_revision(&self) -> u64 {
+        self.chunks.readiness_revision()
+    }
+    /// The membership, content and readiness revisions a reader caching column data compares.
+    #[inline]
+    pub fn read_domain_revisions(&self) -> crate::chunk_map::ChunkDomainRevisions {
+        self.chunks.domain_revisions()
+    }
+    /// A borrowed reader that pins column `(cx, cz)` and looks its eight neighbours up once each.
+    #[inline]
+    pub fn chunk_cursor(&self, cx: i32, cz: i32) -> crate::chunk_cursor::ChunkCursor<'_> {
+        crate::chunk_cursor::ChunkCursor::new(self, cx, cz)
+    }
 
     /// The biome table index of the noise cell at a block (`ChunkAccess.getNoiseBiome`): a
     /// cell above or below the level reads its top or bottom cells, not the cells the chunks'
@@ -1135,8 +1155,18 @@ impl World {
     /// highest block where `blocks` (motion blocking or holding a fluid),
     /// or the column's minimum Y (also where the chunk isn't loaded).
     pub fn motion_blocking(&self, x: i32, z: i32, blocks: impl Fn(BlockStateId) -> bool) -> i32 {
-        let bottom = self.layout().min_y();
-        self.chunks.get(&(x >> 4, z >> 4)).map_or(bottom, |chunk| {
+        self.motion_blocking_with_chunk(x, z, self.chunk_at(x >> 4, z >> 4), blocks)
+    }
+    /// Reads MOTION_BLOCKING with the caller's lookup result for this column.
+    #[inline]
+    pub fn motion_blocking_with_chunk(
+        &self,
+        x: i32,
+        z: i32,
+        chunk: Option<&Chunk>,
+        blocks: impl Fn(BlockStateId) -> bool,
+    ) -> i32 {
+        chunk.map_or(self.layout().min_y(), |chunk| {
             chunk.motion_blocking(x & 15, z & 15, |v| blocks(BlockStateId(v)))
         })
     }
@@ -1206,6 +1236,16 @@ impl World {
         &self,
         lo: [i32; 3],
         hi: [i32; 3],
+        matches: impl FnMut(BlockStateId) -> bool,
+    ) -> bool {
+        self.may_hold_with(lo, hi, |cx, cz| self.chunk_at(cx, cz), matches)
+    }
+    /// [`Self::may_hold`] with the caller's column lookup.
+    pub fn may_hold_with<'c>(
+        &self,
+        lo: [i32; 3],
+        hi: [i32; 3],
+        mut chunk_at: impl FnMut(i32, i32) -> Option<&'c Chunk>,
         mut matches: impl FnMut(BlockStateId) -> bool,
     ) -> bool {
         let layout = self.layout();
@@ -1217,7 +1257,7 @@ impl World {
         let sections = (lo[1].max(bottom) - bottom) >> 4..=(hi[1].min(top) - bottom) >> 4;
         for cx in lo[0] >> 4..=hi[0] >> 4 {
             for cz in lo[2] >> 4..=hi[2] >> 4 {
-                let Some(chunk) = self.chunks.get(&(cx, cz)) else {
+                let Some(chunk) = chunk_at(cx, cz) else {
                     if matches(self.air) {
                         return true;
                     }

@@ -28,6 +28,7 @@ use sunrise_sim::store::{
     occupant::ServerOccupant,
     owner::{DirectoryRow, ServerClash},
 };
+use sunrise_sim::turn_changes::{CheckedRevision, RevisionStamp};
 
 /// A player's two boxes: in its slot between actions, in the turn while it acts.
 #[derive(Default)]
@@ -607,6 +608,10 @@ pub struct Players {
     live_in_stack: u32,
     fault_epoch: u32,
     departing: Vec<PlayerKey>,
+    /// Moves on a join, a leave, an identity change or a body homed; an action entering or leaving moves only boxes.
+    actor_revision: CheckedRevision,
+    /// Moves when a record's guest link, connection, departure or connection incarnation changes.
+    connection_revision: CheckedRevision,
     #[cfg(any(test, feature = "test-support"))]
     forged: ForgedActor,
 }
@@ -642,9 +647,31 @@ impl Players {
             live_in_stack: 0,
             fault_epoch: 1,
             departing: Vec::new(),
+            actor_revision: CheckedRevision::new(),
+            connection_revision: CheckedRevision::new(),
             #[cfg(any(test, feature = "test-support"))]
             forged: ForgedActor::default(),
         }
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::game) fn actor_revision(&self) -> RevisionStamp {
+        self.actor_revision.stamp()
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::game) fn connection_revision(&self) -> RevisionStamp {
+        self.connection_revision.stamp()
+    }
+
+    /// Records a player state change made outside the slab.
+    pub(in crate::game) fn stamp_actor(&mut self) -> RevisionStamp {
+        self.actor_revision.bump()
+    }
+
+    /// Records a connection change made outside the slab.
+    pub(in crate::game) fn stamp_connection(&mut self) -> RevisionStamp {
+        self.connection_revision.bump()
     }
 
     fn live(&self, key: PlayerKey) -> Option<&PlayerSlot> {
@@ -789,6 +816,7 @@ impl Players {
         let claim = RegistrationId(NonZeroU64::new(self.claims).expect("claims start at 1"));
         let registration = AttachmentRegistration { key, body, claim };
         self.header_mut(key)?.registration = Some(registration);
+        self.stamp_actor();
         Some(registration)
     }
 
@@ -798,12 +826,17 @@ impl Players {
         identity: ActorIdentity,
         record: PlayerRecord,
     ) -> Result<PlayerKey, SlabFull> {
-        let slot = PlayerSlot {
+        let key = self.allocate_slot(PlayerSlot {
             header: PlayerHeader::new(identity),
             state: State::Home(record),
             link: GuestLink::Detached,
             fault_epoch: 0,
-        };
+        })?;
+        self.stamp_actor();
+        Ok(key)
+    }
+
+    fn allocate_slot(&mut self, slot: PlayerSlot) -> Result<PlayerKey, SlabFull> {
         if let Some(index) = self.free {
             let Slot::Vacant {
                 generation,
@@ -845,6 +878,8 @@ impl Players {
         if !matches!(slot, Slot::Retired) {
             self.free = Some(index);
         }
+        self.stamp_actor();
+        self.stamp_connection();
         freed.state
     }
 
@@ -1051,12 +1086,22 @@ impl Players {
             return;
         };
         let identity = &mut header.identity;
+        let conn_changed = identity.conn != conn;
+        let actor_changed = (identity.uuid, identity.entity_id, identity.fake)
+            != (uuid, entity_id, fake)
+            || identity.name.as_ref() != name;
         identity.conn = conn;
         identity.uuid = uuid;
         identity.entity_id = entity_id;
         identity.fake = fake;
         if identity.name.as_ref() != name {
             identity.name = Box::from(name);
+        }
+        if conn_changed {
+            self.stamp_connection();
+        }
+        if actor_changed {
+            self.stamp_actor();
         }
     }
 
@@ -1572,6 +1617,7 @@ impl Players {
     pub fn depart(&mut self, key: PlayerKey) {
         if self.live(key).is_some() && !self.departing.contains(&key) {
             self.departing.push(key);
+            self.stamp_connection();
         }
     }
 
@@ -1712,6 +1758,9 @@ impl crate::game::ServerGame<'_> {
             uuid,
             conn,
         });
+        let players = &mut self.server.players;
+        players.stamp_actor();
+        players.stamp_connection();
         Ok(())
     }
 
@@ -2022,8 +2071,10 @@ impl PlayerSlab for Players {
     }
 
     fn set_link(&mut self, key: PlayerKey, link: GuestLink) {
-        if let Some(slot) = self.live_mut(key) {
-            slot.link = link;
+        if let Some(slot) = self.live_mut(key)
+            && std::mem::replace(&mut slot.link, link) != link
+        {
+            self.stamp_connection();
         }
     }
 
@@ -2687,6 +2738,35 @@ mod tests {
         assert!(!players.in_player_action());
         assert_eq!(players.actor_conn(), None);
         assert!(!players.conn_in_action(1));
+    }
+
+    #[test]
+    fn revisions_move_on_slab_changes_and_not_on_an_action() {
+        let (mut players, mut seat) = rested();
+        let (actor, conn) = (players.actor_revision(), players.connection_revision());
+        let a = add(&mut players, 1);
+        assert!(players.actor_revision() > actor);
+        assert_eq!(players.connection_revision(), conn);
+        players.set_link(a, GuestLink::Listed);
+        let listed = players.connection_revision();
+        assert!(listed > conn);
+        players.set_link(a, GuestLink::Listed);
+        assert_eq!(players.connection_revision(), listed);
+        let (actor, conn) = (players.actor_revision(), players.connection_revision());
+        let ticket = enter(&mut players, a, &mut seat).unwrap();
+        exit(&mut players, ticket, &mut seat);
+        players.sync_identity(a, 1, 1, 1, false, "p1");
+        assert_eq!(
+            (players.actor_revision(), players.connection_revision()),
+            (actor, conn)
+        );
+        players.sync_identity(a, 2, 1, 1, false, "p1");
+        assert_eq!(players.actor_revision(), actor);
+        assert!(players.connection_revision() > conn);
+        let (actor, conn) = (players.actor_revision(), players.connection_revision());
+        players.retire(a).unwrap();
+        assert!(players.actor_revision() > actor);
+        assert!(players.connection_revision() > conn);
     }
 
     #[test]

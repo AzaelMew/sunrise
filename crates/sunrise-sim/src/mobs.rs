@@ -95,6 +95,7 @@ pub mod spawner;
 pub mod spawning;
 pub mod spear_use;
 pub mod species;
+pub mod species_index;
 pub mod strider;
 pub mod stuck;
 pub mod suffocation;
@@ -3227,6 +3228,19 @@ pub trait MobRides {
     fn vehicle(&self, id: u32) -> Option<u32>;
     fn first_passenger(&self, id: u32) -> Option<u32>;
     fn passenger_count(&self, id: u32) -> usize;
+    /// Whether the `*_of_key` lookups answer instead of the wire-id ones.
+    fn uses_key_lookup(&self) -> bool {
+        false
+    }
+    fn vehicle_of_key(&self, _key: EntityKey) -> Option<u32> {
+        None
+    }
+    fn first_passenger_of_key(&self, _key: EntityKey) -> Option<u32> {
+        None
+    }
+    fn passenger_count_of_key(&self, _key: EntityKey) -> usize {
+        0
+    }
 }
 /// A level with no riding at all: dry and probe worlds only.
 pub struct EmptyRides;
@@ -3391,6 +3405,7 @@ pub struct MobWorld<'a> {
     /// (`Entity.collectColliders`); None: nothing stops them there.
     pub border: Option<&'a sunrise_core::geometry::border::BorderGeometry>,
     pub section_writer: Option<living::section_writes::Observer>,
+    pub chunk_cursor: Option<&'a sunrise_level::chunk_cursor::ChunkCursor<'a>>,
 }
 
 impl<'a> MobWorld<'a> {

@@ -128,9 +128,18 @@ macro_rules! level_bodies {
         $($field:ident: $body:ty => $family:ident, $target:ident, $name:literal, [$walked:ident $nonliving:ident $wind:ident $ride:ident $saved:ident],)*
     ) => {
         /// One column per canonical family; the store owns identity, position and bounds.
-        #[derive(Default)]
         pub struct LevelBodies {
             $(pub $field: SlotColumn<$body>,)*
+        }
+
+        impl Default for LevelBodies {
+            fn default() -> Self {
+                let mut bodies = Self {
+                    $($field: SlotColumn::default(),)*
+                };
+                bodies.mobs.ensure_species_index();
+                bodies
+            }
         }
 
         impl LevelBodies {

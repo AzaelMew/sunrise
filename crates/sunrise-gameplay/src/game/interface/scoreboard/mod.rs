@@ -121,7 +121,7 @@ impl crate::game::ServerGame<'_> {
         if let Some(root) = self.read_world_dat(&Self::scoreboard_rel())
             && let Some(data) = root.get("data")
         {
-            self.common.score.board = Scoreboard::unpack(data);
+            self.common.score.replace_board(Scoreboard::unpack(data));
         }
         if let Ok(root) = self.server.session.0.root() {
             self.common.score.storage =

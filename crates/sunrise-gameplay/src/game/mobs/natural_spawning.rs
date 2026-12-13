@@ -23,7 +23,8 @@ use sunrise_gameplay_common::game::{
 use sunrise_items::blocks::BlockFacts;
 use sunrise_level::{
     biome::{BiomeInfo, SpawnEntry},
-    collisions::{SceneCollisions, no_collision_empty},
+    chunk_cursor::ChunkCursor,
+    collisions::{CursorSceneCollisions, no_collision_empty},
     world::loan::RandomLoan,
 };
 use sunrise_sim::mobs::{
@@ -548,7 +549,7 @@ impl<'x, 'a> crate::game::server_side::ServerAtRef<'x, 'a> {
             checked: Default::default(),
             spawner_loaded: Default::default(),
             spawner_accepted: Default::default(),
-            last_chunk: Default::default(),
+            cursor: Default::default(),
             lp: self.lp,
         }
     }
@@ -596,10 +597,8 @@ pub struct GameLevel<'g, 'a> {
     /// That tree once `tryAddFreshEntityWithPassengers` accepted it, for the spawner to add
     /// before its next attempt.
     spawner_accepted: std::cell::RefCell<Option<super::persist::StagedEntityTree>>,
-    /// Single-entry cache of the last looked-up chunk: natural spawning makes
-    /// dozens of block, heightmap, light, biome and structure queries in the
-    /// same chunk per pass.
-    last_chunk: std::cell::Cell<Option<((i32, i32), Option<&'g sunrise_level::chunk::Chunk>)>>,
+    /// The column reader of the level's block, light, biome and heightmap reads, centred at the first read or [`Self::pin_chunk`].
+    cursor: std::cell::OnceCell<ChunkCursor<'g>>,
     pub lp: &'g crate::game::server_side::ServerTurn,
 }
 /// The mob a listened `mob_spawn_position_check` created for its lend, held
@@ -784,17 +783,27 @@ impl<'g> GameLevel<'g, '_> {
     pub(in crate::game) fn players(&self) -> &[LevelPlayer] {
         &self.search.players
     }
+    /// The column reader, centred on `(cx, cz)` when this is the level's first read.
     #[inline]
-    fn chunk_at(&self, cx: i32, cz: i32) -> Option<&'g sunrise_level::chunk::Chunk> {
-        let key = (cx, cz);
-        if let Some((cached, chunk)) = self.last_chunk.get()
-            && cached == key
-        {
-            return chunk;
+    fn cursor(&self, cx: i32, cz: i32) -> &ChunkCursor<'g> {
+        self.cursor
+            .get_or_init(|| ChunkCursor::new(self.w.world, cx, cz))
+    }
+    /// Centres the column reader on the chunk the pass now spawns in.
+    fn pin_chunk(&mut self, cx: i32, cz: i32) {
+        if let Some(cursor) = self.cursor.get_mut() {
+            cursor.recenter(cx, cz);
+        } else {
+            self.cursor = ChunkCursor::new(self.w.world, cx, cz).into();
         }
-        let chunk = self.w.world.chunk_at(cx, cz);
-        self.last_chunk.set(Some((key, chunk)));
-        chunk
+    }
+    /// Drops any pinned reader before checking eligibility of the next candidate chunk.
+    fn unpin_chunk(&mut self) {
+        self.cursor.take();
+    }
+    #[inline]
+    fn chunk_at(&self, cx: i32, cz: i32) -> Option<&sunrise_level::chunk::Chunk> {
+        self.cursor(cx, cz).chunk(cx, cz)
     }
     /// The mobs not removed whose boxes may meet `area` (callers test them).
     fn mobs_near<'s>(
@@ -866,15 +875,11 @@ impl<'g> GameLevel<'g, '_> {
     }
     #[inline]
     fn noise_biome(&self, x: i32, y: i32, z: i32) -> Option<u16> {
-        self.w
-            .world
-            .noise_biome_with_chunk(x, y, z, self.chunk_at(x >> 4, z >> 4))
+        self.cursor(x >> 4, z >> 4).noise_biome(x, y, z)
     }
     #[inline]
     fn light(&self, x: i32, y: i32, z: i32) -> u8 {
-        self.w
-            .world
-            .light_with_chunk(x, y, z, self.chunk_at(x >> 4, z >> 4))
+        self.cursor(x >> 4, z >> 4).light(x, y, z)
     }
     fn zoomed_biome(
         &self,
@@ -1163,9 +1168,7 @@ impl SpawnLevel for GameLevel<'_, '_> {
     }
     #[inline]
     fn state(&self, x: i32, y: i32, z: i32) -> BlockStateId {
-        self.w
-            .world
-            .block_with_chunk(x, y, z, self.chunk_at(x >> 4, z >> 4))
+        self.cursor(x >> 4, z >> 4).block(x, y, z)
     }
     #[inline]
     fn facts(&self) -> &BlockFacts {
@@ -1207,8 +1210,8 @@ impl SpawnLevel for GameLevel<'_, '_> {
     }
     #[inline]
     fn world_surface(&self, x: i32, z: i32) -> i32 {
-        self.w
-            .spawn_world_surface(x, z, self.chunk_at(x >> 4, z >> 4))
+        self.cursor(x >> 4, z >> 4)
+            .world_surface(x, z, |id| self.w.facts.is_air(id))
     }
     #[inline]
     fn peaceful(&self) -> bool {
@@ -1438,21 +1441,27 @@ impl NaturalLevel for GameLevel<'_, '_> {
     /// `ServerLevel.canSpawnEntitiesInChunk`: the whole chunk is inside the border.
     #[inline]
     fn can_spawn_in_chunk(&self, cx: i32, cz: i32) -> bool {
-        self.chunk_at(cx, cz).is_some()
+        let loaded = self
+            .cursor
+            .get()
+            .map_or_else(|| self.w.world.chunk_at(cx, cz), |c| c.chunk(cx, cz))
+            .is_some();
+        loaded
             && self.within_world_border(cx << 4, cz << 4)
             && self.within_world_border((cx << 4).wrapping_add(15), (cz << 4).wrapping_add(15))
     }
     #[inline]
     fn no_collision(&self, bounds: Aabb) -> bool {
-        self.game.no_spawn_collision(self.lp, bounds, |query| {
-            self.mobs_near(self.lp, query)
-                .any(|(_, b, collidable)| collidable && b.intersects(query))
-                || self
-                    .pending
-                    .borrow()
-                    .iter()
-                    .any(|mob| mob.collidable && mob.bounds.intersects(query))
-        })
+        self.game
+            .no_spawn_collision_with_cursor(self.lp, self.cursor.get(), bounds, |query| {
+                self.mobs_near(self.lp, query)
+                    .any(|(_, b, collidable)| collidable && b.intersects(query))
+                    || self
+                        .pending
+                        .borrow()
+                        .iter()
+                        .any(|mob| mob.collidable && mob.bounds.intersects(query))
+            })
     }
     /// `EntityGetter.isUnobstructed`: the fresh mob cannot already have a
     /// shared root vehicle or be a candidate in the level's entity query.
@@ -1502,9 +1511,7 @@ impl NaturalLevel for GameLevel<'_, '_> {
         if kind == Heightmap::WorldSurface {
             return self.world_surface(x, z).max(min_y);
         }
-        world
-            .chunks
-            .get(&(x >> 4, z >> 4))
+        self.chunk_at(x >> 4, z >> 4)
             .and_then(|chunk| {
                 chunk.highest(world.air.0, |y| {
                     spawn_selection::heightmap_blocks(self, kind, x, y, z)
@@ -1665,11 +1672,22 @@ impl<'a> crate::game::ServerGame<'a> {
         bounds: Aabb,
         mob_collision: impl FnOnce(Aabb) -> bool,
     ) -> bool {
-        let mut scene = SceneCollisions {
-            world: &lp.common.lv.world,
-            binding: self.common.res.collision(),
-            subject: None,
-        };
+        self.no_spawn_collision_with_cursor(lp, None, bounds, mob_collision)
+    }
+    /// [`Self::no_spawn_collision`], reading blocks through the caller's column reader when it has one.
+    fn no_spawn_collision_with_cursor(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        cursor: Option<&ChunkCursor<'_>>,
+        bounds: Aabb,
+        mob_collision: impl FnOnce(Aabb) -> bool,
+    ) -> bool {
+        let mut scene = CursorSceneCollisions::with_optional_cursor(
+            &lp.common.lv.world,
+            cursor,
+            self.common.res.collision(),
+            None,
+        );
         if !no_collision_empty(&mut scene, bounds) {
             return false;
         }
@@ -2301,8 +2319,11 @@ impl<'a> crate::game::ServerGame<'a> {
                     g: &*game,
                     lp: &*lp,
                 };
-                let level = view.natural_search_level(&scratch.players, Some(&scratch.costed));
+                let mut level = view.natural_search_level(&scratch.players, Some(&scratch.costed));
                 level.provisional.set(provisional);
+                if cluster.is_some() || category_index < categories.len() {
+                    level.pin_chunk(chunk.0, chunk.1);
+                }
                 let next = loop {
                     if let Some(search) = cluster.as_mut() {
                         if let Some(candidate) =
@@ -2327,12 +2348,14 @@ impl<'a> crate::game::ServerGame<'a> {
                             }
                         }
                     } else {
+                        level.unpin_chunk();
                         let Some(next) = chunks.find(|&(x, z)| level.can_spawn_in_chunk(x, z))
                         else {
                             break None;
                         };
                         chunk = next;
                         category_index = 0;
+                        level.pin_chunk(chunk.0, chunk.1);
                         sunrise_threads::work::set_chunk(chunk.0, chunk.1);
                     }
                 };

@@ -28,6 +28,17 @@ use sunrise_sim::store::{
     key::EntityKey,
     occupant::ServerOccupant,
 };
+use sunrise_sim::turn_changes::{ChangeDomain, ChangeReason};
+
+/// Records in the level's change feed that the boat `key` moved, steered, changed riders or left.
+fn stamp_boat(lp: &mut crate::game::server_side::ServerTurn, key: EntityKey) {
+    lp.lv.turn_changes_mut().record_entity(
+        key,
+        ChangeDomain::Boat,
+        ChangeDomain::Boat,
+        ChangeReason::BoatUpdate,
+    );
+}
 
 /// Writes the synced slots of the boat `key` from its row.
 fn write_boat_slots(edit: &mut ServerEdit<'_>, bodies: &LevelBodies, key: EntityKey) {
@@ -215,6 +226,7 @@ impl crate::game::ServerGame<'_> {
             return Ok(());
         };
         let (id, mut pos, mut vel) = (base.id.get(), base.position(), base.velocity);
+        let pose_before = (pos, vel, base.yaw, base.pitch);
         if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
             b.wear_off_hurt();
         }
@@ -244,6 +256,9 @@ impl crate::game::ServerGame<'_> {
                     actor.set_on_ground(on_ground);
                     actor.set_fall_distance(fall);
                 }
+            }
+            if !stored || (pos, vel, yaw, pitch) != pose_before {
+                stamp_boat(lp, key);
             }
             // A contact hurt lands on the stored body, so it applies after the store.
             if self.apply_vehicle_contact_hurts(lp, super::commands::Target::Boat(id)) || !stored {
@@ -282,6 +297,7 @@ impl crate::game::ServerGame<'_> {
         )
         .expect("a new boat's id and UUID are free in its pinned level");
         self.sync_boat_slots(lp, key);
+        stamp_boat(lp, key);
         key
     }
 
@@ -325,8 +341,17 @@ impl crate::game::ServerGame<'_> {
         key: EntityKey,
         vel: Vec3,
     ) {
+        let changed = lp
+            .common
+            .lv
+            .store
+            .base(key)
+            .is_some_and(|base| base.velocity != vel);
         if let Some((mut actor, _)) = self.edit_server(lp).turn_view(key) {
             actor.set_velocity(vel);
+        }
+        if changed {
+            stamp_boat(lp, key);
         }
     }
 
@@ -377,8 +402,9 @@ impl crate::game::ServerGame<'_> {
             self.dismount_boat(lp, id);
         } else if self.guest_rides(lp, id)
             && let Some(b) = lp.common.lv.bodies.boats.get_mut(key)
+            && !std::mem::replace(&mut b.eject_riders, true)
         {
-            b.eject_riders = true;
+            stamp_boat(lp, key);
         }
     }
 
@@ -429,8 +455,9 @@ impl crate::game::ServerGame<'_> {
         let touches = self.common.boat_bubble_columns(&lp.common, b, pos);
         if !self.guest_rides(lp, id)
             && let Some(b) = lp.common.lv.bodies.boats.get_mut(key)
+            && std::mem::replace(&mut b.eject_riders, false)
         {
-            b.eject_riders = false;
+            stamp_boat(lp, key);
         }
         for pass in 0..2 {
             if pass == 1 && self.boat_second_step(lp, key, &mut vel) {
@@ -821,6 +848,7 @@ impl crate::game::ServerGame<'_> {
         ) {
             return;
         }
+        stamp_boat(lp, key);
         // `AbstractBoat.tick`'s non-authoritative branch: a boat nobody drives drops its cached motion.
         self.set_boat_velocity(lp, key, Vec3::ZERO);
         if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
@@ -904,6 +932,7 @@ impl crate::game::ServerGame<'_> {
         if let Some((mut actor, _)) = self.edit_server(lp).turn_view(key) {
             actor.set_rotation(yaw, pitch);
         }
+        stamp_boat(lp, key);
     }
     /// `handlePaddleBoat`: the paddles of the boat `boat`, set by the client that controls it.
     pub(in crate::game) fn server_set_boat_paddles(
@@ -912,9 +941,12 @@ impl crate::game::ServerGame<'_> {
         boat: EntityKey,
         paddles: [bool; 2],
     ) {
-        if let Some(b) = lp.common.lv.bodies.boats.get_mut(boat) {
+        if let Some(b) = lp.common.lv.bodies.boats.get_mut(boat)
+            && (b.paddling, b.paddle_controller) != (paddles, true)
+        {
             b.paddling = paddles;
             b.paddle_controller = true;
+            stamp_boat(lp, boat);
         }
         self.sync_boat_slots(lp, boat);
     }
@@ -935,12 +967,16 @@ impl crate::game::ServerGame<'_> {
         let Some(b) = lp.common.lv.bodies.boats.get_mut(boat) else {
             return;
         };
+        let moved = (previous, previous_yaw, b.pitch) != (pos, yaw, pitch);
         b.previous = previous;
         b.previous_yaw = previous_yaw;
         b.yaw = yaw;
         b.pitch = pitch;
         b.ground.on_ground = on_ground;
         let bounds = b.bounds_at(pos);
+        if moved {
+            stamp_boat(lp, boat);
+        }
         // The server's baseTick resets the fall in water, which this boat's skipped tick does not run.
         let (water, _, _) = sunrise_sim::entities::update_entity_fluids(
             bounds,
@@ -1176,6 +1212,7 @@ impl crate::game::ServerGame<'_> {
                         velocity.y += 0.1;
                         velocity.z += f64::from(-(z as f32) * knockback);
                     }
+                    stamp_boat(lp, key);
                 }
                 self.special_attack_slowdown(lp, knockback);
             }
@@ -1266,7 +1303,12 @@ impl crate::game::ServerGame<'_> {
         let at = lp.common.lv.store.base(key)?.position().components();
         if destroyed {
             self.native_vehicle_destroy(lp, "boat", at);
-            if boat_row(lp, key).is_none() || !self.kill_vehicle_object(lp, target) {
+            let hooked_away = boat_row(lp, key).is_none();
+            let killed = !hooked_away && self.kill_vehicle_object(lp, target);
+            if hooked_away || killed {
+                stamp_boat(lp, key);
+            }
+            if !killed {
                 return Some(true);
             }
             // `VehicleEntity.destroy`: `kill` (the boat's own ENTITY_DIE), then the boat item on the death path only.

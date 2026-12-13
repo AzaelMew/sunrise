@@ -26,15 +26,7 @@ impl ServerGame<'_> {
             .ui
             .rules
             .bool_at(sunrise_game_data::gamerules::vanilla::MOB_GRIEFING);
-        let keys: Vec<EntityKey> = lp
-            .common
-            .lv
-            .bodies
-            .mobs
-            .iter()
-            .filter(|(_, m)| m.species() == Species::Panda)
-            .map(|(key, _)| key)
-            .collect();
+        let keys: Vec<EntityKey> = lp.common.lv.bodies.mobs.species_keys(Species::Panda);
         for key in keys {
             let lv = &lp.common.lv;
             let (Some(m), Some(base), Some(synced)) = (

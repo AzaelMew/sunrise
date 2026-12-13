@@ -167,15 +167,48 @@ pub fn generate_carving_mask<'a, E>(
     target: ChunkPos,
     context: WorldGenerationContext,
     upgrading: bool,
-    mut carvers: impl FnMut(ChunkPos) -> Result<&'a [Arc<WorldCarver>], E>,
+    carvers: impl FnMut(ChunkPos) -> Result<&'a [Arc<WorldCarver>], E>,
 ) -> Result<CarvingMask, MaskGenerationError<E>> {
+    let (min, max) = mask_bounds(context, upgrading);
+    let mut mask = CarvingMask::new(min, max).map_err(MaskGenerationError::Mask)?;
+    carve_mask(&mut mask, world_seed, target, context, carvers)?;
+    Ok(mask)
+}
+/// [`generate_carving_mask`] into a reused mask: a held mask is reset in place, keeping its words.
+pub fn generate_carving_mask_into<'a, E>(
+    mask: &mut Option<CarvingMask>,
+    world_seed: i64,
+    target: ChunkPos,
+    context: WorldGenerationContext,
+    upgrading: bool,
+    carvers: impl FnMut(ChunkPos) -> Result<&'a [Arc<WorldCarver>], E>,
+) -> Result<(), MaskGenerationError<E>> {
+    let (min, max) = mask_bounds(context, upgrading);
+    let mask = match mask {
+        Some(mask) => {
+            mask.reset(min, max).map_err(MaskGenerationError::Mask)?;
+            mask
+        }
+        None => mask.insert(CarvingMask::new(min, max).map_err(MaskGenerationError::Mask)?),
+    };
+    carve_mask(mask, world_seed, target, context, carvers)
+}
+fn mask_bounds(context: WorldGenerationContext, upgrading: bool) -> (i32, i32) {
     let min = context.min_y.wrapping_add(1);
     let max = context
         .min_y
         .wrapping_add(context.height)
         .wrapping_sub(1)
         .wrapping_sub(if upgrading { 0 } else { 7 });
-    let mut mask = CarvingMask::new(min, max).map_err(MaskGenerationError::Mask)?;
+    (min, max)
+}
+fn carve_mask<'a, E>(
+    mask: &mut CarvingMask,
+    world_seed: i64,
+    target: ChunkPos,
+    context: WorldGenerationContext,
+    mut carvers: impl FnMut(ChunkPos) -> Result<&'a [Arc<WorldCarver>], E>,
+) -> Result<(), MaskGenerationError<E>> {
     for dx in -8..=8 {
         for dz in -8..=8 {
             let origin = ChunkPos::new(target.x.wrapping_add(dx), target.z.wrapping_add(dz));
@@ -185,13 +218,13 @@ pub fn generate_carving_mask<'a, E>(
                     large_feature_random(world_seed.wrapping_add(index as i64), origin);
                 if carver.is_start_chunk(&mut random) {
                     carver
-                        .carve(context, &mut random, target, origin, &mut mask)
+                        .carve(context, &mut random, target, origin, mask)
                         .map_err(MaskGenerationError::Carver)?;
                 }
             }
         }
     }
-    Ok(mask)
+    Ok(())
 }
 /// The legacy `WorldgenRandom.setLargeFeatureSeed` stream used by carving.
 pub fn large_feature_random(seed: i64, origin: ChunkPos) -> LegacyRandom {

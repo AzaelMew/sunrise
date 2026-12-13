@@ -343,15 +343,7 @@ impl ServerGame<'_> {
         if !griefing && !self.grief_hooked() {
             return;
         }
-        let keys: Vec<EntityKey> = lp
-            .common
-            .lv
-            .bodies
-            .mobs
-            .iter()
-            .filter(|(_, m)| m.species() == Species::Piglin)
-            .map(|(key, _)| key)
-            .collect();
+        let keys: Vec<EntityKey> = lp.common.lv.bodies.mobs.species_keys(Species::Piglin);
         for key in keys {
             let Some((m, base)) = piglin_row(lp, key) else {
                 continue;
@@ -788,15 +780,7 @@ impl ServerGame<'_> {
             .ui
             .rules
             .bool_at(sunrise_game_data::gamerules::vanilla::UNIVERSAL_ANGER);
-        let keys: Vec<EntityKey> = lp
-            .common
-            .lv
-            .bodies
-            .mobs
-            .iter()
-            .filter(|(_, m)| m.species() == Species::Piglin)
-            .map(|(key, _)| key)
-            .collect();
+        let keys: Vec<EntityKey> = lp.common.lv.bodies.mobs.species_keys(Species::Piglin);
         // The target hook may remove mobs, so each key is looked up again.
         for key in keys {
             let Some((m, base)) = piglin_row(lp, key) else {

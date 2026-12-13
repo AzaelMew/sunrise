@@ -814,7 +814,7 @@ impl SpawnLevel for super::MobWorld<'_> {
             .is_none_or(|border| border.is_within_bounds(f64::from(x), f64::from(z), 0.0))
     }
     fn state(&self, x: i32, y: i32, z: i32) -> BlockStateId {
-        self.world.block(x, y, z)
+        self.block_at(x, y, z)
     }
     fn facts(&self) -> &BlockFacts {
         self.facts
@@ -826,13 +826,13 @@ impl SpawnLevel for super::MobWorld<'_> {
         self.has_tag(tag, block)
     }
     fn biome_tag(&self, tag: &str, x: i32, y: i32, z: i32) -> bool {
-        self.spawn_biome_tag(tag, self.world.noise_biome(x, y, z))
+        self.spawn_biome_tag(tag, self.noise_biome_at(x, y, z))
     }
     fn sky_light(&self, x: i32, y: i32, z: i32) -> i32 {
         i32::from(super::MobWorld::sky_light(self, BlockPos::new(x, y, z)))
     }
     fn block_light(&self, x: i32, y: i32, z: i32) -> i32 {
-        spawn_block_light(self.world.light(x, y, z))
+        spawn_block_light(self.light_at(x, y, z))
     }
     fn sky_darken(&self) -> i32 {
         super::MobWorld::sky_darken(self)
@@ -844,7 +844,7 @@ impl SpawnLevel for super::MobWorld<'_> {
         self.sea_level
     }
     fn world_surface(&self, x: i32, z: i32) -> i32 {
-        self.spawn_world_surface(x, z, self.world.chunk_at(x >> 4, z >> 4))
+        self.spawn_world_surface(x, z, self.chunk_at(x >> 4, z >> 4))
     }
     fn peaceful(&self) -> bool {
         self.difficulty.effective == 0.0
