@@ -500,16 +500,17 @@ fn next_column_id() -> u64 {
         .expect("column ids exhausted")
 }
 
-/// Ends a mutable visit for its observer on every exit, an unwinding visitor included.
+/// Ends a mutable visit for its observer on every exit once armed, an unwinding visitor included.
 struct VisitEnd<'a, T> {
-    observer: Option<&'a mut (dyn ColumnObserver<T> + 'static)>,
+    observer: &'a mut (dyn ColumnObserver<T> + 'static),
     values: &'a mut [T],
+    armed: bool,
 }
 
 impl<T> Drop for VisitEnd<'_, T> {
     fn drop(&mut self) {
-        if let Some(observer) = self.observer.as_deref_mut() {
-            observer.on_visit_end(self.values);
+        if self.armed {
+            self.observer.on_visit_end(self.values);
         }
     }
 }
@@ -730,19 +731,20 @@ impl<T> SlotColumn<T> {
         };
         observer.on_settle(&self.values);
         let mut end = VisitEnd {
-            observer: Some(observer),
+            observer,
             values: &mut self.values,
+            armed: false,
         };
-        let slots = end
+        let Some(slots) = end
             .observer
-            .as_deref_mut()
-            .and_then(|observer| observer.as_any_mut().downcast_mut::<O>())
-            .and_then(slots_of);
-        let Some(slots) = slots else {
-            end.observer = None;
+            .as_any_mut()
+            .downcast_mut::<O>()
+            .and_then(slots_of)
+        else {
             return false;
         };
         self.changes.advance(false, false);
+        end.armed = true;
         for &slot in slots {
             let dense_idx = slot as usize;
             let key = self.dense_keys[dense_idx];
@@ -1461,6 +1463,21 @@ mod tests {
             col.changes().write_rev(),
             RevisionStamp::new(writes.epoch, writes.rev + 2)
         );
+    }
+
+    #[test]
+    fn a_selector_panic_leaves_write_rev_and_observer_untouched() {
+        let mut col = observed(3);
+        let writes = col.changes().write_rev();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            col.visit_dense_slots_mut::<Recorder>(
+                |_| panic!("selector failed"),
+                |_, _| unreachable!(),
+            )
+        }));
+        assert!(outcome.is_err());
+        assert!(take_log(&mut col).is_empty());
+        assert_eq!(col.changes().write_rev(), writes);
     }
 
     #[test]

@@ -18,6 +18,10 @@ fn block_set_eq(
 
 impl crate::game::ServerGame<'_> {
     pub fn refresh_infiniburn(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        assert!(
+            self.common.transactions.is_empty(),
+            "refresh_infiniburn must run at a settled boundary",
+        );
         let block_count = self.res.behaviours().table.block_count();
         let golem_heads = self.resolve_golem_heads();
         let active_infiniburn = self.resolve_level_infiniburn(self.dimension_type(lp));
@@ -200,6 +204,7 @@ mod tests {
     use super::*;
     use crate::game::native_entity_refs::tests::with_game;
     use crate::game::server_side::lan_entities::commit_next_entity_id;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
     use sunrise_core::geometry::Vec3;
     use sunrise_gameplay_common::game::boats_common::Boat;
@@ -281,6 +286,145 @@ mod tests {
                         .turn_changes()
                         .is_consumer_dirty(ConsumerId::WorldInputs, ChangeDomain::World)
                 );
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn refresh_infiniburn_panics_inside_active_storage_scope_without_mutating_state() {
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                game.server_items = Some(Arc::new(game.items().clone()));
+                game.refresh_infiniburn(lp);
+
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::WorldInputs);
+                game.server
+                    .levels
+                    .0
+                    .home_mut(Dim::Nether)
+                    .unwrap()
+                    .common
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::WorldInputs);
+
+                Arc::make_mut(game.server_items.as_mut().unwrap())
+                    .block_tags
+                    .insert(
+                        "sunrise:golem_heads".into(),
+                        ["minecraft:stone".to_owned()].into_iter().collect(),
+                    );
+
+                let active_infiniburn_before = lp.common.lv.world.infiniburn.clone().unwrap();
+                let active_golem_heads_before = lp.common.lv.world.golem_heads.clone().unwrap();
+                let active_world_stamp_before = lp
+                    .common
+                    .lv
+                    .store
+                    .turn_changes()
+                    .revisions()
+                    .stamp(ChangeDomain::World);
+                let active_events_before = lp
+                    .common
+                    .lv
+                    .store
+                    .turn_changes()
+                    .changes()
+                    .events()
+                    .to_vec();
+
+                let parked_common = &game.server.levels.0.home(Dim::Nether).unwrap().common;
+                let parked_infiniburn_before = parked_common.world.infiniburn.clone().unwrap();
+                let parked_golem_heads_before = parked_common.world.golem_heads.clone().unwrap();
+                let parked_world_stamp_before = parked_common
+                    .store
+                    .turn_changes()
+                    .revisions()
+                    .stamp(ChangeDomain::World);
+                let parked_events_before = parked_common
+                    .store
+                    .turn_changes()
+                    .changes()
+                    .events()
+                    .to_vec();
+
+                let assert_unchanged =
+                    |game: &crate::game::ServerGame<'_>,
+                     lp: &crate::game::server_side::ServerTurn| {
+                        assert!(Arc::ptr_eq(
+                            lp.common.lv.world.infiniburn.as_ref().unwrap(),
+                            &active_infiniburn_before,
+                        ));
+                        assert!(Arc::ptr_eq(
+                            lp.common.lv.world.golem_heads.as_ref().unwrap(),
+                            &active_golem_heads_before,
+                        ));
+                        let active_changes = lp.common.lv.store.turn_changes();
+                        assert_eq!(
+                            active_changes.revisions().stamp(ChangeDomain::World),
+                            active_world_stamp_before,
+                        );
+                        assert_eq!(
+                            active_changes.changes().events(),
+                            active_events_before.as_slice(),
+                        );
+                        assert!(
+                            !active_changes
+                                .is_consumer_dirty(ConsumerId::WorldInputs, ChangeDomain::World)
+                        );
+
+                        let parked = &game.server.levels.0.home(Dim::Nether).unwrap().common;
+                        assert!(Arc::ptr_eq(
+                            parked.world.infiniburn.as_ref().unwrap(),
+                            &parked_infiniburn_before,
+                        ));
+                        assert!(Arc::ptr_eq(
+                            parked.world.golem_heads.as_ref().unwrap(),
+                            &parked_golem_heads_before,
+                        ));
+                        let parked_changes = parked.store.turn_changes();
+                        assert_eq!(
+                            parked_changes.revisions().stamp(ChangeDomain::World),
+                            parked_world_stamp_before,
+                        );
+                        assert_eq!(
+                            parked_changes.changes().events(),
+                            parked_events_before.as_slice(),
+                        );
+                        assert!(
+                            !parked_changes
+                                .is_consumer_dirty(ConsumerId::WorldInputs, ChangeDomain::World)
+                        );
+                    };
+
+                game.storage_scope(lp, |game, lp, _| {
+                    assert!(!game.common.transactions.is_empty());
+                    let payload = catch_unwind(AssertUnwindSafe(|| {
+                        game.refresh_infiniburn(lp);
+                    }))
+                    .expect_err("refresh_infiniburn must panic inside an active storage_scope");
+                    let message = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("");
+                    assert!(
+                        message.contains("refresh_infiniburn must run at a settled boundary"),
+                        "unexpected panic payload: {message:?}",
+                    );
+                    assert_unchanged(game, lp);
+                    ((), false)
+                });
+
+                assert!(game.common.transactions.is_empty());
+                assert_unchanged(game, lp);
             });
         });
     }

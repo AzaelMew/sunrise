@@ -269,9 +269,15 @@ impl ServerGame<'_> {
     ) {
         let holder = b.leash;
         let old_holder = holder.and_then(|h| self.leash_holder_occupant(lp, h, b.leash_player));
+        let key = boat_store_key_by_id(lp, id);
+        if holder.is_some()
+            && let Some(key) = key
+        {
+            self.journal_boat_snapshot(lp, key, b);
+        }
         let at = Self::take_boat_leash(b, pos, drop);
         if holder.is_some()
-            && let Some(key) = boat_store_key_by_id(lp, id)
+            && let Some(key) = key
         {
             stamp_boat_leash_change(lp, key, old_holder, None);
         }
@@ -301,6 +307,9 @@ impl ServerGame<'_> {
             return;
         };
         let old_holder = holder.and_then(|h| self.leash_holder_occupant(lp, h, player));
+        if holder.is_some() {
+            self.journal_boat(lp, key);
+        }
         let Some(boat) = lp.common.lv.bodies.boats.get_mut(key) else {
             return;
         };
@@ -323,17 +332,20 @@ impl ServerGame<'_> {
         let Some((id, pos)) = boat_at(lp, key) else {
             return;
         };
-        let Some((holder, player)) = lp
+        let Some((holder, player, has_pending)) = lp
             .common
             .lv
             .bodies
             .boats
             .get(key)
-            .map(|b| (b.leash, b.leash_player))
+            .map(|b| (b.leash, b.leash_player, b.leash_pending.is_some()))
         else {
             return;
         };
         let old_holder = holder.and_then(|h| self.leash_holder_occupant(lp, h, player));
+        if holder.is_some() || has_pending {
+            self.journal_boat(lp, key);
+        }
         let Some(b) = lp.common.lv.bodies.boats.get_mut(key) else {
             return;
         };
@@ -373,13 +385,17 @@ impl ServerGame<'_> {
         pos: Vec3,
         vel: &mut Vec3,
     ) {
+        if !self.common.transactions.is_empty()
+            && let Some(key) = boat_store_key_by_id(lp, id)
+        {
+            self.journal_boat_snapshot(lp, key, b);
+        }
         b.age += 1;
         if let Some(pending) = b.leash_pending {
-            let had_leash = b.leash;
-            let old_holder =
-                had_leash.and_then(|h| self.leash_holder_occupant(lp, h, b.leash_player));
+            let had = (b.leash, b.leash_player, b.leash_pending);
+            let old_holder = had.0.and_then(|h| self.leash_holder_occupant(lp, h, had.1));
             self.restore_boat_leash(lp, b, pos, pending);
-            if b.leash != had_leash
+            if (b.leash, b.leash_player, b.leash_pending) != had
                 && let Some(key) = boat_store_key_by_id(lp, id)
             {
                 let new_holder = b
@@ -699,6 +715,7 @@ impl ServerGame<'_> {
                 .boats
                 .get(key)
                 .and_then(|b| self.leash_holder_occupant(lp, b.leash?, b.leash_player));
+            self.journal_boat(lp, key);
             if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
                 b.leash = Some(to);
                 b.leash_knot_id = knot_id;
@@ -723,9 +740,11 @@ impl ServerGame<'_> {
         let new_holder = self.leash_holder_occupant(lp, Holder::Player, Some(me));
         let mut any = false;
         for key in self.boats_on(lp, Holder::Knot(knot)) {
-            if self.boat_can_attach(lp, key, player)
-                && let Some(b) = lp.common.lv.bodies.boats.get_mut(key)
-            {
+            if !self.boat_can_attach(lp, key, player) {
+                continue;
+            }
+            self.journal_boat(lp, key);
+            if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
                 b.leash = Some(Holder::Player);
                 b.leash_player = Some(me);
                 stamp_boat_leash_change(lp, key, old_holder, new_holder);
@@ -848,6 +867,7 @@ impl ServerGame<'_> {
             if self.boat_can_attach(lp, key, player) {
                 self.release_stored_boat_leash(lp, key, true);
                 let player_uuid = self.acting_player_uuid(lp);
+                self.journal_boat(lp, key);
                 let Some(b) = lp.common.lv.bodies.boats.get_mut(key) else {
                     return true;
                 };
@@ -910,5 +930,144 @@ pub(in crate::game) mod tests {
     fn distances_are_euclidean() {
         let d = distance(Vec3::new(0.0, 0.0, 0.0), Vec3::new(3.0, 4.0, 0.0));
         assert!((d - 5.0).abs() < 1e-12);
+    }
+
+    fn spawn_boat(
+        game: &mut ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+        at: Vec3,
+    ) -> (u32, EntityKey) {
+        let boat = Boat::new("oak".into(), at, 0.0);
+        let id = crate::game::server_side::lan_entities::commit_next_entity_id(
+            &mut game.server.next_entity,
+        );
+        let base = EntityBase::new(
+            mod_api::EntityId::new(id).unwrap(),
+            boat.kind(),
+            [0, 0, 0, id as i32],
+            at,
+            sunrise_sim::store::base::DEFAULT_MAX_AIR,
+        );
+        let key = game.admit_new_boat(lp, base, sunrise_sim::store::cold::ColdBase::new(), boat);
+        (id, key)
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn expiring_saved_boat_leash_stamps_boat_domain() {
+        use sunrise_sim::store::occupant::ServerOccupant;
+        use sunrise_sim::turn_changes::{ChangeDomain, ConsumerId};
+
+        crate::game::native_entity_refs::tests::with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let (boat_id, boat_key) = spawn_boat(game, lp, Vec3::new(0.5, 64.0, 0.5));
+                {
+                    let boat = lp.common.lv.bodies.boats.get_mut(boat_key).unwrap();
+                    boat.age = 100;
+                    boat.leash_pending = Some(Pending::Uuid([1, 2, 3, 4]));
+                }
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                let boat_before = lp
+                    .common
+                    .lv
+                    .store
+                    .turn_changes()
+                    .revisions()
+                    .stamp(ChangeDomain::Boat);
+
+                let mut boat = lp.common.lv.bodies.boats.remove(boat_key).unwrap();
+                let pos = lp.common.lv.store.base(boat_key).unwrap().position();
+                let mut vel = Vec3::new(0.0, 0.0, 0.0);
+                game.tick_boat_leash(lp, boat_id, &mut boat, pos, &mut vel);
+                assert!(boat.leash.is_none());
+                assert!(boat.leash_pending.is_none());
+                lp.common.lv.bodies.boats.insert(boat_key, boat);
+
+                let feed = lp.common.lv.store.turn_changes();
+                assert_ne!(feed.revisions().stamp(ChangeDomain::Boat), boat_before);
+                assert!(feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat));
+                assert!(feed.pending_for(ConsumerId::Seen).iter().any(|change| {
+                    change.occupant == ServerOccupant::Entity(boat_key)
+                        && change.new_domain == ChangeDomain::Boat
+                }));
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn aborted_transaction_rolls_back_boat_leash_mutations() {
+        use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
+        use sunrise_sim::turn_changes::{ChangeDomain, ConsumerId};
+
+        crate::game::native_entity_refs::tests::with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let (boat_id, boat_key) = spawn_boat(game, lp, Vec3::new(0.5, 64.0, 0.5));
+                let (holder_id, _) = spawn_boat(game, lp, Vec3::new(3.5, 64.0, 0.5));
+                lp.common.lv.bodies.boats.get_mut(boat_key).unwrap().leash =
+                    Some(Holder::Boat(holder_id));
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                let boat_before = lp
+                    .common
+                    .lv
+                    .store
+                    .turn_changes()
+                    .revisions()
+                    .stamp(ChangeDomain::Boat);
+
+                game.storage_scope(lp, |game, lp, _| {
+                    game.release_stored_boat_leash(lp, boat_key, false);
+                    assert!(
+                        lp.common
+                            .lv
+                            .bodies
+                            .boats
+                            .get(boat_key)
+                            .unwrap()
+                            .leash
+                            .is_none()
+                    );
+                    ((), false)
+                });
+                assert_eq!(
+                    lp.common.lv.bodies.boats.get(boat_key).unwrap().leash,
+                    Some(Holder::Boat(holder_id))
+                );
+                let feed = lp.common.lv.store.turn_changes();
+                assert_eq!(feed.revisions().stamp(ChangeDomain::Boat), boat_before);
+                assert!(!feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat));
+
+                let pending = Some(Pending::Uuid([1, 2, 3, 4]));
+                {
+                    let boat = lp.common.lv.bodies.boats.get_mut(boat_key).unwrap();
+                    boat.leash = None;
+                    boat.age = 100;
+                    boat.leash_pending = pending;
+                }
+                game.storage_scope(lp, |game, lp, _| {
+                    let mut boat = lp.common.lv.bodies.boats.remove(boat_key).unwrap();
+                    let pos = lp.common.lv.store.base(boat_key).unwrap().position();
+                    let mut vel = Vec3::new(0.0, 0.0, 0.0);
+                    game.tick_boat_leash(lp, boat_id, &mut boat, pos, &mut vel);
+                    assert!(boat.leash_pending.is_none());
+                    lp.common.lv.bodies.boats.insert(boat_key, boat);
+                    ((), false)
+                });
+                let restored = lp.common.lv.bodies.boats.get(boat_key).unwrap();
+                assert_eq!(restored.age, 100);
+                assert_eq!(restored.leash_pending, pending);
+                let feed = lp.common.lv.store.turn_changes();
+                assert_eq!(feed.revisions().stamp(ChangeDomain::Boat), boat_before);
+                assert!(!feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat));
+            });
+        });
     }
 }

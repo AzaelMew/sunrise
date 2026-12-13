@@ -626,6 +626,7 @@ impl crate::game::ServerGame<'_> {
                 };
                 let old_holder =
                     old.and_then(|prev| self.leash_holder_occupant(lp, prev, old_player));
+                self.journal_boat(lp, key);
                 if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
                     b.leash = Some(holder);
                     b.leash_knot_id = knot_id;
@@ -1167,15 +1168,18 @@ impl crate::game::ServerGame<'_> {
             }
             let knot_holder = knot_key_at(lp, knot_pos).map(ServerOccupant::Entity);
             for key in self.boats_on(lp, Holder::Knot(knot_pos)) {
-                let updated = if let Some(b) = lp.common.lv.bodies.boats.get_mut(key)
-                    && b.leash_knot_id.is_none()
-                {
-                    b.leash_knot_id = Some(knot_id);
-                    true
-                } else {
-                    false
-                };
-                if updated {
+                let needs_knot_id = lp
+                    .common
+                    .lv
+                    .bodies
+                    .boats
+                    .get(key)
+                    .is_some_and(|b| b.leash_knot_id.is_none());
+                if needs_knot_id {
+                    self.journal_boat(lp, key);
+                    if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
+                        b.leash_knot_id = Some(knot_id);
+                    }
                     stamp_boat_leash_change(lp, key, None, knot_holder);
                 }
             }
@@ -1222,6 +1226,7 @@ mod boat_leash_change_tests {
     use crate::game::native_entity_refs::tests::with_game;
     use crate::game::server_side::lan_entities::commit_next_entity_id;
     use sunrise_gameplay_common::game::boats_common::Boat;
+    use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
     use sunrise_sim::store::occupant::ServerOccupant;
     use sunrise_sim::turn_changes::{ChangeDomain, ConsumerId};
 
@@ -1427,6 +1432,90 @@ mod boat_leash_change_tests {
                 let restored = boat_stamps(lp);
                 assert!(restored.contains(&ServerOccupant::Entity(boat_key)));
                 assert!(restored.contains(&ServerOccupant::Entity(holder_key)));
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn boat_leash_set_leash_aborts_and_commits_inside_storage_scope() {
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                let (boat_id, boat_key) = spawn_boat(game, lp, Vec3::new(0.5, 64.0, 0.5));
+                let (holder_a_id, holder_a_key) = spawn_boat(game, lp, Vec3::new(3.5, 64.0, 0.5));
+                let (holder_b_id, holder_b_key) = spawn_boat(game, lp, Vec3::new(6.5, 64.0, 0.5));
+                assert!(game.set_leash(lp, Target::Boat(boat_id), Holder::Boat(holder_a_id), None));
+                lp.common
+                    .lv
+                    .bodies
+                    .boats
+                    .get_mut(boat_key)
+                    .unwrap()
+                    .leash_pending = Some(leash::Pending::Uuid([1, 2, 3, 4]));
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+
+                let boat_before = {
+                    let b = lp.common.lv.bodies.boats.get(boat_key).unwrap();
+                    (b.leash, b.leash_pending, b.leash_player)
+                };
+                let feed = lp.common.lv.store.turn_changes();
+                let stamp_before = feed.revisions().stamp(ChangeDomain::Boat);
+                let events_before = feed.changes().events().len();
+
+                game.storage_scope(lp, |game, lp, _| {
+                    assert!(game.set_leash(
+                        lp,
+                        Target::Boat(boat_id),
+                        Holder::Boat(holder_b_id),
+                        None
+                    ));
+                    assert!(lp.common.lv.store.journal().is_open());
+                    ((), false)
+                });
+                let boat_after_abort = {
+                    let b = lp.common.lv.bodies.boats.get(boat_key).unwrap();
+                    (b.leash, b.leash_pending, b.leash_player)
+                };
+                assert_eq!(boat_after_abort, boat_before);
+                let feed = lp.common.lv.store.turn_changes();
+                assert_eq!(feed.revisions().stamp(ChangeDomain::Boat), stamp_before);
+                assert_eq!(feed.changes().events().len(), events_before);
+                assert!(!feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat));
+
+                game.storage_scope(lp, |game, lp, _| {
+                    assert!(game.set_leash(
+                        lp,
+                        Target::Boat(boat_id),
+                        Holder::Boat(holder_b_id),
+                        None
+                    ));
+                    ((), true)
+                });
+                let boat_after_commit = {
+                    let b = lp.common.lv.bodies.boats.get(boat_key).unwrap();
+                    (b.leash, b.leash_pending, b.leash_player)
+                };
+                assert_eq!(
+                    boat_after_commit,
+                    (Some(Holder::Boat(holder_b_id)), None, None)
+                );
+                let feed = lp.common.lv.store.turn_changes();
+                assert_ne!(feed.revisions().stamp(ChangeDomain::Boat), stamp_before);
+                assert!(feed.changes().events().len() > events_before);
+                assert!(feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat));
+                let stamped: Vec<_> = feed
+                    .pending_for(ConsumerId::Seen)
+                    .iter()
+                    .filter(|c| c.new_domain == ChangeDomain::Boat)
+                    .map(|c| c.occupant)
+                    .collect();
+                assert!(stamped.contains(&ServerOccupant::Entity(boat_key)));
+                assert!(stamped.contains(&ServerOccupant::Entity(holder_a_key)));
+                assert!(stamped.contains(&ServerOccupant::Entity(holder_b_key)));
             });
         });
     }

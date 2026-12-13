@@ -795,6 +795,40 @@ mod tests {
     }
 
     #[test]
+    fn a_selector_panic_does_not_end_the_visit_or_advance_write_rev() {
+        let mut col = indexed(&[Species::Panda]);
+        let rebuilds = col.ensure_species_index().rebuild_count();
+        let writes_before = col.changes().write_rev();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            col.visit_dense_slots_mut::<SpeciesIndex>(
+                |idx| {
+                    let _ = idx.visit_slots(Species::Panda);
+                    panic!("selector failed");
+                },
+                |_, _| unreachable!(),
+            )
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(col.changes().write_rev(), writes_before);
+        let detached = col.observer_ref::<SpeciesIndex>().unwrap().clone();
+        assert!(!detached.matches_column(&col));
+        assert_eq!(col.species_slots(Species::Panda), None);
+        *col.get_mut(key(0)).unwrap() = mob(Species::Villager);
+        assert!(!detached.matches_column(&col));
+        col.ensure_species_index();
+        assert_eq!(col.species_slots(Species::Panda), Some(&[][..]));
+        assert_eq!(col.species_slots(Species::Villager), Some(&[0][..]));
+        assert!(
+            col.observer_ref::<SpeciesIndex>()
+                .unwrap()
+                .matches_column(&col)
+        );
+        assert_eq!(col.ensure_species_index().rebuild_count(), rebuilds);
+        assert!(!detached.matches_column(&col));
+        assert_agrees(&mut col);
+    }
+
+    #[test]
     fn settling_mid_visit_reconciles_the_visited_bucket() {
         let col = indexed(&[Species::Panda, Species::Fox, Species::Panda]);
         let mut index = col.observer_ref::<SpeciesIndex>().unwrap().clone();

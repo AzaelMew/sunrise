@@ -61,12 +61,18 @@ pub struct ScoreState {
     rev_base: u64,
 }
 
+/// Scoreboard transaction frames parked while a suspension runs outside them.
+#[must_use = "the suspended scoreboard frames stay parked until they are resumed"]
+pub struct SuspendedScoreFrames(Vec<ScoreFrame>);
+
 /// The board team steps an open transaction made, counted in board revision differences so a wrap costs nothing.
 struct ScoreFrame {
     /// The board team revision this frame counts its own steps from.
     start_board_rev: u64,
     /// Steps counted before `start_board_rev`: its own earlier ones and those of its committed children.
     accumulated: u128,
+    /// Whether this frame or a committed child replaced the whole board.
+    replaced: bool,
 }
 
 impl ScoreFrame {
@@ -94,15 +100,17 @@ impl ScoreState {
         self.rollback_revision.stamp()
     }
 
-    /// Installs `board` in place of the current one and opens a new team revision epoch; open frames count on from it.
+    /// Installs `board` in place of the current one, deferring the new team revision epoch while a transaction is open.
     pub fn replace_board(&mut self, board: Scoreboard) {
         self.board = board;
-        self.committed_team_revision.reset_epoch();
         let now = self.board_rev();
-        self.committed_board_team_rev = now;
-        for frame in &mut self.tx_frames {
-            frame.start_board_rev = now;
-            frame.accumulated = 0;
+        if let Some(top) = self.tx_frames.last_mut() {
+            top.replaced = true;
+            top.start_board_rev = now;
+            top.accumulated = 0;
+        } else {
+            self.committed_team_revision.reset_epoch();
+            self.committed_board_team_rev = now;
         }
     }
 
@@ -134,6 +142,7 @@ impl ScoreState {
         self.tx_frames.push(ScoreFrame {
             start_board_rev: now,
             accumulated: 0,
+            replaced: false,
         });
     }
 
@@ -145,7 +154,7 @@ impl ScoreState {
             return;
         };
         frame.take_steps(now);
-        self.hand_up(frame.accumulated, now);
+        self.hand_up(frame.replaced, frame.accumulated, now);
     }
 
     /// The innermost transaction aborts; with the board it `saved`, every step it made is discarded with the board.
@@ -159,17 +168,71 @@ impl ScoreState {
         self.rollback_revision.bump();
         self.tx_frames.pop();
         let now = self.board_rev();
-        self.hand_up(0, now);
+        self.hand_up(false, 0, now);
     }
 
-    /// Gives a closed frame's kept `steps` to its parent, which counts on from `now`, or folds them at the root.
-    fn hand_up(&mut self, steps: u128, now: u64) {
+    /// Parks every open transaction frame so writes inside a suspension settle immediately.
+    pub fn suspend_frames(&mut self) -> SuspendedScoreFrames {
+        let now = self.board_rev();
+        match self.tx_frames.last_mut() {
+            Some(top) => {
+                top.take_steps(now);
+                self.committed_board_team_rev = now;
+            }
+            None => self.settle_at_rest(),
+        }
+        SuspendedScoreFrames(std::mem::take(&mut self.tx_frames))
+    }
+
+    /// Restores parked frames after a suspension whose own stack is empty again.
+    pub fn resume_frames(&mut self, mut parked: SuspendedScoreFrames) {
+        self.settle_at_rest();
+        let now = self.board_rev();
+        if let Some(top) = parked.0.last_mut() {
+            top.start_board_rev = now;
+        }
+        self.tx_frames = parked.0;
+    }
+
+    /// Restores parked frames, nesting any frames left open inside the suspension on top.
+    pub fn resume_frames_extending(&mut self, parked: SuspendedScoreFrames) {
+        if self.tx_frames.is_empty() {
+            self.resume_frames(parked);
+            return;
+        }
+        let inner = std::mem::replace(&mut self.tx_frames, parked.0);
+        self.tx_frames.extend(inner);
+    }
+
+    /// Truncates open frames during panic recovery so score frames never outlive transaction frames.
+    pub fn truncate_frames(&mut self, len: usize) {
+        if self.tx_frames.len() > len {
+            self.tx_frames.truncate(len);
+            let now = self.board_rev();
+            if let Some(top) = self.tx_frames.last_mut() {
+                top.start_board_rev = now;
+            } else {
+                self.committed_board_team_rev = now;
+            }
+        }
+    }
+
+    /// Gives a closed frame's kept `replaced` flag and `steps` to its parent, or folds them at the root.
+    fn hand_up(&mut self, replaced: bool, steps: u128, now: u64) {
         match self.tx_frames.last_mut() {
             Some(parent) => {
-                parent.accumulated = parent.accumulated.saturating_add(steps);
+                if replaced {
+                    parent.replaced = true;
+                    parent.accumulated = steps;
+                } else {
+                    parent.accumulated = parent.accumulated.saturating_add(steps);
+                }
                 parent.start_board_rev = now;
             }
             None => {
+                if replaced {
+                    self.committed_team_revision.reset_epoch();
+                }
                 self.fold(steps);
                 self.committed_board_team_rev = now;
             }
@@ -624,5 +687,157 @@ mod tests {
         assert_eq!(score.team_revision(), advanced(team, 1 + joined));
         assert!(score.board.team("green").is_none());
         assert!(score.board.players_team("Alex").is_some());
+    }
+
+    #[test]
+    fn suspended_at_rest_and_root_committed_edits_advance_immediately_and_survive_outer_abort() {
+        let mut score = settled_with_team();
+        let (team, rollback) = (score.team_revision(), score.rollback_revision());
+        score.open_frame();
+        let outer = saved(&score);
+        score.board.add_team("outer_uncommitted");
+        assert_eq!(score.team_revision(), team);
+
+        let parked = score.suspend_frames();
+        assert_eq!(score.team_revision(), team);
+
+        score.board.add_team("suspended_at_rest");
+        let after_at_rest = score.team_revision();
+        assert_eq!(after_at_rest, advanced(team, 1));
+
+        score.open_frame();
+        score.board.add_team("suspended_committed");
+        assert_eq!(score.team_revision(), after_at_rest);
+        score.commit_frame();
+        let after_commit = score.team_revision();
+        assert_eq!(after_commit, advanced(after_at_rest, 1));
+
+        score.resume_frames(parked);
+        assert_eq!(score.team_revision(), after_commit);
+        score.abort_frame(outer);
+        assert_eq!(score.team_revision(), after_commit);
+        score.settle_at_rest();
+        assert_eq!(score.team_revision(), after_commit);
+        assert!(score.rollback_revision() > rollback);
+    }
+
+    #[test]
+    fn suspended_at_rest_edit_and_outer_commit_keep_both_step_counts() {
+        let mut score = settled_with_team();
+        let team = score.team_revision();
+        score.open_frame();
+        score.board.add_team("outer_before");
+        let parked = score.suspend_frames();
+        score.board.add_team("suspended_edit");
+        let during = score.team_revision();
+        assert_eq!(during, advanced(team, 1));
+        score.resume_frames(parked);
+        assert_eq!(score.team_revision(), during);
+        score.board.add_team("outer_after");
+        assert_eq!(score.team_revision(), during);
+        score.commit_frame();
+        assert_eq!(score.team_revision(), advanced(during, 2));
+    }
+
+    #[test]
+    fn suspend_at_rest_preserves_unsettled_team_edits() {
+        let mut score = settled_with_team();
+        score.board.add_team("blue");
+        let before = score.team_revision();
+        let parked = score.suspend_frames();
+        assert_eq!(score.team_revision(), before);
+        score.resume_frames(parked);
+        assert_eq!(score.team_revision(), before);
+    }
+
+    #[test]
+    fn resume_frames_extending_and_truncate_frames_keep_stack_aligned() {
+        let mut score = settled_with_team();
+        let team = score.team_revision();
+        score.open_frame();
+        score.board.add_team("outer");
+        let parked = score.suspend_frames();
+        score.open_frame();
+        score.board.add_team("inner");
+        score.resume_frames_extending(parked);
+        score.commit_frame();
+        assert_eq!(score.team_revision(), team);
+        score.commit_frame();
+        let after = score.team_revision();
+        assert_eq!(after, advanced(team, 2));
+
+        score.open_frame();
+        score.board.add_team("orphaned");
+        score.truncate_frames(0);
+        assert_eq!(score.team_revision(), after);
+        score.board.add_team("post_truncate");
+        assert_eq!(score.team_revision(), advanced(after, 1));
+    }
+
+    #[test]
+    fn in_frame_replace_board_abort_leaves_committed_team_revision_unchanged() {
+        let mut score = settled_with_team();
+        let (team, rollback) = (score.team_revision(), score.rollback_revision());
+        score.open_frame();
+        let root = saved(&score);
+        score.replace_board(Scoreboard::default());
+        score.board.add_team("fresh");
+        assert_eq!(score.team_revision(), team);
+        score.abort_frame(root);
+        assert_eq!(score.team_revision(), team);
+        score.settle_at_rest();
+        assert_eq!(score.team_revision(), team);
+        assert!(score.rollback_revision() > rollback);
+        assert!(score.board.team("red").is_some());
+        assert!(score.board.team("fresh").is_none());
+
+        score.open_frame();
+        let outer = saved(&score);
+        score.open_frame();
+        score.replace_board(Scoreboard::default());
+        score.board.add_team("nested_fresh");
+        score.commit_frame();
+        assert_eq!(score.team_revision(), team);
+        score.abort_frame(outer);
+        score.settle_at_rest();
+        assert_eq!(score.team_revision(), team);
+        assert!(score.board.team("red").is_some());
+        assert!(score.board.team("nested_fresh").is_none());
+    }
+
+    #[test]
+    fn in_frame_replace_board_commit_opens_new_epoch_at_root() {
+        let mut score = settled_with_team();
+        let team = score.team_revision();
+        score.open_frame();
+        score.replace_board(Scoreboard::default());
+        score.board.add_team("fresh");
+        assert_eq!(score.team_revision(), team);
+        score.commit_frame();
+        let after_root = score.team_revision();
+        assert_eq!(after_root, RevisionStamp::new(team.epoch + 1, 1));
+        assert!(after_root > team);
+
+        score.open_frame();
+        score.board.add_team("outer_pre");
+        score.open_frame();
+        score.replace_board(Scoreboard::default());
+        score.board.add_team("nested_fresh");
+        score.commit_frame();
+        assert_eq!(score.team_revision(), after_root);
+        score.board.add_team("outer_post");
+        score.commit_frame();
+        let after_nested = score.team_revision();
+        assert_eq!(after_nested, RevisionStamp::new(after_root.epoch + 1, 2));
+        assert!(after_nested > after_root);
+
+        score.open_frame();
+        score.replace_board(Scoreboard::default());
+        score.abort_frame(None);
+        let after_unjournaled = score.team_revision();
+        assert_eq!(
+            after_unjournaled,
+            RevisionStamp::new(after_nested.epoch + 1, 0)
+        );
     }
 }

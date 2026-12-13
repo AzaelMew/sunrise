@@ -31,7 +31,7 @@ use sunrise_sim::{
     lan::{PlayerData, PlayerPartsRef, PlayerRecords as _, guest::Guest},
     mobs::{Mob, MobSyncedWork},
     store::{
-        base::RemovalReason, classes_generated::LivingEntityC,
+        base::RemovalReason, classes_generated::LivingEntityC, key::EntityKey,
         level_lifetime::LevelRegistryPin as _, occupant::ServerOccupant,
     },
 };
@@ -996,6 +996,44 @@ impl crate::game::ServerGame<'_> {
             ..Affects::default()
         };
         self.admit_irrevocable_affects(lp, affects, true)
+    }
+
+    /// Keeps `key`'s boat body and opens the level's store journal scope on the first write in an open transaction.
+    #[allow(dead_code)]
+    pub(in crate::game) fn journal_boat(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) {
+        if self.common.transactions.is_empty() {
+            return;
+        }
+        self.ensure_host_store_scope(lp);
+        let level = LevelKey::of(&lp.common.lv);
+        if let Some(journal) = self.common.transactions.level_mut(level)
+            && !journal.boats.contains_key(&key)
+            && let Some(boat) = lp.common.lv.bodies.boats.get(key)
+        {
+            journal.boats.insert(key, boat.clone());
+        }
+    }
+
+    /// Keeps a borrowed `boat` snapshot and opens the level's store journal scope on the first write in an open transaction.
+    #[allow(dead_code)]
+    pub(in crate::game) fn journal_boat_snapshot(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        boat: &sunrise_gameplay_common::game::boats_common::Boat,
+    ) {
+        if self.common.transactions.is_empty() {
+            return;
+        }
+        self.ensure_host_store_scope(lp);
+        let level = LevelKey::of(&lp.common.lv);
+        if let Some(journal) = self.common.transactions.level_mut(level) {
+            journal.boats.entry(key).or_insert_with(|| boat.clone());
+        }
     }
 
     pub(in crate::game) fn journal_mob_health(
@@ -2293,6 +2331,11 @@ impl crate::game::ServerGame<'_> {
         for (key, kept) in journal.orbs.drain() {
             if let Some(orb) = level.bodies.orbs.get_mut(key) {
                 (orb.value, orb.count, orb.age) = kept;
+            }
+        }
+        for (key, boat) in journal.boats.drain(..) {
+            if let Some(slot) = level.bodies.boats.get_mut(key) {
+                *slot = boat;
             }
         }
         out

@@ -20,7 +20,12 @@ use sunrise_gameplay_common::game::entity_initialization_common::EntityInitializ
 use sunrise_gameplay_common::game::native_entity_refs_common::{store_family, store_kind_id};
 use sunrise_gameplay_common::game::resident_state::LevelBodies;
 use sunrise_sim::{
-    lan::{PlayerKey, player_record::PlayerBody, playerdata::uuid_ints, track::ConnIncarnation},
+    lan::{
+        PlayerKey,
+        player_record::PlayerBody,
+        playerdata::{ints_uuid, uuid_ints},
+        track::ConnIncarnation,
+    },
     mobs::leash::{Holder, Pending},
     store::{
         base::{EntityBase, RemovalReason, SyncedBase},
@@ -40,6 +45,7 @@ use sunrise_sim::{
         riding_authority::Side,
         synced::types::SlotPose,
     },
+    turn_changes::{ChangeDomain, ChangeReason},
 };
 
 pub(in crate::game) const DRAGON_PART_COUNT: usize = 8;
@@ -730,6 +736,16 @@ fn depart_boat(
         b.age = 0;
     }
     holder
+}
+
+/// Source-level occupant of an entity moved in `committed` when its wire id is no longer in the source store.
+fn committed_entity_source(committed: &CommittedTransfer, id: u32) -> Option<ServerOccupant> {
+    let id = EntityId::new(id)?;
+    committed
+        .nodes()
+        .iter()
+        .find(|node| node.source_actor == ActorRef::Entity(id))
+        .map(|node| node.source_occupant)
 }
 
 /// `Entity.removeAfterChangingDimensions` on a mob or boat leaving its level; the holder it released.
@@ -2528,6 +2544,7 @@ impl GameTransferSteps<'_, '_> {
         };
         let mut lifted = Vec::with_capacity(moves.len());
         let mut unleashed = Vec::new();
+        let mut player_boat_holders = Vec::new();
         let host_player = self.game.common.level.player_uuid;
         let batch_uuids: Vec<(u32, [i32; 4])> = committed
             .nodes()
@@ -2540,6 +2557,48 @@ impl GameTransferSteps<'_, '_> {
         if let Some(source) = level_side(&mut self.game.server.levels.0, self.lp, from) {
             for (&(src, _, old, _, family, _), carried) in moves.iter().zip(carried) {
                 let left = source.portals.entities.remove(&old).map(|s| s.cooldown);
+                if family == Family::Boat {
+                    let boat_occ = ServerOccupant::Entity(src);
+                    let old_holder = source.bodies.boats.get(src).and_then(|b| match b.leash? {
+                        Holder::Player => {
+                            if let Some(uuid) = b.leash_player.or(host_player) {
+                                player_boat_holders.push(uuid);
+                            }
+                            None
+                        }
+                        Holder::Mob(id) => EntityId::new(id)
+                            .and_then(|id| source.store.by_id(id))
+                            .and_then(ServerOccupant::entity_key)
+                            .filter(|&k| source.bodies.mobs.contains(k))
+                            .map(ServerOccupant::Entity)
+                            .or_else(|| committed_entity_source(committed, id)),
+                        Holder::Boat(id) => EntityId::new(id)
+                            .and_then(|id| source.store.by_id(id))
+                            .and_then(ServerOccupant::entity_key)
+                            .map(ServerOccupant::Entity)
+                            .or_else(|| committed_entity_source(committed, id)),
+                        Holder::Knot(fence) => source
+                            .bodies
+                            .knots
+                            .iter()
+                            .find(|(_, knot)| knot.fence == fence)
+                            .map(|(key, _)| ServerOccupant::Entity(key)),
+                    });
+                    source.store.note_change(
+                        ChangeDomain::Boat,
+                        ChangeReason::BoatUpdate,
+                        Some(boat_occ),
+                    );
+                    if let Some(holder) = old_holder
+                        && holder != boat_occ
+                    {
+                        source.store.note_change(
+                            ChangeDomain::Boat,
+                            ChangeReason::BoatUpdate,
+                            Some(holder),
+                        );
+                    }
+                }
                 let store = &*source.store;
                 let entity_uuid = |id: u32| {
                     batch_uuids
@@ -2564,6 +2623,42 @@ impl GameTransferSteps<'_, '_> {
         } else {
             log::error!("transfer source {from:?} closed before its bodies settled");
             return Vec::new();
+        }
+        if !player_boat_holders.is_empty() {
+            let holders: Vec<ServerOccupant> = player_boat_holders
+                .into_iter()
+                .filter_map(|uuid| {
+                    let raw = ints_uuid(uuid);
+                    self.game
+                        .server
+                        .levels
+                        .0
+                        .directory()
+                        .by_uuid(from.instance, raw)
+                        .filter(|occ| matches!(occ, ServerOccupant::Player(_)))
+                        .or_else(|| {
+                            committed
+                                .nodes()
+                                .iter()
+                                .find(|node| {
+                                    node.uuid == raw
+                                        && matches!(node.source_occupant, ServerOccupant::Player(_))
+                                })
+                                .map(|node| node.source_occupant)
+                        })
+                })
+                .collect();
+            if !holders.is_empty()
+                && let Some(source) = level_side(&mut self.game.server.levels.0, self.lp, from)
+            {
+                for holder in holders {
+                    source.store.note_change(
+                        ChangeDomain::Boat,
+                        ChangeReason::BoatUpdate,
+                        Some(holder),
+                    );
+                }
+            }
         }
         if !unleashed.is_empty() {
             let notified = dim_of(&self.game.server.levels.0, self.lp, from).and_then(|dim| {
@@ -2594,6 +2689,13 @@ impl GameTransferSteps<'_, '_> {
             {
                 if let Some(body) = body {
                     body.put(dest.bodies, dst);
+                }
+                if family == Family::Boat {
+                    dest.store.note_change(
+                        ChangeDomain::Boat,
+                        ChangeReason::BoatUpdate,
+                        Some(ServerOccupant::Entity(dst)),
+                    );
                 }
                 if let Some(base) = dest.store.base(dst) {
                     sync_settled_body_shadows(dest.bodies, family, dst, base);
@@ -3356,5 +3458,114 @@ mod tests {
         assert!(run.is_err());
         assert_eq!(unwound.transit.homes.home(body.key), before);
         assert_eq!(unwound.players.actor_revision(), actor);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn transferring_a_leashed_boat_stamps_boat_domain_on_source_and_dest() {
+        use crate::game::native_entity_refs::tests::{bind_local_player, with_game};
+        use crate::game::server_side::commands_common::Target;
+        use crate::game::server_side::lan_entities::commit_next_entity_id;
+        use sunrise_sim::store::base::DEFAULT_MAX_AIR;
+        use sunrise_sim::turn_changes::ConsumerId;
+
+        let spawn_boat = |game: &mut ServerGame<'_>, lp: &mut ServerTurn, at: Vec3| {
+            let boat = Boat::new("oak".into(), at, 0.0);
+            let id = commit_next_entity_id(&mut game.server.next_entity);
+            let base = EntityBase::new(
+                EntityId::new(id).unwrap(),
+                boat.kind(),
+                [0, 0, 0, id as i32],
+                at,
+                DEFAULT_MAX_AIR,
+            );
+            let key = game.admit_new_boat(lp, base, ColdBase::new(), boat);
+            (id, key)
+        };
+
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+
+                game.hold_console_body(
+                    lp,
+                    Box::new(sunrise_sim::motion::PlayerMotion::new(
+                        game.common.motion,
+                        Vec3::new(0.5, 64.0, 0.5),
+                    )),
+                );
+                let player_id = commit_next_entity_id(&mut game.server.next_entity);
+                bind_local_player(game, lp, player_id, 0x6c65_6164);
+                let uuid = game.acting_player_uuid(lp);
+                let player = game
+                    .acting_player_occupant(lp)
+                    .expect("the fixture player has a body");
+
+                let (boat_a_id, boat_a_key) = spawn_boat(game, lp, Vec3::new(0.5, 64.0, 0.5));
+                let (holder_id, holder_key) = spawn_boat(game, lp, Vec3::new(3.5, 64.0, 0.5));
+                let (boat_b_id, boat_b_key) = spawn_boat(game, lp, Vec3::new(6.5, 64.0, 0.5));
+                assert!(game.set_leash(lp, Target::Boat(boat_a_id), Holder::Boat(holder_id), None));
+                assert!(game.set_leash(lp, Target::Boat(boat_b_id), Holder::Player, Some(uuid)));
+
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+
+                assert!(game.teleport_to_level(
+                    lp,
+                    Target::Boat(boat_a_id),
+                    Dim::Nether,
+                    [1.5, 70.0, 1.5],
+                    None,
+                ));
+                assert!(game.teleport_to_level(
+                    lp,
+                    Target::Boat(boat_b_id),
+                    Dim::Nether,
+                    [4.5, 70.0, 1.5],
+                    None,
+                ));
+                game.drain_transfers(lp);
+
+                let source_stamps: Vec<ServerOccupant> = lp
+                    .common
+                    .lv
+                    .store
+                    .turn_changes()
+                    .pending_for(ConsumerId::Seen)
+                    .iter()
+                    .filter(|c| c.new_domain == ChangeDomain::Boat)
+                    .map(|c| c.occupant)
+                    .collect();
+                assert!(source_stamps.contains(&ServerOccupant::Entity(boat_a_key)));
+                assert!(source_stamps.contains(&ServerOccupant::Entity(holder_key)));
+                assert!(source_stamps.contains(&ServerOccupant::Entity(boat_b_key)));
+                assert!(source_stamps.contains(&player));
+
+                let nether = &game.server.levels.0.home(Dim::Nether).unwrap().common;
+                let arrived: Vec<EntityKey> =
+                    nether.bodies.boats.iter().map(|(key, _)| key).collect();
+                assert_eq!(arrived.len(), 2);
+                let dest_stamps: Vec<ServerOccupant> = nether
+                    .store
+                    .turn_changes()
+                    .pending_for(ConsumerId::Seen)
+                    .iter()
+                    .filter(|c| c.new_domain == ChangeDomain::Boat)
+                    .map(|c| c.occupant)
+                    .collect();
+                for key in arrived {
+                    assert!(dest_stamps.contains(&ServerOccupant::Entity(key)));
+                }
+            });
+        });
     }
 }

@@ -985,6 +985,7 @@ impl crate::game::ServerGame<'_> {
             return act(self, lp);
         }
         let frames = std::mem::take(&mut self.common.transactions.frames);
+        let parked_score = self.common.score.suspend_frames();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _outside = LevelTickListeners::mark(false);
             act(self, lp)
@@ -992,6 +993,7 @@ impl crate::game::ServerGame<'_> {
         // Anything the action left open nests in the listener's transaction.
         let inner = std::mem::replace(&mut self.common.transactions.frames, frames);
         self.common.transactions.frames.extend(inner);
+        self.common.score.resume_frames_extending(parked_score);
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 

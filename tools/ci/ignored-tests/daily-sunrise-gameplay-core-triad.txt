@@ -4,6 +4,8 @@ sunrise-gameplay game::native_entity_base_server::tests::a_falling_block_loaded_
 sunrise-gameplay game::native_entity_base_server::tests::a_projectile_loaded_invulnerable_reads_clear_once_cleared lib daily resources
 sunrise-gameplay game::native_entity_base_server::tests::a_trident_loaded_invulnerable_reads_clear_once_cleared lib daily resources
 sunrise-gameplay game::server_side::block_entity_ticks::pr2_ticker_loan_proof::a_ticker_pass_parks_for_a_resident_callback_between_two_loaned_stretches lib daily resources
+sunrise-gameplay game::server_side::boat_leads::tests::aborted_transaction_rolls_back_boat_leash_mutations lib daily resources
+sunrise-gameplay game::server_side::boat_leads::tests::expiring_saved_boat_leash_stamps_boat_domain lib daily resources
 sunrise-gameplay game::server_side::boats::tests::boat_stamp_in_a_host_frame_publishes_only_on_commit lib daily resources
 sunrise-gameplay game::server_side::boats::tests::client_move_stamps_boat_on_ground_and_fall_distance_changes lib daily resources
 sunrise-gameplay game::server_side::creatures_server::borrowed_tick::turn_tests::a_despawned_mob_is_gone_from_both_spatial_reads_in_the_same_walk lib daily resources
@@ -18,11 +20,13 @@ sunrise-gameplay game::server_side::falling_blocks::tests::a_block_crossing_into
 sunrise-gameplay game::server_side::falling_blocks::tests::a_block_crossing_through_a_nether_portal_does_not_land_in_its_source lib daily resources
 sunrise-gameplay game::server_side::falling_blocks::tests::only_a_block_waiting_on_an_end_crossing_holds_still lib daily resources
 sunrise-gameplay game::server_side::infiniburn::tests::boat_and_store_writes_share_one_turn_changes_feed lib daily resources
+sunrise-gameplay game::server_side::infiniburn::tests::refresh_infiniburn_panics_inside_active_storage_scope_without_mutating_state lib daily resources
 sunrise-gameplay game::server_side::infiniburn::tests::refresh_infiniburn_stamps_world_domain_on_active_and_parked_levels_when_changed lib daily resources
 sunrise-gameplay game::server_side::item_entity_spawn_server::tests::an_item_whose_uuid_a_player_holds_is_refused_without_a_panic lib daily resources
 sunrise-gameplay game::server_side::lan::sources_tests::a_sulfur_cube_sends_its_fuse_at_19_and_from_bucket_at_20 lib daily resources
 sunrise-gameplay game::server_side::leads::boat_leash_change_tests::a_player_held_boat_leash_stamps_the_player_on_attach_and_release lib daily resources
 sunrise-gameplay game::server_side::leads::boat_leash_change_tests::boat_leash_attach_retether_and_detach_stamp_boat_domain lib daily resources
+sunrise-gameplay game::server_side::leads::boat_leash_change_tests::boat_leash_set_leash_aborts_and_commits_inside_storage_scope lib daily resources
 sunrise-gameplay game::server_side::leads::boat_leash_change_tests::restoring_a_saved_boat_leash_stamps_the_boat_and_its_holder lib daily resources
 sunrise-gameplay game::server_side::leads::boat_leash_change_tests::shearing_a_boat_holding_another_boat_stamps_both_boats lib daily resources
 sunrise-gameplay game::server_side::natural_spawning::tests::natural_admission_refuses_a_uuid_a_player_holds_without_a_panic lib daily child-process
@@ -35,5 +39,6 @@ sunrise-gameplay game::server_side::server_lifecycle::interrupted_turn_tests::in
 sunrise-gameplay game::server_side::server_lifecycle::interrupted_turn_tests::resume_shutdown_panic_retains_server_and_continuation_until_recovery lib daily resources
 sunrise-gameplay game::server_side::server_lifecycle::interrupted_turn_tests::stalled_shutdown_holds_world_session_until_pin_releases_and_resume_completes lib daily resources
 sunrise-gameplay game::server_side::spill::loot_context_tests::weather_check_through_the_game_roll_picks_the_vanilla_drop lib daily child-process
+sunrise-gameplay game::server_side::transfer::tests::transferring_a_leashed_boat_stamps_boat_domain_on_source_and_dest lib daily resources
 sunrise-gameplay game::server_side::vehicle_teleport::tests::carried_general_rider_keeps_base_and_row_angles_across_two_rotated_teleports lib daily resources
 sunrise-gameplay game::server_side::zombie_villagers::tests::the_cure_moves_the_vehicle_and_the_first_passenger_to_the_villager lib daily resources

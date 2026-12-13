@@ -51,6 +51,7 @@ pub struct LevelJournal {
     pub general_entities: FxHashMap<EntityKey, KeptGeneralEntity>, // LOOKUP
     /// The merge fields of resident experience orbs before the first award touched them.
     pub orbs: FxHashMap<EntityKey, (i32, u32, i32)>, // LOOKUP
+    pub boats: IndexMap<EntityKey, crate::game::boats_common::Boat, FxBuild>, // ORDER: first-write rollback order (no vanilla field)
     /// Each entity's, chunk's and the level's attachment map before this frame first reached it.
     pub attachments: FxHashMap<Holder, KeptAttachments>, // LOOKUP
     /// Each chunk's unsaved mark and save queue entry before an attachment map in it was reached.
@@ -93,6 +94,7 @@ impl LevelJournal {
             item_entities: Default::default(),
             general_entities: Default::default(),
             orbs: Default::default(),
+            boats: Default::default(),
             attachments: Default::default(),
             chunk_marks: Default::default(),
             save_chunks: Default::default(),
@@ -127,6 +129,7 @@ impl LevelJournal {
         self.item_entities.clear();
         self.general_entities.clear();
         self.orbs.clear();
+        self.boats.clear();
         self.attachments.clear();
         self.chunk_marks.clear();
         self.save_chunks.clear();
@@ -160,6 +163,7 @@ impl LevelJournal {
             && self.item_entities.is_empty()
             && self.general_entities.is_empty()
             && self.orbs.is_empty()
+            && self.boats.is_empty()
             && self.attachments.is_empty()
             && self.chunk_marks.is_empty()
             && self.save_chunks.is_empty()
@@ -320,6 +324,9 @@ impl LevelJournal {
         for (key, fields) in child.orbs.drain() {
             // ORDER-FREE: keyed merge, each key independent
             self.orbs.entry(key).or_insert(fields);
+        }
+        for (key, boat) in child.boats.drain(..) {
+            self.boats.entry(key).or_insert(boat);
         }
         for (holder, kept) in child.attachments.drain() {
             // ORDER-FREE: keyed merge, each key independent

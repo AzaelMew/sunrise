@@ -68,23 +68,8 @@ impl ClientGame<'_> {
         let transactions = &mut guard.game.common.transactions;
         match (commit, transactions.frames.last_mut()) {
             (true, Some(outer)) => {
-                let mut top = *top;
-                for mut journal in top.levels.drain() {
-                    outer.levels.entry(journal.key).merge_child(&mut journal);
-                }
-                for (id, kept) in top.scratch_kept {
-                    if transactions.scratch.contains_key(&id) {
-                        outer.scratch_kept.entry(id).or_insert(kept);
-                    }
-                }
-                for (owner, kept) in top.players {
-                    outer.players.entry(owner).or_insert(kept);
-                }
-                for (holder, kept) in top.player_attachments {
-                    outer.player_attachments.entry(holder).or_insert(kept);
-                }
-                outer.captured_packets.extend(top.captured_packets);
-                outer.after.extend(top.after);
+                let scratch = &transactions.scratch;
+                merge_nested_client_frame(outer, *top, |id| scratch.contains_key(&id));
             }
             (true, None) => guard.game.client_tx_root_commit(lp, *top),
             (false, _) => guard.game.client_tx_roll_back(lp, *top),
@@ -264,4 +249,100 @@ impl ClientGame<'_> {
     }
 }
 
+fn merge_nested_client_frame(
+    outer: &mut Frame,
+    mut top: Frame,
+    scratch_is_live: impl Fn(u64) -> bool,
+) {
+    for mut journal in top.levels.drain() {
+        outer.levels.entry(journal.key).merge_child(&mut journal);
+    }
+    for (id, kept) in top.scratch_kept {
+        if scratch_is_live(id) {
+            outer.scratch_kept.entry(id).or_insert(kept);
+        }
+    }
+    for (owner, kept) in top.players {
+        outer.players.entry(owner).or_insert(kept);
+    }
+    for (holder, kept) in top.player_attachments {
+        outer.player_attachments.entry(holder).or_insert(kept);
+    }
+    if let Some(board) = top.board.take() {
+        outer.board.get_or_insert(board);
+    }
+    outer.captured_packets.extend(top.captured_packets);
+    outer.after.extend(top.after);
+}
+
 use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sunrise_gameplay_common::game::scoreboard_common::ScoreState;
+
+    #[test]
+    fn nested_client_commit_preserves_board_before_image_for_outer_abort() {
+        let mut score = ScoreState::default();
+        score.board.add_team("red");
+        score.settle_at_rest();
+        let (team_before, rollback_before) = (score.team_revision(), score.rollback_revision());
+
+        score.open_frame();
+        let mut outer = Frame::default();
+
+        score.open_frame();
+        let inner = Frame {
+            board: Some(score.board.clone()),
+            ..Default::default()
+        };
+        score.board.add_team("blue");
+        score.commit_frame();
+        merge_nested_client_frame(&mut outer, inner, |_| false);
+        assert!(outer.board.is_some());
+
+        score.open_frame();
+        let second_inner = Frame {
+            board: Some(score.board.clone()),
+            ..Default::default()
+        };
+        score.board.add_team("green");
+        score.commit_frame();
+        merge_nested_client_frame(&mut outer, second_inner, |_| false);
+
+        score.abort_frame(outer.board.take());
+        assert_eq!(score.team_revision(), team_before);
+        assert!(score.rollback_revision() > rollback_before);
+        assert!(score.board.team("red").is_some());
+        assert!(score.board.team("blue").is_none());
+        assert!(score.board.team("green").is_none());
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn client_nested_commit_then_outer_abort_restores_scoreboard() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.with_here(|game, lp| {
+                game.common.score.board.add_team("red");
+                game.common.score.settle_at_rest();
+                let team_before = game.common.score.team_revision();
+                let rollback_before = game.common.score.rollback_revision();
+
+                let _outer = game.open_storage_transaction(lp);
+                let _inner = game.open_storage_transaction(lp);
+                game.journal_scoreboard();
+                game.common.score.board.add_team("blue");
+                assert!(game.close_storage_transaction(lp, true).is_some());
+                assert!(game.common.score.board.team("blue").is_some());
+                assert_eq!(game.common.score.team_revision(), team_before);
+
+                assert!(game.close_storage_transaction(lp, false).is_some());
+                assert!(game.common.score.board.team("red").is_some());
+                assert!(game.common.score.board.team("blue").is_none());
+                assert_eq!(game.common.score.team_revision(), team_before);
+                assert!(game.common.score.rollback_revision() > rollback_before);
+            });
+        });
+    }
+}

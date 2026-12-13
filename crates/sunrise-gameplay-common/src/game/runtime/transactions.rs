@@ -641,6 +641,7 @@ pub struct Suspended<'a, 'g, S: crate::game::SideGame<'g>> {
     pub game: &'a mut S,
     pub lp: &'a mut crate::game::Turn<S::TurnSide>,
     parked: Option<SuspendGuard>,
+    parked_score: Option<crate::game::scoreboard_common::SuspendedScoreFrames>,
     capture: Option<sunrise_sim::lan::conn::transaction_packets::SuspendedCapture>,
     resource: std::marker::PhantomData<fn(&'g ()) -> &'g ()>,
 }
@@ -666,10 +667,15 @@ impl<'g, S: crate::game::SideGame<'g>> Drop for Suspended<'_, 'g, S> {
                     if self.game.transactions.len() >= open {
                         self.game.transactions.frames.truncate(open - 1);
                     }
+                    let depth = self.game.transactions.len();
+                    self.game.score.truncate_frames(depth);
                 }
             }
         }
         self.game.transactions.resume(parked);
+        if let Some(parked_score) = self.parked_score.take() {
+            self.game.score.resume_frames(parked_score);
+        }
         drop(self.capture.take());
         if let Some(payload) = cleanup
             && !std::thread::panicking()
@@ -1226,11 +1232,14 @@ pub trait TransactionsGameExt<'g>: crate::game::SideGame<'g> {
         lp: &mut crate::game::Turn<Self::TurnSide>,
         f: impl FnOnce(&mut Self, &mut crate::game::Turn<Self::TurnSide>) -> R,
     ) -> R {
-        let parked = self.transactions.suspend();
+        let common = self.common_mut();
+        let parked = common.transactions.suspend();
+        let parked_score = common.score.suspend_frames();
         let guard = Suspended {
             game: self,
             lp,
             parked: Some(parked),
+            parked_score: Some(parked_score),
             capture: Some(sunrise_sim::lan::conn::transaction_packets::suspend_capture()),
             resource: std::marker::PhantomData,
         };

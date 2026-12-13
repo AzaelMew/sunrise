@@ -203,6 +203,12 @@ impl crate::game::ServerGame<'_> {
         pos: Vec3,
         vel: &mut Vec3,
     ) {
+        if let Some(key) = mod_api::EntityId::new(id)
+            .and_then(|eid| lp.common.lv.store.by_id(eid))
+            .and_then(ServerOccupant::entity_key)
+        {
+            self.journal_boat_snapshot(lp, key, b);
+        }
         self.tick_boat_leash(lp, id, b, pos, vel);
     }
 
@@ -233,6 +239,7 @@ impl crate::game::ServerGame<'_> {
             base.flags.contains(BaseFlags::ON_GROUND),
             base.fall_distance.to_bits(),
         );
+        self.journal_boat(lp, key);
         if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
             b.wear_off_hurt();
         }
@@ -246,6 +253,7 @@ impl crate::game::ServerGame<'_> {
             let Some(mut b) = lp.common.lv.bodies.boats.remove(key) else {
                 return Ok(());
             };
+            self.journal_boat_snapshot(lp, key, &b);
             self.with_entity_held_out(lp, id, |game, lp| {
                 game.tick_boat(lp, key, &mut b, &mut pos, &mut vel, false);
             });
@@ -322,6 +330,10 @@ impl crate::game::ServerGame<'_> {
         key: EntityKey,
         driven: bool,
     ) {
+        if boat_row(lp, key).is_none() {
+            return;
+        }
+        self.journal_boat(lp, key);
         let Some(moves) = boat_pass_moves(lp, key, driven) else {
             return;
         };
@@ -376,6 +388,7 @@ impl crate::game::ServerGame<'_> {
         key: EntityKey,
         drag_down: bool,
     ) {
+        self.journal_boat(lp, key);
         let Some(b) = lp.common.lv.bodies.boats.get_mut(key) else {
             return;
         };
@@ -414,11 +427,13 @@ impl crate::game::ServerGame<'_> {
         let id = base.id.get();
         if self.server_acting_vehicle_id(lp) == Some(id) && lp.common.pl.player.is_some() {
             self.dismount_boat(lp, id);
-        } else if self.guest_rides(lp, id)
-            && let Some(b) = lp.common.lv.bodies.boats.get_mut(key)
-            && !std::mem::replace(&mut b.eject_riders, true)
-        {
-            stamp_boat(lp, key);
+        } else if self.guest_rides(lp, id) {
+            self.journal_boat(lp, key);
+            if let Some(b) = lp.common.lv.bodies.boats.get_mut(key)
+                && !std::mem::replace(&mut b.eject_riders, true)
+            {
+                stamp_boat(lp, key);
+            }
         }
     }
 
@@ -429,6 +444,7 @@ impl crate::game::ServerGame<'_> {
         key: EntityKey,
         vel: &mut Vec3,
     ) {
+        self.journal_boat(lp, key);
         let counted = lp
             .common
             .lv
@@ -468,10 +484,20 @@ impl crate::game::ServerGame<'_> {
         let (id, pos, mut vel) = (base.id.get(), base.position(), base.velocity);
         let touches = self.common.boat_bubble_columns(&lp.common, b, pos);
         if !self.guest_rides(lp, id)
-            && let Some(b) = lp.common.lv.bodies.boats.get_mut(key)
-            && std::mem::replace(&mut b.eject_riders, false)
+            && lp
+                .common
+                .lv
+                .bodies
+                .boats
+                .get(key)
+                .is_some_and(|b| b.eject_riders)
         {
-            stamp_boat(lp, key);
+            self.journal_boat(lp, key);
+            if let Some(b) = lp.common.lv.bodies.boats.get_mut(key)
+                && std::mem::replace(&mut b.eject_riders, false)
+            {
+                stamp_boat(lp, key);
+            }
         }
         for pass in 0..2 {
             if pass == 1 && self.boat_second_step(lp, key, &mut vel) {
@@ -487,10 +513,11 @@ impl crate::game::ServerGame<'_> {
         }
         self.tick_boat_bubble_column(lp, key, &mut vel);
         self.set_boat_velocity(lp, key, vel);
-        if self.common.options.execution_role.is_client()
-            && let Some(b) = lp.common.lv.bodies.boats.get_mut(key)
-        {
-            b.tick_bubble_wobble();
+        if self.common.options.execution_role.is_client() {
+            self.journal_boat(lp, key);
+            if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
+                b.tick_bubble_wobble();
+            }
         }
         true
     }
@@ -627,6 +654,7 @@ impl crate::game::ServerGame<'_> {
         }
         // The log's buffer goes back to the boat, emptied, for its next moves.
         recorded.clear();
+        self.journal_boat(lp, key);
         if let Some(b) = lp.common.lv.bodies.boats.get_mut(key)
             && b.recorded_moves.is_empty()
         {
@@ -643,13 +671,16 @@ impl crate::game::ServerGame<'_> {
         griefing: bool,
     ) -> PassEnd {
         for step in steps {
-            if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
-                if !step.snow.is_empty() {
-                    b.ticks_frozen = (b.ticks_frozen + 1)
-                        .min(sunrise_sim::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE);
-                }
-                if step.thaws() {
-                    b.ticks_frozen = 0;
+            if !step.snow.is_empty() || step.thaws() {
+                self.journal_boat(lp, key);
+                if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
+                    if !step.snow.is_empty() {
+                        b.ticks_frozen = (b.ticks_frozen + 1)
+                            .min(sunrise_sim::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE);
+                    }
+                    if step.thaws() {
+                        b.ticks_frozen = 0;
+                    }
                 }
             }
             if !step.fire.is_empty() {
@@ -771,6 +802,7 @@ impl crate::game::ServerGame<'_> {
     ) -> Option<EntityRandom> {
         boat_row(lp, key)?;
         let fire = boat_fire(lp, key);
+        self.journal_boat(lp, key);
         if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
             b.ticks_frozen = 0;
         }
@@ -862,6 +894,7 @@ impl crate::game::ServerGame<'_> {
         ) {
             return;
         }
+        self.journal_boat(lp, key);
         stamp_boat(lp, key);
         // `AbstractBoat.tick`'s non-authoritative branch: a boat nobody drives drops its cached motion.
         self.set_boat_velocity(lp, key, Vec3::ZERO);
@@ -937,6 +970,7 @@ impl crate::game::ServerGame<'_> {
         let Some(key) = boat_key_by_id(lp, id) else {
             return;
         };
+        self.journal_boat(lp, key);
         let Some(b) = lp.common.lv.bodies.boats.get_mut(key) else {
             return;
         };
@@ -955,11 +989,19 @@ impl crate::game::ServerGame<'_> {
         boat: EntityKey,
         paddles: [bool; 2],
     ) {
-        if let Some(b) = lp.common.lv.bodies.boats.get_mut(boat)
-            && (b.paddling, b.paddle_controller) != (paddles, true)
+        if lp
+            .common
+            .lv
+            .bodies
+            .boats
+            .get(boat)
+            .is_some_and(|b| (b.paddling, b.paddle_controller) != (paddles, true))
         {
-            b.paddling = paddles;
-            b.paddle_controller = true;
+            self.journal_boat(lp, boat);
+            if let Some(b) = lp.common.lv.bodies.boats.get_mut(boat) {
+                b.paddling = paddles;
+                b.paddle_controller = true;
+            }
             stamp_boat(lp, boat);
         }
         self.sync_boat_slots(lp, boat);
@@ -978,6 +1020,7 @@ impl crate::game::ServerGame<'_> {
         };
         let (pos, yaw, pitch) = (base.position(), base.yaw, base.pitch);
         let (on_ground, mut probe) = (base.flags.contains(BaseFlags::ON_GROUND), base.velocity);
+        self.journal_boat(lp, boat);
         let Some(b) = lp.common.lv.bodies.boats.get_mut(boat) else {
             return;
         };
@@ -1345,6 +1388,7 @@ impl crate::game::ServerGame<'_> {
         if lp.common.lv.persist.removals.contains(&target) || boat_row(lp, key).is_none() {
             return Some(true);
         }
+        self.journal_boat(lp, key);
         let b = lp.common.lv.bodies.boats.get_mut(key)?;
         b.hurt_dir = -b.hurt_dir;
         b.hurt_time = 10;
@@ -1742,11 +1786,16 @@ pub(in crate::game) mod tests {
                 let speculative_before = lp.common.lv.store.speculative_revision();
 
                 game.storage_scope(lp, |game, lp, _| {
-                    game.ensure_host_store_scope(lp);
+                    game.server_set_boat_paddles(lp, key, [true, false]);
                     assert!(lp.common.lv.store.journal().is_open());
-                    stamp_boat(lp, key);
+                    let b = lp.common.lv.bodies.boats.get(key).expect("boat present");
+                    assert_eq!(b.paddling, [true, false]);
+                    assert!(b.paddle_controller);
                     ((), false)
                 });
+                let b = lp.common.lv.bodies.boats.get(key).expect("boat present");
+                assert_eq!(b.paddling, [false, false]);
+                assert!(!b.paddle_controller);
                 let feed = lp.common.lv.store.turn_changes();
                 assert_eq!(feed.revisions().stamp(ChangeDomain::Boat), boat_before);
                 assert_eq!(feed.changes().events().len(), events_before);
@@ -1757,12 +1806,15 @@ pub(in crate::game) mod tests {
                 );
 
                 game.storage_scope(lp, |game, lp, _| {
-                    game.ensure_host_store_scope(lp);
-                    stamp_boat(lp, key);
+                    game.server_set_boat_paddles(lp, key, [true, false]);
                     ((), true)
                 });
+                let b = lp.common.lv.bodies.boats.get(key).expect("boat present");
+                assert_eq!(b.paddling, [true, false]);
+                assert!(b.paddle_controller);
                 let feed = lp.common.lv.store.turn_changes();
                 assert_ne!(feed.revisions().stamp(ChangeDomain::Boat), boat_before);
+                assert!(feed.changes().events().len() > events_before);
                 assert!(feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat));
                 assert!(feed.pending_for(ConsumerId::Seen).iter().any(|change| {
                     change.occupant == ServerOccupant::Entity(key)
