@@ -3085,17 +3085,12 @@ impl PlayConn {
             }
         }
     }
-    /// A flushed packet before a receiving-thread payload or an empty deferred queue holds a turn; `false` while older payloads wait.
+    /// The last deferred packet in a run holds a gameplay barrier; `false` while older payloads wait.
     fn hold_turn_for_follower(&self, event: &mut NetEvent) -> bool {
         let NetEvent::Packet(.., turn) = event else {
             return true;
         };
-        let keep_going = matches!(self.deferred.front(), Some(Deferred::Event(..)))
-            || matches!(
-                self.deferred.front(),
-                Some(Deferred::Payload(next)) if !next.runs_on_receiver()
-            );
-        if turn.is_some() || keep_going {
+        if turn.is_some() || matches!(self.deferred.front(), Some(Deferred::Event(..))) {
             return true;
         }
         let Some(connection) = self.payload_transport.connection.as_ref() else {
@@ -5353,8 +5348,19 @@ mod tests {
             Registrar,
         };
         pub(super) const CHANNEL: &str = "network_turn_probe:message";
+        pub(super) const MAIN_CHANNEL: &str = "network_turn_probe:main";
         /// A play payload run on the receiving thread that counts its calls and disconnects.
         struct Probe(Arc<AtomicUsize>);
+        struct MainProbe;
+        impl IPayloadHandler for MainProbe {
+            fn handle(
+                &self,
+                _: PayloadBytes,
+                _: &mut dyn IPayloadContext,
+            ) -> Result<(), mod_api::PayloadHandleError> {
+                Ok(())
+            }
+        }
         impl IPayloadHandler for Probe {
             fn handle(
                 &self,
@@ -5374,6 +5380,11 @@ mod tests {
                     .registrar("1")
                     .executes_on(HandlerThread::Network)
                     .play_to_server(PayloadId(CHANNEL.into()), Arc::new(Probe(self.0.clone())));
+                registrar
+                    .payload_handlers()
+                    .registrar("1")
+                    .executes_on(HandlerThread::Main)
+                    .play_to_server(PayloadId(MAIN_CHANNEL.into()), Arc::new(MainProbe));
             }
         }
         pub(super) fn with_peer<R>(
@@ -5470,6 +5481,43 @@ mod tests {
                 assert!(transport.closed());
             });
         }
+    }
+
+    /// Dropping or skipping an intervening main payload never releases a network follower before the packet's turn drops.
+    #[test]
+    fn a_network_payload_still_waits_if_an_intervening_main_payload_completes_first() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        network_probe::with_peer(calls.clone(), |transport| {
+            let lan = pressure_lan("NetworkTurnMainGap");
+            let (mut c, _out) = payload_conn(&lan, transport.clone());
+            let held = fill_ingress(&lan);
+            assert!(matches!(turn(&mut c, 1.0), io_pool::Verdict::Go));
+            assert!(matches!(
+                channel_payload(&mut c, network_probe::MAIN_CHANNEL, 2),
+                io_pool::Verdict::Go
+            ));
+            assert!(matches!(
+                channel_payload(&mut c, network_probe::CHANNEL, 3),
+                io_pool::Verdict::Go
+            ));
+            assert_eq!(c.deferred.len(), 3);
+            drop(held);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert!(c.deferred.is_empty());
+            let mut polled = lan.poll();
+            assert_eq!(polled.len(), 2);
+            let main_delivery = polled.pop().unwrap();
+            let (running, credit) = polled.pop().unwrap().into_parts();
+            assert!(matches!(&running, NetEvent::Packet(1, _, _, Some(_))));
+            drop(main_delivery);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!transport.closed());
+            drop((running, credit));
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(transport.closed());
+        });
     }
 
     #[cfg(feature = "net-trace")]
