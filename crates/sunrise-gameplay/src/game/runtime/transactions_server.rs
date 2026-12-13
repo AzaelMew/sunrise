@@ -153,6 +153,7 @@ struct Restored {
     reshaped: Vec<Pos>,
     gone: Vec<u32>,
     slot_resets: Vec<u32>,
+    rebind_boats: Vec<(EntityKey, u32)>,
 }
 
 fn has_body(level: &sunrise_gameplay_common::game::CommonLevel, id: u32) -> bool {
@@ -2132,6 +2133,7 @@ impl crate::game::ServerGame<'_> {
             reshaped: Vec::new(),
             gone: Vec::new(),
             slot_resets: Vec::new(),
+            rebind_boats: Vec::new(),
         };
         let catalog = self.common.motion.attributes().clone();
         let Some((PhysicalLevel { level, server, .. }, directory, lives)) =
@@ -2380,13 +2382,20 @@ impl crate::game::ServerGame<'_> {
             }
         }
         for (key, mut boat) in journal.boats.drain(..) {
-            if let Some(slot) = level.bodies.boats.get_mut(key) {
+            let restored = if let Some(slot) = level.bodies.boats.get_mut(key) {
                 if !boat.attachment_lifetime.is_bound() {
                     boat.attachment_lifetime = std::mem::take(&mut slot.attachment_lifetime);
                 }
                 *slot = boat;
+                true
             } else if level.store.base(key).is_some_and(|b| !b.is_removed()) {
                 level.bodies.boats.insert(key, boat);
+                true
+            } else {
+                false
+            };
+            if restored && let Some(base) = level.store.base(key).filter(|b| !b.is_removed()) {
+                out.rebind_boats.push((key, base.id.get()));
             }
         }
         for (key, knot) in journal.knots.drain(..) {
@@ -2439,6 +2448,41 @@ impl crate::game::ServerGame<'_> {
         for id in std::mem::take(&mut out.slot_resets) {
             if let Some(slot) = resident_lifetime(level, id) {
                 *slot = Default::default();
+            }
+        }
+        let rebind_boats = std::mem::take(&mut out.rebind_boats);
+        if !rebind_boats.is_empty() {
+            let dim = level.dim();
+            let epoch = self.server_level(lp, dim.id()).map(|r| r.epoch());
+            if let Some(epoch) = epoch
+                && let Some(PhysicalLevel { level, .. }) =
+                    self.server.levels.0.physical_level(lp, key)
+            {
+                let index = self
+                    .common
+                    .attachment_indexes
+                    .entry(dim)
+                    .or_default()
+                    .clone();
+                for (entity_key, id) in rebind_boats {
+                    let Some(entity_id) = mod_api::EntityId::new(id) else {
+                        continue;
+                    };
+                    if let Some(mut map) = self.common.entity_attachments.remove(&id) {
+                        if map.has_index_binding()
+                            && let Some(boat) = level.bodies.boats.get_mut(entity_key)
+                        {
+                            let holder =
+                                mod_api::AttachmentHolder::Entity(mod_api::EntityRef::new(
+                                    epoch,
+                                    entity_id,
+                                    mod_api::Incarnation::ENTITY,
+                                ));
+                            boat.attachment_lifetime.bind(&mut map, &index, holder);
+                        }
+                        self.common.entity_attachments.insert(id, map);
+                    }
+                }
             }
         }
     }

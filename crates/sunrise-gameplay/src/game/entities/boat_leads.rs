@@ -1006,12 +1006,34 @@ pub(in crate::game) mod tests {
 
         crate::game::native_entity_refs::tests::with_resident_game(|game| {
             game.with_turn(|game, lp| {
+                static BOAT_MARKER: sunrise_mod_runtime::attachments::AttachmentType<i32> =
+                    sunrise_mod_runtime::attachments::AttachmentType {
+                        namespace: "test",
+                        name: "boat_rollback",
+                        default: || 0,
+                        codec: None,
+                        copy_on_death: false,
+                        sync_codec: None,
+                    };
                 let (boat_id, boat_key) = spawn_boat(game, lp, Vec3::new(0.5, 64.0, 0.5));
                 let (holder_id, _) = spawn_boat(game, lp, Vec3::new(3.5, 64.0, 0.5));
-                let att_index = std::sync::Arc::new(std::sync::Mutex::new(
-                    sunrise_mod_runtime::attachments::index::AttachmentIndex::<u32>::default(),
+                let dim = lp.common.lv.dim();
+                let epoch = game.server_level(lp, dim.id()).unwrap().epoch();
+                let holder = mod_api::AttachmentHolder::Entity(mod_api::EntityRef::new(
+                    epoch,
+                    mod_api::EntityId::new(boat_id).unwrap(),
+                    mod_api::Incarnation::ENTITY,
                 ));
+                let att_index = game
+                    .common
+                    .attachment_indexes
+                    .entry(dim)
+                    .or_default()
+                    .clone();
                 let mut att_map = sunrise_mod_runtime::attachments::Attachments::default();
+                BOAT_MARKER
+                    .set(&mut att_map, mod_api::Holder::Entity(boat_id), 42)
+                    .unwrap();
                 lp.common
                     .lv
                     .bodies
@@ -1019,7 +1041,16 @@ pub(in crate::game) mod tests {
                     .get_mut(boat_key)
                     .unwrap()
                     .attachment_lifetime
-                    .bind(&mut att_map, &att_index, boat_id);
+                    .bind(&mut att_map, &att_index, holder);
+                game.common.entity_attachments.insert(boat_id, att_map);
+                assert!(
+                    att_index
+                        .lock()
+                        .unwrap()
+                        .snapshot_named("test", "boat_rollback")
+                        .slot_for(holder)
+                        .is_some()
+                );
                 lp.common.lv.bodies.boats.get_mut(boat_key).unwrap().leash =
                     Some(Holder::Boat(holder_id));
                 lp.common
@@ -1052,7 +1083,47 @@ pub(in crate::game) mod tests {
                 let restored_boat = lp.common.lv.bodies.boats.get(boat_key).unwrap();
                 assert_eq!(restored_boat.leash, Some(Holder::Boat(holder_id)));
                 assert!(restored_boat.attachment_lifetime.is_bound());
-                assert!(att_map.has_index_binding());
+                assert!(
+                    att_index
+                        .lock()
+                        .unwrap()
+                        .snapshot_named("test", "boat_rollback")
+                        .slot_for(holder)
+                        .is_some()
+                );
+
+                game.storage_scope(lp, |game, lp, _| {
+                    assert!(game.kill_vehicle_object(
+                        lp,
+                        crate::game::server_side::commands_common::Target::Boat(boat_id),
+                    ));
+                    assert!(lp.common.lv.bodies.boats.get(boat_key).is_none());
+                    assert!(
+                        att_index
+                            .lock()
+                            .unwrap()
+                            .snapshot_named("test", "boat_rollback")
+                            .slot_for(holder)
+                            .is_none()
+                    );
+                    ((), false)
+                });
+                assert!(lp.common.lv.bodies.boats.get(boat_key).is_some());
+                assert!(
+                    lp.common
+                        .lv
+                        .store
+                        .base(boat_key)
+                        .is_some_and(|b| !b.is_removed())
+                );
+                assert!(
+                    att_index
+                        .lock()
+                        .unwrap()
+                        .snapshot_named("test", "boat_rollback")
+                        .slot_for(holder)
+                        .is_some()
+                );
                 let feed = lp.common.lv.store.turn_changes();
                 assert_eq!(feed.revisions().stamp(ChangeDomain::Boat), boat_before);
                 assert!(!feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat));

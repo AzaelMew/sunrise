@@ -2293,12 +2293,15 @@ impl TransferBoundary {
             "transfers drain only with no ActorScope or Edit open"
         );
         self.drain_publications(steps);
-        let mut active = std::mem::take(&mut self.next_drain);
-        for intent in self.current_drain.drain(..) {
-            push_intent(&mut active, intent);
+        let next = std::mem::take(&mut self.next_drain);
+        if !next.is_empty() {
+            let tail = std::mem::replace(&mut self.current_drain, next);
+            for intent in tail {
+                push_intent(&mut self.current_drain, intent);
+            }
         }
         let mut outcomes = Vec::new();
-        while let Some(intent) = active.pop_front() {
+        while let Some(intent) = self.current_drain.pop_front() {
             outcomes.push(self.drain_one(intent, steps));
         }
         outcomes
@@ -2732,6 +2735,39 @@ impl GameTransferSteps<'_, '_> {
             .zip(taken)
             .filter_map(|(&(_, _, _, new, ..), state)| Some((new?, state)))
             .collect();
+        if let (Some(arrival), Some(dst), Some(pin)) = (arrival, root_dest, committed.to_pin())
+            && !matches!(arrival.motion, ArrivalMotion::Keep)
+        {
+            let pin = pin.clone();
+            let state = &mut self.game.server;
+            if let Some(parts) = state
+                .levels
+                .0
+                .commit_parts(&mut self.lp.common.lv.store, from, to)
+            {
+                let mut edit = parts.dest.edit_server_direct(parts.directory, pin);
+                let new_velocity = edit.turn_view(dst).map(|(mut actor, _)| {
+                    let velocity = actor.base().velocity;
+                    let next = match arrival.motion {
+                        ArrivalMotion::Keep => velocity,
+                        ArrivalMotion::Turn(degrees) => rotate_y(velocity, -degrees),
+                        ArrivalMotion::Set(motion) => motion,
+                    };
+                    actor.set_velocity(next);
+                    next
+                });
+                drop(edit);
+                if let Some(vel) = new_velocity
+                    && let Some(dest) = level_side(&mut self.game.server.levels.0, self.lp, to)
+                {
+                    if let Some(c) = dest.bodies.clouds.get_mut(dst) {
+                        c.motion = [vel.x, vel.y, vel.z];
+                    } else if let Some(d) = dest.bodies.dragons.get_mut(dst) {
+                        d.velocity = vel;
+                    }
+                }
+            }
+        }
         committed.set_arrivals(arrivals);
         committed.mark_bodies_settled();
         if !unleashed.is_empty() {
@@ -2744,42 +2780,6 @@ impl GameTransferSteps<'_, '_> {
             });
             if notified.is_none() {
                 log::error!("transfer source {from:?} closed before its fence knots were told");
-            }
-        }
-        let (Some(arrival), Some(dst), Some(pin)) = (arrival, root_dest, committed.to_pin()) else {
-            return;
-        };
-        if matches!(arrival.motion, ArrivalMotion::Keep) {
-            return;
-        }
-        let pin = pin.clone();
-        let state = &mut self.game.server;
-        let Some(parts) = state
-            .levels
-            .0
-            .commit_parts(&mut self.lp.common.lv.store, from, to)
-        else {
-            return;
-        };
-        let mut edit = parts.dest.edit_server_direct(parts.directory, pin);
-        let new_velocity = edit.turn_view(dst).map(|(mut actor, _)| {
-            let velocity = actor.base().velocity;
-            let next = match arrival.motion {
-                ArrivalMotion::Keep => velocity,
-                ArrivalMotion::Turn(degrees) => rotate_y(velocity, -degrees),
-                ArrivalMotion::Set(motion) => motion,
-            };
-            actor.set_velocity(next);
-            next
-        });
-        drop(edit);
-        if let Some(vel) = new_velocity
-            && let Some(dest) = level_side(&mut self.game.server.levels.0, self.lp, to)
-        {
-            if let Some(c) = dest.bodies.clouds.get_mut(dst) {
-                c.motion = [vel.x, vel.y, vel.z];
-            } else if let Some(d) = dest.bodies.dragons.get_mut(dst) {
-                d.velocity = vel;
             }
         }
     }
@@ -3607,6 +3607,7 @@ mod tests {
                 }
 
                 let (boat_c_id, boat_c_key) = spawn_boat(game, lp, Vec3::new(9.5, 64.0, 0.5));
+                let (boat_d_id, boat_d_key) = spawn_boat(game, lp, Vec3::new(12.5, 64.0, 0.5));
                 let marker_raw = sunrise_core::nbt::Tag::String("recovered-boat".into());
                 lp.common
                     .lv
@@ -3614,11 +3615,24 @@ mod tests {
                     .raw
                     .insert(boat_c_id, marker_raw.clone());
                 assert!(game.set_leash(lp, Target::Boat(boat_c_id), Holder::Boat(holder_id), None));
+                assert!(game.set_leash(lp, Target::Boat(boat_d_id), Holder::Boat(holder_id), None));
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
                 assert!(game.teleport_to_level(
                     lp,
                     Target::Boat(boat_c_id),
                     Dim::Nether,
                     [7.5, 70.0, 1.5],
+                    None,
+                ));
+                assert!(game.teleport_to_level(
+                    lp,
+                    Target::Boat(boat_d_id),
+                    Dim::Nether,
+                    [10.5, 70.0, 1.5],
                     None,
                 ));
 
@@ -3640,64 +3654,59 @@ mod tests {
                     .map(|c| c.occupant)
                     .collect();
                 assert!(source_stamps_c.contains(&ServerOccupant::Entity(boat_c_key)));
+                assert!(!source_stamps_c.contains(&ServerOccupant::Entity(boat_d_key)));
                 lp.common
                     .lv
                     .store
                     .turn_changes_mut()
                     .ack_consumer(ConsumerId::Seen);
-                let src_rev_after_settle = lp
+                let nether_before_recover = game
+                    .server
+                    .levels
+                    .0
+                    .home(Dim::Nether)
+                    .unwrap()
+                    .common
+                    .bodies
+                    .boats
+                    .iter()
+                    .count();
+                assert_eq!(nether_before_recover, 3);
+                game.server
+                    .levels
+                    .0
+                    .home_mut(Dim::Nether)
+                    .unwrap()
+                    .common
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+
+                game.drain_transfers(lp);
+                assert!(game.server.levels.0.transfer_boundary().is_empty());
+                let source_stamps_after: Vec<ServerOccupant> = lp
                     .common
                     .lv
                     .store
                     .turn_changes()
-                    .revisions()
-                    .stamp(ChangeDomain::Boat);
-                let dst_rev_after_settle = {
-                    let nether = &mut game.server.levels.0.home_mut(Dim::Nether).unwrap().common;
-                    nether
-                        .store
-                        .turn_changes_mut()
-                        .ack_consumer(ConsumerId::Seen);
-                    nether
-                        .store
-                        .turn_changes()
-                        .revisions()
-                        .stamp(ChangeDomain::Boat)
-                };
-
-                game.drain_transfers(lp);
-                assert!(game.server.levels.0.transfer_boundary().is_empty());
-                assert_eq!(
-                    lp.common
-                        .lv
-                        .store
-                        .turn_changes()
-                        .revisions()
-                        .stamp(ChangeDomain::Boat),
-                    src_rev_after_settle,
-                );
-                assert!(
-                    !lp.common
-                        .lv
-                        .store
-                        .turn_changes()
-                        .is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat),
-                );
+                    .pending_for(ConsumerId::Seen)
+                    .iter()
+                    .filter(|c| c.new_domain == ChangeDomain::Boat)
+                    .map(|c| c.occupant)
+                    .collect();
+                assert!(!source_stamps_after.contains(&ServerOccupant::Entity(boat_c_key)));
+                assert!(source_stamps_after.contains(&ServerOccupant::Entity(boat_d_key)));
                 let nether = &game.server.levels.0.home(Dim::Nether).unwrap().common;
-                assert_eq!(
-                    nether
-                        .store
-                        .turn_changes()
-                        .revisions()
-                        .stamp(ChangeDomain::Boat),
-                    dst_rev_after_settle,
-                );
-                assert!(
-                    !nether
-                        .store
-                        .turn_changes()
-                        .is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat),
-                );
+                assert_eq!(nether.bodies.boats.iter().count(), 4);
+                let dest_stamps_after: Vec<ServerOccupant> = nether
+                    .store
+                    .turn_changes()
+                    .pending_for(ConsumerId::Seen)
+                    .iter()
+                    .filter(|c| c.new_domain == ChangeDomain::Boat)
+                    .map(|c| c.occupant)
+                    .collect();
+                assert_eq!(dest_stamps_after.len(), 1);
                 assert!(nether.persist.raw.values().any(|tag| tag == &marker_raw));
             });
         });

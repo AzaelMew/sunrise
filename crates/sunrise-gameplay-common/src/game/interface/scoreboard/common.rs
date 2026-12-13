@@ -194,19 +194,20 @@ impl ScoreState {
         &self,
         parked: &SuspendedScoreFrames,
         parked_boards: impl IntoIterator<Item = &'a mut Option<Scoreboard>>,
+        committed_after: &Scoreboard,
     ) {
         if self.replace_count != parked.replace_count {
             for saved in parked_boards {
                 if saved.is_some() {
-                    *saved = Some(self.board.clone());
+                    *saved = Some(committed_after.clone());
                 }
             }
         } else if let Some(before) = &parked.before_board
-            && self.board != *before
+            && committed_after != before
         {
             for saved in parked_boards {
                 if let Some(board) = saved.as_mut() {
-                    board.apply_delta_from(before, &self.board);
+                    board.apply_delta_from(before, committed_after);
                 }
             }
         }
@@ -219,7 +220,7 @@ impl ScoreState {
         parked_boards: impl IntoIterator<Item = &'a mut Option<Scoreboard>>,
     ) {
         self.settle_at_rest();
-        self.rebase_suspended_boards(&parked, parked_boards);
+        self.rebase_suspended_boards(&parked, parked_boards, &self.board);
         let now = self.board_rev();
         if let Some(top) = parked.frames.last_mut() {
             top.start_board_rev = now;
@@ -232,12 +233,14 @@ impl ScoreState {
         &mut self,
         parked: SuspendedScoreFrames,
         parked_boards: impl IntoIterator<Item = &'a mut Option<Scoreboard>>,
+        committed_board: Option<&Scoreboard>,
     ) {
         if self.tx_frames.is_empty() {
             self.resume_frames(parked, parked_boards);
             return;
         }
-        self.rebase_suspended_boards(&parked, parked_boards);
+        let after = committed_board.unwrap_or(&self.board);
+        self.rebase_suspended_boards(&parked, parked_boards, after);
         let inner = std::mem::replace(&mut self.tx_frames, parked.frames);
         self.tx_frames.extend(inner);
     }
@@ -768,6 +771,33 @@ mod tests {
         assert!(score.board.team("suspended_second").is_some());
         assert_eq!(score.team_revision(), after_second);
         assert!(score.rollback_revision() > rollback_2);
+
+        let rollback_3 = score.rollback_revision();
+        let orig_prefix = score.board.team("red").unwrap().prefix.clone();
+        score.open_frame();
+        let mut outer_overlap = saved(&score);
+        score.board.team_mut("red").unwrap().prefix = sb::literal("[OUTER]");
+        let parked = score.suspend_frames(outer_overlap.is_some());
+        score.board.team_mut("red").unwrap().color = Some("gold".into());
+        let after_color = score.team_revision();
+        score.open_frame();
+        let inner_open = saved(&score);
+        score.board.add_team("inner_uncommitted");
+        score.board.team_mut("red").unwrap().suffix = sb::literal("[INNER]");
+        score.resume_frames_extending(
+            parked,
+            std::iter::once(&mut outer_overlap),
+            inner_open.as_ref(),
+        );
+        score.abort_frame(inner_open);
+        score.abort_frame(outer_overlap);
+        let red = score.board.team("red").unwrap();
+        assert_eq!(red.prefix, orig_prefix);
+        assert_eq!(red.color.as_deref(), Some("gold"));
+        assert_eq!(red.suffix, sb::literal(""));
+        assert!(score.board.team("inner_uncommitted").is_none());
+        assert_eq!(score.team_revision(), after_color);
+        assert!(score.rollback_revision() > rollback_3);
     }
 
     #[test]
@@ -808,7 +838,7 @@ mod tests {
         let parked = score.suspend_frames(false);
         score.open_frame();
         score.board.add_team("inner");
-        score.resume_frames_extending(parked, std::iter::empty());
+        score.resume_frames_extending(parked, std::iter::empty(), None);
         score.commit_frame();
         assert_eq!(score.team_revision(), team);
         score.commit_frame();

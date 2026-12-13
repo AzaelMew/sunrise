@@ -911,20 +911,47 @@ impl Scoreboard {
             }
         }
         for obj in after.objectives_streamed() {
-            if before.objective(&obj.name) == Some(obj) {
+            let before_obj = before.objective(&obj.name);
+            if before_obj == Some(obj) {
                 continue;
             }
             if let Some(existing) = self.objective_mut(&obj.name) {
-                let old_criteria = existing.criteria.clone();
-                *existing = obj.clone();
-                if old_criteria != obj.criteria {
-                    if let Some(list) = self.by_criteria.get_mut(&old_criteria) {
-                        list.retain(|n| n != &obj.name);
+                if let Some(old) = before_obj {
+                    if old.display_name != obj.display_name {
+                        existing.display_name = obj.display_name.clone();
                     }
-                    self.by_criteria
-                        .entry(obj.criteria.clone())
-                        .or_default()
-                        .push(obj.name.clone());
+                    if old.render_type != obj.render_type {
+                        existing.render_type = obj.render_type;
+                    }
+                    if old.display_auto_update != obj.display_auto_update {
+                        existing.display_auto_update = obj.display_auto_update;
+                    }
+                    if old.number_format != obj.number_format {
+                        existing.number_format = obj.number_format.clone();
+                    }
+                    if old.criteria != obj.criteria {
+                        let old_criteria = existing.criteria.clone();
+                        existing.criteria = obj.criteria.clone();
+                        if let Some(list) = self.by_criteria.get_mut(&old_criteria) {
+                            list.retain(|n| n != &obj.name);
+                        }
+                        self.by_criteria
+                            .entry(obj.criteria.clone())
+                            .or_default()
+                            .push(obj.name.clone());
+                    }
+                } else {
+                    let old_criteria = existing.criteria.clone();
+                    *existing = obj.clone();
+                    if old_criteria != obj.criteria {
+                        if let Some(list) = self.by_criteria.get_mut(&old_criteria) {
+                            list.retain(|n| n != &obj.name);
+                        }
+                        self.by_criteria
+                            .entry(obj.criteria.clone())
+                            .or_default()
+                            .push(obj.name.clone());
+                    }
                 }
             } else {
                 self.add_objective(
@@ -972,8 +999,26 @@ impl Scoreboard {
                 continue;
             };
             for (obj, score) in after_scores {
-                if before.score(holder, obj) != Some(score) {
-                    *self.score_mut(holder, obj) = score.clone();
+                let before_score = before.score(holder, obj);
+                if before_score == Some(score) {
+                    continue;
+                }
+                let dst = self.score_mut(holder, obj);
+                if let Some(old) = before_score {
+                    if old.value != score.value {
+                        dst.value = score.value;
+                    }
+                    if old.locked != score.locked {
+                        dst.locked = score.locked;
+                    }
+                    if old.display != score.display {
+                        dst.display = score.display.clone();
+                    }
+                    if old.number_format != score.number_format {
+                        dst.number_format = score.number_format.clone();
+                    }
+                } else {
+                    *dst = score.clone();
                 }
             }
         }
@@ -1002,16 +1047,46 @@ impl Scoreboard {
                 self.add_team(&team.name);
             }
             if let Some(dst) = self.team_mut(&team.name) {
-                dst.identity = team.identity;
-                dst.display_name = team.display_name.clone();
-                dst.prefix = team.prefix.clone();
-                dst.suffix = team.suffix.clone();
-                dst.allow_friendly_fire = team.allow_friendly_fire;
-                dst.see_friendly_invisibles = team.see_friendly_invisibles;
-                dst.nametag_visibility = team.nametag_visibility;
-                dst.death_message_visibility = team.death_message_visibility;
-                dst.color = team.color.clone();
-                dst.collision_rule = team.collision_rule;
+                if let Some(old) = before_team {
+                    if old.display_name != team.display_name {
+                        dst.display_name = team.display_name.clone();
+                    }
+                    if old.prefix != team.prefix {
+                        dst.prefix = team.prefix.clone();
+                    }
+                    if old.suffix != team.suffix {
+                        dst.suffix = team.suffix.clone();
+                    }
+                    if old.allow_friendly_fire != team.allow_friendly_fire {
+                        dst.allow_friendly_fire = team.allow_friendly_fire;
+                    }
+                    if old.see_friendly_invisibles != team.see_friendly_invisibles {
+                        dst.see_friendly_invisibles = team.see_friendly_invisibles;
+                    }
+                    if old.nametag_visibility != team.nametag_visibility {
+                        dst.nametag_visibility = team.nametag_visibility;
+                    }
+                    if old.death_message_visibility != team.death_message_visibility {
+                        dst.death_message_visibility = team.death_message_visibility;
+                    }
+                    if old.color != team.color {
+                        dst.color = team.color.clone();
+                    }
+                    if old.collision_rule != team.collision_rule {
+                        dst.collision_rule = team.collision_rule;
+                    }
+                } else {
+                    dst.identity = team.identity;
+                    dst.display_name = team.display_name.clone();
+                    dst.prefix = team.prefix.clone();
+                    dst.suffix = team.suffix.clone();
+                    dst.allow_friendly_fire = team.allow_friendly_fire;
+                    dst.see_friendly_invisibles = team.see_friendly_invisibles;
+                    dst.nametag_visibility = team.nametag_visibility;
+                    dst.death_message_visibility = team.death_message_visibility;
+                    dst.color = team.color.clone();
+                    dst.collision_rule = team.collision_rule;
+                }
             }
         }
         for team in before.teams_streamed() {
