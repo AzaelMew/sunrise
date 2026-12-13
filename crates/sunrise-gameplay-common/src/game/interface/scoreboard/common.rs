@@ -879,6 +879,42 @@ mod tests {
         assert!(score.board.team_by_identity(prev_team_id).is_none());
         assert_eq!(score.board.team("red").unwrap().identity.0, fresh_team_id);
         assert!(score.board.players_team("Steve").is_none());
+
+        score.board.set("Steve", "kills", 9);
+        score.board.set_display_objective("sidebar", Some("kills"));
+        score.board.add_to_team("Steve", "red");
+        score.settle_at_rest();
+        let keep_obj_id = score.board.objective("kills").unwrap().identity.0;
+        let keep_team_id = score.board.team("red").unwrap().identity.0;
+        score.open_frame();
+        let mut outer_recreate = saved(&score);
+        score.board.remove_objective("kills");
+        score.board.add_objective(
+            "kills",
+            sb::CRITERIA_DUMMY,
+            sb::literal("Kills"),
+            sb::RenderType::Integer,
+            false,
+            None,
+        );
+        score.board.remove_team("red");
+        score.board.add_team("red");
+        let parked = score.suspend_frames(outer_recreate.is_some());
+        score.board.add_team("unrelated_suspended");
+        score.resume_frames(parked, std::iter::once(&mut outer_recreate));
+        score.abort_frame(outer_recreate);
+        assert!(score.board.team("unrelated_suspended").is_some());
+        assert_eq!(
+            score.board.objective("kills").unwrap().identity.0,
+            keep_obj_id
+        );
+        assert_eq!(score.board.score("Steve", "kills").unwrap().value, 9);
+        assert_eq!(
+            score.board.display_objective("sidebar").unwrap().name,
+            "kills"
+        );
+        assert_eq!(score.board.team("red").unwrap().identity.0, keep_team_id);
+        assert_eq!(score.board.players_team("Steve").unwrap().name, "red");
     }
 
     #[test]

@@ -930,10 +930,7 @@ impl Scoreboard {
         }
         for obj in after.objectives_streamed() {
             let before_obj = before.objective(&obj.name);
-            let identity_replaced = before_obj.is_some_and(|old| old.identity.0 != obj.identity.0)
-                || self
-                    .objective(&obj.name)
-                    .is_some_and(|cur| cur.identity.0 != obj.identity.0);
+            let identity_replaced = before_obj.is_none_or(|old| old.identity.0 != obj.identity.0);
             if !identity_replaced && before_obj == Some(obj) {
                 continue;
             }
@@ -1058,11 +1055,7 @@ impl Scoreboard {
         }
         for team in after.teams_streamed() {
             let before_team = before.team(&team.name);
-            let identity_replaced = before_team
-                .is_some_and(|old| old.identity.0 != team.identity.0)
-                || self
-                    .team(&team.name)
-                    .is_some_and(|cur| cur.identity.0 != team.identity.0);
+            let identity_replaced = before_team.is_none_or(|old| old.identity.0 != team.identity.0);
             let settings_changed = identity_replaced
                 || before_team.is_none_or(|old| {
                     old.display_name != team.display_name
