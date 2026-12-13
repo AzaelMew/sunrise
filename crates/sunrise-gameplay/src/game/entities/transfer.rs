@@ -2219,6 +2219,7 @@ fn push_intent(queue: &mut VecDeque<TransferIntent>, intent: TransferIntent) {
 /// The outermost turn's split transfer queue and recoverable publication ledger.
 #[derive(Default)]
 pub(in crate::game) struct TransferBoundary {
+    active_drain: VecDeque<TransferIntent>,
     current_drain: VecDeque<TransferIntent>,
     next_drain: VecDeque<TransferIntent>,
     publications: TransferPublicationLedger,
@@ -2236,12 +2237,15 @@ impl TransferBoundary {
     }
 
     pub(in crate::game) fn is_empty(&self) -> bool {
-        self.current_drain.is_empty() && self.next_drain.is_empty() && self.publications.is_empty()
+        self.active_drain.is_empty()
+            && self.current_drain.is_empty()
+            && self.next_drain.is_empty()
+            && self.publications.is_empty()
     }
 
     #[allow(dead_code)]
     pub(in crate::game) fn len(&self) -> usize {
-        self.current_drain.len() + self.next_drain.len()
+        self.active_drain.len() + self.current_drain.len() + self.next_drain.len()
     }
 
     #[allow(dead_code)]
@@ -2266,7 +2270,8 @@ impl TransferBoundary {
 
     /// Takes every intent raised into this boundary, in raise order, for a drain that owns another boundary.
     pub(in crate::game) fn take_raised(&mut self) -> Vec<TransferIntent> {
-        let mut raised: Vec<TransferIntent> = self.current_drain.drain(..).collect();
+        let mut raised: Vec<TransferIntent> = self.active_drain.drain(..).collect();
+        raised.extend(self.current_drain.drain(..));
         raised.extend(self.next_drain.drain(..));
         raised
     }
@@ -2293,15 +2298,14 @@ impl TransferBoundary {
             "transfers drain only with no ActorScope or Edit open"
         );
         self.drain_publications(steps);
-        let next = std::mem::take(&mut self.next_drain);
-        if !next.is_empty() {
-            let tail = std::mem::replace(&mut self.current_drain, next);
-            for intent in tail {
-                push_intent(&mut self.current_drain, intent);
+        if self.active_drain.is_empty() {
+            self.active_drain = std::mem::take(&mut self.next_drain);
+            for intent in self.current_drain.drain(..) {
+                push_intent(&mut self.active_drain, intent);
             }
         }
         let mut outcomes = Vec::new();
-        while let Some(intent) = self.current_drain.pop_front() {
+        while let Some(intent) = self.active_drain.pop_front() {
             outcomes.push(self.drain_one(intent, steps));
         }
         outcomes
@@ -3710,5 +3714,102 @@ mod tests {
                 assert!(nether.persist.raw.values().any(|tag| tag == &marker_raw));
             });
         });
+    }
+
+    #[test]
+    fn interrupted_batch_finishes_before_callback_raised_next_drain_intents() {
+        use sunrise_sim::store::level_lifetime::LevelRegistryPin as _;
+
+        let mut lives = LevelLives::default();
+        let overworld = lives.open(sunrise_core::LevelKey::OVERWORLD);
+        let nether = lives.open(sunrise_core::LevelKey::NETHER);
+        let (a, b, c) = (
+            ActorRef::Entity(EntityId::new(1).unwrap()),
+            ActorRef::Entity(EntityId::new(2).unwrap()),
+            ActorRef::Entity(EntityId::new(3).unwrap()),
+        );
+        let intent = |root: ActorRef, x: f64| TransferIntent {
+            root,
+            to: nether,
+            at: Transition {
+                position: Vec3::new(x, 64.0, 0.0),
+                relative: [false; 3],
+                delta: [false; 3],
+                rotation: None,
+            },
+            cause: TransferCause::Portal,
+        };
+        struct FaultingQueueSteps {
+            lives: LevelLives,
+            overworld: LevelLifetime,
+            nether: LevelLifetime,
+            fault_root: ActorRef,
+            raised_once: bool,
+            seen: Vec<(ActorRef, f64)>,
+            extra: Vec<TransferIntent>,
+        }
+        impl TransferOuterSteps for FaultingQueueSteps {
+            fn open_scopes(&self) -> OpenScopes {
+                OpenScopes::default()
+            }
+            fn stage(&mut self, intent: &TransferIntent) -> Option<TransferPlan> {
+                self.seen.push((intent.root, intent.at.position.x));
+                if !self.raised_once && intent.root == self.fault_root {
+                    self.raised_once = true;
+                    return Some(TransferPlan {
+                        from: self.lives.pin(self.overworld).ok()?,
+                        to: self.lives.pin(self.nether).ok()?,
+                        nodes: Vec::new(),
+                        excluded: Vec::new(),
+                    });
+                }
+                None
+            }
+            fn veto(
+                &mut self,
+                _: &mut TransferPlan,
+                queue: &mut PublishQueue<'_>,
+            ) -> TransferVetoResult {
+                for raised in self.extra.drain(..) {
+                    queue.raise(raised);
+                }
+                panic!("injected fault after raising next-drain intents");
+            }
+            fn commit_operand(
+                &mut self,
+                _: LevelLifetime,
+                _: LevelLifetime,
+            ) -> Option<TransferCommitOperand<'_>> {
+                None
+            }
+            fn publish(&mut self, _: &mut CommittedTransfer, _: &mut PublishQueue<'_>) {}
+            fn release(&mut self, _: TransferPlan, _: TransferRefusal) {}
+        }
+
+        let mut boundary = TransferBoundary::default();
+        boundary.raise(intent(a, 1.0));
+        boundary.raise(intent(b, 2.0));
+        let mut steps = FaultingQueueSteps {
+            lives,
+            overworld,
+            nether,
+            fault_root: a,
+            raised_once: false,
+            seen: Vec::new(),
+            extra: vec![intent(c, 3.0), intent(b, 22.0)],
+        };
+        let faulted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            boundary.drain_at_outer_boundary(&mut steps)
+        }));
+        assert!(faulted.is_err());
+        assert_eq!(steps.seen, vec![(a, 1.0)]);
+
+        let _ = boundary.drain_at_outer_boundary(&mut steps);
+        assert_eq!(steps.seen, vec![(a, 1.0), (b, 2.0)]);
+        assert!(!boundary.is_empty());
+
+        let _ = boundary.drain_at_outer_boundary(&mut steps);
+        assert_eq!(steps.seen, vec![(a, 1.0), (b, 2.0), (c, 3.0), (b, 22.0)]);
+        assert!(boundary.is_empty());
     }
 }

@@ -903,8 +903,26 @@ impl Scoreboard {
         self.team_revision = TeamRevision(rev);
         self.team_index.invalidate();
     }
+    /// True when both boards have identical content and identical objective/team identities.
+    pub fn same_identities_and_content(&self, other: &Scoreboard) -> bool {
+        self == other
+            && self.next_identity.0 == other.next_identity.0
+            && self.objectives.len() == other.objectives.len()
+            && self
+                .objectives
+                .iter()
+                .zip(&other.objectives)
+                .all(|(a, b)| a.identity.0 == b.identity.0)
+            && self.teams.len() == other.teams.len()
+            && self
+                .teams
+                .iter()
+                .zip(&other.teams)
+                .all(|(a, b)| a.identity.0 == b.identity.0)
+    }
     /// Applies every edit made between `before` and `after` onto this board, preserving unrelated state.
     pub fn apply_delta_from(&mut self, before: &Scoreboard, after: &Scoreboard) {
+        let mut replaced_objectives: Vec<&str> = Vec::new();
         for obj in &before.objectives {
             if after.objective(&obj.name).is_none() {
                 self.remove_objective(&obj.name);
@@ -912,8 +930,13 @@ impl Scoreboard {
         }
         for obj in after.objectives_streamed() {
             let before_obj = before.objective(&obj.name);
-            if before_obj == Some(obj) {
+            let identity_replaced = before_obj.is_some_and(|old| old.identity.0 != obj.identity.0);
+            if !identity_replaced && before_obj == Some(obj) {
                 continue;
+            }
+            if identity_replaced {
+                self.remove_objective(&obj.name);
+                replaced_objectives.push(obj.name.as_str());
             }
             if let Some(existing) = self.objective_mut(&obj.name) {
                 if let Some(old) = before_obj {
@@ -975,7 +998,8 @@ impl Scoreboard {
         }
         // ORDER-FREE: sorted BTreeMap keys, independent display slots
         for (slot, obj) in &after.display {
-            if before.display.get(slot) != Some(obj) {
+            if before.display.get(slot) != Some(obj) || replaced_objectives.contains(&obj.as_str())
+            {
                 self.set_display_objective(slot, Some(obj));
             }
         }
@@ -999,12 +1023,13 @@ impl Scoreboard {
                 continue;
             };
             for (obj, score) in after_scores {
+                let obj_replaced = replaced_objectives.contains(&obj.as_str());
                 let before_score = before.score(holder, obj);
-                if before_score == Some(score) {
+                if !obj_replaced && before_score == Some(score) {
                     continue;
                 }
                 let dst = self.score_mut(holder, obj);
-                if let Some(old) = before_score {
+                if !obj_replaced && let Some(old) = before_score {
                     if old.value != score.value {
                         dst.value = score.value;
                     }
@@ -1022,6 +1047,7 @@ impl Scoreboard {
                 }
             }
         }
+        let mut replaced_teams: Vec<&str> = Vec::new();
         for team in &before.teams {
             if after.team(&team.name).is_none() {
                 self.remove_team(&team.name);
@@ -1029,25 +1055,32 @@ impl Scoreboard {
         }
         for team in after.teams_streamed() {
             let before_team = before.team(&team.name);
-            let settings_changed = before_team.is_none_or(|old| {
-                old.display_name != team.display_name
-                    || old.prefix != team.prefix
-                    || old.suffix != team.suffix
-                    || old.allow_friendly_fire != team.allow_friendly_fire
-                    || old.see_friendly_invisibles != team.see_friendly_invisibles
-                    || old.nametag_visibility != team.nametag_visibility
-                    || old.death_message_visibility != team.death_message_visibility
-                    || old.color != team.color
-                    || old.collision_rule != team.collision_rule
-            });
+            let identity_replaced =
+                before_team.is_some_and(|old| old.identity.0 != team.identity.0);
+            let settings_changed = identity_replaced
+                || before_team.is_none_or(|old| {
+                    old.display_name != team.display_name
+                        || old.prefix != team.prefix
+                        || old.suffix != team.suffix
+                        || old.allow_friendly_fire != team.allow_friendly_fire
+                        || old.see_friendly_invisibles != team.see_friendly_invisibles
+                        || old.nametag_visibility != team.nametag_visibility
+                        || old.death_message_visibility != team.death_message_visibility
+                        || old.color != team.color
+                        || old.collision_rule != team.collision_rule
+                });
             if !settings_changed {
                 continue;
+            }
+            if identity_replaced {
+                self.remove_team(&team.name);
+                replaced_teams.push(team.name.as_str());
             }
             if self.team(&team.name).is_none() {
                 self.add_team(&team.name);
             }
             if let Some(dst) = self.team_mut(&team.name) {
-                if let Some(old) = before_team {
+                if !identity_replaced && let Some(old) = before_team {
                     if old.display_name != team.display_name {
                         dst.display_name = team.display_name.clone();
                     }
@@ -1097,8 +1130,10 @@ impl Scoreboard {
             }
         }
         for team in after.teams_streamed() {
+            let team_replaced = replaced_teams.contains(&team.name.as_str());
             for player in team.players.iter() {
-                if before.team_of.get(player).map(String::as_str) != Some(team.name.as_str())
+                if (team_replaced
+                    || before.team_of.get(player).map(String::as_str) != Some(team.name.as_str()))
                     && self.team(&team.name).is_some()
                 {
                     self.add_to_team(player, &team.name);

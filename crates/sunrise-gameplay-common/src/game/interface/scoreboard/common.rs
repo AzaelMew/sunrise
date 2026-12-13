@@ -203,7 +203,7 @@ impl ScoreState {
                 }
             }
         } else if let Some(before) = &parked.before_board
-            && committed_after != before
+            && !committed_after.same_identities_and_content(before)
         {
             for saved in parked_boards {
                 if let Some(board) = saved.as_mut() {
@@ -798,6 +798,54 @@ mod tests {
         assert!(score.board.team("inner_uncommitted").is_none());
         assert_eq!(score.team_revision(), after_color);
         assert!(score.rollback_revision() > rollback_3);
+
+        score.board.add_objective(
+            "kills",
+            sb::CRITERIA_DUMMY,
+            sb::literal("Kills"),
+            sb::RenderType::Integer,
+            false,
+            None,
+        );
+        score.board.set("Steve", "kills", 5);
+        score.board.add_to_team("Steve", "red");
+        let old_obj_id = score.board.objective("kills").unwrap().identity.0;
+        let old_team_id = score.board.team("red").unwrap().identity.0;
+        score.settle_at_rest();
+
+        score.open_frame();
+        let mut outer_replace = saved(&score);
+        score.board.add_team("outer_temp");
+        let parked = score.suspend_frames(outer_replace.is_some());
+        score.board.remove_objective("kills");
+        score.board.add_objective(
+            "kills",
+            sb::CRITERIA_DUMMY,
+            sb::literal("Kills"),
+            sb::RenderType::Integer,
+            false,
+            None,
+        );
+        score.board.set("Steve", "kills", 5);
+        score.board.remove_team("red");
+        score.board.add_team("red");
+        score.board.add_to_team("Steve", "red");
+        let new_obj_id = score.board.objective("kills").unwrap().identity.0;
+        let new_team_id = score.board.team("red").unwrap().identity.0;
+        assert_ne!(new_obj_id, old_obj_id);
+        assert_ne!(new_team_id, old_team_id);
+        score.resume_frames(parked, std::iter::once(&mut outer_replace));
+        score.abort_frame(outer_replace);
+        assert!(score.board.team("outer_temp").is_none());
+        assert!(score.board.objective_by_identity(old_obj_id).is_none());
+        assert_eq!(
+            score.board.objective("kills").unwrap().identity.0,
+            new_obj_id
+        );
+        assert_eq!(score.board.score("Steve", "kills").unwrap().value, 5);
+        assert!(score.board.team_by_identity(old_team_id).is_none());
+        assert_eq!(score.board.team("red").unwrap().identity.0, new_team_id);
+        assert_eq!(score.board.players_team("Steve").unwrap().name, "red");
     }
 
     #[test]
