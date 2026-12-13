@@ -10,7 +10,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct PayloadQueue {
     pending: VecDeque<Incoming>,
-    active: bool,
+    active: usize,
 }
 
 /// Finishing or cancelling a root releases the next receiving turn, never invokes it.
@@ -21,9 +21,12 @@ impl Drop for PayloadTurn {
     fn drop(&mut self) {
         if let Some(connection) = self.connection.upgrade() {
             let mut queue = connection.payloads.lock().unwrap();
-            queue.active = false;
+            queue.active = queue.active.saturating_sub(1);
+            let idle = queue.active == 0;
             drop(queue);
-            connection.payload_ready.notify_all();
+            if idle {
+                connection.payload_ready.notify_all();
+            }
         }
     }
 }
@@ -39,26 +42,26 @@ impl Connection {
         mut incoming: Incoming,
     ) -> Option<Incoming> {
         let mut queue = self.payloads.lock().unwrap();
-        if queue.active || !queue.pending.is_empty() {
+        if queue.active != 0 || !queue.pending.is_empty() {
             queue.pending.push_back(incoming);
             self.payload_pending.store(true, Ordering::Release);
             return None;
         }
         // The normal, uncontended path needs no queue allocation.
-        queue.active = true;
+        queue.active = 1;
         incoming.turn = Some(PayloadTurn {
             connection: Arc::downgrade(self),
         });
         Some(incoming)
     }
 
-    /// The idle receiving turn for a held-back packet, so later payloads wait for its gameplay.
+    /// Holds the payload queue behind a flushed packet until gameplay runs it; `None` while older payloads wait.
     pub(crate) fn hold_turn(self: &Arc<Self>) -> Option<PayloadTurn> {
         let mut queue = self.payloads.lock().unwrap();
-        if queue.active || !queue.pending.is_empty() {
+        if !queue.pending.is_empty() {
             return None;
         }
-        queue.active = true;
+        queue.active += 1;
         Some(PayloadTurn {
             connection: Arc::downgrade(self),
         })
@@ -66,13 +69,13 @@ impl Connection {
 
     pub(in crate::raw_payloads) fn next_payload(self: &Arc<Self>) -> Option<Incoming> {
         let mut queue = self.payloads.lock().unwrap();
-        if queue.active {
+        if queue.active != 0 {
             return None;
         }
         let mut incoming = queue.pending.pop_front()?;
         self.payload_pending
             .store(!queue.pending.is_empty(), Ordering::Release);
-        queue.active = true;
+        queue.active = 1;
         incoming.turn = Some(PayloadTurn {
             connection: Arc::downgrade(self),
         });
@@ -85,7 +88,7 @@ impl Connection {
         let queue = self
             .payload_ready
             .wait_while(queue, |queue| {
-                let waiting = queue.active && epoch.active();
+                let waiting = queue.active != 0 && epoch.active();
                 #[cfg(test)]
                 if waiting {
                     super::test_hooks::notify();

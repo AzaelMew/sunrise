@@ -653,19 +653,20 @@ impl crate::game::ServerGame<'_> {
             return Ok(None);
         };
         if by_player && self.server.guest_use.is_some() {
-            // A guest's placement never writes into a column that is not lit: no load on the tick.
-            let lit = |at: BlockPos| {
+            // A guest's placement never writes into an unloaded column, or an unlit one while streaming is live.
+            let streaming_active = !lp.lv.streaming.paused;
+            let ready = |at: BlockPos| {
                 let column = (at.x >> 4, at.z >> 4);
                 lp.common
                     .lv
                     .world
                     .chunks
                     .get(&column)
-                    .is_some_and(|c| c.lit)
+                    .is_some_and(|c| !streaming_active || c.lit)
             };
-            if !(lit(preview.pos)
-                && preview.pre_clear.as_ref().is_none_or(|(at, _)| lit(*at))
-                && preview.companion.as_ref().is_none_or(|(at, _)| lit(*at)))
+            if !(ready(preview.pos)
+                && preview.pre_clear.as_ref().is_none_or(|(at, _)| ready(*at))
+                && preview.companion.as_ref().is_none_or(|(at, _)| ready(*at)))
             {
                 return Ok(None);
             }

@@ -3058,8 +3058,11 @@ impl PlayConn {
                         Ok(()) => self.deferred_bytes -= charge,
                         Err(Refused {
                             reason: Refusal::Pressure,
-                            value,
+                            mut value,
                         }) => {
+                            if let NetEvent::Packet(.., turn) = &mut value {
+                                *turn = None;
+                            }
                             self.deferred.push_front(Deferred::Event(value, charge));
                             return true;
                         }
@@ -3082,16 +3085,17 @@ impl PlayConn {
             }
         }
     }
-    /// A packet a receiving-thread payload follows holds the payload turn; `false` while another does.
+    /// A flushed packet before a receiving-thread payload or an empty deferred queue holds a turn; `false` while older payloads wait.
     fn hold_turn_for_follower(&self, event: &mut NetEvent) -> bool {
         let NetEvent::Packet(.., turn) = event else {
             return true;
         };
-        let followed = matches!(
-            self.deferred.front(),
-            Some(Deferred::Payload(next)) if next.runs_on_receiver()
-        );
-        if turn.is_some() || !followed {
+        let keep_going = matches!(self.deferred.front(), Some(Deferred::Event(..)))
+            || matches!(
+                self.deferred.front(),
+                Some(Deferred::Payload(next)) if !next.runs_on_receiver()
+            );
+        if turn.is_some() || keep_going {
             return true;
         }
         let Some(connection) = self.payload_transport.connection.as_ref() else {
@@ -5428,6 +5432,44 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert!(transport.closed());
         });
+    }
+
+    /// A receiving-thread payload arriving as pressure clears waits for the flushed deferred packet.
+    #[test]
+    fn a_network_payload_arriving_at_recovery_waits_for_the_flushed_packet() {
+        for flush_before_arrival in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            network_probe::with_peer(calls.clone(), |transport| {
+                let lan = pressure_lan("NetworkTurnRecovery");
+                let (mut c, _out) = payload_conn(&lan, transport.clone());
+                let held = fill_ingress(&lan);
+                assert!(matches!(turn(&mut c, 1.0), io_pool::Verdict::Go));
+                assert_eq!(c.deferred.len(), 1);
+                drop(held);
+                if flush_before_arrival {
+                    assert_eq!(c.tick(Instant::now()), None);
+                    assert!(c.deferred.is_empty());
+                }
+                assert!(matches!(
+                    channel_payload(&mut c, network_probe::CHANNEL, 2),
+                    io_pool::Verdict::Go
+                ));
+                assert!(c.deferred.is_empty());
+                let mut polled = lan.poll();
+                assert_eq!(polled.len(), 1);
+                let (running, credit) = polled.pop().unwrap().into_parts();
+                assert!(matches!(&running, NetEvent::Packet(1, _, _, Some(_))));
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert!(!transport.closed());
+                assert_eq!(c.tick(Instant::now()), None);
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert!(!transport.closed());
+                drop((running, credit));
+                assert_eq!(c.tick(Instant::now()), None);
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert!(transport.closed());
+            });
+        }
     }
 
     #[cfg(feature = "net-trace")]

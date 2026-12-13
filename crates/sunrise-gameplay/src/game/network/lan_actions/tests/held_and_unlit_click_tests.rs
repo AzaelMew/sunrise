@@ -247,7 +247,7 @@ fn a_click_on_an_unlit_or_unloaded_column_is_refused() {
 
         lp.common.lv.world.chunks.insert((0, 0), chunk(0, 0, false));
         lp.common.lv.world.set(2, 63, 0, ground).unwrap();
-        let result = click(game, lp, top_click());
+        let result = with_live_streamer(lp, |lp| click(game, lp, top_click()));
         assert_refused(game, lp, &rx, result, top_click(), 0);
 
         lp.common.lv.world.chunks.remove(&(0, 0));
@@ -266,13 +266,13 @@ fn a_click_on_an_unlit_or_unloaded_column_is_refused() {
             point: [16.0, 63.5, 0.5],
             inside: false,
         };
-        let result = click(game, lp, east);
+        let result = with_live_streamer(lp, |lp| click(game, lp, east));
         assert_eq!(result, Ok(true));
         assert!(game.server.use_failed);
         assert_nothing_used(game, lp, [16, 63, 0]);
 
         lp.common.lv.world.chunks.insert((1, 0), chunk(1, 0, true));
-        let result = click(game, lp, east);
+        let result = with_live_streamer(lp, |lp| click(game, lp, east));
         assert!(!game.server.use_failed);
         assert_placed(game, lp, result, [16, 63, 0]);
     });

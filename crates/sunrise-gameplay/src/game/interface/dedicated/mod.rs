@@ -1445,8 +1445,12 @@ impl crate::game::ServerGame<'_> {
                         state.pause_when_empty_seconds
                     ),
                 );
-                let _ =
-                    self.with_turn(|g, lp| g.save_dedicated_checkpoint(lp, "pause on empty"))?;
+                let saved =
+                    self.with_turn(|g, lp| g.save_dedicated_checkpoint(lp, "pause on empty"));
+                crate::game::server_side::entity_io::continue_past_refusals(
+                    saved.map(|_| ()),
+                    format_args!("the dedicated pause save"),
+                )?;
             }
             if !paused && !auto_save(&state) {
                 // `MinecraftServer.autoSave` keeps its schedule while every level's

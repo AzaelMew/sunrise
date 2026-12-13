@@ -9,10 +9,13 @@ use sunrise_gameplay_common::game::entity::Entity as _;
 use sunrise_level::world::World;
 use sunrise_sim::lan::{GuestRead, PlayerBodies as _, PlayerRecords};
 
-/// Whether the clicked block's column is lit, so using it never loads a column on the tick.
-fn click_column_ready(world: &World, hit: &Hit) -> bool {
+/// Whether the clicked block's column is resident (and lit while streaming is live), so using it never loads a column on the tick.
+fn click_column_ready(world: &World, streaming_active: bool, hit: &Hit) -> bool {
     let column = (hit.pos[0] >> 4, hit.pos[2] >> 4);
-    world.chunks.get(&column).is_some_and(|chunk| chunk.lit)
+    world
+        .chunks
+        .get(&column)
+        .is_some_and(|chunk| !streaming_active || chunk.lit)
 }
 
 fn snap_use_item_rotation(yaw: &mut f32, pitch: &mut f32, target_yaw: f32, target_pitch: f32) {
@@ -855,7 +858,7 @@ impl crate::game::ServerGame<'_> {
                 || LevelView::resume(lp, self, level),
                 |actor| actor.resume_level(lp, self),
             );
-            click_column_ready(view.world(), &hit)
+            click_column_ready(view.world(), view.streaming_active(), &hit)
         };
         let in_border = LevelView::resume(lp, self, level)
             .contains(f64::from(hit.pos[0]), f64::from(hit.pos[2]));

@@ -282,6 +282,7 @@ pub(super) fn active_views<'a>(
 pub(super) struct LevelView<'a> {
     world: &'a World,
     border: &'a WorldBorder,
+    streaming_active: bool,
 }
 
 impl<'a> LevelView<'a> {
@@ -293,6 +294,7 @@ impl<'a> LevelView<'a> {
         Self {
             world: &lp.common.lv.world,
             border: &lp.common.lv.border,
+            streaming_active: !lp.lv.streaming.paused,
         }
     }
 
@@ -310,6 +312,11 @@ impl<'a> LevelView<'a> {
     #[inline(always)]
     pub(super) fn world(&self) -> &'a World {
         self.world
+    }
+
+    #[inline(always)]
+    pub(super) fn streaming_active(&self) -> bool {
+        self.streaming_active
     }
 
     #[inline(always)]
