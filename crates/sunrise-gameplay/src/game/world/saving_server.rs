@@ -50,6 +50,7 @@ impl ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         keys: &mut VecDeque<(i32, i32)>,
+        refused: &mut Vec<String>,
         per_frame: usize,
         budget: Duration,
     ) -> Result<Option<Receiver<std::io::Result<()>>>> {
@@ -57,8 +58,17 @@ impl ServerGame<'_> {
         for _ in 0..per_frame {
             let Some(&key) = keys.front() else { break };
             let mut chunks = self.entity_chunks(lp, &HashSet::from([key]), false);
-            let owned = self.entity_chunk_publications(lp, &mut chunks)?;
-            lp.lv.save.0.save_entities_later_owned(chunks, owned)?;
+            let publications = self.entity_chunk_publications(lp, &mut chunks)?;
+            refused.extend(
+                publications
+                    .refused
+                    .iter()
+                    .map(|(_, error)| error.to_string()),
+            );
+            lp.lv
+                .save
+                .0
+                .save_entities_later_owned(chunks, publications.ready)?;
             keys.pop_front();
             if started.elapsed() >= budget {
                 break;
@@ -153,7 +163,8 @@ impl ServerGame<'_> {
         if !wait {
             lp.common.lv.world.modified.autosaved(&keys, Instant::now());
         }
-        self.save_entities(lp, false)?;
+        // `EntityStorage` reports a refused chunk alone: the rest of the level still saves.
+        let entities = self.save_entities(lp, false);
         self.save_raids(lp);
         if wait {
             lp.lv.save.0.flush()?;
@@ -162,7 +173,7 @@ impl ServerGame<'_> {
         if mod_api::__private::listened(mod_api::HookId::LevelSave) {
             self.native_level_save(lp, lp.common.lv.dim().id());
         }
-        Ok(())
+        entities
     }
 
     #[allow(dead_code)]
@@ -185,6 +196,7 @@ impl ServerGame<'_> {
             reply: Some(reply),
             started: Instant::now(),
             stage: Stage::Generation,
+            refused: Vec::new(),
         })
     }
 
@@ -244,9 +256,13 @@ impl ServerGame<'_> {
                     Ok(false)
                 }
                 Stage::Entities(keys) => {
-                    if let Some(flush) =
-                        self.poll_closing_save_entities_server(lp, keys, per_frame, budget)?
-                    {
+                    if let Some(flush) = self.poll_closing_save_entities_server(
+                        lp,
+                        keys,
+                        &mut save.refused,
+                        per_frame,
+                        budget,
+                    )? {
                         save.stage = Stage::Writes(Some(flush));
                     }
                     Ok(false)
@@ -269,6 +285,9 @@ impl ServerGame<'_> {
                     *flush = None;
                     result?;
                     self.entity_save_complete(lp)?;
+                    if !save.refused.is_empty() {
+                        return Err(save.refused.join("; ").into());
+                    }
                     Ok(true)
                 }
             }

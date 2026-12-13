@@ -805,6 +805,14 @@ impl crate::game::ServerGame<'_> {
                     if spectator {
                         return;
                     }
+                    // A `tp` hold or trip starts no dig (the ack puts the block back).
+                    let held = self.server.lan.as_ref().is_some_and(|host| {
+                        !host.hub.guests[gi].is_fake()
+                            && (host.hub.guests[gi].landing || self.on_server_trip(conn))
+                    });
+                    if held {
+                        return;
+                    }
                     if !self.guest_within_block_range(lp, gi, a.pos, 1.0) {
                         return;
                     }
@@ -860,7 +868,10 @@ impl crate::game::ServerGame<'_> {
                     }
                     let start = self.as_player(lp, conn, |g, lp| {
                         if lp.common.pl.creative {
-                            let _ = g.break_block(lp, pos);
+                            // An unloaded column is left to its load: no generation on the tick.
+                            if lp.common.lv.world.is_loaded_at(pos[0], pos[1], pos[2]) {
+                                let _ = g.break_block(lp, pos);
+                            }
                             return StartDig::Creative;
                         }
                         if g.block_action_restricted(lp, pos) {
@@ -1897,3 +1908,7 @@ pub(in crate::game) mod stop_out_of_range_dig_tests;
 #[cfg(test)]
 #[path = "tests/live_block_reach_tests.rs"]
 pub(in crate::game) mod live_block_reach_tests;
+
+#[cfg(test)]
+#[path = "tests/held_and_unlit_click_tests.rs"]
+pub(in crate::game) mod held_and_unlit_click_tests;

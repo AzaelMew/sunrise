@@ -6,7 +6,14 @@ use crate::game::server_side::players::{ServerPlayers, ServerPlayersRef};
 use crate::game::state_seam::{ActorInLevel, LevelView, PlayerId, active_views};
 use sunrise_core::jmath;
 use sunrise_gameplay_common::game::entity::Entity as _;
+use sunrise_level::world::World;
 use sunrise_sim::lan::{GuestRead, PlayerBodies as _, PlayerRecords};
+
+/// Whether the clicked block's column is lit, so using it never loads a column on the tick.
+fn click_column_ready(world: &World, hit: &Hit) -> bool {
+    let column = (hit.pos[0] >> 4, hit.pos[2] >> 4);
+    world.chunks.get(&column).is_some_and(|chunk| chunk.lit)
+}
 
 fn snap_use_item_rotation(yaw: &mut f32, pitch: &mut f32, target_yaw: f32, target_pitch: f32) {
     let target_yaw = sunrise_gameplay_common::game::remote::wrap_degrees(target_yaw);
@@ -838,12 +845,31 @@ impl crate::game::ServerGame<'_> {
             return Err(ActionRefused::Protected);
         }
         let mut refused = None;
+        let awaiting_position = self.server.lan.as_ref().is_some_and(|host| {
+            let guest = &host.hub.guests[gi];
+            !guest.is_fake()
+                && (guest.awaiting_teleport.is_some() || guest.landing || self.on_server_trip(conn))
+        });
+        let column_ready = {
+            let view = actor.map_or_else(
+                || LevelView::resume(lp, self, level),
+                |actor| actor.resume_level(lp, self),
+            );
+            click_column_ready(view.world(), &hit)
+        };
+        let in_border = LevelView::resume(lp, self, level)
+            .contains(f64::from(hit.pos[0]), f64::from(hit.pos[2]));
         if self.under_spawn_protection(gi, hit.pos) {
             self.spawn_protection_message(conn, hit.pos);
             refused = Some(ActionRefused::Protected);
-        } else if LevelView::resume(lp, self, level)
-            .contains(f64::from(hit.pos[0]), f64::from(hit.pos[2]))
-        {
+        } else if awaiting_position {
+            // awaitingPositionFromClient != null takes vanilla's mayInteract refusal.
+            self.build_limit_message(conn, true, max_y);
+            refused = Some(ActionRefused::Protected);
+        } else if in_border && !column_ready {
+            // A column still loading or unlit refuses here, not a generation on the tick.
+            refused = Some(ActionRefused::Protected);
+        } else if in_border {
             if spectator && self.spectator_use_portal(lp, conn, gi, hit.pos) {
                 reply(self, UseOnOutcome::default());
                 return Ok(true);

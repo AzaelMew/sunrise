@@ -839,7 +839,75 @@ pub struct LevelNow<'a> {
 }
 
 /// One level's columns lit but not ready to send yet, with where each stood when last asked.
-pub(super) type Waiters = crate::fast_hash::FxHashMap<(i32, i32), Readiness>;
+#[derive(Default)]
+pub(super) struct Waiters {
+    stand: crate::fast_hash::FxHashMap<(i32, i32), Readiness>, // LOOKUP
+    /// Those entered (`wait`) since the last poll: each stands as `Held` until a poll asks it.
+    unasked: Vec<(i32, i32)>,
+    /// What the last poll asked against: while it holds on a `tracked` level, only events move one.
+    asked: Option<PollInputs>,
+    /// The level keeps its send readiness (`ChunkMap::track_send_ready`): each lit column is an event.
+    tracked: bool,
+}
+
+/// What readiness reads besides lit columns: the chunks', proto chunks' and ticket levels' revisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PollInputs {
+    members: u64,
+    protos: Option<u64>,
+    tickets: Option<u64>,
+}
+
+impl PollInputs {
+    fn of(
+        world: &World,
+        streaming: Option<&sunrise_level::chunk_streamer::ChunkState>,
+        ticking: Option<&crate::ticket_levels::Levels>,
+    ) -> Self {
+        Self {
+            members: world.chunks.membership_revision(),
+            protos: streaming.map(sunrise_level::chunk_streamer::ChunkState::proto_revision),
+            tickets: ticking.map(crate::ticket_levels::Levels::revision),
+        }
+    }
+}
+
+impl Waiters {
+    /// Chunk `key`, lit but not ready, waits as `Held` unless it waits; the next poll asks it.
+    pub(super) fn wait(&mut self, key: (i32, i32)) {
+        let mut entered = false;
+        self.stand.entry(key).or_insert_with(|| {
+            entered = true;
+            Readiness::Held
+        });
+        if entered {
+            self.unasked.push(key);
+        }
+    }
+
+    /// The level's send readiness kept (`on`) or dropped: a change has the next poll ask them all.
+    fn track(&mut self, on: bool) {
+        if self.tracked != on {
+            self.tracked = on;
+            self.asked = None;
+        }
+    }
+
+    /// One poll's [`arrivals`]: one no event touches moves only if `now` changed or it is unasked.
+    fn poll(
+        &mut self,
+        became: &mut Vec<((i32, i32), Readiness)>,
+        events: &[(i32, i32)],
+        now: PollInputs,
+        stands: impl Fn((i32, i32), &dyn Fn((i32, i32)) -> bool) -> Readiness,
+    ) {
+        let unasked = std::mem::take(&mut self.unasked);
+        let only_unasked = self.tracked && self.asked == Some(now);
+        self.asked = Some(now);
+        let only = only_unasked.then_some(unasked.as_slice());
+        arrivals(&mut self.stand, became, events, only, stands);
+    }
+}
 
 /// Whether chunk `key`, standing at `r`, goes to `g` now (`markChunkPendingToSend`): in its view a
 /// ready one, or for a held arrival a full one (it holds no ticket yet: `rebuild_chunk_tickets`
@@ -865,7 +933,7 @@ fn square(x: i32, z: i32) -> impl Iterator<Item = (i32, i32)> {
 /// full past the view, it joins `became` the first time and keeps waiting; else it waits while
 /// lit.
 fn ask(
-    waiting: &mut Waiters,
+    waiting: &mut crate::fast_hash::FxHashMap<(i32, i32), Readiness>, // LOOKUP
     became: &mut Vec<((i32, i32), Readiness)>,
     key: (i32, i32),
     now: Readiness,
@@ -896,9 +964,11 @@ fn ask(
 /// range future completes with its last neighbour. `stands` says where a chunk stood with the
 /// columns its second argument names (those after the one asked for) not in yet.
 fn arrivals(
-    waiting: &mut Waiters,
+    waiting: &mut crate::fast_hash::FxHashMap<(i32, i32), Readiness>, // LOOKUP
     became: &mut Vec<((i32, i32), Readiness)>,
     events: &[(i32, i32)],
+    // `Some`: the only waiters away from the events that can have moved since they were asked.
+    only: Option<&[(i32, i32)]>,
     stands: impl Fn((i32, i32), &dyn Fn((i32, i32)) -> bool) -> Readiness,
 ) {
     // LOOKUP
@@ -907,11 +977,16 @@ fn arrivals(
         .enumerate()
         .map(|(i, &key)| (key, i))
         .collect();
-    let mut held: Vec<_> = waiting
-        .keys()
-        .copied()
-        .filter(|&(x, z)| !square(x, z).any(|n| at.contains_key(&n)))
-        .collect();
+    let apart = |&(x, z): &(i32, i32)| !square(x, z).any(|n| at.contains_key(&n));
+    let mut held: Vec<_> = match only {
+        // ORDER-FREE: `held` is sorted into key order below.
+        None => waiting.keys().copied().filter(apart).collect(),
+        Some(keys) => keys
+            .iter()
+            .copied()
+            .filter(|key| waiting.contains_key(key) && apart(key))
+            .collect(),
+    };
     held.sort_unstable();
     for key in held {
         ask(waiting, became, key, stands(key, &|_| false));
@@ -7108,7 +7183,7 @@ pub(super) mod tests {
                 Readiness::Held
             }
         };
-        let mut waiting = Waiters::default();
+        let mut waiting = crate::fast_hash::FxHashMap::default();
         waiting.insert((0, 0), Readiness::Held);
         waiting.insert((3, 0), Readiness::Held);
         let mut became = Vec::new();
@@ -7116,6 +7191,7 @@ pub(super) mod tests {
             &mut waiting,
             &mut became,
             &[(-1, 0), (2, 0), (1, 0)],
+            None,
             stands,
         );
         let ready: Vec<_> = became
@@ -7129,6 +7205,154 @@ pub(super) mod tests {
             waiting.into_iter().collect::<Vec<_>>(),
             [((-1, 0), Readiness::Held)]
         );
+    }
+
+    /// A tracked level's poll, asking only what changed, moves what asking every waiter moves.
+    #[test]
+    fn asking_only_what_changed_matches_asking_every_waiter() {
+        use std::cell::RefCell;
+        let lit = RefCell::new(crate::fast_hash::FxHashSet::<(i32, i32)>::default());
+        let ticking = RefCell::new(crate::fast_hash::FxHashSet::<(i32, i32)>::default());
+        let stands = |key: (i32, i32), later: &dyn Fn((i32, i32)) -> bool| {
+            let (lit, ticking) = (lit.borrow(), ticking.borrow());
+            if !lit.contains(&key) || later(key) {
+                Readiness::NotYet
+            } else if !square(key.0, key.1).all(|n| lit.contains(&n) && !later(n)) {
+                Readiness::Held
+            } else if ticking.contains(&key) {
+                Readiness::Ready
+            } else {
+                Readiness::Loaded
+            }
+        };
+        let keys: Vec<(i32, i32)> = (0..24).flat_map(|x| (0..24).map(move |z| (x, z))).collect();
+        let scrambled = |salt: usize| -> Vec<(i32, i32)> {
+            (0..keys.len())
+                .map(|i| keys[(i * 7 + salt) % keys.len()])
+                .collect()
+        };
+        let mut fast = Waiters::default();
+        fast.track(true);
+        let mut full = Waiters::default();
+        let mut inputs = PollInputs {
+            members: 1,
+            protos: None,
+            tickets: Some(1),
+        };
+        let mut fast_polls = 0;
+        let mut poll =
+            |events: &[(i32, i32)], inputs: PollInputs, fast: &mut Waiters, full: &mut Waiters| {
+                let only = fast.tracked && fast.asked == Some(inputs);
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                fast.poll(&mut a, events, inputs, stands);
+                full.poll(&mut b, events, inputs, stands);
+                assert_eq!(a, b, "the same columns, in the same order");
+                let sorted = |w: &Waiters| {
+                    let mut v: Vec<_> = w.stand.iter().map(|(&k, &r)| (k, r)).collect();
+                    v.sort_unstable_by_key(|&(k, _)| k);
+                    v
+                };
+                assert_eq!(
+                    sorted(&*fast),
+                    sorted(&*full),
+                    "the same waiters, standing alike"
+                );
+                fast_polls += usize::from(only);
+            };
+        let light = |batch: &[(i32, i32)]| -> Vec<(i32, i32)> {
+            let mut lit = lit.borrow_mut();
+            batch.iter().copied().filter(|&k| lit.insert(k)).collect()
+        };
+        ticking
+            .borrow_mut()
+            .extend(keys.iter().copied().filter(|&(x, _)| x < 12));
+        for round in 0..6 {
+            for &key in &scrambled(round * 5)[..40] {
+                fast.wait(key);
+                full.wait(key);
+            }
+            let events = light(&scrambled(0)[round * 80..round * 80 + 80]);
+            poll(&events, inputs, &mut fast, &mut full);
+            poll(&[], inputs, &mut fast, &mut full);
+        }
+        let gone: Vec<_> = scrambled(3)[..30].to_vec();
+        lit.borrow_mut().retain(|k| !gone.contains(k));
+        inputs.members += 1;
+        poll(&[], inputs, &mut fast, &mut full);
+        poll(&[], inputs, &mut fast, &mut full);
+        ticking
+            .borrow_mut()
+            .extend(keys.iter().copied().filter(|&(x, _)| x < 18));
+        inputs.tickets = Some(2);
+        poll(&[], inputs, &mut fast, &mut full);
+        for &key in &keys {
+            fast.wait(key);
+            full.wait(key);
+        }
+        let events = light(&scrambled(11));
+        poll(&events, inputs, &mut fast, &mut full);
+        poll(&[], inputs, &mut fast, &mut full);
+        for &key in &keys {
+            fast.wait(key);
+            full.wait(key);
+        }
+        poll(&[], inputs, &mut fast, &mut full);
+        assert!(fast_polls >= 10, "most polls asked only what changed");
+    }
+
+    /// A tracked level's poll asks the waiters an event or a changed input can move, not all.
+    #[test]
+    fn repeated_polls_ask_only_what_changed() {
+        let asked = std::cell::Cell::new(0_usize);
+        let stands = |key: (i32, i32), later: &dyn Fn((i32, i32)) -> bool| {
+            asked.set(asked.get() + 1);
+            if later(key) {
+                Readiness::NotYet
+            } else {
+                Readiness::Held
+            }
+        };
+        let mut waiting = Waiters::default();
+        waiting.track(true);
+        for x in 0..100 {
+            for z in 0..100 {
+                waiting.wait((x * 3, z * 3));
+            }
+        }
+        let inputs = PollInputs {
+            members: 1,
+            protos: None,
+            tickets: Some(1),
+        };
+        let mut became = Vec::new();
+        let mut poll = |events: &[(i32, i32)], inputs: PollInputs| {
+            asked.set(0);
+            waiting.poll(&mut became, events, inputs, stands);
+            asked.get()
+        };
+        assert_eq!(
+            poll(&[], inputs),
+            10_000,
+            "the first poll asks every waiter"
+        );
+        for _ in 0..100 {
+            assert_eq!(poll(&[], inputs), 0, "nothing changed: nothing is asked");
+        }
+        assert_eq!(
+            poll(&[(1, 1)], inputs),
+            2,
+            "a lit column and the one waiter beside it"
+        );
+        let tickets = PollInputs {
+            tickets: Some(2),
+            ..inputs
+        };
+        assert_eq!(
+            poll(&[], tickets),
+            10_001,
+            "new ticket levels ask every waiter"
+        );
+        assert!(became.is_empty());
     }
 
     /// A generator that makes every column: a proto chunk, decorated on request, finished into a
@@ -8456,7 +8680,7 @@ pub(super) mod tests {
         let (mut hub, _rx, mut slab) = hub_with_a_guest();
         let ow = overworld(&hub);
         let nether = hub.register_level(LevelKey::NETHER);
-        hub.levels[ow].held.insert((9, 9), Readiness::Held);
+        hub.levels[ow].held.wait((9, 9));
         hub.guests.update(0, |g| {
             g.placed = false;
             g.held = true;
@@ -8475,7 +8699,7 @@ pub(super) mod tests {
             ticking: None,
         };
         assert!(hub.send_arrival_state(0, Some(now), &mut slab));
-        assert_eq!(hub.row(ow).held.get(&(9, 9)), Some(&Readiness::Held));
+        assert_eq!(hub.row(ow).held.stand.get(&(9, 9)), Some(&Readiness::Held));
         assert_eq!(hub.row(nether).key, LevelKey::NETHER);
     }
 

@@ -36,6 +36,7 @@
 //! server's players), they count the same.
 use crate::fast_hash::FxHashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use sunrise_core::long_byte_open_map::Long2ByteOpenHashMap;
 use sunrise_core::position::{ChunkPos, SectionPos};
 
@@ -172,7 +173,15 @@ pub struct Levels(
     Option<Arc<Map>>,
     Option<(i32, i32, i32, i32)>,
     Option<Arc<[(i32, i32)]>>,
+    u64,
 );
+
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// A revision no other map of levels in this process has taken (`Levels::revision`).
+fn next_revision() -> u64 {
+    NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 /// The levels by chunk: a grid over the tickets' bounding box while it is
 /// small (players near each other, the usual case), sparse 16×16 tiles otherwise.
@@ -510,6 +519,10 @@ impl Levels {
     /// The same as [`Self::block_ticking`] at a block position.
     pub fn block_ticking_at(&self, x: i32, z: i32) -> bool {
         self.block_ticking(x >> 4, z >> 4)
+    }
+    /// Equal for two values only if every answer above is (0: no tickets, ticking everywhere).
+    pub fn revision(&self) -> u64 {
+        self.3
     }
 }
 
@@ -1418,9 +1431,9 @@ impl ChunkTickets {
         }
         let levels = match (sources.as_ref(), arrived) {
             (Some(s), Some(arrived)) => {
-                let map = match &self.levels.0 {
-                    Some(map) if levels_unchanged => map.clone(),
-                    _ => Arc::new(compute(s, self.recording)),
+                let (map, revision) = match &self.levels.0 {
+                    Some(map) if levels_unchanged => (map.clone(), self.levels.3),
+                    _ => (Arc::new(compute(s, self.recording)), next_revision()),
                 };
                 self.apply_sim_inputs(&arrived, seats);
                 self.sim_tracker.run_all_updates();
@@ -1430,6 +1443,7 @@ impl ChunkTickets {
                     Some(map),
                     Some(random_bounds(s).unwrap_or((1, 1, 0, 0))),
                     Some(keys),
+                    revision,
                 )
             }
             _ => {
@@ -1437,7 +1451,7 @@ impl ChunkTickets {
                 self.natural_spawn = NaturalSpawnChunks::new();
                 self.sim_inputs = SimInputs::default();
                 self.sim_live = false;
-                Levels(None, None, None)
+                Levels(None, None, None, 0)
             }
         };
         if self.recording && !levels_unchanged {
@@ -1632,6 +1646,7 @@ impl ChunkTickets {
         if self.recording != on {
             if let Some(s) = &self.sources {
                 self.levels.0 = Some(Arc::new(compute(s, on)));
+                self.levels.3 = next_revision();
             }
             self.recording = on;
         }
@@ -2185,11 +2200,13 @@ mod tests {
                         Some(Arc::clone(&map_a)),
                         random_bounds(&s),
                         Some(map_a.random_tick_keys()),
+                        next_revision(),
                     );
                     let b = Levels(
                         Some(Arc::clone(&map_b)),
                         random_bounds(&s),
                         Some(map_b.random_tick_keys()),
+                        next_revision(),
                     );
                     assert_eq!(a.random_tick_bounds(), b.random_tick_bounds());
                     assert_eq!(a.random_tick_keys(), b.random_tick_keys());

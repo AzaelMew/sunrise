@@ -631,8 +631,11 @@ impl crate::game::ServerGame<'_> {
         if dedicated {
             dedicated::events::record_server("saving", serde_json::json!({}));
         }
-        self.save_all_levels(lp, wait)?;
+        let levels_err = self.save_all_levels(lp, wait).err();
         self.save_world_metadata(lp, owner_saved)?;
+        if let Some(err) = levels_err {
+            return Err(err);
+        }
         if wait
             && let Some(ownership) = self
                 .server

@@ -96,11 +96,9 @@ pub(crate) fn with_packet_game(test: impl FnOnce(&mut sunrise_gameplay::game::Se
     with_game(|game| {
         let _receiver = game.with_turn(|game, lp| {
             game.options.dedicated = Some(Vec::new());
-            lp.common
-                .lv
-                .world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let mut chunk = Chunk::empty(0, 0);
+            chunk.lit = true;
+            lp.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
             setup_interaction_guest(game, lp)
         });
         test(game);

@@ -2429,8 +2429,14 @@ impl crate::game::ServerGame<'_> {
         };
         tags.retain(|saved| !tree.is_root(saved));
         tags.push(tag);
-        let owned = self.entity_chunk_publications(lp, &mut chunks)?;
-        lp.lv.save.0.save_entities_owned(chunks, owned)?;
+        let publications = self.entity_chunk_publications(lp, &mut chunks)?;
+        if let Some(refusal) = publications.refusal() {
+            return Err(refusal.into());
+        }
+        lp.lv
+            .save
+            .0
+            .save_entities_owned(chunks, publications.ready)?;
         lp.lv.save.0.flush()?;
         Ok(())
     }
@@ -3156,8 +3162,13 @@ pub mod tests {
         let keys = std::collections::HashSet::from([LANDING]);
         let (mut chunks, refused) = game.unloading_entity_snapshots(lp, &keys);
         assert!(refused.is_empty());
-        let owned = game.entity_chunk_publications(lp, &mut chunks).unwrap();
-        lp.lv.save.0.save_entities_owned(chunks, owned).unwrap();
+        let publications = game.entity_chunk_publications(lp, &mut chunks).unwrap();
+        assert!(publications.refused.is_empty());
+        lp.lv
+            .save
+            .0
+            .save_entities_owned(chunks, publications.ready)
+            .unwrap();
         game.remove_unloading_entities(lp, &keys);
         assert!(!lp.common.lv.persist.unknown.contains_key(&LANDING));
     }

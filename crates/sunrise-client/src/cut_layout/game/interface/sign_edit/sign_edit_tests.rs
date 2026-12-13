@@ -78,11 +78,9 @@ impl<'a> Edits<'a> {
             game.native_lifecycle_open_started(lp);
             game.build_registries();
             game.set_allow_commands(true);
-            lp.common
-                .lv
-                .world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let mut chunk = Chunk::empty(0, 0);
+            chunk.lit = true;
+            lp.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
             lp.common
                 .lv
                 .block_ticks

@@ -2776,13 +2776,24 @@ impl crate::game::ServerGame<'_> {
         let mut chunks = self.entity_chunks(lp, &keys, false);
         self.save_entity_metadata(lp)?;
         self.prune_entity_memory(lp);
-        let owned = self.entity_chunk_publications(lp, &mut chunks)?;
+        let publications = self.entity_chunk_publications(lp, &mut chunks)?;
+        let refusal = publications.refusal();
         if wait {
-            lp.lv.save.0.save_entities_owned(chunks, owned)?;
+            lp.lv
+                .save
+                .0
+                .save_entities_owned(chunks, publications.ready)?;
         } else {
-            lp.lv.save.0.save_entities_later_owned(chunks, owned)?;
+            lp.lv
+                .save
+                .0
+                .save_entities_later_owned(chunks, publications.ready)?;
         }
-        self.entity_save_complete(lp)
+        self.entity_save_complete(lp)?;
+        match refusal {
+            Some(refusal) => Err(refusal.into()),
+            None => Ok(()),
+        }
     }
     pub(in crate::game) fn entity_save_complete(
         &self,

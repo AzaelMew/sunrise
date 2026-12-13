@@ -18,10 +18,14 @@ use super::{
     io_pool::{self, Session as _},
     track::ConnIncarnation,
 };
-use crate::raw_payloads::{Side, Transport};
+use crate::raw_payloads::{
+    Side, Transport,
+    ingress::{Refusal, Refused},
+};
 use mod_api::{PayloadFrameStage, PayloadId, PayloadSendError, VirtualHost};
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     marker::PhantomData,
     net::TcpStream,
     sync::{
@@ -2925,6 +2929,10 @@ fn play(
         watch,
         counted,
         undrained,
+        deferred: VecDeque::new(),
+        deferred_bytes: 0,
+        deferred_limit: MAX_DEFERRED_BYTES,
+        ingress_closed: false,
     };
     let joined = Joined {
         conn,
@@ -2948,15 +2956,22 @@ fn play(
         })
     };
     if !matches!(published, Some(Ok(()))) {
-        if published.is_none() {
+        let (reason, left) = match published {
+            Some(Err(refused)) if refused.reason == Refusal::Pressure => {
+                (Some("multiplayer.disconnect.generic"), refused.to_string())
+            }
+            None => (Some(SHUTDOWN), "server closed".to_owned()),
+            _ => (None, "server closed".to_owned()),
+        };
+        if let Some(reason) = reason {
             let _ = c.send(
                 &play::Clientbound::Disconnect(cfg::Disconnect {
-                    reason: translatable(SHUTDOWN, &[]),
+                    reason: translatable(reason, &[]),
                 })
                 .encode(),
             );
         }
-        session.left("server closed".to_owned());
+        session.left(left);
         #[cfg(feature = "net-trace")]
         if let Some(capture) = outbox.take_capture() {
             capture.close(None);
@@ -3000,7 +3015,137 @@ struct PlayConn {
     counted: Option<super::Counted>,
     /// Shared with the player's [`PlayerSender`]: what the hub hasn't taken yet.
     undrained: Arc<Undrained>,
+    /// What the hub's full incoming queue held back, in arrival order.
+    deferred: VecDeque<Deferred>,
+    deferred_bytes: usize,
+    /// [`MAX_DEFERRED_BYTES`] outside tests.
+    deferred_limit: usize,
+    /// The hub's incoming queue is gone: the server is stopping.
+    ingress_closed: bool,
 }
+
+/// The charged bytes one connection may hold back while the hub's incoming queue is full.
+const MAX_DEFERRED_BYTES: usize = 8 << 20;
+
+/// One thing a play connection holds back while the hub's incoming queue is full.
+enum Deferred {
+    /// A packet event and its charge.
+    Event(NetEvent, usize),
+    /// A payload, bounded by the connection's own ingress credit; a refused root keeps its turn.
+    Payload(crate::raw_payloads::Incoming),
+}
+
+impl PlayConn {
+    /// Publish held-back events in order until the queue refuses one; `false` once it is closed.
+    fn flush_deferred(&mut self) -> bool {
+        loop {
+            // A packet waits for older payloads queued on the connection, which keeps their order.
+            if matches!(self.deferred.front(), Some(Deferred::Event(..)))
+                && !self.drain_pending_payloads()
+            {
+                return true;
+            }
+            let Some(next) = self.deferred.pop_front() else {
+                return true;
+            };
+            match next {
+                Deferred::Event(event, charge) => match self.shared.events.send(event) {
+                    Ok(()) => self.deferred_bytes -= charge,
+                    Err(Refused {
+                        reason: Refusal::Pressure,
+                        value,
+                    }) => {
+                        self.deferred.push_front(Deferred::Event(value, charge));
+                        return true;
+                    }
+                    Err(Refused {
+                        reason: Refusal::Closed,
+                        ..
+                    }) => {
+                        self.ingress_closed = true;
+                        self.clear_deferred();
+                        return false;
+                    }
+                },
+                Deferred::Payload(incoming) => {
+                    if let Some(held) = self.dispatch_payload(incoming) {
+                        self.deferred.push_front(Deferred::Payload(held));
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    /// Hold back `event` behind the others, or `false` (dropping them all) past the limit.
+    fn defer(&mut self, event: NetEvent) -> bool {
+        let charge = self.shared.events.charge_of(&event);
+        match self.deferred_bytes.checked_add(charge) {
+            Some(total) if total <= self.deferred_limit => {
+                self.deferred.push_back(Deferred::Event(event, charge));
+                self.deferred_bytes = total;
+                true
+            }
+            _ => {
+                self.clear_deferred();
+                false
+            }
+        }
+    }
+    fn clear_deferred(&mut self) {
+        self.deferred.clear();
+        self.deferred_bytes = 0;
+    }
+    fn payloads_pending(&self) -> bool {
+        self.payload_transport
+            .connection
+            .as_ref()
+            .is_some_and(|connection| connection.payloads_pending())
+    }
+    /// Dispatch the connection's queued payloads, older than all held back; `true` once none wait.
+    fn drain_pending_payloads(&mut self) -> bool {
+        if self.payloads_pending()
+            && let Some(held) = crate::raw_payloads::dispatch_pending_server(
+                &self.payload_endpoint,
+                &self.payload_queue(),
+            )
+        {
+            self.deferred.push_front(Deferred::Payload(held));
+            return false;
+        }
+        !self.payloads_pending()
+    }
+    /// A received payload: behind held-back events it waits its turn with them.
+    fn receive_payload(&mut self, incoming: crate::raw_payloads::Incoming) {
+        let incoming = if self.deferred.is_empty() {
+            match self.dispatch_payload(incoming) {
+                Some(held) => held,
+                None => return,
+            }
+        } else {
+            incoming
+        };
+        self.deferred.push_back(Deferred::Payload(incoming));
+    }
+    /// Dispatch a payload now, or get back the main root the full queue refused.
+    fn dispatch_payload(
+        &self,
+        incoming: crate::raw_payloads::Incoming,
+    ) -> Option<crate::raw_payloads::Incoming> {
+        crate::raw_payloads::dispatch_server(
+            incoming,
+            self.payload_endpoint.clone(),
+            self.payload_queue(),
+        )
+    }
+    fn payload_queue(&self) -> crate::raw_payloads::ServerQueue<NetEvent> {
+        crate::raw_payloads::ServerQueue::new(
+            self.shared.events.clone(),
+            self.payload_endpoint.clone(),
+            Some(self.conn),
+        )
+    }
+}
+
 impl io_pool::Session for PlayConn {
     /// Forward the player's packet, or say why it ends the connection: a
     /// required resource pack declined, a rate-limit excess, a cookie response
@@ -3013,6 +3158,9 @@ impl io_pool::Session for PlayConn {
         };
         if self.payload_transport.closed() {
             return Verdict::Go;
+        }
+        if self.ingress_closed {
+            return Verdict::Close("server closed".to_owned());
         }
         let now = Instant::now();
         if let Some(average) = self.rate.as_mut().and_then(|r| r.received(now)) {
@@ -3067,6 +3215,9 @@ impl io_pool::Session for PlayConn {
                 "Unexpected custom data from client".to_owned(),
             )),
             Ok(p) => {
+                if !self.flush_deferred() {
+                    return Verdict::Close("server closed".to_owned());
+                }
                 let p = match p {
                     play::Serverbound::CustomPayload(payload) => {
                         match crate::raw_payloads::Incoming::classify(
@@ -3075,28 +3226,12 @@ impl io_pool::Session for PlayConn {
                             payload,
                         ) {
                             Ok(crate::raw_payloads::Classified::Application(incoming)) => {
-                                crate::raw_payloads::dispatch_server(
-                                    incoming,
-                                    self.payload_endpoint.clone(),
-                                    crate::raw_payloads::ServerQueue::new(
-                                        self.shared.events.clone(),
-                                        self.payload_endpoint.clone(),
-                                        Some(self.conn),
-                                    ),
-                                );
+                                self.receive_payload(incoming);
                                 return Verdict::Go;
                             }
                             Ok(crate::raw_payloads::Classified::Raw(deliveries)) => {
                                 for incoming in deliveries {
-                                    crate::raw_payloads::dispatch_server(
-                                        incoming,
-                                        self.payload_endpoint.clone(),
-                                        crate::raw_payloads::ServerQueue::new(
-                                            self.shared.events.clone(),
-                                            self.payload_endpoint.clone(),
-                                            Some(self.conn),
-                                        ),
-                                    );
+                                    self.receive_payload(incoming);
                                 }
                                 return Verdict::Go;
                             }
@@ -3122,9 +3257,29 @@ impl io_pool::Session for PlayConn {
                     return kick(undrained_exceeded(&self.shared, &self.name));
                 }
                 let event = NetEvent::Packet(self.conn, Box::new(p), payload.len());
-                match self.shared.events.send(event) {
-                    Ok(()) => Verdict::Go,
-                    Err(_) => Verdict::Close("server closed".to_owned()),
+                // Behind held-back events or queued payloads, a packet waits its turn.
+                let refused = if self.deferred.is_empty() && self.drain_pending_payloads() {
+                    match self.shared.events.send(event) {
+                        Ok(()) => return Verdict::Go,
+                        Err(Refused {
+                            reason: Refusal::Closed,
+                            ..
+                        }) => {
+                            self.ingress_closed = true;
+                            return Verdict::Close("server closed".to_owned());
+                        }
+                        Err(Refused {
+                            reason: Refusal::Pressure,
+                            value,
+                        }) => value,
+                    }
+                } else {
+                    event
+                };
+                if self.defer(refused) {
+                    Verdict::Go
+                } else {
+                    kick(undrained_exceeded(&self.shared, &self.name))
                 }
             }
             // A malformed packet disconnects like vanilla's decoder exception.
@@ -3135,9 +3290,12 @@ impl io_pool::Session for PlayConn {
     /// after the last was answered. The game thread times a client out
     /// ([`PlayerSender::timed_out`]).
     fn tick(&mut self, now: Instant) -> Option<Vec<u8>> {
-        self.payload_tick(now)
+        let keep_alive = self.payload_tick(now);
+        self.flush_deferred();
+        keep_alive
     }
     fn left(&mut self, reason: String) {
+        self.clear_deferred();
         // A full gameplay queue must still receive the transport report.
         let _ = self
             .shared
@@ -3146,6 +3304,7 @@ impl io_pool::Session for PlayConn {
         self.shared.closing.fetch_add(1, Ordering::AcqRel);
     }
     fn closed(&mut self) {
+        self.clear_deferred();
         self.payload_transport.close();
         self.shared.closing.fetch_sub(1, Ordering::AcqRel);
         self.login_attempt = None;
@@ -4612,6 +4771,10 @@ mod tests {
             next_keep_alive: Instant::now(),
             counted: None,
             undrained: Arc::default(),
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
+            deferred_limit: MAX_DEFERRED_BYTES,
+            ingress_closed: false,
         };
         // The bodies after the packets' one-byte VarInt ids.
         let packets = |sequence: i32| {
@@ -4754,6 +4917,10 @@ mod tests {
             next_keep_alive: Instant::now(),
             counted: None,
             undrained: Arc::default(),
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
+            deferred_limit: MAX_DEFERRED_BYTES,
+            ingress_closed: false,
         };
         let answer = |c: &mut PlayConn, id: i64| c.packet(KEEP_ALIVE, id.to_be_bytes().to_vec());
         // The pending one: accepted.
@@ -4811,6 +4978,10 @@ mod tests {
             next_keep_alive: Instant::now(),
             counted: None,
             undrained: Arc::default(),
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
+            deferred_limit: MAX_DEFERRED_BYTES,
+            ingress_closed: false,
         };
         // The body after the packet's one-byte VarInt id.
         let response = play::Serverbound::CookieResponse(cfg::CookieResponse {
@@ -4836,6 +5007,311 @@ mod tests {
             conn(2).packet(CLIENT_TICK_END, Vec::new()),
             Verdict::Go
         ));
+    }
+
+    fn pressure_lan(motd: &str) -> crate::lan::Lan {
+        let config = crate::lan::NetConfig {
+            announce: false,
+            listen: false,
+            ..crate::lan::NetConfig::loopback(0, motd.to_owned(), 8)
+        };
+        crate::lan::Lan::start_with(Arc::new(SyncData::empty()), config).unwrap()
+    }
+
+    fn pressure_conn(lan: &crate::lan::Lan, conn: u32) -> PlayConn {
+        PlayConn {
+            sync: Arc::new(SyncData::empty()),
+            payload_sender: PlayerSender::disabled(),
+            payload_endpoint: crate::raw_payloads::Endpoint::shared_server(Arc::new(
+                PlayerSender::disabled(),
+            )),
+            payload_transport: Transport::empty(),
+            conn,
+            shared: lan.shared.clone(),
+            login_attempt: None,
+            name: format!("p{conn}"),
+            required_pack: false,
+            rate: None,
+            watch: Arc::new(KeepAliveWatch {
+                start: Instant::now(),
+                alive: Arc::new(AtomicI64::new(-1)),
+            }),
+            latency: Arc::new(AtomicI32::new(0)),
+            sent_at: None,
+            next_keep_alive: Instant::now() + KEEP_ALIVE_EVERY,
+            counted: None,
+            undrained: Arc::default(),
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
+            deferred_limit: MAX_DEFERRED_BYTES,
+            ingress_closed: false,
+        }
+    }
+
+    fn fill_ingress(lan: &crate::lan::Lan) -> sunrise_mod_runtime::byte_channel::Permit<NetEvent> {
+        lan.shared.events.hold_test_credit_except(0)
+    }
+
+    fn rotation(yaw: f32) -> play::Serverbound {
+        play::Serverbound::MovePlayerRot(play::MovePlayerRot {
+            yaw,
+            pitch: 0.0,
+            flags: 0,
+        })
+    }
+
+    fn turn(c: &mut PlayConn, yaw: f32) -> io_pool::Verdict {
+        use sunrise_protocol::ids::play::serverbound::MOVE_PLAYER_ROT;
+        c.packet(MOVE_PLAYER_ROT, rotation(yaw).encode()[1..].to_vec())
+    }
+
+    fn published_turns(lan: &crate::lan::Lan) -> Vec<(u32, f32)> {
+        lan.poll()
+            .into_iter()
+            .filter_map(|receipt| match receipt.into_parts().0 {
+                NetEvent::Packet(conn, packet, _) => match *packet {
+                    play::Serverbound::MovePlayerRot(r) => Some((conn, r.yaw)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A full queue is pressure: packets wait on the connection, then reach the hub in order.
+    #[test]
+    fn packets_refused_by_a_full_queue_wait_and_follow_in_order() {
+        let lan = pressure_lan("Pressure");
+        let mut c = pressure_conn(&lan, 1);
+        let held = fill_ingress(&lan);
+        for yaw in [1.0, 2.0, 3.0] {
+            assert!(matches!(turn(&mut c, yaw), io_pool::Verdict::Go));
+        }
+        assert_eq!(c.deferred.len(), 3);
+        assert!(published_turns(&lan).is_empty());
+        drop(held);
+        assert_eq!(c.tick(Instant::now()), None);
+        assert!(c.deferred.is_empty());
+        assert_eq!(c.deferred_bytes, 0);
+        assert_eq!(published_turns(&lan), [(1, 1.0), (1, 2.0), (1, 3.0)]);
+    }
+
+    /// Only a queue whose hub is gone closes the connection as "server closed".
+    #[test]
+    fn a_closed_queue_closes_the_connection_as_server_closed() {
+        let closed = |verdict: io_pool::Verdict| match verdict {
+            io_pool::Verdict::Close(reason) => reason == "server closed",
+            _ => false,
+        };
+        let lan = pressure_lan("Closed");
+        let mut c = pressure_conn(&lan, 1);
+        drop(lan);
+        assert!(closed(turn(&mut c, 1.0)));
+        assert!(c.ingress_closed);
+
+        let lan = pressure_lan("ClosedWhileHeld");
+        let mut c = pressure_conn(&lan, 2);
+        let held = fill_ingress(&lan);
+        assert!(matches!(turn(&mut c, 1.0), io_pool::Verdict::Go));
+        drop(lan);
+        drop(held);
+        assert_eq!(c.tick(Instant::now()), None);
+        assert!(c.ingress_closed);
+        assert!(c.deferred.is_empty());
+        assert_eq!(c.deferred_bytes, 0);
+        assert!(closed(turn(&mut c, 2.0)));
+    }
+
+    /// Under pressure, only the connection holding back more than its share is kicked.
+    #[test]
+    fn a_connection_past_its_held_back_share_is_kicked_alone() {
+        let lan = pressure_lan("Share");
+        let mut flooding = pressure_conn(&lan, 1);
+        let mut healthy = pressure_conn(&lan, 2);
+        let charge = lan
+            .shared
+            .events
+            .charge_of(&NetEvent::Packet(1, Box::new(rotation(0.0)), 0));
+        flooding.deferred_limit = 2 * charge;
+        let held = fill_ingress(&lan);
+        for yaw in [1.0, 2.0] {
+            assert!(matches!(turn(&mut flooding, yaw), io_pool::Verdict::Go));
+        }
+        for yaw in [4.0, 5.0] {
+            assert!(matches!(turn(&mut healthy, yaw), io_pool::Verdict::Go));
+        }
+        let expected = play::Clientbound::Disconnect(cfg::Disconnect {
+            reason: translatable("disconnect.exceeded_packet_rate", &[]),
+        })
+        .encode();
+        match turn(&mut flooding, 3.0) {
+            io_pool::Verdict::Kick(_, body) => assert_eq!(body, expected),
+            _ => panic!("a connection past its held-back share was not kicked"),
+        }
+        assert!(flooding.deferred.is_empty());
+        assert_eq!(flooding.deferred_bytes, 0);
+        drop(held);
+        assert_eq!(healthy.tick(Instant::now()), None);
+        assert_eq!(published_turns(&lan), [(2, 4.0), (2, 5.0)]);
+    }
+
+    /// Keep-alives are still answered on the network thread while packets wait.
+    #[test]
+    fn a_keep_alive_is_answered_while_packets_wait() {
+        use sunrise_protocol::ids::play::serverbound::KEEP_ALIVE;
+        let lan = pressure_lan("KeepAlivePressure");
+        let mut c = pressure_conn(&lan, 1);
+        c.sent_at = Some((7, Instant::now()));
+        let held = fill_ingress(&lan);
+        assert!(matches!(turn(&mut c, 1.0), io_pool::Verdict::Go));
+        assert!(matches!(
+            c.packet(KEEP_ALIVE, 7i64.to_be_bytes().to_vec()),
+            io_pool::Verdict::Go
+        ));
+        assert!(c.sent_at.is_none());
+        assert_eq!(c.watch.alive.load(Ordering::Relaxed), 7);
+        assert_eq!(c.deferred.len(), 1);
+        drop(held);
+        assert_eq!(c.tick(Instant::now()), None);
+        assert_eq!(published_turns(&lan), [(1, 1.0)]);
+    }
+
+    fn payload_conn(
+        lan: &crate::lan::Lan,
+        transport: Arc<Transport>,
+    ) -> (PlayConn, Box<dyn Fn() -> Vec<Vec<u8>>>) {
+        let (sender, out) = PlayerSender::payload_executor_test_sender(transport.clone());
+        let mut c = pressure_conn(lan, 1);
+        c.payload_endpoint = crate::raw_payloads::Endpoint::shared_server(Arc::new(sender.clone()));
+        c.payload_sender = sender;
+        c.payload_transport = transport;
+        (c, Box::new(out))
+    }
+
+    fn probe_payload(c: &mut PlayConn, byte: u8) -> io_pool::Verdict {
+        use sunrise_protocol::ids::play::serverbound::CUSTOM_PAYLOAD;
+        use sunrise_protocol::packets::custom_payload::CustomPayload;
+        let body = play::Serverbound::CustomPayload(CustomPayload {
+            channel: crate::raw_payloads::test_support::CHANNEL.into(),
+            data: vec![byte],
+        })
+        .encode();
+        c.packet(CUSTOM_PAYLOAD, body[1..].to_vec())
+    }
+
+    fn long_suggestion(c: &mut PlayConn) -> io_pool::Verdict {
+        let mut w = ::sunrise_core::vanilla_bytes::Writer::new();
+        w.varint(7);
+        w.string(&"a".repeat(30_000));
+        c.packet(COMMAND_SUGGESTION, w.data)
+    }
+
+    fn published_kinds(lan: &crate::lan::Lan) -> Vec<&'static str> {
+        lan.poll()
+            .into_iter()
+            .map(|receipt| match receipt.into_parts().0 {
+                NetEvent::Packet(_, packet, _)
+                    if matches!(*packet, play::Serverbound::Unknown(COMMAND_SUGGESTION, _)) =>
+                {
+                    "suggestion"
+                }
+                NetEvent::Packet(..) => "packet",
+                NetEvent::RawPayload(_) => "payload",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    /// A small payload that would fit still waits behind the larger packet held before it.
+    #[test]
+    fn a_payload_never_overtakes_a_held_back_packet() {
+        crate::raw_payloads::test_support::with_peer(|transport| {
+            let lan = pressure_lan("PayloadOrder");
+            let (mut c, out) = payload_conn(&lan, transport.clone());
+            let held = fill_ingress(&lan);
+            assert!(matches!(long_suggestion(&mut c), io_pool::Verdict::Go));
+            drop(held);
+            let Some(Deferred::Event(_, charge)) = c.deferred.front() else {
+                panic!("the suggestion was not held back");
+            };
+            // Room for the payload's small delivery, never for the suggestion's own charge.
+            let held = lan.shared.events.hold_test_credit_except(*charge);
+            assert!(matches!(probe_payload(&mut c, 7), io_pool::Verdict::Go));
+            assert_eq!(c.deferred.len(), 2);
+            assert!(published_kinds(&lan).is_empty());
+            drop(held);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert!(c.deferred.is_empty());
+            assert_eq!(published_kinds(&lan), ["suggestion", "payload"]);
+            assert!(out().is_empty());
+            assert!(!transport.closed());
+        });
+    }
+
+    /// A main payload the full queue refuses on the maintenance turn waits, ahead of later packets.
+    #[test]
+    fn a_refused_main_payload_waits_instead_of_disconnecting() {
+        crate::raw_payloads::test_support::with_peer(|transport| {
+            let lan = pressure_lan("PayloadPressure");
+            let (mut c, out) = payload_conn(&lan, transport.clone());
+            assert!(matches!(probe_payload(&mut c, 1), io_pool::Verdict::Go));
+            assert!(matches!(probe_payload(&mut c, 2), io_pool::Verdict::Go));
+            let held = fill_ingress(&lan);
+            assert!(matches!(turn(&mut c, 3.0), io_pool::Verdict::Go));
+            assert_eq!(published_kinds(&lan), ["payload"]);
+            let refilled = fill_ingress(&lan);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(c.deferred.len(), 2);
+            assert!(matches!(c.deferred.front(), Some(Deferred::Payload(_))));
+            assert!(out().is_empty());
+            assert!(!transport.closed());
+            drop((held, refilled));
+            assert_eq!(c.tick(Instant::now()), None);
+            assert!(c.deferred.is_empty());
+            assert_eq!(published_kinds(&lan), ["payload", "packet"]);
+        });
+    }
+
+    fn published_labels(lan: &crate::lan::Lan) -> Vec<String> {
+        lan.poll()
+            .into_iter()
+            .map(|receipt| match receipt.into_parts().0 {
+                NetEvent::Packet(_, packet, _) => match *packet {
+                    play::Serverbound::MovePlayerRot(r) => format!("turn {}", r.yaw),
+                    _ => "packet".to_owned(),
+                },
+                NetEvent::RawPayload(delivery) => match &delivery.incoming.body {
+                    crate::raw_payloads::Body::Payload(bytes) => format!("payload {}", bytes.0[0]),
+                    crate::raw_payloads::Body::Work(_) => "work".to_owned(),
+                },
+                _ => "other".to_owned(),
+            })
+            .collect()
+    }
+
+    /// A packet held back behind a payload waiting for the previous one's turn stays behind it.
+    #[test]
+    fn a_packet_never_overtakes_a_payload_waiting_for_its_turn() {
+        crate::raw_payloads::test_support::with_peer(|transport| {
+            let lan = pressure_lan("PayloadTurns");
+            let (mut c, out) = payload_conn(&lan, transport.clone());
+            let held = fill_ingress(&lan);
+            assert!(matches!(turn(&mut c, 1.0), io_pool::Verdict::Go));
+            assert!(matches!(probe_payload(&mut c, 2), io_pool::Verdict::Go));
+            assert!(matches!(probe_payload(&mut c, 3), io_pool::Verdict::Go));
+            assert!(matches!(turn(&mut c, 4.0), io_pool::Verdict::Go));
+            assert_eq!(c.deferred.len(), 4);
+            assert!(published_labels(&lan).is_empty());
+            drop(held);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(c.deferred.len(), 1);
+            assert_eq!(published_labels(&lan), ["turn 1", "payload 2"]);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert!(c.deferred.is_empty());
+            assert_eq!(published_labels(&lan), ["payload 3", "turn 4"]);
+            assert!(out().is_empty());
+            assert!(!transport.closed());
+        });
     }
 
     #[cfg(feature = "net-trace")]

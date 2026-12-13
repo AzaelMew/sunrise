@@ -321,6 +321,7 @@ impl Hub {
                 ctx.world.connection_group_log = None;
                 let _ = ctx.world.light_log.take();
                 ctx.world.chunks.track_send_ready(false);
+                self.levels[level].held.track(false);
                 ctx.world.bulk_log.clear();
                 ctx.world.chunk_resends.clear();
             }
@@ -331,6 +332,7 @@ impl Hub {
         }
         // What becomes ready to send from here on is an event for `poll_ready`.
         ctx.world.chunks.track_send_ready(true);
+        self.levels[level].held.track(true);
         if ctx.world.connection_group_log.is_none() {
             ctx.world.connection_group_log = Some(Default::default());
         }
@@ -882,10 +884,7 @@ impl Hub {
                         }
                         // Lit but not ready: asked again at each poll.
                         Some(Readiness::Held | Readiness::Loaded) => {
-                            self.levels[level]
-                                .held
-                                .entry(key)
-                                .or_insert(Readiness::Held);
+                            self.levels[level].held.wait(key);
                         }
                         Some(_) => {}
                         None => g.recheck_chunks.push(key),
@@ -935,9 +934,14 @@ impl Hub {
         let mut became = Vec::new();
         let mut waiting = std::mem::take(&mut self.levels[level].held);
         let events = world.chunks.take_send_ready();
-        arrivals(&mut waiting, &mut became, &events, |key, later| {
+        let inputs = PollInputs::of(world, streaming, ticking);
+        waiting.poll(&mut became, &events, inputs, |key, later| {
             readiness_before(world, streaming, ticking, key, later)
         });
+        if became.is_empty() && self.guests.iter().all(|g| g.recheck_chunks.is_empty()) {
+            self.levels[level].held = waiting;
+            return;
+        }
         for i in 0..self.guests.len() {
             if !self.watches(level, &self.guests[i]) {
                 continue;
@@ -966,9 +970,7 @@ impl Hub {
                         r if goes_to(g, in_view, key, r) => {
                             g.pending_chunks.insert(&packed);
                         }
-                        Readiness::Loaded | Readiness::Held => {
-                            held.entry(key).or_insert(Readiness::Held);
-                        }
+                        Readiness::Loaded | Readiness::Held => held.wait(key),
                         _ => {}
                     }
                 }

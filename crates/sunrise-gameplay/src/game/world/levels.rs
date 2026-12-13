@@ -4648,11 +4648,19 @@ impl crate::game::ServerGame<'_> {
         wait: bool,
     ) -> Result<()> {
         let dims = self.loaded_level_order(lp);
+        let mut failed = None;
         for dim in dims {
             let id = LevelId::loaded(lp, self, dim).ok_or(NotEntered::Stale)?;
-            self.run_in_level(lp, id, |g, lp| g.save_level(lp, wait))??;
+            // A failed chunk never stops vanilla's `saveAllChunks` from saving the later levels.
+            if let Err(error) = self.run_in_level(lp, id, |g, lp| g.save_level(lp, wait))? {
+                if failed.is_some() {
+                    log::error!("Sunrise: level {} also failed to save: {error}", dim.id());
+                } else {
+                    failed = Some(error);
+                }
+            }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 }
 

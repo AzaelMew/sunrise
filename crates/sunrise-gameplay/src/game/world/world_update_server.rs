@@ -49,7 +49,7 @@ impl crate::game::ServerGame<'_> {
         let saved = (|| -> Result<_> {
             let keys = plan.unloading_columns();
             if keys.is_empty() {
-                return Ok((Vec::new(), HashSet::new()));
+                return Ok((Vec::new(), HashSet::new(), None));
             }
             self.admit_level_save(lp)?;
             let chunks = self.with_entities(
@@ -61,12 +61,15 @@ impl crate::game::ServerGame<'_> {
             // `SaveDir::entity_records` is the single filter for failed entity
             // reads: capture the unloading snapshots, then remove and notify
             // only for the chunks that were actually queued/saved.
-            let (mut entities, refused_entities) = self.unloading_entity_snapshots(lp, keys);
+            let (mut entities, mut refused_entities) = self.unloading_entity_snapshots(lp, keys);
             let mut counts = Vec::new();
             if mod_api::__private::listened(mod_api::HookId::EntitiesUnload) {
                 counts.extend(entities.iter().map(|(key, rows)| (*key, rows.len())));
             }
-            let owned = self.entity_chunk_publications(lp, &mut entities)?;
+            let publications = self.entity_chunk_publications(lp, &mut entities)?;
+            let refusal = publications.refusal();
+            refused_entities.extend(publications.refused.iter().map(|(key, _)| *key));
+            let owned = publications.ready;
             let saved_entities = if wait {
                 let mut saved_entities: HashSet<_> = entities.iter().map(|(key, _)| *key).collect();
                 let refused = lp.lv.save.0.save_eviction(
@@ -93,7 +96,7 @@ impl crate::game::ServerGame<'_> {
                 plan.retain_unloading_columns(|key| !refused_entities.contains(key));
                 saved_entities
             };
-            Ok((counts, saved_entities))
+            Ok((counts, saved_entities, refusal))
         })();
         if saved.is_err() {
             plan.keep_columns();
@@ -123,7 +126,7 @@ impl crate::game::ServerGame<'_> {
             lp.common.lv.world.modified.unloaded(key);
         }
         if !unloaded_columns.is_empty() {
-            if let Ok((counts, saved_entities)) = &saved {
+            if let Ok((counts, saved_entities, _)) = &saved {
                 let removed_entities: HashSet<_> = saved_entities
                     .intersection(unloaded_columns)
                     .copied()
@@ -147,22 +150,24 @@ impl crate::game::ServerGame<'_> {
                 .retain(|p, _| !unloaded_columns.contains(&(p.0 >> 4, p.2 >> 4)));
         }
         sunrise_level::spans::time("sync_tick_chunks", || self.sync_tick_chunks(lp));
-        saved.map(|_| ())
+        match saved? {
+            (_, _, Some(refusal)) => Err(refusal.into()),
+            _ => Ok(()),
+        }
     }
 
-    /// K11.O candidates for this level's entity chunk snapshots after ownership suppression; none for an unbound folder, and an error when ownership cannot be read, so no unfiltered snapshot publishes.
+    /// K11.O candidates for this level's entity chunk snapshots after ownership suppression, with refused chunks removed from `chunks`; none for an unbound folder, and an error when ownership cannot be read, so no unfiltered snapshot publishes.
     pub(in crate::game) fn entity_chunk_publications(
         &self,
         lp: &crate::game::server_side::ServerTurn,
-        chunks: &mut [((i32, i32), Vec<sunrise_core::nbt::Tag>)],
-    ) -> std::io::Result<
-        Vec<(
-            (i32, i32),
-            sunrise_sim::save::ownership_log::PublicationCandidate,
-        )>,
-    > {
+        chunks: &mut Vec<((i32, i32), Vec<sunrise_core::nbt::Tag>)>,
+    ) -> std::io::Result<crate::game::server_side::entity_io::ChunkPublications> {
+        let unbound = crate::game::server_side::entity_io::ChunkPublications {
+            ready: Vec::new(),
+            refused: Vec::new(),
+        };
         if !lp.lv.save.0.is_ownership_bound() {
-            return Ok(Vec::new());
+            return Ok(unbound);
         }
         let Some(ownership) = self
             .server
@@ -172,7 +177,7 @@ impl crate::game::ServerGame<'_> {
             .ok()
             .and_then(|root| root.ownership())
         else {
-            return Ok(Vec::new());
+            return Ok(unbound);
         };
         crate::game::server_side::entity_io::prepare_chunk_publications(
             lp.common.lv.dim().id(),

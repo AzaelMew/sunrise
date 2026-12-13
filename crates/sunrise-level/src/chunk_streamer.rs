@@ -12,7 +12,10 @@ use crate::{
 };
 use std::{
     collections::{BTreeSet, BinaryHeap, HashSet, VecDeque},
-    sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, atomic::Ordering},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, TryLockError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use sunrise_core::{biome::BiomeZoom, position::ChunkPos};
@@ -593,6 +596,8 @@ pub struct ChunkState {
     /// the proto is checked out, replaced or removed.
     light_views: FxHashMap<(i32, i32), Arc<Chunk>>, // LOOKUP
     decorated: FxHashSet<(i32, i32)>, // LOOKUP
+    /// Taken afresh when `protos` or `decorated` change, as `proto_sections` may answer anew.
+    proto_revision: u64,
     decorating: usize,
     /// The final chunks a running decoration writes into: another one that
     /// reaches them waits, as vanilla's features run one after the other and
@@ -1325,6 +1330,7 @@ impl ChunkState {
                 .remove(&(x + (i % 3) as i32 - 1, z + (i / 3) as i32 - 1));
         }
         self.decorated.insert((x, z));
+        self.touch_protos();
         for ([bx, by, bz], state) in writes.blocks {
             let previous = world.block(bx, by, bz).0;
             if world
@@ -1370,6 +1376,7 @@ impl ChunkState {
     /// the next `update`.
     fn receive_saved(&mut self, protos: Vec<((i32, i32), Proto)>) {
         self.decoration_changed = true;
+        self.touch_protos();
         self.generation_scan.exhausted = false;
         self.saving -= 1;
         // ORDER-FREE: `protos` is the Vec of returned protos; each insert is keyed
@@ -1380,6 +1387,7 @@ impl ChunkState {
     }
     /// Check out proto chunks without submitting them yet.
     fn checkout_protos(&mut self, keys: impl IntoIterator<Item = (i32, i32)>) -> Vec<ProtoSave> {
+        self.touch_protos();
         checkout_protos(&mut self.protos, &mut self.light_views, keys)
     }
     fn receive_generated(&mut self, mut chunk: Chunk, world: &mut World) -> Option<Chunk> {
@@ -1389,6 +1397,7 @@ impl ChunkState {
         self.generating.remove(&key);
         self.finishing.remove(&key);
         self.decorated.insert(key);
+        self.touch_protos();
         // A column that finished after the player moved away is dropped
         // whole: its block entities and saved entities too, or they would
         // stay in the world (and the entities spawn again, duplicated, when
@@ -1509,6 +1518,7 @@ impl ChunkState {
     /// `light_views` for the light jobs that asked for it.
     fn receive_light_view(&mut self, x: i32, z: i32, proto: Proto, view: Option<Chunk>) {
         self.decoration_changed = true;
+        self.touch_protos();
         self.viewing.remove(&(x, z));
         self.protos.insert((x, z), Some(proto));
         if let Some(view) = view {
@@ -1658,6 +1668,13 @@ impl ChunkState {
         }
         (self.non_air_sections)(self.protos.get(&(x, z))?.as_ref()?)
     }
+    /// Equal at two reads only if `proto_sections` answered the same everywhere in between.
+    pub fn proto_revision(&self) -> u64 {
+        self.proto_revision
+    }
+    fn touch_protos(&mut self) {
+        self.proto_revision = next_proto_revision();
+    }
     fn publish_proto_light_support(
         world: &mut World,
         key: (i32, i32),
@@ -1797,6 +1814,7 @@ impl ChunkState {
         let mut sweep_far = HashSet::new();
         if plan.sweep {
             self.decoration_changed = true;
+            self.touch_protos();
             let far = &mut plan.far;
             removed = commit_unloads(world, far);
             for key in far.iter() {
@@ -2522,6 +2540,7 @@ impl<A: AuxiliaryJobs> ChunkStreamer<A> {
             protos: Default::default(),
             light_views: Default::default(),
             decorated: Default::default(),
+            proto_revision: next_proto_revision(),
             dropped_new: Default::default(),
             decorating: 0,
             decorating_finals: FxHashSet::default(),
@@ -2685,6 +2704,7 @@ impl<A: AuxiliaryJobs> ChunkStreamer<A> {
                             Some(view.clone())
                         } else {
                             let proto = self.state.protos.get_mut(&n)?.take()?;
+                            self.state.touch_protos();
                             self.state.viewing.insert(n);
                             self.submit(Some((x, z)), 0, Job::LightView(n.0, n.1, proto));
                             complete = false;
@@ -2830,6 +2850,7 @@ impl<A: AuxiliaryJobs> ChunkStreamer<A> {
                                 });
                                 self.state.light_views.remove(&(x, z));
                                 self.state.protos.insert((x, z), Some(proto));
+                                self.state.touch_protos();
                                 if decorated || !self.state.decorates {
                                     self.state.decorated.insert((x, z));
                                     ChunkState::publish_proto_light_support(
@@ -2948,6 +2969,7 @@ impl<A: AuxiliaryJobs> ChunkStreamer<A> {
                         .remove(&(x, z))
                         .flatten()
                         .expect("present proto");
+                    self.state.touch_protos();
                     self.state.light_views.remove(&(x, z));
                     self.state.finishing.insert((x, z));
                     self.state.written.remove(&(x, z));
@@ -3079,6 +3101,7 @@ impl<A: AuxiliaryJobs> ChunkStreamer<A> {
                     let has_final = keys.iter().any(|k| world.chunks.contains_key(k));
                     if has_final && !self.state.saves_beside_final {
                         self.state.decorated.insert((x, z));
+                        self.state.touch_protos();
                         initialized.push((x, z));
                         waiting.borrow_mut().insert((x, z), false);
                         continue;
@@ -3369,6 +3392,7 @@ impl<A: AuxiliaryJobs> ChunkStreamer<A> {
                 for proto in protos {
                     self.state.protos.insert(proto.pos, Some(proto.proto));
                 }
+                self.state.touch_protos();
             }
         } else {
             self.submit_protos(protos);
@@ -4287,6 +4311,13 @@ fn whole_relight_columns(
 }
 
 /// Take save ownership before dispatch, so no generation job can mutate the view.
+static NEXT_PROTO_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// A proto revision no other `ChunkState` in this process has taken.
+fn next_proto_revision() -> u64 {
+    NEXT_PROTO_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
 fn checkout_protos(
     protos: &mut FxHashMap<(i32, i32), Option<Proto>>, // LOOKUP
     light_views: &mut FxHashMap<(i32, i32), Arc<Chunk>>, // LOOKUP

@@ -31,6 +31,7 @@ impl crate::game::ClientGame<'_> {
                 reply: None,
                 started: Instant::now(),
                 stage: Stage::Server,
+                refused: Vec::new(),
             });
             return Ok(());
         }
@@ -41,6 +42,7 @@ impl crate::game::ClientGame<'_> {
                 reply: None,
                 started: Instant::now(),
                 stage: Stage::Quit,
+                refused: Vec::new(),
             });
             return Ok(());
         }
@@ -55,6 +57,7 @@ impl crate::game::ClientGame<'_> {
                 reply: None,
                 started: Instant::now(),
                 stage: Stage::Quit,
+                refused: Vec::new(),
             });
             return Ok(());
         }
@@ -74,6 +77,7 @@ impl crate::game::ClientGame<'_> {
                 reply: None,
                 started: Instant::now(),
                 stage: Stage::Server,
+                refused: Vec::new(),
             });
         } else if self.client.remote.is_some() {
             if !quit {
@@ -91,6 +95,7 @@ impl crate::game::ClientGame<'_> {
                 reply: None,
                 started: Instant::now(),
                 stage: Stage::Quit,
+                refused: Vec::new(),
             });
         } else {
             self.client.pending_save.0 = Some(ClosingSave {
@@ -99,6 +104,7 @@ impl crate::game::ClientGame<'_> {
                 reply: None,
                 started: Instant::now(),
                 stage: Stage::Quit,
+                refused: Vec::new(),
             });
         }
         self.capture(lp, false);
@@ -112,6 +118,7 @@ impl crate::game::ClientGame<'_> {
             reply: Some(reply),
             started: Instant::now(),
             stage: Stage::Server,
+            refused: Vec::new(),
         });
     }
     /// `true` means the window can exit. The session lock stays in Game until

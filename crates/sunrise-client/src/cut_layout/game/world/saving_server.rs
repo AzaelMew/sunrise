@@ -58,6 +58,7 @@ pub(crate) mod tests {
                             reply: None,
                             started: Instant::now(),
                             stage: Stage::Writes(Some(lp.lv.save.0.flush_later().unwrap())),
+                            refused: Vec::new(),
                         };
                         assert!(!finish_server_staged_save(game, lp, &mut save));
                         let incremental = sunrise_game_data::lang::get("commands.save.success");
@@ -99,6 +100,7 @@ pub(crate) mod tests {
                             reply: (!quit).then_some(send),
                             started: Instant::now(),
                             stage: Stage::Writes(Some(lp.lv.save.0.flush_later().unwrap())),
+                            refused: Vec::new(),
                         };
                         assert_eq!(finish_server_staged_save(game, lp, &mut save), quit);
                         if !quit {

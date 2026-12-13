@@ -652,6 +652,24 @@ impl crate::game::ServerGame<'_> {
         }) else {
             return Ok(None);
         };
+        if by_player && self.server.guest_use.is_some() {
+            // A guest's placement never writes into a column that is not lit: no load on the tick.
+            let lit = |at: BlockPos| {
+                let column = (at.x >> 4, at.z >> 4);
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .get(&column)
+                    .is_some_and(|c| c.lit)
+            };
+            if !(lit(preview.pos)
+                && preview.pre_clear.as_ref().is_none_or(|(at, _)| lit(*at))
+                && preview.companion.as_ref().is_none_or(|(at, _)| lit(*at)))
+            {
+                return Ok(None);
+            }
+        }
         let veto = mod_api::__private::listened(mod_api::HookId::EntityPlace);
         if veto {
             let against_pos = decision.placed_against_pos();

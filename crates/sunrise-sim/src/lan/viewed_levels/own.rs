@@ -182,7 +182,7 @@ impl Hub {
                         g.pending_chunks.insert(&pack(key));
                     }
                     Some(Readiness::Held) => {
-                        waiting.entry(key).or_insert(Readiness::Held);
+                        waiting.wait(key);
                     }
                     Some(Readiness::NotYet) => {}
                     None => g.recheck_chunks.push(key),
