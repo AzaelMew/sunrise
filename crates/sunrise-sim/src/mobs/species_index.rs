@@ -4,6 +4,7 @@ use crate::store::{
     column::{ColumnObserver, SlotColumn},
     key::EntityKey,
 };
+use crate::turn_changes::RevisionStamp;
 
 pub const SPECIES_COUNT: usize = 90;
 
@@ -108,13 +109,18 @@ pub const fn species_index(species: Species) -> usize {
 pub struct SpeciesIndex {
     by_species: Vec<Vec<u32>>,
     dense_species: Vec<Species>,
+    tracked_column_id: Option<u64>,
     tracked_len: usize,
-    tracked_order_epoch: u64,
-    tracked_column_epoch: u64,
+    tracked_order_epoch: RevisionStamp,
     tracked_structural_rev: u64,
     species_rev: u64,
     rebuild_count: u64,
     valid: bool,
+    /// Rows granted mutably whose species is checked once their borrows end.
+    dirty_slots: Vec<u32>,
+    all_dirty: bool,
+    /// The bucket a mutable visit is walking, reconciled when it ends.
+    visiting: Option<Species>,
 }
 
 impl Default for SpeciesIndex {
@@ -128,18 +134,28 @@ impl SpeciesIndex {
         Self {
             by_species: vec![Vec::new(); SPECIES_COUNT],
             dense_species: Vec::new(),
+            tracked_column_id: None,
             tracked_len: 0,
-            tracked_order_epoch: 0,
-            tracked_column_epoch: 0,
+            tracked_order_epoch: RevisionStamp::ZERO,
             tracked_structural_rev: 0,
             species_rev: 0,
             rebuild_count: 0,
             valid: true,
+            dirty_slots: Vec::new(),
+            all_dirty: false,
+            visiting: None,
         }
     }
 
     #[inline]
     pub fn slots_of(&self, species: Species) -> &[u32] {
+        &self.by_species[species_index(species)]
+    }
+
+    /// `species`' bucket for a mutable visit, reconciled against the column once the visit ends.
+    #[inline]
+    pub fn visit_slots(&mut self, species: Species) -> &[u32] {
+        self.visiting = Some(species);
         &self.by_species[species_index(species)]
     }
 
@@ -154,13 +170,19 @@ impl SpeciesIndex {
         self.rebuild_count
     }
 
+    /// Whether every bucket is exact for `column`: the same column, its current order and rows, and no pending retype.
     pub fn matches_column(&self, column: &SlotColumn<Mob>) -> bool {
-        let changes = column.changes();
+        let values = column.dense_values();
         self.valid
+            && !self.all_dirty
+            && self.tracked_column_id == Some(column.column_id())
             && self.tracked_len == column.len()
             && self.tracked_order_epoch == column.order_epoch()
-            && self.tracked_column_epoch == changes.epoch()
-            && self.tracked_structural_rev == changes.structural_rev()
+            && self.tracked_structural_rev == column.changes().structural_rev()
+            && self.dirty_slots.iter().all(|&slot| {
+                let dense = slot as usize;
+                values.get(dense).map(Mob::species) == self.dense_species.get(dense).copied()
+            })
     }
 
     /// Rescans `column` in dense order, keeping the buckets' capacity.
@@ -172,14 +194,59 @@ impl SpeciesIndex {
             self.by_species[species_index(species)].push(dense as u32);
             self.dense_species.push(species);
         }
-        let changes = column.changes();
+        self.tracked_column_id = Some(column.column_id());
         self.tracked_len = column.len();
         self.tracked_order_epoch = column.order_epoch();
-        self.tracked_column_epoch = changes.epoch();
-        self.tracked_structural_rev = changes.structural_rev();
+        self.tracked_structural_rev = column.changes().structural_rev();
         self.valid = true;
+        self.dirty_slots.clear();
+        self.all_dirty = false;
+        self.visiting = None;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
         self.bump_species_rev();
+    }
+
+    /// Moves `dense` to the bucket of the species `values` now holds there.
+    fn reconcile(&mut self, dense: usize, values: &[Mob]) {
+        let (Some(&old), Some(mob)) = (self.dense_species.get(dense), values.get(dense)) else {
+            self.valid = false;
+            return;
+        };
+        let new = mob.species();
+        if old == new {
+            return;
+        }
+        let slot = dense as u32;
+        if !erase_sorted(self.bucket(old), slot) || !insert_sorted(self.bucket(new), slot) {
+            self.valid = false;
+            return;
+        }
+        self.dense_species[dense] = new;
+        self.bump_species_rev();
+    }
+
+    /// Moves every slot of `species`' bucket whose row now holds another species.
+    fn reconcile_bucket(&mut self, species: Species, values: &[Mob]) {
+        let mut at = 0;
+        while let Some(&slot) = self.slots_of(species).get(at) {
+            let dense = slot as usize;
+            match values.get(dense).map(Mob::species) {
+                Some(now) if now == species => at += 1,
+                Some(now) => {
+                    self.bucket(species).remove(at);
+                    if !insert_sorted(self.bucket(now), slot) {
+                        self.valid = false;
+                        return;
+                    }
+                    self.dense_species[dense] = now;
+                    self.bump_species_rev();
+                }
+                None => {
+                    self.valid = false;
+                    return;
+                }
+            }
+        }
     }
 
     fn clear_buckets(&mut self) {
@@ -190,6 +257,12 @@ impl SpeciesIndex {
 
     fn bump_species_rev(&mut self) {
         advance(&mut self.species_rev, &mut self.valid);
+    }
+
+    /// Mirrors the column's order step; its rollover opens an epoch the index cannot follow, so it rebuilds.
+    fn advance_order(&mut self) {
+        advance(&mut self.tracked_order_epoch.rev, &mut self.valid);
+        advance(&mut self.tracked_structural_rev, &mut self.valid);
     }
 
     fn bucket(&mut self, species: Species) -> &mut Vec<u32> {
@@ -315,22 +388,56 @@ impl ColumnObserver<Mob> for SpeciesIndex {
         }
         self.dense_species.swap_remove(removed_dense);
         self.tracked_len = self.dense_species.len();
-        advance(&mut self.tracked_order_epoch, &mut self.valid);
-        advance(&mut self.tracked_structural_rev, &mut self.valid);
+        self.advance_order();
         self.bump_species_rev();
     }
 
-    fn on_grant_mut(&mut self, _dense_idx: usize, _key: EntityKey) {}
+    fn on_grant_mut(&mut self, dense_idx: usize, _key: EntityKey) {
+        let slot = dense_idx as u32;
+        if !self.all_dirty && !self.dirty_slots.contains(&slot) {
+            self.dirty_slots.push(slot);
+        }
+    }
 
-    fn on_grant_all_mut(&mut self, _len: usize) {}
+    fn on_grant_all_mut(&mut self, _len: usize) {
+        self.dirty_slots.clear();
+        self.all_dirty = true;
+    }
 
     fn on_clear(&mut self) {
         self.clear_buckets();
         self.dense_species.clear();
+        self.dirty_slots.clear();
+        self.all_dirty = false;
+        self.visiting = None;
         self.tracked_len = 0;
-        advance(&mut self.tracked_order_epoch, &mut self.valid);
-        advance(&mut self.tracked_structural_rev, &mut self.valid);
+        self.advance_order();
         self.bump_species_rev();
+    }
+
+    fn on_settle(&mut self, values: &[Mob]) {
+        self.visiting = None;
+        if !self.valid {
+            self.dirty_slots.clear();
+            self.all_dirty = false;
+            return;
+        }
+        if self.all_dirty {
+            self.all_dirty = false;
+            for dense in 0..self.dense_species.len() {
+                self.reconcile(dense, values);
+            }
+        }
+        while let Some(slot) = self.dirty_slots.pop() {
+            self.reconcile(slot as usize, values);
+        }
+    }
+
+    fn on_visit_end(&mut self, values: &[Mob]) {
+        match self.visiting.take() {
+            Some(species) => self.reconcile_bucket(species, values),
+            None => self.on_grant_all_mut(values.len()),
+        }
     }
 
     fn clone_box(&self) -> Box<dyn ColumnObserver<Mob>> {
@@ -363,6 +470,7 @@ impl SlotColumn<Mob> {
             );
             self.attach_observer(Box::new(SpeciesIndex::new()));
         }
+        self.settle_observer();
         let stale = !self
             .observer_ref::<SpeciesIndex>()
             .is_some_and(|index| index.matches_column(self));
@@ -417,7 +525,7 @@ impl SlotColumn<Mob> {
     ) {
         self.ensure_species_index();
         let visited = self.visit_dense_slots_mut::<SpeciesIndex>(
-            |index| Some(index.slots_of(species)),
+            |index| Some(index.visit_slots(species)),
             |key, mob| visit(key, mob),
         );
         if !visited {
@@ -546,6 +654,83 @@ mod tests {
         assert_eq!(col.species_keys(Species::Cow), vec![key(1)]);
         assert_eq!(col.ensure_species_index().rebuild_count(), 2);
         assert_agrees(&mut col);
+    }
+
+    #[test]
+    fn a_whole_row_overwrite_through_a_grant_is_never_served_stale() {
+        let mut col = indexed(&[Species::Panda, Species::Fox, Species::Panda]);
+        let rebuilds = col.ensure_species_index().rebuild_count();
+        *col.get_mut(key(0)).unwrap() = mob(Species::Villager);
+        assert_eq!(col.species_slots(Species::Panda), None);
+        assert_eq!(col.species_keys(Species::Villager), vec![key(0)]);
+        assert_eq!(col.species_keys(Species::Panda), vec![key(2)]);
+        *col.value_at_dense_mut(2).unwrap() = mob(Species::Villager);
+        assert_eq!(col.species_slots(Species::Villager), None);
+        col.ensure_species_index();
+        assert_eq!(col.species_slots(Species::Villager), Some(&[0, 2][..]));
+        assert_eq!(col.species_slots(Species::Panda), Some(&[][..]));
+        assert_eq!(col.species_slots(Species::Fox), Some(&[1][..]));
+        assert_eq!(col.ensure_species_index().rebuild_count(), rebuilds);
+        col.get_mut(key(1)).unwrap();
+        assert_eq!(col.species_slots(Species::Fox), Some(&[1][..]));
+        assert_agrees(&mut col);
+    }
+
+    #[test]
+    fn a_retype_inside_a_species_visit_moves_the_slot() {
+        let mut col = indexed(&[Species::Panda, Species::Fox, Species::Panda]);
+        let rebuilds = col.ensure_species_index().rebuild_count();
+        col.for_each_species_mut(Species::Panda, |k, m| {
+            if k == key(2) {
+                *m = mob(Species::Villager);
+            }
+        });
+        assert_eq!(col.species_slots(Species::Panda), Some(&[0][..]));
+        assert_eq!(col.species_slots(Species::Villager), Some(&[2][..]));
+        assert!(col.visit_dense_slots_mut::<SpeciesIndex>(
+            |index| Some(index.slots_of(Species::Panda)),
+            |_, m| *m = mob(Species::Villager),
+        ));
+        assert_eq!(col.species_slots(Species::Villager), None);
+        assert_eq!(col.species_keys(Species::Villager), vec![key(0), key(2)]);
+        col.ensure_species_index();
+        assert_eq!(col.species_slots(Species::Villager), Some(&[0, 2][..]));
+        assert_eq!(col.species_slots(Species::Panda), Some(&[][..]));
+        assert_eq!(col.ensure_species_index().rebuild_count(), rebuilds);
+        assert_agrees(&mut col);
+    }
+
+    #[test]
+    fn a_bulk_grant_is_reconciled_before_the_index_is_trusted() {
+        let mut col = indexed(&[Species::Panda, Species::Fox, Species::Panda, Species::Cow]);
+        let rebuilds = col.ensure_species_index().rebuild_count();
+        for (_, m) in col.iter_mut() {
+            if m.species() == Species::Panda {
+                *m = mob(Species::Cow);
+            }
+        }
+        assert_eq!(col.species_slots(Species::Fox), None);
+        assert_eq!(col.species_keys(Species::Cow), vec![key(0), key(2), key(3)]);
+        col.ensure_species_index();
+        assert_eq!(col.species_slots(Species::Cow), Some(&[0, 2, 3][..]));
+        assert_eq!(col.species_slots(Species::Panda), Some(&[][..]));
+        assert_eq!(col.ensure_species_index().rebuild_count(), rebuilds);
+        assert_agrees(&mut col);
+    }
+
+    #[test]
+    fn an_index_never_matches_another_column_with_the_same_counters() {
+        let fox = indexed(&[Species::Fox]);
+        let panda = indexed(&[Species::Panda]);
+        let detached = fox.observer_ref::<SpeciesIndex>().unwrap().clone();
+        assert!(detached.matches_column(&fox));
+        assert!(!detached.matches_column(&panda));
+        let mut copy = panda.clone();
+        assert_eq!(copy.species_slots(Species::Panda), None);
+        assert_eq!(copy.species_keys(Species::Panda), vec![key(0)]);
+        copy.ensure_species_index();
+        assert_eq!(copy.species_slots(Species::Panda), Some(&[0][..]));
+        assert_eq!(panda.species_slots(Species::Panda), Some(&[0][..]));
     }
 
     #[test]

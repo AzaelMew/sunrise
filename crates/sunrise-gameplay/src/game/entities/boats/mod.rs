@@ -32,7 +32,7 @@ use sunrise_sim::turn_changes::{ChangeDomain, ChangeReason};
 
 /// Records in the level's change feed that the boat `key` moved, steered, changed riders or left.
 fn stamp_boat(lp: &mut crate::game::server_side::ServerTurn, key: EntityKey) {
-    lp.lv.turn_changes_mut().record_entity(
+    lp.common.lv.store.turn_changes_mut().record_entity(
         key,
         ChangeDomain::Boat,
         ChangeDomain::Boat,
@@ -226,7 +226,14 @@ impl crate::game::ServerGame<'_> {
             return Ok(());
         };
         let (id, mut pos, mut vel) = (base.id.get(), base.position(), base.velocity);
-        let pose_before = (pos, vel, base.yaw, base.pitch);
+        let pose_before = (
+            [pos.x.to_bits(), pos.y.to_bits(), pos.z.to_bits()],
+            [vel.x.to_bits(), vel.y.to_bits(), vel.z.to_bits()],
+            base.yaw.to_bits(),
+            base.pitch.to_bits(),
+            base.flags.contains(BaseFlags::ON_GROUND),
+            base.fall_distance.to_bits(),
+        );
         if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
             b.wear_off_hurt();
         }
@@ -257,7 +264,15 @@ impl crate::game::ServerGame<'_> {
                     actor.set_fall_distance(fall);
                 }
             }
-            if !stored || (pos, vel, yaw, pitch) != pose_before {
+            let pose_after = (
+                [pos.x.to_bits(), pos.y.to_bits(), pos.z.to_bits()],
+                [vel.x.to_bits(), vel.y.to_bits(), vel.z.to_bits()],
+                yaw.to_bits(),
+                pitch.to_bits(),
+                on_ground,
+                fall.to_bits(),
+            );
+            if !stored || pose_after != pose_before {
                 stamp_boat(lp, key);
             }
             // A contact hurt lands on the stored body, so it applies after the store.
@@ -967,16 +982,37 @@ impl crate::game::ServerGame<'_> {
         let Some(b) = lp.common.lv.bodies.boats.get_mut(boat) else {
             return;
         };
-        let moved = (previous, previous_yaw, b.pitch) != (pos, yaw, pitch);
+        let before = (
+            [
+                b.previous.x.to_bits(),
+                b.previous.y.to_bits(),
+                b.previous.z.to_bits(),
+            ],
+            b.previous_yaw.to_bits(),
+            b.yaw.to_bits(),
+            b.pitch.to_bits(),
+            b.ground.on_ground,
+            b.fall_distance.to_bits(),
+        );
+        let moved = (
+            [
+                previous.x.to_bits(),
+                previous.y.to_bits(),
+                previous.z.to_bits(),
+            ],
+            previous_yaw.to_bits(),
+            b.pitch.to_bits(),
+        ) != (
+            [pos.x.to_bits(), pos.y.to_bits(), pos.z.to_bits()],
+            yaw.to_bits(),
+            pitch.to_bits(),
+        );
         b.previous = previous;
         b.previous_yaw = previous_yaw;
         b.yaw = yaw;
         b.pitch = pitch;
         b.ground.on_ground = on_ground;
         let bounds = b.bounds_at(pos);
-        if moved {
-            stamp_boat(lp, boat);
-        }
         // The server's baseTick resets the fall in water, which this boat's skipped tick does not run.
         let (water, _, _) = sunrise_sim::entities::update_entity_fluids(
             bounds,
@@ -992,11 +1028,28 @@ impl crate::game::ServerGame<'_> {
             Some(b) => self.common.boat_fall(&lp.common, b, pos, resolved_y),
             None => return,
         };
+        let mut changed = moved;
         if let Some(b) = lp.common.lv.bodies.boats.get_mut(boat) {
             b.fall_distance = fall;
+            let after = (
+                [
+                    b.previous.x.to_bits(),
+                    b.previous.y.to_bits(),
+                    b.previous.z.to_bits(),
+                ],
+                b.previous_yaw.to_bits(),
+                b.yaw.to_bits(),
+                b.pitch.to_bits(),
+                b.ground.on_ground,
+                b.fall_distance.to_bits(),
+            );
+            changed |= after != before;
         }
         if let Some((mut actor, _)) = self.edit_server(lp).turn_view(boat) {
             actor.set_fall_distance(fall);
+        }
+        if changed {
+            stamp_boat(lp, boat);
         }
     }
     /// `BoatItem.use`: aim at a block or the water surface.
@@ -1579,5 +1632,83 @@ pub(in crate::game) mod tests {
             (0..64)
                 .any(|_| { snowflake_velocity(Vec3::new(0.0, 0.0, -0.1), &mut stream).is_some() })
         );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn client_move_stamps_boat_on_ground_and_fall_distance_changes() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use sunrise_sim::turn_changes::ConsumerId;
+
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                let pos = Vec3::new(0.5, 64.0, 0.5);
+                let boat = oak(pos);
+                let id = commit_next_entity_id(&mut game.server.next_entity);
+                let base = EntityBase::new(
+                    mod_api::EntityId::new(id).unwrap(),
+                    boat.kind(),
+                    [0, 0, 0, id as i32],
+                    pos,
+                    DEFAULT_MAX_AIR,
+                );
+                let key = game.admit_new_boat(lp, base, ColdBase::new(), boat);
+
+                if let Some((mut actor, _)) = game.edit_server(lp).turn_view(key) {
+                    actor.set_on_ground(true);
+                }
+                if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
+                    b.ground.on_ground = false;
+                    b.fall_distance = 0.0;
+                }
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                game.server_boat_after_client_move(lp, key, pos, 0.0, 0.0);
+                assert!(
+                    lp.common
+                        .lv
+                        .store
+                        .turn_changes()
+                        .is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat)
+                );
+
+                if let Some((mut actor, _)) = game.edit_server(lp).turn_view(key) {
+                    actor.set_on_ground(false);
+                }
+                if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
+                    b.ground.on_ground = false;
+                    b.fall_distance = 0.0;
+                }
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                game.server_boat_after_client_move(lp, key, pos, 0.0, -3.0);
+                let feed = lp.common.lv.store.turn_changes();
+                assert!(feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat));
+                assert!(feed.pending_for(ConsumerId::Seen).iter().any(|change| {
+                    change.occupant == ServerOccupant::Entity(key)
+                        && change.new_domain == ChangeDomain::Boat
+                }));
+
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                game.server_boat_after_client_move(lp, key, pos, 0.0, 0.0);
+                assert!(
+                    !lp.common
+                        .lv
+                        .store
+                        .turn_changes()
+                        .is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat)
+                );
+            });
+        });
     }
 }

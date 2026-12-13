@@ -1,7 +1,9 @@
 use std::cmp::Ordering;
 use std::fmt;
+use std::sync::atomic::{self, AtomicU64};
 
 use crate::lan::player_record::PlayerBody;
+use crate::turn_changes::RevisionStamp;
 
 use super::{
     barrier::{BarrierActive, StoreBarrier},
@@ -332,7 +334,7 @@ impl<T> Column<T> {
     }
 }
 
-/// A derivation kept in step with a `SlotColumn`: it hears every write before any `&mut T` is handed out.
+/// A derivation kept in step with a `SlotColumn`: it hears every write before any `&mut T` is handed out, except a visit, which it hears once over.
 pub trait ColumnObserver<T>: Send + Sync + std::fmt::Debug {
     fn on_insert(&mut self, dense_idx: usize, key: EntityKey, value: &T);
     fn on_replace(&mut self, dense_idx: usize, key: EntityKey, old: &T, new: &T);
@@ -346,6 +348,10 @@ pub trait ColumnObserver<T>: Send + Sync + std::fmt::Debug {
     fn on_grant_mut(&mut self, dense_idx: usize, key: EntityKey);
     fn on_grant_all_mut(&mut self, len: usize);
     fn on_clear(&mut self);
+    /// Every `&mut T` handed out earlier has ended: granted rows hold their final values.
+    fn on_settle(&mut self, _values: &[T]) {}
+    /// A `visit_dense_slots_mut` over the slots this observer named has ended.
+    fn on_visit_end(&mut self, values: &[T]);
     fn clone_box(&self) -> Box<dyn ColumnObserver<T>>;
     fn as_any(&self) -> &dyn std::any::Any;
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
@@ -483,7 +489,14 @@ impl ColumnChanges {
     }
 }
 
+static NEXT_COLUMN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_column_id() -> u64 {
+    NEXT_COLUMN_ID.fetch_add(1, atomic::Ordering::Relaxed)
+}
+
 pub struct SlotColumn<T> {
+    id: u64,
     sparse_dense: Vec<u32>,
     sparse_gen: Vec<u32>,
     values: Vec<T>,
@@ -496,6 +509,7 @@ pub struct SlotColumn<T> {
 impl<T: Clone> Clone for SlotColumn<T> {
     fn clone(&self) -> Self {
         Self {
+            id: next_column_id(),
             sparse_dense: self.sparse_dense.clone(),
             sparse_gen: self.sparse_gen.clone(),
             values: self.values.clone(),
@@ -510,6 +524,7 @@ impl<T: Clone> Clone for SlotColumn<T> {
 impl<T: fmt::Debug> fmt::Debug for SlotColumn<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SlotColumn")
+            .field("id", &self.id)
             .field("sparse_dense", &self.sparse_dense)
             .field("sparse_gen", &self.sparse_gen)
             .field("values", &self.values)
@@ -575,8 +590,9 @@ impl<T> Default for SlotColumn<T> {
 }
 
 impl<T> SlotColumn<T> {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
+            id: next_column_id(),
             sparse_dense: Vec::new(),
             sparse_gen: Vec::new(),
             values: Vec::new(),
@@ -589,6 +605,7 @@ impl<T> SlotColumn<T> {
 
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
+            id: next_column_id(),
             sparse_dense: Vec::with_capacity(capacity),
             sparse_gen: Vec::with_capacity(capacity),
             values: Vec::with_capacity(capacity),
@@ -599,10 +616,24 @@ impl<T> SlotColumn<T> {
         }
     }
 
+    /// Unique per column in the process, a clone included.
+    #[inline]
+    pub const fn column_id(&self) -> u64 {
+        self.id
+    }
+
     /// Moves whenever dense order may have changed: a remove, a clear or a discontinuity.
     #[inline]
-    pub const fn order_epoch(&self) -> u64 {
-        self.changes.order_rev()
+    pub const fn order_epoch(&self) -> RevisionStamp {
+        RevisionStamp::new(self.changes.epoch(), self.changes.order_rev())
+    }
+
+    /// Lets the observer read the rows granted earlier, whose borrows have all ended.
+    #[inline]
+    pub fn settle_observer(&mut self) {
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_settle(&self.values);
+        }
     }
 
     #[inline]
@@ -664,20 +695,22 @@ impl<T> SlotColumn<T> {
         if dense_idx >= self.values.len() {
             return None;
         }
+        self.settle_observer();
         self.grant(dense_idx);
         self.values.get_mut(dense_idx)
     }
 
-    /// Hands out the rows the observer of type `O` names by dense index; `false` when no such observer named any.
+    /// Hands out the rows the observer of type `O` names by dense index, then tells it the visit ended; `false` when no such observer named any.
     pub fn visit_dense_slots_mut<O: 'static>(
         &mut self,
-        slots_of: impl FnOnce(&O) -> Option<&[u32]>,
+        slots_of: impl FnOnce(&mut O) -> Option<&[u32]>,
         mut visit: impl FnMut(EntityKey, &mut T),
     ) -> bool {
-        let Some(observer) = self.observer.as_deref() else {
+        let Some(observer) = self.observer.as_deref_mut() else {
             return false;
         };
-        let Some(typed) = observer.as_any().downcast_ref::<O>() else {
+        observer.on_settle(&self.values);
+        let Some(typed) = observer.as_any_mut().downcast_mut::<O>() else {
             return false;
         };
         let Some(slots) = slots_of(typed) else {
@@ -692,6 +725,7 @@ impl<T> SlotColumn<T> {
             self.changes.note_key(key);
             visit(key, &mut self.values[dense_idx]);
         }
+        observer.on_visit_end(&self.values);
         true
     }
 
@@ -705,6 +739,7 @@ impl<T> SlotColumn<T> {
     }
 
     pub fn clear(&mut self) {
+        self.settle_observer();
         self.sparse_dense.clear();
         self.sparse_gen.clear();
         self.values.clear();
@@ -743,6 +778,7 @@ impl<T> SlotColumn<T> {
     }
 
     pub fn insert(&mut self, key: EntityKey, value: T) -> Option<T> {
+        self.settle_observer();
         let idx = key.slot() as usize;
         if idx >= self.sparse_dense.len() {
             self.sparse_dense.resize(idx + 1, NOT_DENSE);
@@ -795,6 +831,7 @@ impl<T> SlotColumn<T> {
     #[inline]
     pub fn get_mut(&mut self, key: EntityKey) -> Option<&mut T> {
         let pos = self.dense_index(key)?;
+        self.settle_observer();
         self.grant(pos);
         self.values.get_mut(pos)
     }
@@ -814,6 +851,7 @@ impl<T> SlotColumn<T> {
             return None;
         }
         let pos = dense as usize;
+        self.settle_observer();
         self.grant(pos);
         self.values.get_mut(pos)
     }
@@ -827,6 +865,7 @@ impl<T> SlotColumn<T> {
         if da == db {
             return None;
         }
+        self.settle_observer();
         self.grant(da);
         self.grant(db);
         if da < db {
@@ -851,6 +890,7 @@ impl<T> SlotColumn<T> {
             Some(key) => Some(self.dense_index(key)?),
             None => None,
         };
+        self.settle_observer();
         self.grant(da);
         if let Some(db) = db {
             self.grant(db);
@@ -897,6 +937,7 @@ impl<T> SlotColumn<T> {
             return None;
         }
         let pos = dense as usize;
+        self.settle_observer();
         let old_tail = self.values.len() - 1;
         let removed = self.values.swap_remove(pos);
         self.dense_keys.swap_remove(pos);
@@ -942,6 +983,7 @@ impl<T> SlotColumn<T> {
 
     /// Counts as a grant of every row up front, so a caller that stops early still leaves the column all dirty.
     pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = (EntityKey, &mut T)> {
+        self.settle_observer();
         self.changes.advance(false, false);
         self.changes.mark_all();
         if let Some(observer) = self.observer.as_deref_mut() {
@@ -1059,23 +1101,23 @@ mod tests {
     #[test]
     fn order_epoch_bumps_only_on_successful_remove() {
         let mut col = column(4);
-        assert_eq!(col.order_epoch(), 0);
+        assert_eq!(col.order_epoch(), RevisionStamp::new(0, 0));
         col.insert(key(4), 40);
         col.insert(key(2), 99);
         col.split_out(key(0), Some(key(1))).unwrap();
-        assert_eq!(col.order_epoch(), 0);
+        assert_eq!(col.order_epoch(), RevisionStamp::new(0, 0));
         assert!(col.remove(key(9)).is_none());
         assert!(col.remove(EntityKey::from_parts(1, 2)).is_none());
-        assert_eq!(col.order_epoch(), 0);
+        assert_eq!(col.order_epoch(), RevisionStamp::new(0, 0));
         assert_eq!(col.remove(key(1)), Some(10));
-        assert_eq!(col.order_epoch(), 1);
+        assert_eq!(col.order_epoch(), RevisionStamp::new(0, 1));
         let tail = col.iter().last().unwrap().0;
         assert!(col.remove(tail).is_some());
-        assert_eq!(col.order_epoch(), 2);
+        assert_eq!(col.order_epoch(), RevisionStamp::new(0, 2));
         assert!(col.remove(tail).is_none());
-        assert_eq!(col.order_epoch(), 2);
+        assert_eq!(col.order_epoch(), RevisionStamp::new(0, 2));
         let _ = col.compact(&StoreBarrier::default());
-        assert_eq!(col.order_epoch(), 2);
+        assert_eq!(col.order_epoch(), RevisionStamp::new(0, 2));
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1086,6 +1128,7 @@ mod tests {
         Grant(usize, EntityKey),
         GrantAll(usize),
         Clear,
+        VisitEnd,
     }
 
     #[derive(Clone, Debug, Default)]
@@ -1129,6 +1172,10 @@ mod tests {
 
         fn on_clear(&mut self) {
             self.log.push(Heard::Clear);
+        }
+
+        fn on_visit_end(&mut self, _values: &[u32]) {
+            self.log.push(Heard::VisitEnd);
         }
 
         fn clone_box(&self) -> Box<dyn ColumnObserver<u32>> {
@@ -1188,7 +1235,7 @@ mod tests {
             ]
         );
         assert_eq!(col.changes().structural_rev(), before + 4);
-        assert_eq!(col.order_epoch(), 0);
+        assert_eq!(col.order_epoch(), RevisionStamp::new(0, 0));
     }
 
     #[test]
@@ -1205,7 +1252,7 @@ mod tests {
             ]
         );
         assert_eq!(col.dense_keys(), &[key(2)]);
-        assert_eq!(col.order_epoch(), 2);
+        assert_eq!(col.order_epoch(), RevisionStamp::new(0, 2));
     }
 
     #[test]
@@ -1255,7 +1302,7 @@ mod tests {
         col.clear();
         assert!(col.is_empty());
         assert_eq!(col.get(key(0)), None);
-        assert_eq!(col.order_epoch(), 1);
+        assert_eq!(col.order_epoch(), RevisionStamp::new(0, 1));
         assert!(col.changes().dirty_all());
         assert_eq!(take_log(&mut col), vec![Heard::Clear]);
         col.insert(key(0), 7);
@@ -1348,9 +1395,39 @@ mod tests {
         assert_eq!(seen, vec![key(3), key(1)]);
         assert_eq!(col.dense_values(), &[0, 11, 20, 31]);
         assert_eq!(col.changes().dirty_keys(), &[key(3), key(1)]);
+        assert_eq!(take_log(&mut col), vec![Heard::VisitEnd]);
         assert!(!col.visit_dense_slots_mut::<String>(|_| None, |_, _| unreachable!()));
         assert!(!col.visit_dense_slots_mut::<Recorder>(|_| None, |_, _| unreachable!()));
         assert_eq!(col.key_at_dense(3), Some(key(3)));
         assert_eq!(col.value_at_dense(3), Some(&31));
+    }
+
+    #[test]
+    fn the_order_stamp_carries_the_epoch_across_a_rollover() {
+        let mut col = column(3);
+        col.changes_mut().order_rev = u64::MAX - 1;
+        col.remove(key(0));
+        let before = (col.order_epoch(), col.len());
+        assert_eq!(before.0, RevisionStamp::new(0, u64::MAX));
+        assert_eq!(col.dense_keys(), &[key(2), key(1)]);
+        col.remove(key(2));
+        col.insert(key(5), 50);
+        assert_eq!(col.len(), before.1);
+        assert_eq!(col.dense_keys(), &[key(1), key(5)]);
+        assert_eq!(col.changes().order_rev(), 0);
+        assert_eq!(col.order_epoch(), RevisionStamp::new(1, 0));
+        assert_ne!((col.order_epoch(), col.len()), before);
+        col.changes_mut().order_rev = before.0.rev;
+        assert_ne!(col.order_epoch(), before.0);
+    }
+
+    #[test]
+    fn every_column_and_every_clone_has_its_own_id() {
+        let first = column(1);
+        let second = column(1);
+        let copy = first.clone();
+        assert_ne!(first.column_id(), second.column_id());
+        assert_ne!(first.column_id(), copy.column_id());
+        assert_ne!(second.column_id(), copy.column_id());
     }
 }

@@ -248,7 +248,7 @@ pub trait SyncedHost<O: Occupant> {
     fn journal(&mut self) -> Option<&mut dyn SyncedJournalSink<O>>;
     /// Runs the slot's `on_set` effects through the same edit, each recording its own inverse.
     fn run_on_set(&mut self, occupant: O, index: u8);
-    /// Hears every write before it lands (`bypass` for a held-value grant); restores never reach it.
+    /// Hears every write and decoded wire assignment (`bypass` for a held-value grant); restores never reach it.
     fn observe_write(&mut self, _occupant: O, _index: u8, _bypass: bool) {}
 }
 

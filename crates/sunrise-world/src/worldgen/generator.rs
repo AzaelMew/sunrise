@@ -792,6 +792,7 @@ where
             self.router.get(RouterField::Erosion).as_ref(),
         );
         let context = &mut worker.biome_context;
+        context.reset();
         context.capture_lattice();
         let volume = resolver.prepare_volume(
             context,
@@ -803,7 +804,13 @@ where
             [4, height >> 2, 4],
         );
         let lattice = context.take_lattice_capture();
-        let volume = volume.map_err(stage("biomes"))?;
+        let volume = match volume {
+            Ok(volume) => volume,
+            Err(error) => {
+                context.reset();
+                return Err(stage("biomes")(error));
+            }
+        };
         if !lattice.is_empty() {
             let mut cache = self.lattice_cache.lock().unwrap();
             if cache.len() >= LATTICE_CACHE_LIMIT {
@@ -1592,10 +1599,15 @@ where
             pipeline.router.get(RouterField::Erosion).as_ref(),
         );
         let context = &mut self.worker.biome_context;
-        let volume = resolver
-            .prepare_volume(context, [qx, qmin, qz], [1, qmax - qmin + 1, 1])
-            .ok()
-            .flatten();
+        context.reset();
+        let volume = match resolver.prepare_volume(context, [qx, qmin, qz], [1, qmax - qmin + 1, 1])
+        {
+            Ok(volume) => volume,
+            Err(_) => {
+                context.reset();
+                None
+            }
+        };
         (qmin..=qmax).any(|qy| {
             let id = resolver
                 .sample_prepared(context, volume.as_ref(), [qx, qy, qz])
@@ -3621,6 +3633,7 @@ mod region_tests;
 #[cfg(test)]
 mod tests {
     use super::super::biome_chunks::CACHE_LIMIT;
+    use super::super::structure::jigsaw::JigsawContext;
     use super::super::{
         feature::FeatureWorld,
         placement::{PlacementContext, PlacementQueryError},
@@ -5251,5 +5264,289 @@ mod tests {
         assert!(normal.iter().all(|height| (0..384).contains(height)));
         assert_ne!(normal, surface("minecraft:amplified"));
         assert_ne!(normal, surface("minecraft:large_biomes"));
+    }
+
+    #[test]
+    fn biome_context_resets_before_rebuilds_and_scalar_fallbacks() {
+        use super::super::{
+            biome::MultiNoiseBiomeSource,
+            climate::{Parameter, ParameterPoint},
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use sunrise_core::{
+            density::{CachingDensitySampler, SampleError, graph::DensityCompiler},
+            noise::NanRange,
+        };
+
+        #[derive(Debug)]
+        struct ZeroNoise;
+        impl Noise for ZeroNoise {
+            fn range(&self) -> Result<[f32; 2], NanRange> {
+                Ok([0.0, 0.0])
+            }
+            fn get2(&self, _: f64, _: f64) -> f32 {
+                0.0
+            }
+            fn get3(&self, _: f64, _: f64, _: f64) -> f32 {
+                0.0
+            }
+        }
+
+        #[derive(Debug)]
+        struct FlakyVolumeSampler {
+            fail_volumes: AtomicBool,
+            value: f32,
+        }
+        impl DensitySampler for FlakyVolumeSampler {
+            fn sample_value(
+                &self,
+                _: &mut SamplerContext,
+                _: [i32; 3],
+            ) -> Result<f32, SampleError> {
+                Ok(self.value)
+            }
+            fn sample_volume(
+                &self,
+                _: &mut SamplerContext,
+                buffer: &mut [f32],
+                volume: DensityVolume,
+            ) -> Result<(), SampleError> {
+                if self.fail_volumes.load(Ordering::Relaxed) {
+                    return Err(SampleError::SurfaceSearchOverflow);
+                }
+                buffer[..volume.size()].fill(self.value);
+                Ok(())
+            }
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("worldgen");
+        fs::create_dir(&dir).unwrap();
+        let (registry, flags) = BlockRegistry::from_facts_json_bytes(
+            br#"{"states":[
+                ["minecraft:air",true,false,"x","minecraft:air"],
+                ["minecraft:stone",false,false,"x","minecraft:stone"],
+                ["minecraft:grass_block",false,false,"x","minecraft:grass_block"],
+                ["minecraft:mycelium",false,false,"x","minecraft:mycelium"],
+                ["minecraft:dirt",false,false,"x","minecraft:dirt"]
+            ],"defaults":{"minecraft:air":0,"minecraft:stone":1,"minecraft:grass_block":2,
+                "minecraft:mycelium":3,"minecraft:dirt":4}}"#,
+        )
+        .unwrap();
+        let registry = Box::leak(Box::new(registry));
+        let air = registry.default_state("minecraft:air").unwrap();
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        fs::write(
+            dir.join("block_flags.json"),
+            serde_json::to_vec(&flags).unwrap(),
+        )
+        .unwrap();
+        let biome_def =
+            r#"{"temperature":0.8,"downfall":0.4,"has_precipitation":true,"carvers":[]}"#;
+        let biomes = BTreeMap::from([
+            ("minecraft:plains", biome_def),
+            ("minecraft:desert", biome_def),
+        ]);
+        fs::write(
+            dir.join("biomes.json"),
+            serde_json::to_vec(&biomes).unwrap(),
+        )
+        .unwrap();
+        for bundle in [
+            "biome_tags",
+            "block_tags",
+            "conditions",
+            "noises",
+            "densities",
+            "rules",
+            "settings",
+            "world_presets",
+            "features",
+            "placed_features",
+        ] {
+            fs::write(dir.join(format!("{bundle}.json")), "{}").unwrap();
+        }
+        let data = GeneratorData::load(&dir, registry).unwrap();
+        let plains = data.biome_id("minecraft:plains").unwrap();
+        let desert = data.biome_id("minecraft:desert").unwrap();
+        assert_ne!(plains, desert);
+
+        let mut density_registry =
+            DensityRegistry::from_json(&BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let router_fields: BTreeMap<_, _> = RouterField::ALL
+            .iter()
+            .map(|field| (field.name(), 0.0f32))
+            .collect();
+        let noise_router = NoiseRouter::from_json(
+            &serde_json::to_string(&router_fields).unwrap(),
+            &mut density_registry,
+        )
+        .unwrap();
+        let mut compiler = DensityCompiler::new(density_registry.into_graph());
+        let router = noise_router.compile(&mut compiler).unwrap();
+        let zero_density = router.get(RouterField::Erosion).clone();
+
+        let flaky = Arc::new(FlakyVolumeSampler {
+            fail_volumes: AtomicBool::new(true),
+            value: 1.0,
+        });
+        let cached_temp: Arc<dyn DensitySampler> =
+            Arc::new(CachingDensitySampler::new(0, flaky.clone()).unwrap());
+        let climate = ClimateSampler::new([
+            cached_temp.clone(),
+            zero_density.clone(),
+            zero_density.clone(),
+            zero_density.clone(),
+            zero_density.clone(),
+            zero_density.clone(),
+        ]);
+        let point = |temperature: f32| ParameterPoint {
+            coordinates: [
+                Parameter::point(temperature),
+                Parameter::point(0.0),
+                Parameter::point(0.0),
+                Parameter::point(0.0),
+                Parameter::point(0.0),
+                Parameter::point(0.0),
+            ],
+            offset: 0,
+        };
+        let source = Arc::new(ResolvedBiomeSource::MultiNoise(
+            MultiNoiseBiomeSource::new(vec![
+                (point(0.0), "minecraft:plains".into()),
+                (point(1.0), "minecraft:desert".into()),
+            ])
+            .unwrap(),
+        ));
+        let root = LegacyRandom::new(0).fork_positional();
+        let zero_noise: Arc<dyn Noise> = Arc::new(ZeroNoise);
+        let pipeline = Pipeline::<LegacyRandom> {
+            data,
+            seed: 0,
+            settings: Settings {
+                noise_min_y: 0,
+                noise_height: 16,
+                level_min_y: 0,
+                level_height: 16,
+                sea_level: 0,
+                default_block: stone,
+                default_fluid: air,
+                legacy: true,
+                disable_mob_generation: true,
+            },
+            aquifer_random: root,
+            surface: MaterialSurface::new(
+                root,
+                ClayBandBlocks {
+                    terracotta: stone,
+                    orange: stone,
+                    yellow: stone,
+                    brown: stone,
+                    red: stone,
+                    white: stone,
+                    light_gray: stone,
+                },
+                zero_noise.clone(),
+                zero_noise.clone(),
+                zero_noise.clone(),
+            ),
+            extensions: MaterialExtensions::new(
+                root,
+                ExtensionBlocks {
+                    default: stone,
+                    water: air,
+                    packed_ice: stone,
+                    snow: stone,
+                },
+                ExtensionNoises {
+                    badlands_surface: zero_noise.clone(),
+                    badlands_pillar: zero_noise.clone(),
+                    badlands_roof: zero_noise.clone(),
+                    iceberg_surface: zero_noise.clone(),
+                    iceberg_pillar: zero_noise.clone(),
+                    iceberg_roof: zero_noise,
+                },
+                0,
+            ),
+            root,
+            router,
+            climate,
+            aquifer: None,
+            rule: MaterialRule::Block(stone),
+            preliminary: zero_density,
+            source,
+            noises: BTreeMap::new(),
+            picker: GlobalFluidPicker::new(0, air, air, air),
+            zoom: BiomeZoom::new(0),
+            biome_cache: Mutex::new(BiomeChunks::default()),
+            lattice_cache: Mutex::new(FxHashMap::default()),
+            biome_work: ChunkWork::new(),
+            carver_cache: Mutex::new(FxHashMap::default()),
+            decoration: None,
+            structures: None,
+            manual_structures: OnceLock::new(),
+            spawn_target: Vec::new(),
+            old_world: OnceLock::new(),
+            debug_density: Vec::new(),
+            spawn_position: OnceLock::new(),
+            flat: None,
+            mod_terrain: None,
+        };
+        let mut worker = WorkerState {
+            temperatures: Vec::new(),
+            terrain_context: SamplerContext::cached(),
+            biome_context: SamplerContext::cached(),
+            carver_context: SamplerContext::default(),
+            carver_biomes: FxHashMap::default(),
+            structure_biomes: FxHashMap::default(),
+            timings: StageTimings::default(),
+            structures_only: false,
+            structure_mobs: None,
+            mod_biome_keys: Default::default(),
+            monster_room_mobs: Default::default(),
+            level_key: None,
+            heights: FxHashMap::default(),
+            surface_rule: None,
+            fill_densities: Vec::new(),
+            uniform_surface_biomes: UniformSurfaceBiomes::default(),
+            carving_mask: None,
+            aquifer_scratch: AquiferScratch::default(),
+            ore_scratch: Default::default(),
+        };
+
+        assert!(
+            pipeline
+                .biome_chunk(&mut worker, ChunkPos::new(0, 0))
+                .is_err()
+        );
+
+        // Seed a stale zeroed failure volume directly on the retained context before a rebuild.
+        let chunk_volume = DensityVolume::new([4, 4, 4], [0, 0, 0], [4; 3]).unwrap();
+        let mut scratch_buf = vec![0.0; chunk_volume.size()];
+        assert!(
+            cached_temp
+                .sample_volume(&mut worker.biome_context, &mut scratch_buf, chunk_volume)
+                .is_err()
+        );
+        flaky.fail_volumes.store(false, Ordering::Relaxed);
+        let chunk = pipeline
+            .biome_chunk(&mut worker, ChunkPos::new(0, 0))
+            .unwrap();
+        assert_eq!(*chunk.noise_biome([0, 0, 0]), desert);
+
+        // Failing prepare_volume must reset the retained context before scalar fallback.
+        flaky.fail_volumes.store(true, Ordering::Relaxed);
+        let mut queries = StructureQueries {
+            pipeline: &pipeline,
+            worker: &mut worker,
+            valid: BTreeSet::from([desert]),
+        };
+        assert!(queries.column_has_valid_biome(0, 0, 0, 15));
+        let mut queries = StructureQueries {
+            pipeline: &pipeline,
+            worker: &mut worker,
+            valid: BTreeSet::from([plains]),
+        };
+        assert!(!queries.column_has_valid_biome(0, 0, 0, 15));
     }
 }

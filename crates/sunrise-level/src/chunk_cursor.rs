@@ -1,8 +1,7 @@
 //! A borrowed reader of one column and its eight neighbours, each looked up at most once.
 use crate::{
     chunk::{Chunk, Section, index},
-    chunk_map::ChunkDomainRevisions,
-    world::World,
+    world::{World, WorldDomainRevisions},
 };
 use std::{
     cell::{Cell, OnceCell},
@@ -62,7 +61,7 @@ pub struct ChunkCursor<'a> {
     world: &'a World,
     center: (i32, i32),
     center_chunk: Option<&'a Chunk>,
-    revisions: ChunkDomainRevisions,
+    revisions: WorldDomainRevisions,
     neighbors: [OnceCell<Option<Arc<Chunk>>>; 8],
     last_section: Cell<Option<LastSectionSlot>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -115,7 +114,7 @@ impl<'a> ChunkCursor<'a> {
 
     /// The world's read-domain revisions when the cursor was made; the borrow keeps them current.
     #[inline]
-    pub fn revisions(&self) -> ChunkDomainRevisions {
+    pub fn revisions(&self) -> WorldDomainRevisions {
         self.revisions
     }
 
@@ -716,8 +715,53 @@ mod tests {
     }
 
     #[test]
+    fn dropping_retained_border_light_moves_the_revisions_without_a_support_change() {
+        let mut world = World::new(BlockStateId(0), 0);
+        let mut near = Chunk::empty(1, 0);
+        near.add_light_support(4);
+        world.chunks.insert((1, 0), Arc::new(near));
+        let mut gone = Chunk::empty(2, 0);
+        gone.lit = true;
+        for s in 0..gone.sections.len() {
+            let light: Box<[u8; 4096]> = Box::new(std::array::from_fn(|i| (i * 13 + s) as u8));
+            Arc::make_mut(&mut gone.sections[s]).light = Light::packed(light);
+        }
+        world.chunks.insert((2, 0), Arc::new(gone));
+        world.unload_chunk((2, 0)).unwrap();
+        assert!(world.border.contains_key(&(2, 0)));
+        world.chunks.insert((2, 0), Arc::new(Chunk::empty(2, 0)));
+        let support = world.chunks[&(2, 0)].light_support;
+        let before = world.read_domain_revisions();
+        world.publish_light_border((2, 0), support);
+        assert!(!world.border.contains_key(&(2, 0)));
+        assert_ne!(world.read_domain_revisions(), before);
+        let dropped = world.read_domain_revisions();
+        world.publish_light_border((2, 0), support);
+        assert_eq!(
+            world.read_domain_revisions(),
+            dropped,
+            "nothing left to drop"
+        );
+    }
+
+    #[test]
+    fn the_level_shape_and_air_move_the_revisions() {
+        let mut world = World::new(BlockStateId(0), 0);
+        let before = world.read_domain_revisions();
+        world.shape.height += 16;
+        let shaped = world.read_domain_revisions();
+        assert_ne!(shaped, before);
+        world.shape.sky_light = !world.shape.sky_light;
+        assert_ne!(world.read_domain_revisions(), shaped);
+        let lit = world.read_domain_revisions();
+        world.air = BlockStateId(7);
+        assert_ne!(world.read_domain_revisions(), lit);
+        assert_eq!(world.read_domain_revisions().chunks, before.chunks);
+    }
+
+    #[test]
     fn chunk_map_revisions_move_with_what_readers_see() {
-        use crate::chunk_map::ChunkMap;
+        use crate::chunk_map::{ChunkDomainRevisions, ChunkMap};
         fn grew(before: ChunkDomainRevisions, map: &ChunkMap) -> [bool; 3] {
             let now = map.domain_revisions();
             assert!(now.membership >= before.membership);

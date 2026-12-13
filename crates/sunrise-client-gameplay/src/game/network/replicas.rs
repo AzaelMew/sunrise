@@ -866,7 +866,7 @@ impl SyncedReceiveTarget for ReplicaReceiveTarget<'_> {
             return false;
         };
         let at = ClientOccupant(self.key);
-        match spec.eq {
+        let assigned = match spec.eq {
             EqRule::Equals => SyncedHost::write_plain(&mut *self.store, at, index, value).is_some(),
             EqRule::Identity => {
                 match SyncedHost::identified_slot_mut(&mut *self.store, at, index) {
@@ -876,7 +876,11 @@ impl SyncedReceiveTarget for ReplicaReceiveTarget<'_> {
                     None => false,
                 }
             }
+        };
+        if assigned {
+            SyncedHost::observe_write(&mut *self.store, at, index, false);
         }
+        assigned
     }
 }
 
@@ -976,6 +980,98 @@ mod tests {
         assert!(layout_slot(kind, Some(&bare), 7).is_some());
         assert!(layout_slot(kind, Some(&bare), 8).is_none());
         assert!(layout_slot(kind, None, 8).is_none());
+    }
+
+    #[test]
+    fn decoded_replica_metadata_stamps_store_synced_in_packet_order_without_dirtying() {
+        use super::ReplicaReceiveTarget;
+        use mod_api::EntityId;
+        use sunrise_core::geometry::{Aabb, Vec3};
+        use sunrise_protocol::entity_data::{Particles, Value, serializer};
+        use sunrise_sim::{
+            store::{
+                base::{DEFAULT_MAX_AIR, EntityBase},
+                cold::ColdBase,
+                entity_store::EntityStore,
+                level_lifetime::LevelLives,
+                occupant::ClientOccupant,
+                synced::{
+                    receive::{ReceiveCallbacks, ReceiveError, WireSyncedEntry, apply_entity_data},
+                    write::SyncedHost,
+                },
+            },
+            turn_changes::{ChangeDomain, RevisionStamp},
+        };
+
+        #[derive(Default)]
+        struct Seen(Vec<(u8, RevisionStamp)>);
+        impl ReceiveCallbacks<ReplicaReceiveTarget<'_>> for Seen {
+            fn on_assign(&mut self, target: &mut ReplicaReceiveTarget<'_>, index: u8) {
+                let stamp = target.store.revisions().stamp(ChangeDomain::StoreSynced);
+                self.0.push((index, stamp));
+            }
+            fn on_batch_end(&mut self, _: &mut ReplicaReceiveTarget<'_>) {}
+        }
+
+        let mut store =
+            EntityStore::<ClientOccupant>::new(LevelLives::default().open(LevelKey::OVERWORLD));
+        let pos = Vec3::new(0.5, 64.0, 0.5);
+        let base = EntityBase::new(
+            EntityId::new(1).expect("nonzero"),
+            vt::ZOMBIE,
+            [0, 0, 0, 1],
+            pos,
+            DEFAULT_MAX_AIR,
+        );
+        let mut edit = store.edit();
+        let key = edit
+            .spawn(base, ColdBase::new(), Aabb::new(pos, pos), true)
+            .expect("fresh store");
+        edit.commit();
+        let at = ClientOccupant(key);
+        let before = store.revisions().stamp(ChangeDomain::StoreSynced);
+        let entry = |index, serializer, value| WireSyncedEntry {
+            index,
+            serializer,
+            value,
+        };
+        let mut seen = Seen::default();
+        let mut target = ReplicaReceiveTarget::new(&mut store, key, vt::ZOMBIE);
+        let packet = [
+            entry(4, serializer::BOOLEAN, Value::Bool(true)),
+            entry(0, serializer::BYTE, Value::Byte(2)),
+            entry(
+                10,
+                serializer::PARTICLES,
+                Value::Particles(Particles::new()),
+            ),
+        ];
+        assert_eq!(apply_entity_data(&mut target, packet, &mut seen), Ok(()));
+        let order: Vec<u8> = seen.0.iter().map(|&(index, _)| index).collect();
+        assert_eq!(order, [4, 0, 10]);
+        assert!(seen.0[0].1 > before);
+        assert!(seen.0[1].1 > seen.0[0].1);
+        assert!(seen.0[2].1 > seen.0[1].1);
+        assert_eq!(
+            store.revisions().stamp(ChangeDomain::StoreSynced),
+            seen.0[2].1
+        );
+        for index in [4, 0, 10] {
+            assert!(!SyncedHost::is_dirty(&store, at, index), "slot {index}");
+        }
+        assert_eq!(
+            SyncedHost::read_plain(&store, at, 4),
+            Some(Value::Bool(true))
+        );
+
+        let settled = store.revisions().stamp(ChangeDomain::StoreSynced);
+        let mut target = ReplicaReceiveTarget::new(&mut store, key, vt::ZOMBIE);
+        let refused = [entry(4, serializer::BOOLEAN, Value::Int(1))];
+        assert_eq!(
+            apply_entity_data(&mut target, refused, &mut Seen::default()),
+            Err(ReceiveError::ValueMismatch(4))
+        );
+        assert_eq!(store.revisions().stamp(ChangeDomain::StoreSynced), settled);
     }
 
     #[test]

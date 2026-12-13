@@ -6,6 +6,7 @@ use sunrise_sim::mobs::{Seen, Species, seen_grid::SeenGrid};
 use sunrise_sim::store::entity_store::EntityStore;
 use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::store::occupant::ServerOccupant;
+use sunrise_sim::turn_changes::RevisionStamp;
 
 /// Stamps `row` with the section seat the store files mob `key` under.
 fn stamp_section(store: &EntityStore<ServerOccupant>, key: EntityKey, row: &mut Seen) {
@@ -33,7 +34,7 @@ pub(in crate::game) struct SeenCache {
     villagers: Vec<u32>,
     solids: Vec<u32>,
     grid: SeenGrid,
-    epoch: Option<u64>,
+    epoch: Option<RevisionStamp>,
     refreshed_pass: Option<u64>,
 }
 
@@ -291,7 +292,7 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut ServerTurn,
         id: u32,
-        before: (u64, usize),
+        before: (RevisionStamp, usize),
     ) {
         let (epoch_before, len_before) = before;
         let cache = &mut lp.lv.seen;

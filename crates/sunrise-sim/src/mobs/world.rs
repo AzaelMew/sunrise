@@ -10,6 +10,7 @@ use sunrise_core::{
     position::BlockPos,
 };
 use sunrise_level::{
+    chunk_cursor::ChunkCursor,
     collisions::{CursorSceneCollisions, PowderSnowSubject},
     environment::{Environment, Sample},
 };
@@ -352,11 +353,30 @@ impl sunrise_world::level::weather::PrecipitationReads for MobWorld<'_> {
     }
 }
 
+/// Returns `cursor` when it reads `world`, panicking in all builds on mismatch.
+#[inline]
+fn bound_cursor_for<'a>(
+    world: &'a crate::world::World,
+    cursor: Option<&'a ChunkCursor<'a>>,
+) -> Option<&'a ChunkCursor<'a>> {
+    cursor.inspect(|cursor| {
+        assert!(
+            std::ptr::eq(cursor.world(), world),
+            "ChunkCursor bound to a different World"
+        );
+    })
+}
+
 impl<'a> MobWorld<'a> {
+    /// The tick's cursor when one is bound; panics on a cursor of another world.
+    #[inline]
+    fn bound_cursor(&self) -> Option<&'a ChunkCursor<'a>> {
+        bound_cursor_for(self.world, self.chunk_cursor)
+    }
     /// The loaded chunk at chunk coordinates, through the tick's cursor when one is bound.
     #[inline]
     pub fn chunk_at(&self, cx: i32, cz: i32) -> Option<&'a crate::chunk::Chunk> {
-        match self.chunk_cursor {
+        match self.bound_cursor() {
             Some(cursor) => cursor.chunk(cx, cz),
             None => self.world.chunk_at(cx, cz),
         }
@@ -364,7 +384,7 @@ impl<'a> MobWorld<'a> {
     /// `BlockGetter.getBlockState`: air in a column not loaded.
     #[inline]
     pub fn block_at(&self, x: i32, y: i32, z: i32) -> BlockStateId {
-        match self.chunk_cursor {
+        match self.bound_cursor() {
             Some(cursor) => cursor.block(x, y, z),
             None => self.world.block(x, y, z),
         }
@@ -372,7 +392,7 @@ impl<'a> MobWorld<'a> {
     /// The published light at a block, `sky << 4 | block`.
     #[inline]
     pub fn light_at(&self, x: i32, y: i32, z: i32) -> u8 {
-        match self.chunk_cursor {
+        match self.bound_cursor() {
             Some(cursor) => cursor.light(x, y, z),
             None => self.world.light(x, y, z),
         }
@@ -380,7 +400,7 @@ impl<'a> MobWorld<'a> {
     /// `ChunkAccess.getNoiseBiome` at a block: `None` where the chunk isn't loaded.
     #[inline]
     pub fn noise_biome_at(&self, x: i32, y: i32, z: i32) -> Option<u16> {
-        match self.chunk_cursor {
+        match self.bound_cursor() {
             Some(cursor) => cursor.noise_biome(x, y, z),
             None => self.world.noise_biome(x, y, z),
         }
@@ -388,7 +408,7 @@ impl<'a> MobWorld<'a> {
     /// `LevelReader.getBiome` through `zoom`: `None` where the picked cell's chunk isn't loaded.
     #[inline]
     pub fn biome_at(&self, zoom: BiomeZoom, x: i32, y: i32, z: i32) -> Option<u16> {
-        match self.chunk_cursor {
+        match self.bound_cursor() {
             Some(cursor) => cursor.biome_at(zoom, x, y, z),
             None => self.world.biome_at(zoom, x, y, z),
         }
@@ -401,7 +421,7 @@ impl<'a> MobWorld<'a> {
         hi: [i32; 3],
         matches: impl FnMut(BlockStateId) -> bool,
     ) -> bool {
-        match self.chunk_cursor {
+        match self.bound_cursor() {
             Some(cursor) => cursor.may_hold(lo, hi, matches),
             None => self.world.may_hold(lo, hi, matches),
         }
@@ -412,12 +432,10 @@ impl<'a> MobWorld<'a> {
         &'c self,
         subject: Option<PowderSnowSubject<'c>>,
     ) -> CursorSceneCollisions<'c, 'a, 'a> {
-        CursorSceneCollisions::with_optional_cursor(
-            self.world,
-            self.chunk_cursor,
-            self.collision,
-            subject,
-        )
+        match self.bound_cursor() {
+            Some(cursor) => CursorSceneCollisions::new(cursor, self.collision, subject),
+            None => CursorSceneCollisions::direct(self.world, self.collision, subject),
+        }
     }
 }
 
@@ -1565,6 +1583,27 @@ mod scaffolding_sight_tests {
             },
         );
         assert!(ran, "vanilla data is missing");
+    }
+}
+
+#[cfg(test)]
+mod cursor_identity_tests {
+    #[test]
+    #[should_panic(expected = "ChunkCursor bound to a different World")]
+    fn a_cursor_of_another_world_is_refused() {
+        let world = crate::world::World::new(super::BlockStateId(0), 0);
+        let other = crate::world::World::new(super::BlockStateId(0), 0);
+        let cursor = other.chunk_cursor(0, 0);
+        let _ = super::bound_cursor_for(&world, Some(&cursor));
+    }
+
+    #[test]
+    fn a_cursor_of_the_same_world_is_accepted() {
+        let world = crate::world::World::new(super::BlockStateId(0), 0);
+        let cursor = world.chunk_cursor(0, 0);
+        assert!(super::bound_cursor_for(&world, None).is_none());
+        let bound = super::bound_cursor_for(&world, Some(&cursor)).expect("bound cursor");
+        assert!(std::ptr::eq(bound, &cursor));
     }
 }
 

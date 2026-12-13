@@ -509,6 +509,7 @@ impl crate::game::ServerGame<'_> {
                 },
             );
         }
+        self.server.players.stamp_actor();
     }
 
     /// Resolves `body`'s live player boxes from the slab or active turn when the guard matches.
@@ -668,9 +669,8 @@ impl crate::game::ServerGame<'_> {
             .identity(PlayerKey::CONSOLE)
             .and_then(|identity| mod_api::EntityId::from_wire(identity.entity_id));
         let levels = &mut self.server.levels.0;
-        if let (Some(prev), Some(prev_id)) =
-            (levels.player_homes().home(PlayerKey::CONSOLE), prev_id)
-        {
+        let prev = levels.player_homes().home(PlayerKey::CONSOLE);
+        if let (Some(prev), Some(prev_id)) = (prev, prev_id) {
             levels.directory_mut().remove_exact(
                 prev.level,
                 sunrise_sim::store::owner::DirectoryRow {
@@ -690,16 +690,16 @@ impl crate::game::ServerGame<'_> {
                 },
             );
         }
-        self.server.levels.0.player_homes_mut().register(
-            crate::game::server_side::transfer::PlayerRecordHome {
-                level,
-                body,
-                uuid,
-                conn: sunrise_sim::lan::track::lifecycle::ConnIncarnation::new(
-                    std::num::NonZeroU64::MAX,
-                ),
-            },
-        );
+        let home = crate::game::server_side::transfer::PlayerRecordHome {
+            level,
+            body,
+            uuid,
+            conn: sunrise_sim::lan::track::lifecycle::ConnIncarnation::new(
+                std::num::NonZeroU64::MAX,
+            ),
+        };
+        levels.player_homes_mut().register(home);
+        self.server.players.note_home_settled(prev, home);
         let name = self.acting_player_name(lp).to_owned();
         self.server.players.sync_identity(
             PlayerKey::CONSOLE,

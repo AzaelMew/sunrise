@@ -544,7 +544,7 @@ impl crate::game::ServerGame<'_> {
             "World",
             format!("{} ({})", opening.level.name, opening.save_root.display()),
         );
-        self.common.score = Default::default();
+        self.common.score.reset_for_world_open();
         reset_world_progress(&mut self.common.adv, &mut lp.common.pl.stats);
         lp.common.pl.reset_advancements();
         lp.pl.reset_advancements();

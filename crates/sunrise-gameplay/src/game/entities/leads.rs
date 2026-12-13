@@ -25,6 +25,7 @@ use sunrise_sim::store::{
     family::Family,
     key::EntityKey,
 };
+use sunrise_sim::turn_changes::{ChangeDomain, ChangeReason};
 
 /// The item context of a leash success (`InteractionResult.Success`): tying
 /// held mobs to this one and the holder's detach are `withoutItem`, so item
@@ -76,6 +77,51 @@ pub(in crate::game) fn knot_id_at(lp: &ServerTurn, fence: [i32; 3]) -> Option<u3
 /// Whether a lead tied to the knot `tied` on `fence` lost it: that knot is gone or another stands there.
 fn knot_broken(lp: &ServerTurn, fence: [i32; 3], tied: Option<u32>) -> bool {
     tied.is_some_and(|id| knot_id_at(lp, fence) != Some(id))
+}
+
+fn leash_holder_entity_key(lp: &ServerTurn, holder: Holder) -> Option<EntityKey> {
+    match holder {
+        Holder::Player => None,
+        Holder::Mob(id) => mob_key_of(lp, id),
+        Holder::Boat(id) => boat_key_by_id(lp, id),
+        Holder::Knot(fence) => knot_key_at(lp, fence),
+    }
+}
+
+fn stamp_boat_leash_change(
+    lp: &mut ServerTurn,
+    boat: EntityKey,
+    old_holder: Option<EntityKey>,
+    new_holder: Option<EntityKey>,
+) {
+    let feed = lp.common.lv.store.turn_changes_mut();
+    feed.record_entity(
+        boat,
+        ChangeDomain::Boat,
+        ChangeDomain::Boat,
+        ChangeReason::BoatUpdate,
+    );
+    if let Some(old_key) = old_holder
+        && old_key != boat
+    {
+        feed.record_entity(
+            old_key,
+            ChangeDomain::Boat,
+            ChangeDomain::Boat,
+            ChangeReason::BoatUpdate,
+        );
+    }
+    if let Some(new_key) = new_holder
+        && new_key != boat
+        && Some(new_key) != old_holder
+    {
+        feed.record_entity(
+            new_key,
+            ChangeDomain::Boat,
+            ChangeDomain::Boat,
+            ChangeReason::BoatUpdate,
+        );
+    }
 }
 
 impl crate::game::ServerGame<'_> {
@@ -421,7 +467,94 @@ impl crate::game::ServerGame<'_> {
             }
         }
         // The boats on the player's lead too (game/entities/boat_leads.rs).
-        any | self.tie_player_boats(lp, center, to)
+        any | self.tie_player_boats_stamped(lp, center, to)
+    }
+
+    fn drop_boat_leashes_stamped(&mut self, lp: &mut ServerTurn, boats: &[EntityKey]) {
+        let before: Vec<_> = boats
+            .iter()
+            .copied()
+            .filter_map(|key| {
+                let old = lp.common.lv.bodies.boats.get(key)?.leash?;
+                let old_holder = leash_holder_entity_key(lp, old);
+                Some((key, old, old_holder))
+            })
+            .collect();
+        self.drop_boat_leashes(lp, boats);
+        for (key, old, old_holder) in before {
+            if lp
+                .common
+                .lv
+                .bodies
+                .boats
+                .get(key)
+                .is_none_or(|b| b.leash != Some(old))
+            {
+                stamp_boat_leash_change(lp, key, old_holder, None);
+            }
+        }
+    }
+
+    fn tie_player_boats_stamped(
+        &mut self,
+        lp: &mut ServerTurn,
+        center: glam::DVec3,
+        to: Holder,
+    ) -> bool {
+        let before: Vec<_> = self
+            .player_led_boats(lp, center)
+            .into_iter()
+            .filter_map(|key| {
+                let old = lp.common.lv.bodies.boats.get(key)?.leash;
+                let old_holder = old.and_then(|holder| leash_holder_entity_key(lp, holder));
+                Some((key, old, old_holder))
+            })
+            .collect();
+        let attached = self.tie_player_boats(lp, center, to);
+        if attached {
+            let new_holder = leash_holder_entity_key(lp, to);
+            for (key, old, old_holder) in before {
+                if lp
+                    .common
+                    .lv
+                    .bodies
+                    .boats
+                    .get(key)
+                    .is_some_and(|b| b.leash != old)
+                {
+                    stamp_boat_leash_change(lp, key, old_holder, new_holder);
+                }
+            }
+        }
+        attached
+    }
+
+    fn take_knot_boats_stamped(&mut self, lp: &mut ServerTurn, knot_pos: [i32; 3]) -> bool {
+        let old_holder = knot_key_at(lp, knot_pos);
+        let before: Vec<_> = self
+            .boats_on(lp, Holder::Knot(knot_pos))
+            .into_iter()
+            .filter_map(|key| {
+                let old = lp.common.lv.bodies.boats.get(key)?.leash;
+                Some((key, old))
+            })
+            .collect();
+        let attached = self.take_knot_boats(lp, knot_pos);
+        if attached {
+            for (key, old) in before {
+                if lp
+                    .common
+                    .lv
+                    .bodies
+                    .boats
+                    .get(key)
+                    .is_some_and(|b| b.leash != old)
+                {
+                    stamp_boat_leash_change(lp, key, old_holder, None);
+                }
+            }
+        }
+        attached
     }
     pub(in crate::game) fn player_center(&self, lp: &ServerTurn) -> glam::DVec3 {
         lp.common.pl.player.as_ref().map_or(glam::DVec3::ZERO, |p| {
@@ -516,7 +649,7 @@ impl crate::game::ServerGame<'_> {
             // not a break sound on each leashed entity.
             self.break_leash(lp, id, true, false);
         }
-        self.drop_boat_leashes(lp, &boats);
+        self.drop_boat_leashes_stamped(lp, &boats);
         let at = lp
             .common
             .pl
@@ -562,18 +695,32 @@ impl crate::game::ServerGame<'_> {
                 true
             }
             Target::Boat(id) => {
-                let Some(b) =
-                    boat_key_by_id(lp, id).and_then(|key| lp.common.lv.bodies.boats.get_mut(key))
+                let Some(key) = boat_key_by_id(lp, id) else {
+                    return false;
+                };
+                let Some((old, old_knot_id, old_player)) = lp
+                    .common
+                    .lv
+                    .bodies
+                    .boats
+                    .get(key)
+                    .map(|b| (b.leash, b.leash_knot_id, b.leash_player))
                 else {
                     return false;
                 };
-                let old = b.leash;
-                b.leash = Some(holder);
-                b.leash_knot_id = knot_id;
-                b.leash_player = player;
-                b.leash_pending = None;
+                let old_holder = old.and_then(|prev| leash_holder_entity_key(lp, prev));
+                let new_holder = leash_holder_entity_key(lp, holder);
+                if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
+                    b.leash = Some(holder);
+                    b.leash_knot_id = knot_id;
+                    b.leash_player = player;
+                    b.leash_pending = None;
+                }
                 if old != Some(holder) {
                     self.notify_knot_leashee_removed(lp, old, id);
+                }
+                if (old, old_knot_id, old_player) != (Some(holder), knot_id, player) {
+                    stamp_boat_leash_change(lp, key, old_holder, new_holder);
                 }
                 true
             }
@@ -597,15 +744,21 @@ impl crate::game::ServerGame<'_> {
                 let Some(key) = boat_key_by_id(lp, id) else {
                     return false;
                 };
-                let held = lp
-                    .common
-                    .lv
-                    .bodies
-                    .boats
-                    .get(key)
-                    .is_some_and(|b| b.leash.is_some());
+                let old = lp.common.lv.bodies.boats.get(key).and_then(|b| b.leash);
+                let old_holder = old.and_then(|prev| leash_holder_entity_key(lp, prev));
                 self.release_stored_boat_leash(lp, key, drop);
-                held
+                if old.is_some()
+                    && lp
+                        .common
+                        .lv
+                        .bodies
+                        .boats
+                        .get(key)
+                        .is_none_or(|b| b.leash != old)
+                {
+                    stamp_boat_leash_change(lp, key, old_holder, None);
+                }
+                old.is_some()
             }
             _ => false,
         }
@@ -765,7 +918,20 @@ impl crate::game::ServerGame<'_> {
                 self.break_leash(lp, id, drop, false);
             }
             for key in boats {
+                let old = lp.common.lv.bodies.boats.get(key).and_then(|b| b.leash);
+                let old_holder = old.and_then(|prev| leash_holder_entity_key(lp, prev));
                 self.release_stored_boat_leash(lp, key, drop);
+                if old.is_some()
+                    && lp
+                        .common
+                        .lv
+                        .bodies
+                        .boats
+                        .get(key)
+                        .is_none_or(|b| b.leash != old)
+                {
+                    stamp_boat_leash_change(lp, key, old_holder, None);
+                }
             }
         }
         // A corpse gone without dropping its lead takes its killer along.
@@ -978,7 +1144,7 @@ impl crate::game::ServerGame<'_> {
             }
             let boats = self.boats_on(lp, Holder::Mob(id));
             dropped |= !boats.is_empty();
-            self.drop_boat_leashes(lp, &boats);
+            self.drop_boat_leashes_stamped(lp, &boats);
             if dropped {
                 self.lead_game_event(lp, "minecraft:shear", at);
                 self.server_play_sound("minecraft:item.shears.snip", at, 1.0, 1.0);
@@ -1058,7 +1224,7 @@ impl crate::game::ServerGame<'_> {
                     self.break_leash_used(lp, id, true);
                 }
             }
-            self.drop_boat_leashes(lp, &existing_boats);
+            self.drop_boat_leashes_stamped(lp, &existing_boats);
             self.server_play_sound("minecraft:item.shears.snip", at, 1.0, 1.0);
             self.damage_held_tool(lp);
             return true;
@@ -1083,7 +1249,7 @@ impl crate::game::ServerGame<'_> {
             return true;
         }
         self.forget_untied_knots(lp);
-        let mut attached = self.tie_player_boats(lp, center, Holder::Knot(knot_pos));
+        let mut attached = self.tie_player_boats_stamped(lp, center, Holder::Knot(knot_pos));
         let mut attached_mobs = Vec::new();
         for key in in_hand {
             if self.can_attach_lead(lp, key, center)
@@ -1101,11 +1267,18 @@ impl crate::game::ServerGame<'_> {
                     m.extra.leash_knot_id = Some(knot_id);
                 }
             }
+            let knot_key = knot_key_at(lp, knot_pos);
             for key in self.boats_on(lp, Holder::Knot(knot_pos)) {
-                if let Some(b) = lp.common.lv.bodies.boats.get_mut(key)
+                let updated = if let Some(b) = lp.common.lv.bodies.boats.get_mut(key)
                     && b.leash_knot_id.is_none()
                 {
                     b.leash_knot_id = Some(knot_id);
+                    true
+                } else {
+                    false
+                };
+                if updated {
+                    stamp_boat_leash_change(lp, key, None, knot_key);
                 }
             }
         }
@@ -1121,7 +1294,7 @@ impl crate::game::ServerGame<'_> {
                     attached = true;
                 }
             }
-            attached |= self.take_knot_boats(lp, knot_pos);
+            attached |= self.take_knot_boats_stamped(lp, knot_pos);
         }
         if attached {
             let event_at = if knot_hit {
@@ -1144,3 +1317,101 @@ use sunrise_gameplay_common::game::item_use_stacks::ItemUseStacksGameExt1 as _;
 use sunrise_gameplay_common::game::native_hooks::ModGameExt1 as _;
 
 use sunrise_gameplay_common::game::pick_ray::PickRayGameExt1 as _;
+
+#[cfg(test)]
+mod boat_leash_change_tests {
+    use super::*;
+    use crate::game::native_entity_refs::tests::with_game;
+    use crate::game::server_side::lan_entities::commit_next_entity_id;
+    use sunrise_gameplay_common::game::boats_common::Boat;
+    use sunrise_sim::store::occupant::ServerOccupant;
+    use sunrise_sim::turn_changes::{ChangeDomain, ConsumerId};
+
+    fn spawn_boat(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut ServerTurn,
+        at: Vec3,
+    ) -> (u32, EntityKey) {
+        let boat = Boat::new("oak".into(), at, 0.0);
+        let id = commit_next_entity_id(&mut game.server.next_entity);
+        let base = EntityBase::new(
+            EntityId::new(id).unwrap(),
+            boat.kind(),
+            [0, 0, 0, id as i32],
+            at,
+            DEFAULT_MAX_AIR,
+        );
+        let key = game.admit_new_boat(lp, base, ColdBase::new(), boat);
+        (id, key)
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn boat_leash_attach_retether_and_detach_stamp_boat_domain() {
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                let (boat_id, boat_key) = spawn_boat(game, lp, Vec3::new(0.5, 64.0, 0.5));
+                let (holder_a_id, holder_a_key) = spawn_boat(game, lp, Vec3::new(3.5, 64.0, 0.5));
+                let (holder_b_id, holder_b_key) = spawn_boat(game, lp, Vec3::new(6.5, 64.0, 0.5));
+
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                assert!(game.set_leash(lp, Target::Boat(boat_id), Holder::Boat(holder_a_id), None));
+                let attached: Vec<_> = lp
+                    .common
+                    .lv
+                    .store
+                    .turn_changes()
+                    .pending_for(ConsumerId::Seen)
+                    .iter()
+                    .filter(|c| c.new_domain == ChangeDomain::Boat)
+                    .map(|c| c.occupant)
+                    .collect();
+                assert!(attached.contains(&ServerOccupant::Entity(boat_key)));
+                assert!(attached.contains(&ServerOccupant::Entity(holder_a_key)));
+
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                assert!(game.set_leash(lp, Target::Boat(boat_id), Holder::Boat(holder_b_id), None));
+                let retethered: Vec<_> = lp
+                    .common
+                    .lv
+                    .store
+                    .turn_changes()
+                    .pending_for(ConsumerId::Seen)
+                    .iter()
+                    .filter(|c| c.new_domain == ChangeDomain::Boat)
+                    .map(|c| c.occupant)
+                    .collect();
+                assert!(retethered.contains(&ServerOccupant::Entity(boat_key)));
+                assert!(retethered.contains(&ServerOccupant::Entity(holder_a_key)));
+                assert!(retethered.contains(&ServerOccupant::Entity(holder_b_key)));
+
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                assert!(game.detach_leash(lp, Target::Boat(boat_id), false));
+                let detached: Vec<_> = lp
+                    .common
+                    .lv
+                    .store
+                    .turn_changes()
+                    .pending_for(ConsumerId::Seen)
+                    .iter()
+                    .filter(|c| c.new_domain == ChangeDomain::Boat)
+                    .map(|c| c.occupant)
+                    .collect();
+                assert!(detached.contains(&ServerOccupant::Entity(boat_key)));
+                assert!(detached.contains(&ServerOccupant::Entity(holder_b_key)));
+            });
+        });
+    }
+}

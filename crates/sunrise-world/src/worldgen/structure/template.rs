@@ -623,10 +623,7 @@ impl StructureTemplate {
                     let text = |key: &str, default: &str| {
                         string(get(&nbt, key)).unwrap_or_else(|| default.to_owned())
                     };
-                    let int = |key: &str| match get(&nbt, key) {
-                        Some(Tag::Int(v)) => *v,
-                        _ => 0,
-                    };
+                    let int = |key: &str| int_value(get(&nbt, key));
                     Some(JigsawInfo {
                         rollable: match joint.as_deref() {
                             Some("rollable") => true,

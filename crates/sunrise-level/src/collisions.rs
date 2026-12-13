@@ -302,7 +302,7 @@ impl<'w, 'r> SceneCollisions<'w, 'r> {
     /// This scene as a [`CursorSceneCollisions`] without a cursor, which answers for both.
     #[inline]
     fn cursor_scene(&self) -> CursorSceneCollisions<'w, 'w, 'r> {
-        CursorSceneCollisions::with_optional_cursor(self.world, None, self.binding, self.subject)
+        CursorSceneCollisions::direct(self.world, self.binding, self.subject)
     }
 
     /// [`CursorSceneCollisions::update_ground_support`].
@@ -381,10 +381,26 @@ impl<'w, 'r> SceneCollisions<'w, 'r> {
     }
 }
 
+/// Where a [`CursorSceneCollisions`] reads columns: the world, or a cursor naming its world.
+#[derive(Clone, Copy)]
+enum WorldSource<'c, 'w> {
+    Direct(&'w World),
+    Cursor(&'c ChunkCursor<'w>),
+}
+
+impl<'w> WorldSource<'_, 'w> {
+    #[inline]
+    fn world(self) -> &'w World {
+        match self {
+            Self::Direct(world) => world,
+            Self::Cursor(cursor) => cursor.world(),
+        }
+    }
+}
+
 /// [`SceneCollisions`] reading columns and blocks through a [`ChunkCursor`] of the same world when given.
 pub struct CursorSceneCollisions<'c, 'w, 'r> {
-    world: &'w World,
-    cursor: Option<&'c ChunkCursor<'w>>,
+    source: WorldSource<'c, 'w>,
     pub binding: &'c BlockCollisionRegistry<'r>,
     /// The entity colliding, for powder snow; None: no fall, no boots.
     pub subject: Option<PowderSnowSubject<'c>>,
@@ -398,47 +414,65 @@ impl<'c, 'w, 'r> CursorSceneCollisions<'c, 'w, 'r> {
         subject: Option<PowderSnowSubject<'c>>,
     ) -> Self {
         Self {
-            world: cursor.world(),
-            cursor: Some(cursor),
+            source: WorldSource::Cursor(cursor),
             binding,
             subject,
         }
     }
 
-    /// A scene over `world`, reading its columns through `cursor` when one is given.
+    /// A scene over `world`, reading its columns from the world itself.
+    pub fn direct(
+        world: &'w World,
+        binding: &'c BlockCollisionRegistry<'r>,
+        subject: Option<PowderSnowSubject<'c>>,
+    ) -> Self {
+        Self {
+            source: WorldSource::Direct(world),
+            binding,
+            subject,
+        }
+    }
+
+    /// A scene over `world`, through `cursor` when given; panics on a cursor of another world.
     pub fn with_optional_cursor(
         world: &'w World,
         cursor: Option<&'c ChunkCursor<'w>>,
         binding: &'c BlockCollisionRegistry<'r>,
         subject: Option<PowderSnowSubject<'c>>,
     ) -> Self {
-        debug_assert!(
-            cursor.is_none_or(|cursor| std::ptr::eq(cursor.world(), world)),
-            "a cursor reads the scene's own world"
-        );
-        Self {
-            world,
-            cursor,
-            binding,
-            subject,
+        match cursor {
+            Some(cursor) => {
+                assert!(
+                    std::ptr::eq(cursor.world(), world),
+                    "ChunkCursor bound to a different World"
+                );
+                Self::new(cursor, binding, subject)
+            }
+            None => Self::direct(world, binding, subject),
         }
+    }
+
+    /// The world the scene reads.
+    #[inline]
+    fn world(&self) -> &'w World {
+        self.source.world()
     }
 
     /// The resident column at chunk `(cx, cz)`.
     #[inline]
     fn chunk(&self, cx: i32, cz: i32) -> Option<&'c crate::chunk::Chunk> {
-        match self.cursor {
-            Some(cursor) => cursor.chunk(cx, cz),
-            None => self.world.chunk_at(cx, cz),
+        match self.source {
+            WorldSource::Cursor(cursor) => cursor.chunk(cx, cz),
+            WorldSource::Direct(world) => world.chunk_at(cx, cz),
         }
     }
 
     /// The block at `(x, y, z)`, air where no column is resident.
     #[inline]
     fn block(&self, x: i32, y: i32, z: i32) -> BlockStateId {
-        match self.cursor {
-            Some(cursor) => cursor.block(x, y, z),
-            None => self.world.block(x, y, z),
+        match self.source {
+            WorldSource::Cursor(cursor) => cursor.block(x, y, z),
+            WorldSource::Direct(world) => world.block(x, y, z),
         }
     }
 }
@@ -830,7 +864,7 @@ impl DynamicSupportWorld for CursorSceneCollisions<'_, '_, '_> {
     /// asks the block entity, which has grown once the lid starts to open).
     fn shulker_is_closed(&mut self, p: [i32; 3]) -> io::Result<Option<bool>> {
         Ok(self
-            .world
+            .world()
             .shulkers
             .get(&p)
             .map(|s| s.status == crate::shulker_box::ShulkerStatus::Closed))
@@ -838,7 +872,7 @@ impl DynamicSupportWorld for CursorSceneCollisions<'_, '_, '_> {
     /// `MovingPistonBlock.getCollisionShape`: the block entity's moving shape
     /// (`PistonMovingBlockEntity.getCollisionShape`), outside any push.
     fn moving_piston_shape(&mut self, p: [i32; 3]) -> io::Result<Option<VoxelShape>> {
-        let Some(&(_, piston)) = self.world.moving_pistons.iter().find(|(q, _)| *q == p) else {
+        let Some(&(_, piston)) = self.world().moving_pistons.iter().find(|(q, _)| *q == p) else {
             return Ok(None);
         };
         let binding = self.binding;
@@ -858,7 +892,7 @@ impl DynamicSupportWorld for CursorSceneCollisions<'_, '_, '_> {
         state: BlockStateId,
     ) -> io::Result<Option<VoxelShape>> {
         Ok(
-            published_shapes_read(self.world, self.binding.registry(), state, p, || {
+            published_shapes_read(self.world(), self.binding.registry(), state, p, || {
                 self.block(p[0], p[1], p[2])
             })
             .map(|shapes| shapes.collision().clone()),
@@ -883,10 +917,14 @@ impl DynamicCollisionWorld for CursorSceneCollisions<'_, '_, '_> {
         &mut self,
         p: [i32; 3],
     ) -> io::Result<Option<ShulkerCollisionState>> {
-        Ok(self.world.shulkers.get(&p).map(|s| ShulkerCollisionState {
-            previous_progress: s.progress_old,
-            progress: s.progress,
-        }))
+        Ok(self
+            .world()
+            .shulkers
+            .get(&p)
+            .map(|s| ShulkerCollisionState {
+                previous_progress: s.progress_old,
+                progress: s.progress,
+            }))
     }
 }
 impl LiquidCollisionWorld for CursorSceneCollisions<'_, '_, '_> {
@@ -2057,5 +2095,16 @@ mod published_shape_tests {
         // `Some`: the cube replaces it for the query.
         *answer.borrow_mut() = Some(VoxelShape::block());
         assert!(fall(&world, &binding).abs() < 1e-9);
+    }
+
+    #[test]
+    #[should_panic(expected = "ChunkCursor bound to a different World")]
+    fn a_cursor_of_another_world_is_refused() {
+        let registry = registry();
+        let binding = binding(&registry);
+        let scene = World::new(BlockStateId(0), 0);
+        let other = World::new(BlockStateId(0), 0);
+        let cursor = other.chunk_cursor(0, 0);
+        let _ = CursorSceneCollisions::with_optional_cursor(&scene, Some(&cursor), &binding, None);
     }
 }

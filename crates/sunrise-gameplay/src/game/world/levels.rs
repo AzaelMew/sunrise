@@ -49,7 +49,6 @@ use sunrise_sim::{
     save::SaveDir,
     tick_chunk_membership::TickChunkMembership,
     ticket_levels::{ChunkTickets, PortalTicket},
-    turn_changes::TurnChanges,
     vanillagen::VanillaTerrain,
 };
 use sunrise_world::level::Ticks;
@@ -204,25 +203,9 @@ pub struct ServerLevel {
     pub fight: super::dragon::Fight,
     /// The others' view this level's mobs read during its walk.
     pub(in crate::game) seen: crate::game::server_side::creatures_server::seen_cache::SeenCache,
-    /// This level's change feed; it travels with the level and is bound to its storage lifetime.
-    pub(in crate::game) turn_changes: TurnChanges,
 }
 
 impl ServerLevel {
-    #[allow(dead_code)]
-    pub(in crate::game) fn turn_changes(&self) -> &TurnChanges {
-        &self.turn_changes
-    }
-
-    pub(in crate::game) fn turn_changes_mut(&mut self) -> &mut TurnChanges {
-        &mut self.turn_changes
-    }
-
-    /// Binds the feed to `instance`; another instance than the bound one invalidates every derivation and returns `false`.
-    pub(in crate::game) fn sync_turn_changes_level(&mut self, instance: LevelInstance) -> bool {
-        self.turn_changes.ensure_level(instance)
-    }
-
     /// The row while a hub runs; asking without a hub is a bug.
     pub fn hub_level(&self) -> sunrise_sim::lan::hub::levels::HubLevelId {
         self.hub_level
@@ -255,11 +238,6 @@ impl LevelRecord {
         self.server.chunk_ticking.tickets.levels()
     }
 
-    /// Binds the server half's change feed to the storage lifetime of the common half beside it.
-    fn sync_turn_changes(&mut self) {
-        let instance = self.common.store.instance();
-        self.server.sync_turn_changes_level(instance);
-    }
     #[cfg(test)]
     pub(in crate::game::server_side) fn replace_save_for_test(&mut self, save: Arc<SaveDir>) {
         self.server.save.0 = save;
@@ -1689,7 +1667,8 @@ impl Levels {
         };
         std::mem::swap(&mut lp.common.lv, &mut record.common);
         std::mem::swap(&mut lp.lv, &mut record.server);
-        lp.lv.sync_turn_changes_level(lp.common.lv.store.instance());
+        let instance = lp.common.lv.store.instance();
+        lp.common.lv.store.turn_changes_mut().ensure_level(instance);
         slot.state = SlotState::InTurn {
             generation,
             instance: lp.common.lv.instance_id(),
@@ -1795,7 +1774,8 @@ impl Levels {
         let Minted { mut record, life } = incoming;
         std::mem::swap(&mut lp.common.lv, &mut record.common);
         std::mem::swap(&mut lp.lv, &mut record.server);
-        lp.lv.sync_turn_changes_level(lp.common.lv.store.instance());
+        let instance = lp.common.lv.store.instance();
+        lp.common.lv.store.turn_changes_mut().ensure_level(instance);
         let displaced = self.rekey_turn(life);
         let life = displaced.expect("a turn slot carries a lifetime");
         Minted { record, life }
@@ -1974,7 +1954,12 @@ impl Levels {
                 return Err("no level at rest: this call is already inside a turn");
             }
         };
-        record.sync_turn_changes();
+        let instance = record.common.store.instance();
+        record
+            .common
+            .store
+            .turn_changes_mut()
+            .ensure_level(instance);
         self.turn = Some(root);
         Ok(record)
     }
@@ -2447,7 +2432,6 @@ fn new_level_record(
         persist,
         border,
     ));
-    let turn_changes = TurnChanges::new(Some(common.store.instance()));
     LevelRecord {
         common,
         server: Box::new(ServerLevel {
@@ -2474,7 +2458,6 @@ fn new_level_record(
             spawn_counts: None,
             fight: Default::default(),
             seen: Default::default(),
-            turn_changes,
         }),
     }
 }
@@ -5824,14 +5807,18 @@ mod tests {
                 let a = LevelId::loaded(lp, game, Dim::Overworld).unwrap();
                 let b = LevelId::loaded(lp, game, Dim::Nether).unwrap();
                 let overworld = lp.common.lv.store.instance();
-                lp.lv.turn_changes_mut().ack_consumer(ConsumerId::Seen);
-                let discontinuities = lp.lv.turn_changes().discontinuity_count();
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                let discontinuities = lp.common.lv.store.turn_changes().discontinuity_count();
                 lp.lv.lid_openers.insert((1, 0, 0), 11);
                 game.run_in_level(lp, b, |g, lp| {
                     assert_eq!(lp.common.lv.dim(), Dim::Nether);
                     let nether = lp.common.lv.store.instance();
                     assert_ne!(nether, overworld);
-                    assert_eq!(lp.lv.turn_changes().level(), Some(nether));
+                    assert_eq!(lp.common.lv.store.turn_changes().level(), Some(nether));
                     assert_eq!(g.server.levels.0.depth, 1);
                     assert!(g.server.levels.0.is_pinned(Dim::Overworld));
                     lp.lv.lid_openers.insert((2, 0, 0), 22);
@@ -5852,7 +5839,7 @@ mod tests {
                 assert_eq!(game.server.levels.0.depth, 0);
                 assert_eq!(lp.lv.lid_openers.get(&(1, 0, 0)), Some(&11));
                 assert_eq!(lp.lv.lid_openers.get(&(3, 0, 0)), Some(&33));
-                let feed = lp.lv.turn_changes();
+                let feed = lp.common.lv.store.turn_changes();
                 assert_eq!(feed.level(), Some(overworld));
                 assert_eq!(feed.discontinuity_count(), discontinuities);
                 assert!(!feed.consumer_needs_rebuild(ConsumerId::Seen));

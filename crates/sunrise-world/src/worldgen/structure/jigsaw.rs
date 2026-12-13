@@ -1895,6 +1895,105 @@ mod tests {
     }
 
     #[test]
+    fn non_int_numeric_priorities_widen_like_get_int_or() {
+        let facts = json!({
+            "states": [
+                ["minecraft:jigsaw", false, false, "", {"id": "minecraft:jigsaw",
+                    "properties": {"orientation": "north_up"}}],
+                ["minecraft:air", true, false, "", {"id": "minecraft:air", "properties": {}}],
+            ],
+            "defaults": {"minecraft:jigsaw": 0, "minecraft:air": 1},
+        });
+        let registry: &'static _ = Box::leak(Box::new(
+            crate::registry::BlockRegistry::from_facts_json(facts.to_string().as_bytes()).unwrap(),
+        ));
+        let tables = json!({"rotate": [[0, 0, 0], [1, 1, 1]], "mirror": [[0, 0], [1, 1]],
+            "full_block": [false, false], "loot_containers": [], "block_entities": {}})
+        .to_string();
+        let transforms = || super::super::StateTransforms::from_json(&tables, 2).unwrap();
+        let resources = StructureResources::new(
+            registry,
+            transforms(),
+            std::path::Path::new("/nonexistent"),
+            BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        let selection = [
+            Some(Tag::Short(2)),
+            Some(Tag::Byte(1)),
+            Some(Tag::Int(0)),
+            Some(Tag::Long(2)),
+            Some(Tag::Double(1.75f64.to_bits())),
+            None,
+        ];
+        let widened = [2, 1, 0, 2, 1, 0];
+        let blocks = selection
+            .iter()
+            .enumerate()
+            .map(|(x, priority)| {
+                let mut nbt = Compound::new();
+                nbt.insert("id".into(), Tag::String("minecraft:jigsaw".into()));
+                nbt.insert("placement_priority".into(), Tag::Short(3));
+                if let Some(priority) = priority {
+                    nbt.insert("selection_priority".into(), priority.clone());
+                }
+                Tag::compound([
+                    (
+                        "pos",
+                        Tag::List(vec![Tag::Int(x as i32), Tag::Int(0), Tag::Int(0)]),
+                    ),
+                    ("state", Tag::Int(0)),
+                    ("nbt", Tag::Compound(nbt)),
+                ])
+            })
+            .collect();
+        let palette = Tag::compound([
+            ("id", Tag::String("minecraft:jigsaw".into())),
+            (
+                "properties",
+                Tag::compound([("orientation", Tag::String("north_up".into()))]),
+            ),
+        ]);
+        let tag = Tag::compound([
+            (
+                "size",
+                Tag::List(vec![Tag::Int(6), Tag::Int(1), Tag::Int(1)]),
+            ),
+            ("palette", Tag::List(vec![palette])),
+            ("blocks", Tag::List(blocks)),
+        ]);
+        let template = Arc::new(StructureTemplate::from_nbt(&tag, registry, &transforms()));
+        let set = template.jigsaws(0, &|state| jigsaw_state(&resources, state));
+        assert!(!set.uniform_selection_priority);
+        let parsed: Vec<_> = set.blocks.iter().map(|j| j.selection_priority).collect();
+        assert_eq!(parsed, widened);
+        assert!(set.blocks.iter().all(|j| j.placement_priority == 3));
+        let element = PoolElement::Single {
+            template: LazyTemplate::loaded(template),
+            processors: ProcessorList::default(),
+            processors_source: Value::Null,
+            legacy: false,
+            projection: Projection::Rigid,
+            waterlogging: None,
+            enhanced_terrain: None,
+        };
+        let mut random = LegacyRandom::new(23);
+        let placed = element.shuffled_jigsaws(&resources, [0; 3], Rotation::None, &mut random);
+        let mut reference = LegacyRandom::new(23);
+        let mut expected: Vec<i32> = (0..6).collect();
+        shuffle(&mut expected, &mut reference);
+        expected.sort_by_key(|&x| std::cmp::Reverse(widened[x as usize]));
+        assert_eq!(ids(&placed), expected);
+        let order: Vec<_> = placed.iter().map(|j| j.selection_priority).collect();
+        assert_eq!(order, [2, 2, 1, 1, 0, 0]);
+        assert!(placed.iter().all(|j| j.placement_priority == 3));
+        assert_eq!(
+            random.next_int_bound(1000).unwrap_or(-1),
+            reference.next_int_bound(1000).unwrap_or(-1)
+        );
+    }
+
+    #[test]
     fn orientations_are_the_state_turned_by_each_rotation() {
         use Direction::{Down, East, North, South, Up, West};
         let vanilla = [

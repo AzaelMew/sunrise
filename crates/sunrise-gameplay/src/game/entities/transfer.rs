@@ -1091,7 +1091,6 @@ impl CommittedTransfer {
         &self.departures[self.departure_cursor..]
     }
 
-    #[allow(dead_code)]
     pub(in crate::game) fn transit_outbox(&self) -> &[StagedTransitPackets] {
         &self.transit_outbox[self.transit_cursor..]
     }
@@ -1213,6 +1212,11 @@ impl TransferPublicationLedger {
     #[allow(dead_code)]
     pub(in crate::game) fn front(&self) -> Option<&CommittedTransfer> {
         self.pending.front()
+    }
+
+    /// The transfer committed last, still awaiting publication.
+    pub(in crate::game) fn back(&self) -> Option<&CommittedTransfer> {
+        self.pending.back()
     }
 
     pub(in crate::game) fn front_mut(&mut self) -> Option<&mut CommittedTransfer> {
@@ -2159,6 +2163,9 @@ pub(in crate::game) trait TransferOuterSteps {
         to: LevelLifetime,
     ) -> Option<TransferCommitOperand<'_>>;
 
+    /// A commit just settled at least one player record in its new home level and body; runs once, never on refusal or unwind.
+    fn players_rehomed(&mut self) {}
+
     /// Transit packets, notices, departures and callbacks; the ledger keeps `committed` pinned across faults.
     fn publish(&mut self, committed: &mut CommittedTransfer, queue: &mut PublishQueue<'_>);
 
@@ -2292,6 +2299,13 @@ impl TransferBoundary {
         if let Err((plan, why)) = result {
             steps.release(plan, why);
             return TransferOutcome::Refused { root, why };
+        }
+        if self
+            .publications
+            .back()
+            .is_some_and(|committed| !committed.transit_outbox().is_empty())
+        {
+            steps.players_rehomed();
         }
         self.drain_publications(steps);
         TransferOutcome::Completed { root }
@@ -2869,6 +2883,10 @@ impl TransferOuterSteps for GameTransferSteps<'_, '_> {
         ))
     }
 
+    fn players_rehomed(&mut self) {
+        self.game.server.players.stamp_actor();
+    }
+
     fn publish(&mut self, committed: &mut CommittedTransfer, queue: &mut PublishQueue<'_>) {
         let arrivals = self.settle(committed);
         let levels = &self.game.server.levels.0;
@@ -3067,6 +3085,7 @@ mod tests {
     use sunrise_core::geometry::Vec3;
     use sunrise_gameplay_common::game::boats_common::Boat;
     use sunrise_sim::mobs::{Mob, equine::Rider, sensor_scan_tests};
+    use sunrise_sim::store::level_lifetime::LevelRegistryPin;
 
     const HOST: [i32; 4] = [1, 2, 3, 4];
     const GUEST: [i32; 4] = [9, 9, 9, 9];
@@ -3154,5 +3173,188 @@ mod tests {
         assert_eq!(depart_boat(&mut b, Some(HOST), uuid_of), None);
         assert_eq!(b.leash_pending, Some(Pending::Knot([1, 2, 3])));
         assert_eq!(b.age, 0);
+    }
+
+    struct RehomeTransit {
+        homes: PlayerRecordHomes,
+        unwind_on_settle: bool,
+    }
+
+    impl PlayerRecordTransit for RehomeTransit {
+        fn record_home(&self, key: PlayerKey) -> Option<PlayerRecordHome> {
+            self.homes.record_home(key)
+        }
+
+        fn admit_player_transit(
+            &mut self,
+            source_body: PlayerBody,
+            from: LevelLifetime,
+            to: LevelLifetime,
+            dest_pose: Pose,
+        ) -> Option<PlayerTransitTicket> {
+            self.homes
+                .admit_player_transit(source_body, from, to, dest_pose)
+        }
+
+        fn settle_player_transit(&mut self, ticket: PlayerTransitTicket) {
+            self.homes.settle_player_transit(ticket);
+            assert!(
+                !self.unwind_on_settle,
+                "settlement unwinds after the home moved"
+            );
+        }
+
+        fn rollback_player_transit(&mut self, undo: PlayerTransitUndo) {
+            self.homes.rollback_player_transit(undo);
+        }
+    }
+
+    struct RehomeSteps {
+        lives: LevelLives,
+        overworld: LevelLifetime,
+        nether: LevelLifetime,
+        directory: ServerDirectory,
+        source: EntityStore<ServerOccupant>,
+        dest: EntityStore<ServerOccupant>,
+        transit: RehomeTransit,
+        next_id: u32,
+        players: crate::game::server_side::players::Players,
+    }
+
+    impl TransferOuterSteps for RehomeSteps {
+        fn open_scopes(&self) -> OpenScopes {
+            OpenScopes::default()
+        }
+
+        fn stage(&mut self, intent: &TransferIntent) -> Option<TransferPlan> {
+            let ActorRef::Player(body) = intent.root else {
+                return None;
+            };
+            let from = self.lives.pin(self.overworld).ok()?;
+            let to = self.lives.pin(intent.to).ok()?;
+            let occupant = ServerOccupant::Player(body);
+            TransferPlan::stage_tree(from, to, &self.source, intent.root, occupant, intent.at)
+        }
+
+        fn veto(&mut self, _: &mut TransferPlan, _: &mut PublishQueue<'_>) -> TransferVetoResult {
+            TransferVetoResult::Allow
+        }
+
+        fn commit_operand(
+            &mut self,
+            _: LevelLifetime,
+            _: LevelLifetime,
+        ) -> Option<TransferCommitOperand<'_>> {
+            Some(TransferCommitOperand::new(
+                &mut self.source,
+                &mut self.dest,
+                &mut self.directory,
+                &self.lives,
+                &mut self.transit,
+                &mut self.next_id,
+            ))
+        }
+
+        fn players_rehomed(&mut self) {
+            self.players.stamp_actor();
+        }
+
+        fn publish(&mut self, _: &mut CommittedTransfer, _: &mut PublishQueue<'_>) {}
+
+        fn release(&mut self, _: TransferPlan, _: TransferRefusal) {}
+    }
+
+    fn rehome_steps(unwind_on_settle: bool) -> (RehomeSteps, PlayerBody) {
+        use sunrise_sim::store::level_lifetime::LevelRegistryPin as _;
+        let mut lives = LevelLives::default();
+        let overworld = lives.open(sunrise_core::LevelKey::OVERWORLD);
+        let nether = lives.open(sunrise_core::LevelKey::NETHER);
+        let mut source = EntityStore::new(overworld);
+        let mut directory = ServerDirectory::default();
+        let body = PlayerBody {
+            key: PlayerKey::from_parts(0, std::num::NonZeroU32::MIN),
+            guard: sunrise_sim::lan::player_record::BodyGuard::FIRST,
+        };
+        let mut edit = source.edit_server(&mut directory, lives.pin(overworld).unwrap());
+        edit.register_player_body(body, PlayerSyncedBody::with_health(20.0))
+            .unwrap();
+        edit.commit().expect("root commit");
+        let mut homes = PlayerRecordHomes::default();
+        homes.register(PlayerRecordHome {
+            level: overworld.instance,
+            body,
+            uuid: 7,
+            conn: ConnIncarnation::from_u64(101).unwrap(),
+        });
+        let steps = RehomeSteps {
+            lives,
+            overworld,
+            nether,
+            directory,
+            source,
+            dest: EntityStore::new(nether),
+            transit: RehomeTransit {
+                homes,
+                unwind_on_settle,
+            },
+            next_id: 500,
+            players: crate::game::server_side::players::Players::new(),
+        };
+        (steps, body)
+    }
+
+    fn rehome(steps: &mut RehomeSteps, body: PlayerBody) -> Vec<TransferOutcome> {
+        let mut boundary = TransferBoundary::default();
+        boundary.raise(TransferIntent {
+            root: ActorRef::Player(body),
+            to: steps.nether,
+            at: Transition {
+                position: Vec3::new(0.0, 64.0, 0.0),
+                relative: [false; 3],
+                delta: [false; 3],
+                rotation: None,
+            },
+            cause: TransferCause::Portal,
+        });
+        boundary.drain_at_outer_boundary(steps)
+    }
+
+    #[test]
+    fn a_settled_dimension_transfer_moves_the_home_and_the_actor_revision() {
+        let (mut steps, body) = rehome_steps(false);
+        let (actor, conn) = (
+            steps.players.actor_revision(),
+            steps.players.connection_revision(),
+        );
+        let root = ActorRef::Player(body);
+        assert_eq!(
+            rehome(&mut steps, body),
+            [TransferOutcome::Completed { root }]
+        );
+        let home = steps.transit.homes.home(body.key).unwrap();
+        assert_eq!(home.level, steps.nether.instance);
+        assert_eq!(home.body.key, body.key);
+        assert_ne!(home.body, body);
+        assert!(steps.players.actor_revision() > actor);
+        assert_eq!(steps.players.connection_revision(), conn);
+    }
+
+    #[test]
+    fn a_refused_or_unwound_transfer_keeps_the_home_and_the_revisions() {
+        let (mut refused, body) = rehome_steps(false);
+        refused.transit.homes.remove(body.key);
+        let actor = refused.players.actor_revision();
+        let outcomes = rehome(&mut refused, body);
+        assert!(matches!(outcomes[..], [TransferOutcome::Refused { .. }]));
+        assert_eq!(refused.players.actor_revision(), actor);
+
+        let (mut unwound, body) = rehome_steps(true);
+        let before = unwound.transit.homes.home(body.key);
+        let actor = unwound.players.actor_revision();
+        let run =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rehome(&mut unwound, body)));
+        assert!(run.is_err());
+        assert_eq!(unwound.transit.homes.home(body.key), before);
+        assert_eq!(unwound.players.actor_revision(), actor);
     }
 }

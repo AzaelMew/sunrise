@@ -3085,12 +3085,12 @@ impl PlayConn {
             }
         }
     }
-    /// The last deferred packet in a run holds a gameplay barrier; `false` while older payloads wait.
+    /// Every flushed deferred packet holds its own gameplay barrier; `false` while older payloads wait.
     fn hold_turn_for_follower(&self, event: &mut NetEvent) -> bool {
         let NetEvent::Packet(.., turn) = event else {
             return true;
         };
-        if turn.is_some() || matches!(self.deferred.front(), Some(Deferred::Event(..))) {
+        if turn.is_some() {
             return true;
         }
         let Some(connection) = self.payload_transport.connection.as_ref() else {
@@ -5514,6 +5514,50 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             assert!(!transport.closed());
             drop((running, credit));
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(transport.closed());
+        });
+    }
+
+    /// A frozen guest keeps its respawn and discards the rotation after it; the payload still waits for the respawn.
+    #[test]
+    fn a_network_payload_waits_for_a_retained_packet_when_a_later_one_is_discarded() {
+        use sunrise_protocol::ids::play::serverbound::CLIENT_COMMAND;
+        let calls = Arc::new(AtomicUsize::new(0));
+        network_probe::with_peer(calls.clone(), |transport| {
+            let lan = pressure_lan("NetworkTurnRetained");
+            let (mut c, _out) = payload_conn(&lan, transport.clone());
+            let held = fill_ingress(&lan);
+            let respawn = play::Serverbound::ClientCommand(play::ClientCommand { action: 0 });
+            assert!(matches!(
+                c.packet(CLIENT_COMMAND, respawn.encode()[1..].to_vec()),
+                io_pool::Verdict::Go
+            ));
+            assert!(matches!(turn(&mut c, 2.0), io_pool::Verdict::Go));
+            assert!(matches!(
+                channel_payload(&mut c, network_probe::CHANNEL, 3),
+                io_pool::Verdict::Go
+            ));
+            assert_eq!(c.deferred.len(), 3);
+            drop(held);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert!(c.deferred.is_empty());
+            let mut polled = lan.poll();
+            assert_eq!(polled.len(), 2);
+            let (rotation, rotation_credit) = polled.pop().unwrap().into_parts();
+            let (retained, retained_credit) = polled.pop().unwrap().into_parts();
+            assert!(matches!(
+                &retained,
+                NetEvent::Packet(1, packet, _, Some(_))
+                    if matches!(**packet, play::Serverbound::ClientCommand(_))
+            ));
+            assert!(matches!(&rotation, NetEvent::Packet(1, _, _, Some(_))));
+            drop((rotation, rotation_credit));
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!transport.closed());
+            drop((retained, retained_credit));
             assert_eq!(c.tick(Instant::now()), None);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert!(transport.closed());

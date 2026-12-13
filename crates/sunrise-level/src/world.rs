@@ -272,6 +272,14 @@ impl PendingBlockChanges {
     }
 }
 
+/// What a reader caching column data compares: column revisions, level shape and air state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorldDomainRevisions {
+    pub chunks: crate::chunk_map::ChunkDomainRevisions,
+    pub shape: LevelShape,
+    pub air: BlockStateId,
+}
+
 pub struct World {
     // Initialized only for a logical server level, then borrowed by every AI worker.
     path_type_cache: OnceLock<path_type_cache::PathTypeCache>,
@@ -301,7 +309,7 @@ pub struct World {
     pub generator_type: Option<Identifier>,
     pub chunks: crate::chunk_map::ChunkMap,
     /// The light the columns that left the level keep (`light_border.rs`).
-    pub border: crate::fast_hash::FxHashMap<(i32, i32), crate::light_border::Border>, // LOOKUP
+    pub(crate) border: crate::fast_hash::FxHashMap<(i32, i32), crate::light_border::Border>, // LOOKUP
     /// Published section support of proto neighbours of saved columns.
     pub(crate) proto_light_support: crate::fast_hash::FxHashMap<(i32, i32), SectionMask>, // LOOKUP
     /// `Level.random`, read through `get`/`get_mut` and lent whole to one loan at a time.
@@ -712,10 +720,14 @@ impl World {
     pub fn readiness_revision(&self) -> u64 {
         self.chunks.readiness_revision()
     }
-    /// The membership, content and readiness revisions a reader caching column data compares.
+    /// The column revisions, level shape and air state a reader caching column data compares.
     #[inline]
-    pub fn read_domain_revisions(&self) -> crate::chunk_map::ChunkDomainRevisions {
-        self.chunks.domain_revisions()
+    pub fn read_domain_revisions(&self) -> WorldDomainRevisions {
+        WorldDomainRevisions {
+            chunks: self.chunks.domain_revisions(),
+            shape: self.shape,
+            air: self.air,
+        }
     }
     /// A borrowed reader that pins column `(cx, cz)` and looks its eight neighbours up once each.
     #[inline]

@@ -1706,7 +1706,6 @@ impl ServerState {
             spawn_counts: None,
             fight,
             seen: Default::default(),
-            turn_changes: Default::default(),
         });
         let pl = Box::new(ServerPlayer {
             craft_table: None,

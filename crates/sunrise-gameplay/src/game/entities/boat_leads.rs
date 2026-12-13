@@ -21,6 +21,7 @@ use sunrise_gameplay_common::game::item_abilities::ability::SHEARS_HARVEST;
 use sunrise_gameplay_common::leash_knot::{PendingLeash, settle_pending_leash};
 use sunrise_sim::mobs::leash::{self, Holder, HolderState, Pending};
 use sunrise_sim::store::{base::EntityBase, key::EntityKey};
+use sunrise_sim::turn_changes::{ChangeDomain, ChangeReason};
 
 /// `AbstractBoat`'s `getBbWidth` and `getBbHeight`.
 pub(in crate::game) const WIDTH: f32 = 1.375;
@@ -70,6 +71,19 @@ pub(in crate::game) fn boat_key_by_id(
 fn boat_at(lp: &crate::game::server_side::ServerTurn, key: EntityKey) -> Option<(u32, Vec3)> {
     let base = lp.common.lv.store.base(key)?;
     Some((base.id.get(), base.position()))
+}
+fn boat_store_key_by_id(lp: &crate::game::server_side::ServerTurn, id: u32) -> Option<EntityKey> {
+    mod_api::EntityId::new(id)
+        .and_then(|id| lp.common.lv.store.by_id(id))
+        .and_then(|occupant| occupant.entity_key())
+}
+fn stamp_boat_leash(lp: &mut crate::game::server_side::ServerTurn, key: EntityKey) {
+    lp.common.lv.store.turn_changes_mut().record_entity(
+        key,
+        ChangeDomain::Boat,
+        ChangeDomain::Boat,
+        ChangeReason::BoatUpdate,
+    );
 }
 /// The entity id of the knot tied on `fence`.
 fn fence_knot_id(lp: &crate::game::server_side::ServerTurn, fence: [i32; 3]) -> Option<u32> {
@@ -259,6 +273,11 @@ impl ServerGame<'_> {
     ) {
         let holder = b.leash;
         let at = Self::take_boat_leash(b, pos, drop);
+        if holder.is_some()
+            && let Some(key) = boat_store_key_by_id(lp, id)
+        {
+            stamp_boat_leash(lp, key);
+        }
         self.notify_knot_leashee_removed(lp, holder, id);
         if let Some(at) = at {
             self.drop_lead_item(lp, at);
@@ -279,6 +298,9 @@ impl ServerGame<'_> {
         };
         let holder = boat.leash;
         let at = Self::take_boat_leash(boat, pos, drop);
+        if holder.is_some() {
+            stamp_boat_leash(lp, key);
+        }
         self.notify_knot_leashee_removed(lp, holder, id);
         if let Some(at) = at {
             self.drop_lead_item(lp, at);
@@ -333,7 +355,13 @@ impl ServerGame<'_> {
     ) {
         b.age += 1;
         if let Some(pending) = b.leash_pending {
+            let had_leash = b.leash;
             self.restore_boat_leash(lp, b, pos, pending);
+            if b.leash != had_leash
+                && let Some(key) = boat_store_key_by_id(lp, id)
+            {
+                stamp_boat_leash(lp, key);
+            }
         }
         let Some(holder) = b.leash else {
             return;
@@ -789,6 +817,7 @@ impl ServerGame<'_> {
                 b.leash = Some(Holder::Player);
                 b.leash_pending = None;
                 b.leash_player = Some(player_uuid);
+                stamp_boat_leash(lp, key);
                 self.lead_sound("tied", at);
                 // The lead is always used up.
                 self.consume_player_slot(lp, self.common.held_slot(&lp.common), 1);

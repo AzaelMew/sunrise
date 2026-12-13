@@ -655,13 +655,15 @@ impl crate::game::ServerGame<'_> {
         guard: sunrise_sim::lan::player_record::BodyGuard,
         conn: sunrise_sim::lan::track::lifecycle::ConnIncarnation,
     ) {
-        let Some(identity) = self.server.players.identity(key) else {
+        if self
+            .server
+            .players
+            .identity(key)
+            .and_then(|identity| mod_api::EntityId::from_wire(identity.entity_id))
+            .is_none()
+        {
             return;
-        };
-        let Some(id) = mod_api::EntityId::from_wire(identity.entity_id) else {
-            return;
-        };
-        let uuid = identity.uuid;
+        }
         let body = sunrise_sim::lan::player_record::PlayerBody { key, guard };
         let level = lp.common.lv.store.instance();
         if lp.common.lv.store.player_body(body).is_none() && self.pin_level(level).is_some() {
@@ -677,32 +679,9 @@ impl crate::game::ServerGame<'_> {
             let _ = self.edit_server(lp).register_player_body(body, initial);
         }
         self.sync_player_store_body(lp, body);
-        if let Some(prev) = self.server.levels.0.player_homes().home(key) {
-            let _ = self.server.levels.0.directory_mut().remove_exact(
-                prev.level,
-                sunrise_sim::store::owner::DirectoryRow {
-                    id,
-                    uuid: prev.uuid,
-                    at: sunrise_sim::store::occupant::ServerOccupant::Player(prev.body),
-                },
-            );
+        if let Err(why) = self.register_player_home(body, level, conn) {
+            log::warn!("guest {key:?} settled without a home: {why:?}");
         }
-        let _ = self.server.levels.0.directory_mut().insert(
-            level,
-            sunrise_sim::store::owner::DirectoryRow {
-                id,
-                uuid,
-                at: sunrise_sim::store::occupant::ServerOccupant::Player(body),
-            },
-        );
-        self.server.levels.0.player_homes_mut().register(
-            crate::game::server_side::transfer::PlayerRecordHome {
-                level,
-                body,
-                uuid,
-                conn,
-            },
-        );
     }
 
     /// The scoped part of `guest_turn`: whether it ended with no fault of the body, the exit callbacks or the publish.

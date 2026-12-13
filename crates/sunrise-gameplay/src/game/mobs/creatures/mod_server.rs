@@ -7001,7 +7001,7 @@ impl crate::game::ServerGame<'_> {
             self.server.levels.0.directory(),
             &self.server.players,
         )
-        .with_known_key(base.id.get(), key);
+        .with_known_key(base.id.get(), lp.common.lv.store.instance(), key);
         let world = MobWorld {
             mob_maps: self.mob_maps(),
             professions: self.stations().professions.as_ref(),

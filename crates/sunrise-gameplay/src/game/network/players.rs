@@ -24,9 +24,7 @@ use sunrise_sim::lan::{
     SlabFull,
 };
 use sunrise_sim::store::{
-    level_lifetime::LevelInstance,
-    occupant::ServerOccupant,
-    owner::{DirectoryRow, ServerClash},
+    level_lifetime::LevelInstance, occupant::ServerOccupant, owner::DirectoryRow,
 };
 use sunrise_sim::turn_changes::{CheckedRevision, RevisionStamp};
 
@@ -672,6 +670,20 @@ impl Players {
     /// Records a connection change made outside the slab.
     pub(in crate::game) fn stamp_connection(&mut self) -> RevisionStamp {
         self.connection_revision.bump()
+    }
+
+    /// Records a record home settled from `prev` to `next`: a new level or body moves the actor revision, a new connection the connection revision.
+    pub(in crate::game) fn note_home_settled(
+        &mut self,
+        prev: Option<PlayerRecordHome>,
+        next: PlayerRecordHome,
+    ) {
+        if prev.is_none_or(|home| (home.level, home.body) != (next.level, next.body)) {
+            self.stamp_actor();
+        }
+        if prev.is_none_or(|home| home.conn != next.conn) {
+            self.stamp_connection();
+        }
     }
 
     fn live(&self, key: PlayerKey) -> Option<&PlayerSlot> {
@@ -1708,13 +1720,11 @@ enum Throw {
     Rest(Option<[i32; 4]>),
 }
 
-/// Why a player body could not be homed.
+/// Why a player body could not be homed: the record or its wire id is gone, and nothing was written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(in crate::game) enum HomeRefusal {
-    NoBody,
+    NoRecord,
     NoWireId,
-    Clash(ServerClash),
 }
 
 /// A record's home level and directory row, read before the record leaves.
@@ -1722,45 +1732,51 @@ pub(in crate::game) enum HomeRefusal {
 type HomeRow = (LevelInstance, DirectoryRow);
 
 impl crate::game::ServerGame<'_> {
-    /// Homes `key`'s settled body in `level`: its wire id and UUID in the server directory, then its record home.
-    #[allow(dead_code)]
+    /// Homes a settled `body` in `level` over `conn`: its directory row moves from any previous home, then its record home settles and the revisions it changed move.
     pub(in crate::game) fn register_player_home(
         &mut self,
-        key: PlayerKey,
+        body: PlayerBody,
         level: LevelInstance,
         conn: ConnIncarnation,
     ) -> Result<(), HomeRefusal> {
-        let body = self
-            .server
-            .players
-            .player_body_of(key)
-            .ok_or(HomeRefusal::NoBody)?;
         let identity = self
             .server
             .players
-            .identity(key)
-            .ok_or(HomeRefusal::NoBody)?;
+            .identity(body.key)
+            .ok_or(HomeRefusal::NoRecord)?;
         let uuid = identity.uuid;
         let id = EntityId::from_wire(identity.entity_id).ok_or(HomeRefusal::NoWireId)?;
         let levels = &mut self.server.levels.0;
+        let prev = levels.player_homes().home(body.key);
+        if let Some(prev) = prev {
+            levels.directory_mut().remove_exact(
+                prev.level,
+                DirectoryRow {
+                    id,
+                    uuid: prev.uuid,
+                    at: ServerOccupant::Player(prev.body),
+                },
+            );
+        }
         let row = DirectoryRow {
             id,
             uuid,
             at: ServerOccupant::Player(body),
         };
-        levels
-            .directory_mut()
-            .insert(level, row)
-            .map_err(HomeRefusal::Clash)?;
-        levels.player_homes_mut().register(PlayerRecordHome {
+        if let Err(clash) = levels.directory_mut().insert(level, row) {
+            log::warn!(
+                "player {:?} homed in {level:?} over a clashing directory row: {clash:?}",
+                body.key
+            );
+        }
+        let home = PlayerRecordHome {
             level,
             body,
             uuid,
             conn,
-        });
-        let players = &mut self.server.players;
-        players.stamp_actor();
-        players.stamp_connection();
+        };
+        levels.player_homes_mut().register(home);
+        self.server.players.note_home_settled(prev, home);
         Ok(())
     }
 
@@ -2766,6 +2782,61 @@ mod tests {
         let (actor, conn) = (players.actor_revision(), players.connection_revision());
         players.retire(a).unwrap();
         assert!(players.actor_revision() > actor);
+        assert!(players.connection_revision() > conn);
+    }
+
+    #[test]
+    fn a_settled_home_moves_only_the_revisions_it_changed() {
+        use sunrise_sim::lan::player_record::BodyGuard;
+        use sunrise_sim::store::level_lifetime::LevelLives;
+        let mut lives = LevelLives::default();
+        let overworld = lives.open(sunrise_core::LevelKey::OVERWORLD).instance;
+        let nether = lives.open(sunrise_core::LevelKey::NETHER).instance;
+        let mut players = Players::new();
+        let key = add(&mut players, 1);
+        let home = PlayerRecordHome {
+            level: overworld,
+            body: PlayerBody {
+                key,
+                guard: BodyGuard::FIRST,
+            },
+            uuid: 1,
+            conn: ConnIncarnation::from_u64(1).unwrap(),
+        };
+        let revisions =
+            |players: &Players| (players.actor_revision(), players.connection_revision());
+        let (actor, conn) = revisions(&players);
+        players.note_home_settled(None, home);
+        assert!(players.actor_revision() > actor);
+        assert!(players.connection_revision() > conn);
+        let settled = revisions(&players);
+        players.note_home_settled(Some(home), home);
+        assert_eq!(revisions(&players), settled);
+        let respawned = PlayerRecordHome {
+            body: PlayerBody {
+                key,
+                guard: BodyGuard::FIRST.next().unwrap(),
+            },
+            ..home
+        };
+        players.note_home_settled(Some(home), respawned);
+        assert!(players.actor_revision() > settled.0);
+        assert_eq!(players.connection_revision(), settled.1);
+        let (actor, conn) = revisions(&players);
+        let travelled = PlayerRecordHome {
+            level: nether,
+            ..respawned
+        };
+        players.note_home_settled(Some(respawned), travelled);
+        assert!(players.actor_revision() > actor);
+        assert_eq!(players.connection_revision(), conn);
+        let (actor, conn) = revisions(&players);
+        let rejoined = PlayerRecordHome {
+            conn: ConnIncarnation::from_u64(2).unwrap(),
+            ..travelled
+        };
+        players.note_home_settled(Some(travelled), rejoined);
+        assert_eq!(players.actor_revision(), actor);
         assert!(players.connection_revision() > conn);
     }
 

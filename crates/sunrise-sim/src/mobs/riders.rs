@@ -8,7 +8,7 @@ use super::{
     Species,
     goals::{JUMP, LOOK, MOVE, TARGET},
 };
-use crate::store::{base::EntityBase, key::EntityKey};
+use crate::store::{base::EntityBase, key::EntityKey, level_lifetime::LevelInstance};
 use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_core::nbt::Tag;
 
@@ -1039,9 +1039,14 @@ pub fn keeps_alive(id: u32, rides: &dyn MobRides) -> bool {
     rides.vehicle(id).is_some()
 }
 /// [`keeps_alive`] by store key where the riding graph answers keys, by wire id otherwise.
-pub fn keeps_alive_key(key: EntityKey, wire_id: u32, rides: &dyn MobRides) -> bool {
+pub fn keeps_alive_key(
+    instance: LevelInstance,
+    key: EntityKey,
+    wire_id: u32,
+    rides: &dyn MobRides,
+) -> bool {
     if rides.uses_key_lookup() {
-        rides.vehicle_of_key(key).is_some()
+        rides.vehicle_of_key(instance, key).is_some()
     } else {
         rides.vehicle(wire_id).is_some()
     }
@@ -1763,10 +1768,11 @@ mod tests {
 
 #[cfg(test)]
 mod keeps_alive_key_tests {
-    use super::{EntityKey, MobRides, keeps_alive_key};
+    use super::{EntityKey, LevelInstance, MobRides, keeps_alive_key};
     use crate::mobs::WireRides;
 
     struct KeyRides {
+        instance: LevelInstance,
         rider: EntityKey,
     }
 
@@ -1783,21 +1789,27 @@ mod keeps_alive_key_tests {
         fn uses_key_lookup(&self) -> bool {
             true
         }
-        fn vehicle_of_key(&self, key: EntityKey) -> Option<u32> {
-            (key == self.rider).then_some(7)
+        fn vehicle_of_key(&self, instance: LevelInstance, key: EntityKey) -> Option<u32> {
+            (instance == self.instance && key == self.rider).then_some(7)
         }
     }
 
     #[test]
     fn only_a_mob_riding_something_is_kept_alive_by_key_or_wire_id() {
+        let level_a = LevelInstance::new(1).unwrap();
+        let level_b = LevelInstance::new(2).unwrap();
         let rider = EntityKey::from_parts(0, 1);
         let vehicle = EntityKey::from_parts(1, 1);
-        let keyed = KeyRides { rider };
-        assert!(keeps_alive_key(rider, 3, &keyed));
-        assert!(!keeps_alive_key(vehicle, 7, &keyed));
+        let keyed = KeyRides {
+            instance: level_a,
+            rider,
+        };
+        assert!(keeps_alive_key(level_a, rider, 3, &keyed));
+        assert!(!keeps_alive_key(level_b, rider, 3, &keyed));
+        assert!(!keeps_alive_key(level_a, vehicle, 7, &keyed));
         let wired = WireRides(vec![(3, 7)]);
-        assert!(keeps_alive_key(vehicle, 3, &wired));
-        assert!(!keeps_alive_key(rider, 7, &wired));
+        assert!(keeps_alive_key(level_a, vehicle, 3, &wired));
+        assert!(!keeps_alive_key(level_a, rider, 7, &wired));
     }
 }
 

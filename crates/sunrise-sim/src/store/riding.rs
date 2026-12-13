@@ -144,6 +144,8 @@ pub struct RidingGraph<O: RideAddress> {
     other: FxHashMap<O, Links<O>>,
     state: FxHashMap<O, RideState>,
     revision: CheckedRevision,
+    speculative: CheckedRevision,
+    frames: Vec<bool>,
     pending: Vec<RidingChange<O>>,
     pending_overflowed: bool,
 }
@@ -156,6 +158,8 @@ impl<O: RideAddress> Default for RidingGraph<O> {
             other: FxHashMap::default(),
             state: FxHashMap::default(),
             revision: CheckedRevision::new(),
+            speculative: CheckedRevision::new(),
+            frames: Vec::new(),
             pending: Vec::new(),
             pending_overflowed: false,
         }
@@ -403,7 +407,7 @@ impl<O: RideAddress> RidingGraph<O> {
         if state.is_some() {
             self.note_control(vehicle);
         }
-        self.revision.bump();
+        self.touched();
         Ok(RideUndo {
             rider,
             was: None,
@@ -431,7 +435,7 @@ impl<O: RideAddress> RidingGraph<O> {
         if state.is_some() {
             self.note_control(vehicle);
         }
-        self.revision.bump();
+        self.touched();
         Some(RideUndo {
             rider,
             was: Some((vehicle, seat.unwrap_or(0))),
@@ -481,7 +485,7 @@ impl<O: RideAddress> RidingGraph<O> {
                 }
             }
         }
-        self.revision.bump();
+        self.touched();
     }
 
     pub fn ride_state(&self, vehicle: O) -> RideState {
@@ -505,7 +509,7 @@ impl<O: RideAddress> RidingGraph<O> {
             }
         }
         self.note_control(vehicle);
-        self.revision.bump();
+        self.touched();
     }
 
     /// Latches a jump power from an input turn; false for zero power or a vehicle with no rider.
@@ -515,7 +519,7 @@ impl<O: RideAddress> RidingGraph<O> {
         }
         self.state.entry(vehicle).or_default().pending_jump = Some(power.min(MAX_JUMP_POWER));
         self.note_control(vehicle);
-        self.revision.bump();
+        self.touched();
         true
     }
 
@@ -524,7 +528,7 @@ impl<O: RideAddress> RidingGraph<O> {
         let power = self.state.get_mut(&vehicle)?.pending_jump.take();
         self.state.remove(&vehicle);
         self.note_control(vehicle);
-        self.revision.bump();
+        self.touched();
         power
     }
 
@@ -577,9 +581,51 @@ impl<O: RideAddress> RidingGraph<O> {
         self.down_of(vehicle).len()
     }
 
-    /// Advances on every topology or control-latch change, undo and restore included.
+    /// Advances once per settled topology or control-latch change: at rest, or when the root frame that made it commits.
     pub fn revision(&self) -> RevisionStamp {
         self.revision.stamp()
+    }
+
+    /// Advances on every change inside an open frame and on its rollback; never on a settled change.
+    pub fn speculative_revision(&self) -> RevisionStamp {
+        self.speculative.stamp()
+    }
+
+    /// Opens a journal frame: changes from here on stay off `revision` until the root frame commits.
+    pub fn open_frame(&mut self) {
+        self.frames.push(false);
+    }
+
+    /// A nested commit hands its changes to the parent frame; the root commit advances `revision` once.
+    pub fn commit_frame(&mut self) {
+        if self.frames.pop() != Some(true) {
+            return;
+        }
+        match self.frames.last_mut() {
+            Some(parent) => *parent = true,
+            None => {
+                self.revision.bump();
+            }
+        }
+    }
+
+    /// Drops the frame after its undos ran; `revision` stays exactly where the frame found it.
+    pub fn abort_frame(&mut self) {
+        if self.frames.pop() == Some(true) {
+            self.speculative.bump();
+        }
+    }
+
+    fn touched(&mut self) {
+        match self.frames.last_mut() {
+            Some(frame) => {
+                *frame = true;
+                self.speculative.bump();
+            }
+            None => {
+                self.revision.bump();
+            }
+        }
     }
 
     pub fn has_pending_changes(&self) -> bool {
@@ -844,6 +890,47 @@ mod tests {
         assert!(has(&drained(&mut graph), horse, ChangeReason::RideControl));
         graph.restore_ride_state(horse, Some(RideState::new(Some(5))));
         assert!(has(&drained(&mut graph), rider, ChangeReason::RideControl));
+    }
+
+    #[test]
+    fn aborted_frames_leave_the_committed_revision_exact_and_commits_advance_it_once() {
+        let mut graph = RidingGraph::new();
+        let (horse, boat, rider) = (entity(1), entity(2), player(0));
+        graph.start_riding(rider, horse, false, &Open).unwrap();
+        let committed = graph.revision();
+        let speculative = graph.speculative_revision();
+        assert_eq!(speculative, RevisionStamp::ZERO);
+        graph.open_frame();
+        let undo = graph.stop_riding(rider).unwrap();
+        assert_eq!(graph.revision(), committed);
+        assert!(graph.speculative_revision() > speculative);
+        graph.undo(undo);
+        graph.abort_frame();
+        assert_eq!(graph.revision(), committed);
+        assert_eq!(graph.vehicle_of(rider), Some(horse));
+        let after_root_abort = graph.speculative_revision();
+        assert!(after_root_abort > speculative);
+        graph.open_frame();
+        graph.open_frame();
+        let inner = graph.stop_riding(rider).unwrap();
+        graph.undo(inner);
+        graph.abort_frame();
+        assert_eq!(graph.revision(), committed);
+        assert!(graph.speculative_revision() > after_root_abort);
+        graph.commit_frame();
+        assert_eq!(graph.revision(), committed);
+        graph.open_frame();
+        graph.open_frame();
+        graph.stop_riding(rider).unwrap();
+        graph.start_riding(rider, boat, false, &Open).unwrap();
+        graph.commit_frame();
+        assert_eq!(graph.revision(), committed);
+        graph.commit_frame();
+        assert_eq!(
+            graph.revision(),
+            RevisionStamp::new(committed.epoch, committed.rev + 1)
+        );
+        assert_eq!(graph.vehicle_of(rider), Some(boat));
     }
 
     #[test]

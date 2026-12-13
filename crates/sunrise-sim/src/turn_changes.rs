@@ -68,6 +68,22 @@ impl CheckedRevision {
         }
     }
 
+    pub fn advance(&mut self, delta: u64) -> RevisionStamp {
+        match self.rev.checked_add(delta) {
+            Some(rev) => {
+                self.rev = rev;
+                self.stamp()
+            }
+            None => {
+                let overflow = delta - (u64::MAX - self.rev) - 1;
+                self.epoch = self.epoch.checked_add(1).expect("revision epoch exhausted");
+                self.rev = overflow;
+                self.overflow_count = self.overflow_count.saturating_add(1);
+                self.stamp()
+            }
+        }
+    }
+
     pub fn reset_epoch(&mut self) -> RevisionStamp {
         self.epoch = self.epoch.checked_add(1).expect("revision epoch exhausted");
         self.rev = 0;
@@ -203,7 +219,7 @@ pub struct ConsumerCursor {
     pub needs_full_rebuild: bool,
 }
 
-/// The overall revision plus one revision per domain; a domain epoch rollover closes the overall epoch too.
+/// The overall revision plus one revision per domain; any rollover opens a new epoch on every line.
 #[derive(Clone, Debug, Default)]
 pub struct Revisions {
     overall: CheckedRevision,
@@ -260,32 +276,34 @@ impl Revisions {
         }
     }
 
-    pub fn bump(&mut self, domain: ChangeDomain) -> RevisionStamp {
-        let mut rolled = false;
+    /// Bumps `domain` and returns its stamp with whether any revision rolled over, which resets every epoch.
+    pub fn bump(&mut self, domain: ChangeDomain) -> (RevisionStamp, bool) {
+        let rolls = self.overall.rev() == u64::MAX
+            || match domain.slot() {
+                Some(_) => self.stamp(domain).rev == u64::MAX,
+                None => ChangeDomain::SPECIFIC
+                    .iter()
+                    .any(|&each| self.stamp(each).rev == u64::MAX),
+            };
+        if rolls {
+            return (self.reset_epoch(), true);
+        }
         match domain.slot() {
-            Some(_) => rolled |= Self::bump_rolled(self.domain_mut(domain)),
+            Some(_) => {
+                self.domain_mut(domain).bump();
+            }
             None => {
                 for each in ChangeDomain::SPECIFIC {
-                    rolled |= Self::bump_rolled(self.domain_mut(each));
+                    self.domain_mut(each).bump();
                 }
             }
         }
-        let stamp = if rolled {
-            self.overall.reset_epoch()
-        } else {
-            self.overall.bump()
-        };
+        let stamp = self.overall.bump();
         match domain.slot() {
             Some(slot) => self.changed_at[slot] = stamp,
             None => self.changed_at = [stamp; DOMAIN_COUNT],
         }
-        stamp
-    }
-
-    fn bump_rolled(revision: &mut CheckedRevision) -> bool {
-        let epoch = revision.epoch();
-        revision.bump();
-        revision.epoch() != epoch
+        (stamp, false)
     }
 
     pub const fn stamp(&self, domain: ChangeDomain) -> RevisionStamp {
@@ -333,13 +351,12 @@ impl Revisions {
     }
 }
 
-/// Changes recorded since every consumer last caught up; past `max_events` it stops growing and asks for a rebuild.
+/// Changes recorded since every consumer last caught up; past `max_events` it refuses events.
 #[derive(Clone, Debug)]
 pub struct ChangeSet {
     events: Vec<OccupantChange>,
     dirty_occupants: Vec<ServerOccupant>,
     dirty_set: FxHashSet<ServerOccupant>, // LOOKUP
-    full_invalidation: bool,
     max_events: usize,
 }
 
@@ -357,27 +374,21 @@ impl ChangeSet {
             events: Vec::new(),
             dirty_occupants: Vec::new(),
             dirty_set: FxHashSet::default(),
-            full_invalidation: false,
             max_events: Self::DEFAULT_MAX_EVENTS,
         }
     }
 
-    pub fn record(&mut self, change: OccupantChange) {
-        if self.full_invalidation {
-            return;
-        }
+    /// Appends `change`, or returns `false` without it once `max_events` are held.
+    #[must_use]
+    pub fn record(&mut self, change: OccupantChange) -> bool {
         if self.events.len() >= self.max_events {
-            self.full_invalidation = true;
-            return;
+            return false;
         }
         self.events.push(change);
         if self.dirty_set.insert(change.occupant) {
             self.dirty_occupants.push(change.occupant);
         }
-    }
-
-    pub fn mark_full_invalidation(&mut self) {
-        self.full_invalidation = true;
+        true
     }
 
     pub fn events(&self) -> &[OccupantChange] {
@@ -388,15 +399,10 @@ impl ChangeSet {
         &self.dirty_occupants
     }
 
-    pub fn is_full_invalidation(&self) -> bool {
-        self.full_invalidation
-    }
-
     pub fn clear(&mut self) {
         self.events.clear();
         self.dirty_occupants.clear();
         self.dirty_set.clear();
-        self.full_invalidation = false;
     }
 }
 
@@ -454,21 +460,25 @@ impl TurnChanges {
         new_domain: ChangeDomain,
         reason: ChangeReason,
     ) -> RevisionStamp {
-        if old_domain != new_domain {
-            self.revisions.bump(old_domain);
+        let rolled = old_domain != new_domain && self.revisions.bump(old_domain).1;
+        let (stamp, rolled_new) = self.revisions.bump(new_domain);
+        if rolled || rolled_new {
+            self.discontinuity(ChangeReason::EpochReset);
+            return self.revisions.overall();
         }
-        let stamp = self.revisions.bump(new_domain);
         if self.cursors.iter().all(|cursor| cursor.needs_full_rebuild) {
             return stamp;
         }
-        self.changes.record(OccupantChange {
+        let recorded = self.changes.record(OccupantChange {
             occupant,
             old_domain,
             new_domain,
             reason,
             stamp,
         });
-        self.force_rebuild_if_lossy();
+        if !recorded {
+            self.discontinuity(ChangeReason::Discontinuity);
+        }
         stamp
     }
 
@@ -487,7 +497,11 @@ impl TurnChanges {
         if reason.breaks_continuity() {
             return self.invalidate_all(reason);
         }
-        self.revisions.bump(domain)
+        let (stamp, rolled) = self.revisions.bump(domain);
+        if rolled {
+            self.discontinuity(ChangeReason::EpochReset);
+        }
+        stamp
     }
 
     /// A rollback of one occupant is an event; a rollback with no occupant named invalidates every derivation.
@@ -506,20 +520,18 @@ impl TurnChanges {
 
     pub fn invalidate_all(&mut self, reason: ChangeReason) -> RevisionStamp {
         let stamp = self.revisions.reset_epoch();
-        self.discontinuity_count = self.discontinuity_count.saturating_add(1);
-        self.last_discontinuity = Some(reason);
-        self.changes.mark_full_invalidation();
-        for cursor in &mut self.cursors {
-            cursor.needs_full_rebuild = true;
-        }
+        self.discontinuity(reason);
         stamp
     }
 
-    fn force_rebuild_if_lossy(&mut self) {
-        if self.changes.is_full_invalidation() {
-            for cursor in &mut self.cursors {
-                cursor.needs_full_rebuild = true;
-            }
+    /// Every consumer rebuilds and the obsolete events go, so a consumer that acks reads events again at once.
+    fn discontinuity(&mut self, reason: ChangeReason) {
+        self.discontinuity_count = self.discontinuity_count.saturating_add(1);
+        self.last_discontinuity = Some(reason);
+        self.changes.clear();
+        for cursor in &mut self.cursors {
+            cursor.needs_full_rebuild = true;
+            cursor.event_offset = 0;
         }
     }
 
@@ -562,7 +574,7 @@ impl TurnChanges {
         &events[cursor.event_offset..]
     }
 
-    /// Moves only `consumer` to the present; the change set empties once every consumer has caught up.
+    /// Moves only `consumer` to the present; the change set empties once every consumer reading events has caught up.
     pub fn ack_consumer(&mut self, consumer: ConsumerId) {
         let len = self.changes.events().len();
         let overall = self.revisions.overall();
@@ -573,7 +585,7 @@ impl TurnChanges {
         let all_caught_up = self
             .cursors
             .iter()
-            .all(|cursor| !cursor.needs_full_rebuild && cursor.event_offset == len);
+            .all(|cursor| cursor.needs_full_rebuild || cursor.event_offset == len);
         if all_caught_up {
             self.changes.clear();
             for cursor in &mut self.cursors {
@@ -644,7 +656,8 @@ mod tests {
     fn a_domain_rollover_closes_the_overall_epoch() {
         let mut revisions = Revisions::new();
         revisions.riding = CheckedRevision::with_raw(0, u64::MAX);
-        let stamp = revisions.bump(ChangeDomain::Riding);
+        let (stamp, rolled) = revisions.bump(ChangeDomain::Riding);
+        assert!(rolled);
         assert_eq!(stamp, RevisionStamp::new(1, 0));
         assert_eq!(revisions.overall(), stamp);
         assert_eq!(
@@ -652,12 +665,37 @@ mod tests {
             RevisionStamp::new(1, 0)
         );
         assert_eq!(revisions.overflow_count(), 1);
-        let next = revisions.bump(ChangeDomain::Boat);
+        let (next, rolled) = revisions.bump(ChangeDomain::Boat);
+        assert!(!rolled);
         assert_eq!(next, RevisionStamp::new(1, 1));
         assert_eq!(
             revisions.stamp(ChangeDomain::Boat),
-            RevisionStamp::new(0, 1)
+            RevisionStamp::new(1, 1)
         );
+    }
+
+    #[test]
+    fn a_domain_rollover_is_a_discontinuity_for_every_consumer() {
+        let mut feed = caught_up(1);
+        feed.record_domain(ChangeDomain::World, ChangeReason::BaseWrite);
+        for consumer in ALL_CONSUMERS {
+            feed.ack_consumer(consumer);
+        }
+        feed.revisions.riding = CheckedRevision::with_raw(0, u64::MAX);
+        feed.record_entity(
+            EntityKey::from_parts(1, 1),
+            ChangeDomain::Riding,
+            ChangeDomain::Riding,
+            ChangeReason::RideAttach,
+        );
+        assert_eq!(feed.discontinuity_count(), 1);
+        assert_eq!(feed.last_discontinuity(), Some(ChangeReason::EpochReset));
+        for consumer in ALL_CONSUMERS {
+            assert!(feed.consumer_needs_rebuild(consumer));
+            assert!(feed.is_consumer_dirty(consumer, ChangeDomain::World));
+            assert!(feed.pending_for(consumer).is_empty());
+        }
+        assert!(feed.changes().events().is_empty());
     }
 
     #[test]
@@ -732,35 +770,50 @@ mod tests {
         assert!(feed.pending_for(ConsumerId::CapIndex).is_empty());
     }
 
+    fn base_write(feed: &mut TurnChanges, slot: u32) {
+        feed.record_occupant(
+            entity(slot),
+            ChangeDomain::StoreBase,
+            ChangeDomain::StoreBase,
+            ChangeReason::BaseWrite,
+        );
+    }
+
     #[test]
     fn the_event_cap_turns_into_a_full_rebuild_and_stops_growing() {
         let mut feed = caught_up(1);
         feed.changes.max_events = 2;
         for slot in 0..5 {
-            feed.record_occupant(
-                entity(slot),
-                ChangeDomain::StoreBase,
-                ChangeDomain::StoreBase,
-                ChangeReason::BaseWrite,
-            );
+            base_write(&mut feed, slot);
         }
-        assert!(feed.changes().is_full_invalidation());
-        assert_eq!(feed.changes().events().len(), 2);
+        assert_eq!(feed.discontinuity_count(), 1);
+        assert_eq!(feed.last_discontinuity(), Some(ChangeReason::Discontinuity));
+        assert!(feed.changes().events().is_empty());
         for consumer in ALL_CONSUMERS {
             assert!(feed.consumer_needs_rebuild(consumer));
         }
-        feed.ack_consumer(ConsumerId::Seen);
-        feed.record_occupant(
-            entity(9),
-            ChangeDomain::StoreBase,
-            ChangeDomain::StoreBase,
-            ChangeReason::BaseWrite,
-        );
-        assert!(feed.consumer_needs_rebuild(ConsumerId::Seen));
-        for consumer in ALL_CONSUMERS {
-            feed.ack_consumer(consumer);
+    }
+
+    #[test]
+    fn a_lone_consumer_reads_events_again_after_the_cap_overflows() {
+        let mut feed = caught_up(1);
+        feed.changes.max_events = 2;
+        for slot in 0..3 {
+            base_write(&mut feed, slot);
         }
-        assert!(!feed.changes().is_full_invalidation());
-        assert!(feed.changes().events().is_empty());
+        assert!(feed.consumer_needs_rebuild(ConsumerId::Seen));
+        feed.ack_consumer(ConsumerId::Seen);
+        for round in 0..4 {
+            base_write(&mut feed, 10 + round);
+            assert!(!feed.consumer_needs_rebuild(ConsumerId::Seen));
+            let pending = feed.pending_for(ConsumerId::Seen);
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].occupant, entity(10 + round));
+            feed.ack_consumer(ConsumerId::Seen);
+        }
+        assert_eq!(feed.discontinuity_count(), 1);
+        for consumer in &ALL_CONSUMERS[1..] {
+            assert!(feed.consumer_needs_rebuild(*consumer));
+        }
     }
 }

@@ -191,7 +191,7 @@ impl StoredEffect {
 use crate::{
     blocks::BlockFacts,
     health::{DamageContainer, DamageLevel, Reduction},
-    store::{base::EntityBase, key::EntityKey},
+    store::{base::EntityBase, key::EntityKey, level_lifetime::LevelInstance},
     world::World,
 };
 pub use data::MobData;
@@ -3232,13 +3232,13 @@ pub trait MobRides {
     fn uses_key_lookup(&self) -> bool {
         false
     }
-    fn vehicle_of_key(&self, _key: EntityKey) -> Option<u32> {
+    fn vehicle_of_key(&self, _instance: LevelInstance, _key: EntityKey) -> Option<u32> {
         None
     }
-    fn first_passenger_of_key(&self, _key: EntityKey) -> Option<u32> {
+    fn first_passenger_of_key(&self, _instance: LevelInstance, _key: EntityKey) -> Option<u32> {
         None
     }
-    fn passenger_count_of_key(&self, _key: EntityKey) -> usize {
+    fn passenger_count_of_key(&self, _instance: LevelInstance, _key: EntityKey) -> usize {
         0
     }
 }

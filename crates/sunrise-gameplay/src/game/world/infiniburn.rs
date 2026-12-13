@@ -1,12 +1,44 @@
 //! Fire sources are resolved when a World receives its dimension facts or new tags.
 use super::*;
+use sunrise_sim::turn_changes::{ChangeDomain, ChangeReason};
+
+fn block_set_eq(
+    old: Option<&sunrise_world::level::data::BlockSet>,
+    new: &sunrise_world::level::data::BlockSet,
+    block_count: usize,
+) -> bool {
+    let Some(old) = old else {
+        return false;
+    };
+    (0..block_count).all(|id| {
+        let block = sunrise_world::level::states::BlockId(id as u16);
+        old.contains(block) == new.contains(block)
+    })
+}
 
 impl crate::game::ServerGame<'_> {
     pub fn refresh_infiniburn(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        let block_count = self.res.behaviours().table.block_count();
         let golem_heads = self.resolve_golem_heads();
+        let active_infiniburn = self.resolve_level_infiniburn(self.dimension_type(lp));
+        let active_changed = !block_set_eq(
+            lp.common.lv.world.golem_heads.as_deref(),
+            &golem_heads,
+            block_count,
+        ) || !block_set_eq(
+            lp.common.lv.world.infiniburn.as_deref(),
+            &active_infiniburn,
+            block_count,
+        );
         lp.common.lv.world.golem_heads = Some(golem_heads.clone());
-        lp.common.lv.world.infiniburn =
-            Some(self.resolve_level_infiniburn(self.dimension_type(lp)));
+        lp.common.lv.world.infiniburn = Some(active_infiniburn);
+        if active_changed {
+            lp.common
+                .lv
+                .store
+                .turn_changes_mut()
+                .record_domain(ChangeDomain::World, ChangeReason::Replace);
+        }
         let home: Vec<_> = self
             .server
             .levels
@@ -21,9 +53,21 @@ impl crate::game::ServerGame<'_> {
             })
             .collect();
         for (dim, set) in home {
-            let world = &mut self.server.levels.0.home_mut(dim).unwrap().common.world;
-            world.infiniburn = Some(set);
-            world.golem_heads = Some(golem_heads.clone());
+            let common = &mut self.server.levels.0.home_mut(dim).unwrap().common;
+            let changed = !block_set_eq(common.world.infiniburn.as_deref(), &set, block_count)
+                || !block_set_eq(
+                    common.world.golem_heads.as_deref(),
+                    &golem_heads,
+                    block_count,
+                );
+            common.world.infiniburn = Some(set);
+            common.world.golem_heads = Some(golem_heads.clone());
+            if changed {
+                common
+                    .store
+                    .turn_changes_mut()
+                    .record_domain(ChangeDomain::World, ChangeReason::Replace);
+            }
         }
     }
 
@@ -71,7 +115,8 @@ impl crate::game::ServerGame<'_> {
             .levels
             .0
             .adopt_turn(dim, lp.common.lv.instance_id());
-        lp.lv.sync_turn_changes_level(lp.common.lv.store.instance());
+        let instance = lp.common.lv.store.instance();
+        lp.common.lv.store.turn_changes_mut().ensure_level(instance);
         if let (Some(host), Some(prepared)) = (self.server.lan.as_mut(), prepared) {
             let hub = &mut host.hub;
             let old_row = hub.level_of(old_dim.id()).filter(|&row| {
@@ -113,7 +158,8 @@ impl crate::game::ServerGame<'_> {
             .levels
             .0
             .adopt_turn(dim, lp.common.lv.instance_id());
-        lp.lv.sync_turn_changes_level(lp.common.lv.store.instance());
+        let instance = lp.common.lv.store.instance();
+        lp.common.lv.store.turn_changes_mut().ensure_level(instance);
         if let Some(host) = self.server.lan.as_mut() {
             let id =
                 Self::hub_register_fixture_level(&mut host.hub, &self.common.ui.clocks, dim, clock);
@@ -140,12 +186,136 @@ impl crate::game::ServerGame<'_> {
             .levels
             .0
             .adopt_turn(dim, lp.common.lv.instance_id());
-        lp.lv.sync_turn_changes_level(lp.common.lv.store.instance());
+        let instance = lp.common.lv.store.instance();
+        lp.common.lv.store.turn_changes_mut().ensure_level(instance);
         if let Some(host) = self.server.lan.as_mut() {
             let id =
                 Self::hub_register_fixture_level(&mut host.hub, &self.common.ui.clocks, dim, clock);
             lp.lv.set_hub_level(Some(id));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::native_entity_refs::tests::with_game;
+    use crate::game::server_side::lan_entities::commit_next_entity_id;
+    use std::sync::Arc;
+    use sunrise_core::geometry::Vec3;
+    use sunrise_gameplay_common::game::boats_common::Boat;
+    use sunrise_sim::store::{
+        base::{DEFAULT_MAX_AIR, EntityBase},
+        cold::ColdBase,
+    };
+    use sunrise_sim::turn_changes::{ChangeDomain, ConsumerId};
+
+    #[test]
+    #[ignore = "daily"]
+    fn refresh_infiniburn_stamps_world_domain_on_active_and_parked_levels_when_changed() {
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                game.server_items = Some(Arc::new(game.items().clone()));
+                game.refresh_infiniburn(lp);
+
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::WorldInputs);
+                game.server
+                    .levels
+                    .0
+                    .home_mut(Dim::Nether)
+                    .unwrap()
+                    .common
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::WorldInputs);
+
+                game.refresh_infiniburn(lp);
+                assert!(
+                    !lp.common
+                        .lv
+                        .store
+                        .turn_changes()
+                        .is_consumer_dirty(ConsumerId::WorldInputs, ChangeDomain::World)
+                );
+                assert!(
+                    !game
+                        .server
+                        .levels
+                        .0
+                        .home(Dim::Nether)
+                        .unwrap()
+                        .common
+                        .store
+                        .turn_changes()
+                        .is_consumer_dirty(ConsumerId::WorldInputs, ChangeDomain::World)
+                );
+
+                Arc::make_mut(game.server_items.as_mut().unwrap())
+                    .block_tags
+                    .insert(
+                        "sunrise:golem_heads".into(),
+                        ["minecraft:stone".to_owned()].into_iter().collect(),
+                    );
+                game.refresh_infiniburn(lp);
+
+                assert!(
+                    lp.common
+                        .lv
+                        .store
+                        .turn_changes()
+                        .is_consumer_dirty(ConsumerId::WorldInputs, ChangeDomain::World)
+                );
+                assert!(
+                    game.server
+                        .levels
+                        .0
+                        .home(Dim::Nether)
+                        .unwrap()
+                        .common
+                        .store
+                        .turn_changes()
+                        .is_consumer_dirty(ConsumerId::WorldInputs, ChangeDomain::World)
+                );
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn boat_and_store_writes_share_one_turn_changes_feed() {
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                let at = Vec3::new(0.5, 64.0, 0.5);
+                let boat = Boat::new("oak".into(), at, 0.0);
+                let id = commit_next_entity_id(&mut game.server.next_entity);
+                let base = EntityBase::new(
+                    mod_api::EntityId::new(id).unwrap(),
+                    boat.kind(),
+                    [0, 0, 0, id as i32],
+                    at,
+                    DEFAULT_MAX_AIR,
+                );
+                let key = game.admit_new_boat(lp, base, ColdBase::new(), boat);
+                let feed = lp.common.lv.store.turn_changes();
+                assert!(feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::StoreMembership));
+                assert!(feed.is_consumer_dirty(ConsumerId::Seen, ChangeDomain::Boat));
+                assert!(feed.pending_for(ConsumerId::Seen).iter().any(|change| {
+                    change.occupant == sunrise_sim::store::occupant::ServerOccupant::Entity(key)
+                        && change.new_domain == ChangeDomain::Boat
+                }));
+            });
+        });
     }
 }

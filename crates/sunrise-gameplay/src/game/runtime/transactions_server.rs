@@ -358,6 +358,9 @@ impl crate::game::ServerGame<'_> {
             .game
             .trace_storage_attempt(if commit { "commit" } else { "abort" }.into());
         guard.game.close_frame(lp, frame, commit);
+        if guard.game.common.transactions.is_empty() {
+            guard.game.common.score.settle_at_rest();
+        }
         if commit && guard.game.common.transactions.is_empty() {
             fn coordinator<'a>(
                 at: &'a mut crate::game::server_side::ServerAt<'_, '_>,
@@ -1991,7 +1994,7 @@ impl crate::game::ServerGame<'_> {
         for (journal, out) in journals.iter_mut().zip(&mut restored) {
             self.restore_level_attachments(lp, journal, out);
         }
-        self.restore_global(lp, &mut frame);
+        self.restore_global(lp, &mut frame, root);
         self.common
             .restore_travelled(std::mem::take(&mut frame.travelled));
         let snapshot_panic = snapshot_journals.abort();
@@ -2336,7 +2339,12 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// What an abort restores outside any level: players, menus, scoreboard, streams and the scripted journals.
-    fn restore_global(&mut self, lp: &mut crate::game::server_side::ServerTurn, frame: &mut Frame) {
+    fn restore_global(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        frame: &mut Frame,
+        root: bool,
+    ) {
         for (window, drag) in std::mem::take(&mut frame.mount_drags) {
             self.restore_mount_drag(window, drag);
         }
@@ -2461,7 +2469,7 @@ impl crate::game::ServerGame<'_> {
             self,
         );
         if let Some(saved) = frame.board.take() {
-            self.common.score.board.restore(saved);
+            self.common.score.restore_aborted_board(saved, root);
             self.sync_score_registries();
         }
         for (key, kept) in std::mem::take(&mut frame.ender_items) {

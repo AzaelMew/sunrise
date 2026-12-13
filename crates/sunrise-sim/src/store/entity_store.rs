@@ -78,7 +78,8 @@ use crate::{
         },
     },
     turn_changes::{
-        ChangeDomain, ChangeReason, ChangeSet, ConsumerId, RevisionStamp, Revisions, TurnChanges,
+        ChangeDomain, ChangeReason, ChangeSet, CheckedRevision, ConsumerId, RevisionStamp,
+        Revisions, TurnChanges,
     },
 };
 use sunrise_items::items::ItemStack;
@@ -3458,13 +3459,21 @@ struct StagedChange {
     reason: ChangeReason,
 }
 
-/// The store's change feed plus what its open journal frames still hold back until they settle.
+/// Where a journal frame opened: the staged length and whether the log was already lossy.
+#[derive(Clone, Copy, Debug)]
+struct FrameMark {
+    staged: usize,
+    lossy: bool,
+}
+
+/// The store's committed change feed, what its open journal frames hold back until the root commits, and their speculative line.
 #[derive(Debug)]
 struct StoreChangeLog {
     feed: TurnChanges,
     staged: Vec<StagedChange>,
-    marks: Vec<usize>,
+    marks: Vec<FrameMark>,
     lossy: bool,
+    speculative: CheckedRevision,
     seen: FxHashSet<StagedChange>, // LOOKUP
 }
 
@@ -3477,6 +3486,7 @@ impl StoreChangeLog {
             staged: Vec::new(),
             marks: Vec::new(),
             lossy: false,
+            speculative: CheckedRevision::new(),
             seen: FxHashSet::default(),
         }
     }
@@ -3512,7 +3522,7 @@ impl StoreChangeLog {
         }
     }
 
-    /// A settled write: held back inside a frame, published at rest.
+    /// A write or mutable grant: in a frame it advances the speculative line and waits for the root commit, at rest it publishes.
     fn note(&mut self, at: Option<ServerOccupant>, domain: ChangeDomain, reason: ChangeReason) {
         if self.in_frame() {
             self.stage(at, domain, reason);
@@ -3521,20 +3531,8 @@ impl StoreChangeLog {
         }
     }
 
-    /// A mutable grant that in-frame readers may observe: published now and kept for the frame's commit or rollback.
-    fn grant(&mut self, at: Option<ServerOccupant>, domain: ChangeDomain, reason: ChangeReason) {
-        self.publish(at, domain, reason);
-        if self.in_frame() {
-            self.stage(at, domain, reason);
-        }
-    }
-
-    /// Prior truth was put back for `at`; the aborting frame turns it into a rollback.
-    fn restored(&mut self, at: Option<ServerOccupant>, domain: ChangeDomain) {
-        self.stage(at, domain, ChangeReason::Rollback);
-    }
-
     fn stage(&mut self, at: Option<ServerOccupant>, domain: ChangeDomain, reason: ChangeReason) {
+        self.speculative.bump();
         if self.lossy {
             return;
         }
@@ -3551,7 +3549,7 @@ impl StoreChangeLog {
 
     /// Pairs each membership change of kind `from` in the open frames with a transfer change of kind `reason`.
     fn tag_transfer(&mut self, from: ChangeReason, reason: ChangeReason) {
-        let Some(&start) = self.marks.first() else {
+        let Some(start) = self.marks.first().map(|mark| mark.staged) else {
             return;
         };
         for index in start..self.staged.len() {
@@ -3572,7 +3570,10 @@ impl StoreChangeLog {
     }
 
     fn open_frame(&mut self) {
-        self.marks.push(self.staged.len());
+        self.marks.push(FrameMark {
+            staged: self.staged.len(),
+            lossy: self.lossy,
+        });
     }
 
     /// A nested commit leaves its changes to the parent frame; the root commit publishes them once each.
@@ -3597,30 +3598,14 @@ impl StoreChangeLog {
         self.staged = staged;
     }
 
-    /// An aborted frame publishes nothing it staged, only a rollback for each occupant and domain it touched.
+    /// An aborted frame drops what it staged and leaves the committed feed untouched; only the speculative line advances.
     fn abort_frame(&mut self) {
         let Some(mark) = self.marks.pop() else {
             return;
         };
-        let mark = mark.min(self.staged.len());
-        if self.lossy {
-            self.feed.invalidate_all(ChangeReason::Rollback);
-            self.lossy = self.in_frame();
-        } else {
-            let mut seen = std::mem::take(&mut self.seen);
-            for index in mark..self.staged.len() {
-                let change = StagedChange {
-                    reason: ChangeReason::Rollback,
-                    ..self.staged[index]
-                };
-                if seen.insert(change) {
-                    self.publish(change.at, change.domain, ChangeReason::Rollback);
-                }
-            }
-            seen.clear();
-            self.seen = seen;
-        }
-        self.staged.truncate(mark);
+        self.staged.truncate(mark.staged);
+        self.lossy = mark.lossy;
+        self.speculative.bump();
     }
 }
 
@@ -3677,10 +3662,16 @@ impl<O: OccupantKey> EntityStore<O> {
         }
     }
 
-    /// This level's change feed: committed and granted changes, rollbacks, and each consumer's cursor.
+    /// This level's committed change feed: at-rest writes and root commits only, never an open or aborted frame.
     #[inline]
     pub fn turn_changes(&self) -> &TurnChanges {
         &self.changes.feed
+    }
+
+    /// Advances on every change staged inside an open frame and on every abort; never on a committed change.
+    #[inline]
+    pub fn speculative_revision(&self) -> RevisionStamp {
+        self.changes.speculative.stamp()
     }
 
     #[inline]
@@ -3704,7 +3695,7 @@ impl<O: OccupantKey> EntityStore<O> {
 
     fn observe_grant(&mut self, o: O, domain: ChangeDomain) {
         self.changes
-            .grant(o.as_server_occupant(), domain, ChangeReason::MutGrant);
+            .note(o.as_server_occupant(), domain, ChangeReason::MutGrant);
     }
 
     /// Moves the riding graph's pending changes into the log under this frame's rules.
@@ -4011,6 +4002,7 @@ impl<O: OccupantKey> EntityStore<O> {
             self.journal
                 .begin_scope_pinned(notices_start, departures_mark, removals_start, pin);
         self.changes.open_frame();
+        self.riding.open_frame();
         depth
     }
 
@@ -4023,6 +4015,7 @@ impl<O: OccupantKey> EntityStore<O> {
             .journal
             .begin_nested_scope(notices_start, departures_mark, removals_start);
         self.changes.open_frame();
+        self.riding.open_frame();
         depth
     }
 
@@ -4034,6 +4027,7 @@ impl<O: OccupantKey> EntityStore<O> {
         self.barrier.release_journal();
         self.observe_riding();
         self.changes.commit_frame();
+        self.riding.commit_frame();
         if let CommitOutcome::Root { mut track_outputs } = outcome {
             let pending: Vec<PendingRemoval> = std::mem::take(&mut self.pending_removals);
             for item in pending {
@@ -4077,8 +4071,6 @@ impl<O: OccupantKey> EntityStore<O> {
                     ticked,
                 } => {
                     let o = O::from_entity_key(key);
-                    self.changes
-                        .restored(o.as_server_occupant(), ChangeDomain::StoreMembership);
                     if ticked {
                         self.tick_list.undo_add(o);
                     }
@@ -4105,8 +4097,6 @@ impl<O: OccupantKey> EntityStore<O> {
                     ..
                 } => {
                     let o = O::from_entity_key(key);
-                    self.changes
-                        .restored(o.as_server_occupant(), ChangeDomain::StoreMembership);
                     if let Some(base) = self.bases.get_mut(key) {
                         base.set_removal_raw(was_reason);
                     }
@@ -4123,10 +4113,6 @@ impl<O: OccupantKey> EntityStore<O> {
                     from_seat,
                     to_seat,
                 } => {
-                    self.changes
-                        .restored(at.as_server_occupant(), ChangeDomain::StoreBase);
-                    self.changes
-                        .restored(at.as_server_occupant(), ChangeDomain::StoreBounds);
                     if let Some(key) = at.entity_key()
                         && let Some(base) = self.bases.get_mut(key)
                     {
@@ -4143,8 +4129,6 @@ impl<O: OccupantKey> EntityStore<O> {
                     self.riding.restore_ride_state(vehicle, was);
                 }
                 Inverse::Ticking { o, was } => {
-                    self.changes
-                        .restored(o.as_server_occupant(), ChangeDomain::StoreFlags);
                     self.tick_list.undo_tick(o, was);
                 }
                 Inverse::Synced {
@@ -4153,16 +4137,12 @@ impl<O: OccupantKey> EntityStore<O> {
                     was,
                     was_dirty,
                 } => {
-                    self.changes
-                        .restored(at.as_server_occupant(), ChangeDomain::StoreSynced);
                     restore_synced_slot(self, at, slot, was, was_dirty);
                 }
                 Inverse::Tracker(undo) => {
                     self.tracker.apply_undo(undo);
                 }
                 Inverse::BodyTags { at, was } => {
-                    self.changes
-                        .restored(at.as_server_occupant(), ChangeDomain::StoreBase);
                     if let Some(key) = at.entity_key() {
                         if let Some(cold) = self.cold.get_mut(key) {
                             cold.restore_tags_raw(was.0);
@@ -4174,76 +4154,50 @@ impl<O: OccupantKey> EntityStore<O> {
                     }
                 }
                 Inverse::RemovalFlag { key, was } => {
-                    self.changes
-                        .restored(Self::entity_at(key), ChangeDomain::StoreMembership);
                     if let Some(base) = self.bases.get_mut(key) {
                         base.set_removal_raw(was);
                     }
                 }
                 Inverse::BaseSnapshot { key, before } => {
-                    self.changes
-                        .restored(Self::entity_at(key), ChangeDomain::StoreBase);
-                    self.changes
-                        .restored(Self::entity_at(key), ChangeDomain::StoreFlags);
                     if let Some(base) = self.bases.get_mut(key) {
                         restore_unsynced_base(base, before);
                     }
                 }
                 Inverse::BodySnapshot { key, before } => {
-                    self.changes
-                        .restored(Self::entity_at(key), ChangeDomain::StoreBase);
                     if let Some(body) = self.bodies.get_mut(key) {
                         body.restore_unsynced_snapshot(before);
                     }
                 }
                 Inverse::PlayerBaseSnapshot { body, before } => {
-                    self.changes
-                        .restored(Some(ServerOccupant::Player(body)), ChangeDomain::StoreBase);
                     if let Some(player) = self.players.get_mut(body) {
                         player.restore_unsynced_snapshot(before);
                     }
                 }
                 Inverse::PlayerUnknownNbt { body, before } => {
-                    self.changes
-                        .restored(Some(ServerOccupant::Player(body)), ChangeDomain::StoreBase);
                     if let Some(player) = self.players.get_mut(body) {
                         player.cold.unknown_nbt = before;
                     }
                 }
                 Inverse::PlayerRetained { body, before } => {
-                    self.changes
-                        .restored(Some(ServerOccupant::Player(body)), ChangeDomain::StoreBase);
                     if let Some(player) = self.players.get_mut(body) {
                         player.cold.retained = before;
                     }
                 }
                 Inverse::PlayerBodyRegistered { body } => {
-                    self.changes.restored(
-                        Some(ServerOccupant::Player(body)),
-                        ChangeDomain::StoreMembership,
-                    );
                     self.players.remove(body);
                 }
                 Inverse::PlayerBodyUnregistered { body, data } => {
-                    self.changes.restored(
-                        Some(ServerOccupant::Player(body)),
-                        ChangeDomain::StoreMembership,
-                    );
                     self.players
                         .insert_new(body, *data)
                         .expect("unwound player body slot must be vacant");
                 }
                 Inverse::Derived { at, undo } => match undo {
                     DerivedUndo::Bounds { aabb, .. } => {
-                        self.changes
-                            .restored(at.as_server_occupant(), ChangeDomain::StoreBounds);
                         if let Some(key) = at.entity_key() {
                             self.bounds.insert(key, aabb);
                         }
                     }
                     DerivedUndo::Position(pos) => {
-                        self.changes
-                            .restored(at.as_server_occupant(), ChangeDomain::StoreBase);
                         if let Some(key) = at.entity_key()
                             && let Some(base) = self.bases.get_mut(key)
                         {
@@ -4251,8 +4205,6 @@ impl<O: OccupantKey> EntityStore<O> {
                         }
                     }
                     DerivedUndo::LatchFlags(was) => {
-                        self.changes
-                            .restored(at.as_server_occupant(), ChangeDomain::StoreFlags);
                         if let Some(key) = at.entity_key()
                             && let Some(body) = self.bodies.get_mut(key)
                         {
@@ -4261,8 +4213,6 @@ impl<O: OccupantKey> EntityStore<O> {
                     }
                     DerivedUndo::PositionCodecBase(_) => {}
                     DerivedUndo::ArmorStandBoundsFlags(was) => {
-                        self.changes
-                            .restored(at.as_server_occupant(), ChangeDomain::StoreBounds);
                         if let Some(key) = at.entity_key()
                             && let Some(FamilyBody::ArmorStand(stand)) = self.bodies.get_mut(key)
                         {
@@ -4270,8 +4220,6 @@ impl<O: OccupantKey> EntityStore<O> {
                         }
                     }
                     DerivedUndo::DragonPartBounds { part, aabb } => {
-                        self.changes
-                            .restored(at.as_server_occupant(), ChangeDomain::StoreBounds);
                         if let Some(key) = at.entity_key()
                             && let Some(entry) = self
                                 .dragon_parts
@@ -4286,12 +4234,9 @@ impl<O: OccupantKey> EntityStore<O> {
         }
         self.observe_riding();
         self.changes.abort_frame();
+        self.riding.abort_frame();
         self.barrier.release_journal();
         (true, aborted.released_pin)
-    }
-
-    fn entity_at(key: EntityKey) -> Option<ServerOccupant> {
-        O::from_entity_key(key).as_server_occupant()
     }
 
     #[inline]
@@ -4416,7 +4361,7 @@ impl<O: OccupantKey> EntityStore<O> {
         if !self.players.contains(body) {
             return None;
         }
-        self.changes.grant(
+        self.changes.note(
             Some(ServerOccupant::Player(body)),
             ChangeDomain::StoreBase,
             ChangeReason::MutGrant,
@@ -4512,6 +4457,10 @@ impl<O: OccupantKey> EntityStore<O> {
         }
         let seat = self.sections.remove(o, &self.barrier);
         let tick = self.tick_list.remove(o);
+        self.observe(o, ChangeDomain::StoreBounds, ChangeReason::Remove);
+        if tick.is_some() {
+            self.observe(o, ChangeDomain::StoreFlags, ChangeReason::Remove);
+        }
         if self.tracker.contains(id.get()) {
             self.tracking_inner().retire(id.get());
         }
@@ -4732,7 +4681,7 @@ impl EntityStore<ServerOccupant> {
         if !self.players.contains(body) {
             return None;
         }
-        self.changes.grant(
+        self.changes.note(
             Some(ServerOccupant::Player(body)),
             ChangeDomain::StoreBase,
             ChangeReason::MutGrant,
@@ -4937,19 +4886,12 @@ impl<O: OccupantKey> SyncedHost<O> for EntityStore<O> {
     }
 
     fn observe_write(&mut self, occupant: O, _index: u8, bypass: bool) {
-        if bypass {
-            self.changes.grant(
-                occupant.as_server_occupant(),
-                ChangeDomain::StoreSynced,
-                ChangeReason::SyncedBypass,
-            );
+        let reason = if bypass {
+            ChangeReason::SyncedBypass
         } else {
-            self.observe(
-                occupant,
-                ChangeDomain::StoreSynced,
-                ChangeReason::SyncedWrite,
-            );
-        }
+            ChangeReason::SyncedWrite
+        };
+        self.observe(occupant, ChangeDomain::StoreSynced, reason);
     }
 }
 
@@ -4986,6 +4928,10 @@ impl<O: OccupantKey> EntityStore<O> {
         let added_tick = ticking && self.tick_list.add(o);
         let notice = Notice::Joined { at: o, id, kind };
         self.observe(o, ChangeDomain::StoreMembership, ChangeReason::Insert);
+        self.observe(o, ChangeDomain::StoreBounds, ChangeReason::Insert);
+        if added_tick {
+            self.observe(o, ChangeDomain::StoreFlags, ChangeReason::Insert);
+        }
         if self.journal.is_open() {
             self.journal.push_inverse(Inverse::Spawned {
                 key,
@@ -7514,6 +7460,49 @@ mod turn_change_tests {
         store.turn_changes().pending_for(ConsumerId::Seen).to_vec()
     }
 
+    const DOMAINS: [D; 12] = [
+        D::StoreBase,
+        D::StoreBounds,
+        D::StoreFlags,
+        D::StoreSynced,
+        D::StoreMembership,
+        D::StoreTransfer,
+        D::Riding,
+        D::Boat,
+        D::MobColumn,
+        D::Players,
+        D::Scoreboard,
+        D::World,
+    ];
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Committed {
+        overall: RevisionStamp,
+        stamps: Vec<RevisionStamp>,
+        consumer_dirty: Vec<bool>,
+        events: usize,
+        discontinuities: u64,
+        riding: RevisionStamp,
+    }
+
+    fn snapshot(store: &EntityStore<ServerOccupant>) -> Committed {
+        let feed = store.turn_changes();
+        Committed {
+            overall: store.store_revision(),
+            stamps: DOMAINS
+                .iter()
+                .map(|&d| store.revisions().stamp(d))
+                .collect(),
+            consumer_dirty: CONSUMERS
+                .iter()
+                .flat_map(|&c| DOMAINS.iter().map(move |&d| feed.is_consumer_dirty(c, d)))
+                .collect(),
+            events: feed.changes().events().len(),
+            discontinuities: feed.discontinuity_count(),
+            riding: store.riding().revision(),
+        }
+    }
+
     fn has(changes: &[OccupantChange], at: ServerOccupant, domain: D, reason: R) -> bool {
         changes
             .iter()
@@ -7584,7 +7573,7 @@ mod turn_change_tests {
     }
 
     #[test]
-    fn an_inner_abort_rolls_back_against_restored_truth_while_the_outer_commit_publishes() {
+    fn an_inner_abort_publishes_nothing_while_the_outer_commit_publishes_its_own_changes() {
         let (lives, lifetime, mut store) = level();
         let mut directory = ServerDirectory::default();
         let pig = spawn(&lives, lifetime, &mut store, &mut directory, 1, vt::PIG);
@@ -7599,22 +7588,23 @@ mod turn_change_tests {
                 assert!(inner.abort());
             }
             let mid = edit.store().turn_changes().pending_for(ConsumerId::Seen);
-            assert!(has(mid, entity(cow), D::StoreMembership, R::Rollback));
-            assert!(!any_reason(mid, R::Remove));
-            assert!(!has(mid, entity(pig), D::StoreFlags, R::FlagsWrite));
+            assert!(mid.is_empty());
             assert!(edit.commit().is_some());
         }
         let changes = pending(&store);
         assert!(has(&changes, entity(pig), D::StoreFlags, R::FlagsWrite));
-        assert!(!any_reason(&changes, R::Remove));
+        assert!(!changes.iter().any(|c| c.occupant == entity(cow)));
+        assert!(!any_reason(&changes, R::Rollback));
         assert!(store.view().is_live(cow));
     }
 
     #[test]
-    fn an_unwound_root_scope_publishes_only_rollbacks() {
+    fn an_unwound_root_scope_publishes_nothing() {
         let (lives, lifetime, mut store) = level();
         let mut directory = ServerDirectory::default();
         caught_up(&mut store);
+        let before = snapshot(&store);
+        let speculative = store.speculative_revision();
         let ghost = {
             let mut edit = store.edit_server(&mut directory, lives.pin(lifetime).unwrap());
             let ghost = edit
@@ -7624,18 +7614,13 @@ mod turn_change_tests {
             ghost
         };
         assert!(store.base(ghost).is_none());
-        let changes = pending(&store);
-        assert!(has(
-            &changes,
-            entity(ghost),
-            D::StoreMembership,
-            R::Rollback
-        ));
-        assert!(!any_reason(&changes, R::Insert));
+        assert!(pending(&store).is_empty());
+        assert_eq!(snapshot(&store), before);
+        assert!(store.speculative_revision() > speculative);
     }
 
     #[test]
-    fn bounds_and_flag_writes_stamp_their_domains_and_a_turn_grant_is_seen_in_scope() {
+    fn bounds_and_flag_writes_stamp_their_domains_and_an_aborted_turn_grant_publishes_nothing() {
         let (lives, lifetime, mut store) = level();
         let mut directory = ServerDirectory::default();
         let pig = spawn(&lives, lifetime, &mut store, &mut directory, 1, vt::PIG);
@@ -7657,20 +7642,25 @@ mod turn_change_tests {
             R::BoundsOrSection
         ));
         caught_up(&mut store);
+        let before = snapshot(&store);
         {
             let mut edit = store.edit_server(&mut directory, lives.pin(lifetime).unwrap());
+            let speculative = edit.store().speculative_revision();
             {
                 let (mut actor, _) = edit.turn_view(pig).unwrap();
                 actor.set_on_ground(true);
             }
-            let seen = edit.store().turn_changes().pending_for(ConsumerId::Seen);
-            assert!(has(seen, entity(pig), D::StoreBase, R::MutGrant));
-            assert!(has(seen, entity(pig), D::StoreFlags, R::MutGrant));
+            assert!(edit.store().speculative_revision() > speculative);
+            assert!(
+                edit.store()
+                    .turn_changes()
+                    .pending_for(ConsumerId::Seen)
+                    .is_empty()
+            );
             assert!(edit.abort());
         }
-        let changes = pending(&store);
-        assert!(has(&changes, entity(pig), D::StoreBase, R::Rollback));
-        assert!(has(&changes, entity(pig), D::StoreFlags, R::Rollback));
+        assert_eq!(snapshot(&store), before);
+        assert!(pending(&store).is_empty());
         assert!(
             !store
                 .base(pig)
@@ -7714,7 +7704,7 @@ mod turn_change_tests {
                 assert!(synced.observed_bypass());
             }
             let seen = edit.store().turn_changes().pending_for(ConsumerId::Seen);
-            assert!(has(seen, entity(item), D::StoreSynced, R::SyncedBypass));
+            assert!(seen.is_empty());
             assert!(edit.commit().is_some());
         }
         assert!(has(
@@ -7726,7 +7716,7 @@ mod turn_change_tests {
     }
 
     #[test]
-    fn riding_through_an_edit_stamps_rider_and_vehicle_and_rolls_back_on_abort() {
+    fn riding_through_an_edit_stamps_rider_and_vehicle_and_an_abort_leaves_no_trace() {
         use crate::lan::{PlayerKey, player_record::BodyGuard};
         use std::num::NonZeroU32;
 
@@ -7757,16 +7747,27 @@ mod turn_change_tests {
         assert!(has(&changes, rider, D::Riding, R::RideAttach));
         assert!(has(&changes, horse, D::Riding, R::RideAttach));
         caught_up(&mut store);
+        let before = snapshot(&store);
+        let speculative = store.riding().speculative_revision();
         {
             let mut edit = store.edit_server(&mut directory, lives.pin(lifetime).unwrap());
             assert!(edit.stop_riding(rider));
+            assert_eq!(edit.store().riding().revision(), before.riding);
             assert!(edit.abort());
         }
         assert_eq!(store.riding().vehicle_of(rider), Some(horse));
+        assert_eq!(snapshot(&store), before);
+        assert!(pending(&store).is_empty());
+        assert!(store.riding().speculative_revision() > speculative);
+        {
+            let mut edit = store.edit_server(&mut directory, lives.pin(lifetime).unwrap());
+            assert!(edit.stop_riding(rider));
+            assert!(edit.commit().is_some());
+        }
+        assert!(store.riding().revision() > before.riding);
         let changes = pending(&store);
-        assert!(has(&changes, rider, D::Riding, R::Rollback));
-        assert!(has(&changes, horse, D::Riding, R::Rollback));
-        assert!(!any_reason(&changes, R::RideDetach));
+        assert!(has(&changes, rider, D::Riding, R::RideDetach));
+        assert!(has(&changes, horse, D::Riding, R::RideDetach));
     }
 
     #[test]
@@ -7805,11 +7806,17 @@ mod turn_change_tests {
         let out = pending(&source);
         assert!(has(&out, entity(pig), D::StoreMembership, R::Remove));
         assert!(has(&out, entity(pig), D::StoreTransfer, R::TransferOut));
+        assert!(has(&out, entity(pig), D::StoreBounds, R::Remove));
+        assert!(has(&out, entity(pig), D::StoreFlags, R::Remove));
         let inn = pending(&dest);
         assert!(has(&inn, entity(arrived), D::StoreMembership, R::Insert));
         assert!(has(&inn, entity(arrived), D::StoreTransfer, R::TransferIn));
+        assert!(has(&inn, entity(arrived), D::StoreBounds, R::Insert));
+        assert!(has(&inn, entity(arrived), D::StoreFlags, R::Insert));
         caught_up(&mut source);
         caught_up(&mut dest);
+        let source_before = snapshot(&source);
+        let dest_before = snapshot(&dest);
         let unwound = {
             let mut transfer = EntityStore::edit_server_transfer(
                 &mut source,
@@ -7831,11 +7838,214 @@ mod turn_change_tests {
         };
         assert!(source.view().is_live(cow));
         assert!(dest.base(unwound).is_none());
-        let out = pending(&source);
-        assert!(has(&out, entity(cow), D::StoreMembership, R::Rollback));
-        assert!(!any_reason(&out, R::TransferOut));
-        let inn = pending(&dest);
-        assert!(has(&inn, entity(unwound), D::StoreMembership, R::Rollback));
-        assert!(!any_reason(&inn, R::Insert));
+        assert_eq!(snapshot(&source), source_before);
+        assert_eq!(snapshot(&dest), dest_before);
+        assert!(pending(&source).is_empty());
+        assert!(pending(&dest).is_empty());
+    }
+
+    fn speculate(edit: &mut ServerEdit<'_>, pig: EntityKey, cow: EntityKey, item: EntityKey) {
+        {
+            let (mut actor, _) = edit.turn_view(pig).unwrap();
+            actor.set_on_ground(true);
+        }
+        assert!(edit.body_live(cow).is_some());
+        let mut synced = edit.synced(entity(item)).unwrap();
+        let _ = synced
+            .view::<EntityC>()
+            .unwrap()
+            .set(EntityC::DATA_SILENT, true);
+        synced
+            .view::<ItemEntityC>()
+            .unwrap()
+            .mutate_held(ItemEntityC::DATA_ITEM, |_| ());
+        edit.start_riding(entity(pig), entity(cow), false, &Open)
+            .unwrap();
+    }
+
+    fn synced_dirt(store: &EntityStore<ServerOccupant>, item: EntityKey) -> [bool; 2] {
+        [EntityC::DATA_SILENT.index(), ItemEntityC::DATA_ITEM.index()]
+            .map(|slot| SyncedHost::is_dirty(store, entity(item), slot))
+    }
+
+    #[test]
+    fn root_and_nested_aborts_keep_committed_stamps_and_dirt_exact() {
+        let (lives, lifetime, mut store) = level();
+        let mut directory = ServerDirectory::default();
+        let pig = spawn(&lives, lifetime, &mut store, &mut directory, 1, vt::PIG);
+        let cow = spawn(&lives, lifetime, &mut store, &mut directory, 2, vt::COW);
+        let item = spawn(&lives, lifetime, &mut store, &mut directory, 3, vt::ITEM);
+        caught_up(&mut store);
+        let before = snapshot(&store);
+        let dirt = synced_dirt(&store, item);
+        let speculative = store.speculative_revision();
+        {
+            let mut edit = store.edit_server(&mut directory, lives.pin(lifetime).unwrap());
+            speculate(&mut edit, pig, cow, item);
+            assert_eq!(snapshot(edit.store()), before);
+            assert!(edit.abort());
+        }
+        assert_eq!(snapshot(&store), before);
+        assert_eq!(synced_dirt(&store, item), dirt);
+        assert!(pending(&store).is_empty());
+        let after_root = store.speculative_revision();
+        assert!(after_root > speculative);
+        assert_eq!(store.riding().vehicle_of(entity(pig)), None);
+        assert!(
+            !store
+                .base(pig)
+                .unwrap()
+                .flags
+                .contains(BaseFlags::ON_GROUND)
+        );
+        {
+            let mut edit = store.edit_server(&mut directory, lives.pin(lifetime).unwrap());
+            {
+                let mut inner = edit.nested();
+                speculate(&mut inner, pig, cow, item);
+                assert!(inner.abort());
+            }
+            assert_eq!(snapshot(edit.store()), before);
+            assert!(edit.commit().is_some());
+        }
+        assert_eq!(snapshot(&store), before);
+        assert_eq!(synced_dirt(&store, item), dirt);
+        assert!(pending(&store).is_empty());
+        assert!(store.speculative_revision() > after_root);
+        {
+            let mut edit = store.edit_server(&mut directory, lives.pin(lifetime).unwrap());
+            speculate(&mut edit, pig, cow, item);
+            assert!(edit.commit().is_some());
+        }
+        let changes = pending(&store);
+        assert!(has(&changes, entity(pig), D::StoreFlags, R::MutGrant));
+        assert!(has(&changes, entity(cow), D::StoreBase, R::MutGrant));
+        assert!(has(&changes, entity(item), D::StoreSynced, R::SyncedWrite));
+        assert!(has(&changes, entity(item), D::StoreSynced, R::SyncedBypass));
+        assert!(has(&changes, entity(pig), D::Riding, R::RideAttach));
+        assert!(store.riding().revision() > before.riding);
+        assert!(store.revisions().stamp(D::StoreSynced) > before.stamps[3]);
+        assert_eq!(synced_dirt(&store, item), [true, dirt[1]]);
+    }
+
+    fn flood(edit: &mut ServerEdit<'_>, a: EntityKey, b: EntityKey) {
+        for _ in 0..=StoreChangeLog::MAX_STAGED / 2 {
+            assert!(edit.body_live(a).is_some());
+            assert!(edit.body_live(b).is_some());
+        }
+    }
+
+    #[test]
+    fn a_nested_abort_after_an_overflow_restores_the_parents_precise_log() {
+        let (lives, lifetime, mut store) = level();
+        let mut directory = ServerDirectory::default();
+        let pig = spawn(&lives, lifetime, &mut store, &mut directory, 1, vt::PIG);
+        let cow = spawn(&lives, lifetime, &mut store, &mut directory, 2, vt::COW);
+        caught_up(&mut store);
+        let discontinuities = store.turn_changes().discontinuity_count();
+        {
+            let mut edit = store.edit_server(&mut directory, lives.pin(lifetime).unwrap());
+            assert!(edit.set_ticking(entity(pig), false));
+            {
+                let mut inner = edit.nested();
+                flood(&mut inner, pig, cow);
+                assert!(inner.abort());
+            }
+            assert!(edit.commit().is_some());
+        }
+        assert_eq!(store.turn_changes().discontinuity_count(), discontinuities);
+        let changes = pending(&store);
+        assert!(has(&changes, entity(pig), D::StoreFlags, R::FlagsWrite));
+        assert!(!any_reason(&changes, R::MutGrant));
+        caught_up(&mut store);
+        {
+            let mut edit = store.edit_server(&mut directory, lives.pin(lifetime).unwrap());
+            {
+                let mut inner = edit.nested();
+                flood(&mut inner, pig, cow);
+                assert!(inner.commit().is_some());
+            }
+            assert!(edit.commit().is_some());
+        }
+        assert_eq!(
+            store.turn_changes().discontinuity_count(),
+            discontinuities + 1
+        );
+    }
+
+    #[test]
+    fn admission_and_removal_stamp_bounds_and_ticking_flags_only_when_settled() {
+        let (lives, lifetime, mut store) = level();
+        let mut directory = ServerDirectory::default();
+        caught_up(&mut store);
+        let before = snapshot(&store);
+        {
+            let mut edit = store.edit_server(&mut directory, lives.pin(lifetime).unwrap());
+            edit.spawn(base(9, vt::PIG), ColdBase::new(), at_rest_box(), true)
+                .unwrap();
+            assert!(edit.abort());
+        }
+        assert_eq!(snapshot(&store), before);
+        let pig = {
+            let mut edit = store.edit_server(&mut directory, lives.pin(lifetime).unwrap());
+            let pig = edit
+                .spawn(base(1, vt::PIG), ColdBase::new(), at_rest_box(), true)
+                .unwrap();
+            assert_eq!(snapshot(edit.store()), before);
+            assert!(edit.commit().is_some());
+            pig
+        };
+        assert!(store.revisions().stamp(D::StoreBounds) > before.stamps[1]);
+        assert!(store.revisions().stamp(D::StoreFlags) > before.stamps[2]);
+        let changes = pending(&store);
+        assert!(has(&changes, entity(pig), D::StoreBounds, R::Insert));
+        assert!(has(&changes, entity(pig), D::StoreFlags, R::Insert));
+        caught_up(&mut store);
+        let flags = store.revisions().stamp(D::StoreFlags);
+        let bounds = store.revisions().stamp(D::StoreBounds);
+        let still = store
+            .edit_server_direct(&mut directory, lives.pin(lifetime).unwrap())
+            .spawn(base(2, vt::COW), ColdBase::new(), at_rest_box(), false)
+            .unwrap();
+        assert_eq!(store.revisions().stamp(D::StoreFlags), flags);
+        assert!(store.revisions().stamp(D::StoreBounds) > bounds);
+        assert!(has(
+            &pending(&store),
+            entity(still),
+            D::StoreBounds,
+            R::Insert
+        ));
+        caught_up(&mut store);
+        let before = snapshot(&store);
+        {
+            let mut edit = store.edit_server(&mut directory, lives.pin(lifetime).unwrap());
+            assert!(edit.remove(pig, RemovalReason::Discarded).is_some());
+            assert!(edit.abort());
+        }
+        assert_eq!(snapshot(&store), before);
+        assert!(store.view().is_live(pig));
+        {
+            let mut edit = store.edit_server(&mut directory, lives.pin(lifetime).unwrap());
+            assert!(edit.remove(pig, RemovalReason::Discarded).is_some());
+            assert!(edit.commit().is_some());
+        }
+        let changes = pending(&store);
+        assert!(has(&changes, entity(pig), D::StoreBounds, R::Remove));
+        assert!(has(&changes, entity(pig), D::StoreFlags, R::Remove));
+        caught_up(&mut store);
+        let flags = store.revisions().stamp(D::StoreFlags);
+        assert!(
+            store
+                .edit_server_direct(&mut directory, lives.pin(lifetime).unwrap())
+                .remove(still, RemovalReason::Discarded)
+                .is_some()
+        );
+        assert_eq!(store.revisions().stamp(D::StoreFlags), flags);
+        assert!(has(
+            &pending(&store),
+            entity(still),
+            D::StoreBounds,
+            R::Remove
+        ));
     }
 }

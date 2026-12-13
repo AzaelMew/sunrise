@@ -193,7 +193,7 @@ pub fn collision_boxes_in(
     y: i32,
     z: i32,
 ) -> Vec<Aabb> {
-    let mut scene = CursorSceneCollisions::with_optional_cursor(world, None, collision, None);
+    let mut scene = CursorSceneCollisions::direct(world, collision, None);
     collision_boxes_of(&mut scene, collision, world.block(x, y, z), x, y, z)
 }
 impl MobWorld<'_> {

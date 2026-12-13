@@ -604,8 +604,11 @@ impl<'r> BlockSection<'r> {
         }
     }
     /// Moves the blocks out for a column section and leaves `replacement`, or answers `Fallback` untouched.
-    pub fn take_column_parts(&mut self, replacement: BlockStateId) -> SectionColumnParts {
-        debug_assert!(self.registry.state(replacement).is_some());
+    pub(crate) fn take_column_parts(&mut self, replacement: BlockStateId) -> SectionColumnParts {
+        assert!(
+            self.registry.state(replacement).is_some(),
+            "replacement block state {replacement:?} is not in this section's registry"
+        );
         match &self.storage {
             SectionStorage::Uniform(state) => {
                 let state = state.0;
@@ -627,7 +630,7 @@ impl<'r> BlockSection<'r> {
             SectionStorage::Mixed(_) => SectionColumnParts::Fallback,
         }
     }
-    /// [`take_column_parts`](Self::take_column_parts) as copies, leaving the section as it is.
+    /// The parts `take_column_parts` moves out, as copies, leaving the section as it is.
     pub fn clone_column_parts(&self) -> SectionColumnParts {
         match &self.storage {
             SectionStorage::Uniform(state) => SectionColumnParts::Uniform(state.0),
@@ -1582,6 +1585,29 @@ mod tests {
                 assert_eq!(section.uniform_state(), Some(replacement), "{what}");
                 assert_eq!(section.heap_bytes(), [0, 0], "{what}");
             }
+        }
+    }
+
+    #[test]
+    fn taking_column_parts_refuses_a_replacement_outside_the_registry_untouched() {
+        let registry = benchmark_registry(8);
+        let uniform = BlockSection::uniform(BlockStateId(3), &registry).unwrap();
+        let mut list = BlockSection::uniform(BlockStateId(0), &registry).unwrap();
+        for index in 0..4096 {
+            list.set(index, BlockStateId(index as u32 % 5)).unwrap();
+        }
+        for mut section in [uniform, list] {
+            let mut before = [0u32; 4096];
+            section.fill_states(&mut before);
+            let parts = section.clone_column_parts();
+            let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                section.take_column_parts(BlockStateId(u32::MAX))
+            }));
+            assert!(taken.is_err());
+            let mut after = [0u32; 4096];
+            section.fill_states(&mut after);
+            assert_eq!(after, before);
+            assert_eq!(section.clone_column_parts(), parts);
         }
     }
 
