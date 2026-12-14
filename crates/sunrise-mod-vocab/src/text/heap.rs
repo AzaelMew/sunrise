@@ -26,13 +26,12 @@ fn content_heap_bytes(content: &TextContent) -> usize {
             .capacity()
             .saturating_add(string_heap_bytes(fallback.as_ref()))
             .saturating_add(text_list_heap_bytes(arguments)),
-        TextContent::Selector {
-            pattern,
-            separator,
-        } => pattern
+        TextContent::Selector { pattern, separator } => pattern
             .capacity()
             .saturating_add(boxed_text_opt_heap_bytes(separator.as_deref())),
-        TextContent::Score { name, objective } => name.capacity().saturating_add(objective.capacity()),
+        TextContent::Score { name, objective } => {
+            name.capacity().saturating_add(objective.capacity())
+        }
         TextContent::Nbt {
             path,
             interpret: _, // A flag: it holds no bytes of its own.
@@ -126,9 +125,11 @@ fn text_list_heap_bytes(texts: &Vec<Text>) -> usize {
     texts
         .capacity()
         .saturating_mul(size_of::<Text>())
-        .saturating_add(texts.iter().fold(0, |bytes, text| {
-            bytes.saturating_add(text.heap_bytes())
-        }))
+        .saturating_add(
+            texts
+                .iter()
+                .fold(0, |bytes, text| bytes.saturating_add(text.heap_bytes())),
+        )
 }
 
 fn boxed_text_heap_bytes(text: &Text) -> usize {
@@ -153,14 +154,20 @@ fn tag_heap_bytes(tag: &Tag) -> usize {
         Tag::List(items) => items
             .capacity()
             .saturating_mul(size_of::<Tag>())
-            .saturating_add(items.iter().fold(0, |bytes, item| {
-                bytes.saturating_add(tag_heap_bytes(item))
-            })),
-        Tag::Compound(compound) => compound.iter().fold(compound.storage_bytes(), |bytes, (key, value)| {
-            bytes
-                .saturating_add(key.0.capacity().saturating_mul(size_of::<u16>()))
-                .saturating_add(tag_heap_bytes(value))
-        }),
+            .saturating_add(
+                items
+                    .iter()
+                    .fold(0, |bytes, item| bytes.saturating_add(tag_heap_bytes(item))),
+            ),
+        Tag::Compound(compound) => {
+            compound
+                .iter()
+                .fold(compound.storage_bytes(), |bytes, (key, value)| {
+                    bytes
+                        .saturating_add(key.0.capacity().saturating_mul(size_of::<u16>()))
+                        .saturating_add(tag_heap_bytes(value))
+                })
+        }
         Tag::End
         | Tag::Byte(_)
         | Tag::Short(_)
