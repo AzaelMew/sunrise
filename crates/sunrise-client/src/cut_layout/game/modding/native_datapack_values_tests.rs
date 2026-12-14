@@ -695,7 +695,10 @@ fn datapack_vanilla_values_agree_with_worldgen_and_invalidate_on_reload() {
                 };
                 let _server =
                     crate::game::client_side::remote_client::tests::connect_menu_test(game);
-                game.drain_test_remote_join();
+                // Acknowledging configuration may already have dispatched the join.
+                if !game.client.remote.as_ref().unwrap().joined {
+                    game.drain_test_remote_join();
+                }
                 {
                     let remote = game.client.remote.as_mut().unwrap();
                     remote.logged_in = true;
