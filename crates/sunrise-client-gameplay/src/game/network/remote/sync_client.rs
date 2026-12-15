@@ -670,10 +670,14 @@ impl crate::game::ClientGame<'_> {
         // setValuesFromPositionPacket: setOldPosAndRot gives xRotO the same
         // change, so a relative pitch keeps the model's ease and an absolute
         // one snaps it.
-        if let Some(m) = self.client.player_model.as_mut() {
-            m.previous_head_pitch =
-                position_packet_pitch(m.previous_head_pitch, p.pitch, relative_pitch);
-        }
+        let eased_pitch = self
+            .client
+            .player_model
+            .is_some()
+            .then(|| self.client.replicas.local())
+            .flatten()
+            .and_then(|(local, _)| self.client.replicas.old_living(local))
+            .map(|old| position_packet_pitch(old.pitch, p.pitch, relative_pitch));
         self.ensure_player_model(lp);
         if let Some((local, _)) = self.client.replicas.local() {
             let mut edit = self.client.replica_store.edit();
@@ -689,7 +693,7 @@ impl crate::game::ClientGame<'_> {
             if let Some(pose) = self.client.replicas.live_pose_mut(local) {
                 pose.old_pos = position;
                 pose.old_yaw = yaw;
-                pose.old_pitch = pitch;
+                pose.old_pitch = eased_pitch.unwrap_or(pitch);
                 pose.head_yaw = yaw;
                 pose.old_head_yaw = yaw;
                 pose.codec_base = position;

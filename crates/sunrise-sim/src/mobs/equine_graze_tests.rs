@@ -40,7 +40,14 @@ fn a_grazing_horse_clears_eating_haystack_after_51_ticks_while_a_llama_keeps_it(
                 let mut test_level = crate::health::TestLevel::new(0);
                 let mut events = Vec::new();
                 for tick in 1..=51 {
-                    crate::mobs::ai::tick(&mut m.turn(), w, &mut test_level.level(), &mut events);
+                    let old_pos = m.server_old().pos;
+                    crate::mobs::ai::tick(
+                        &mut m.turn(),
+                        old_pos,
+                        w,
+                        &mut test_level.level(),
+                        &mut events,
+                    );
                     let expected = match tick {
                         50 => 1,
                         51 => after_51,

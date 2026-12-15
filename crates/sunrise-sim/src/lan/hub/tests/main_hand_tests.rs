@@ -1,4 +1,5 @@
 use super::*;
+use crate::lan::entity::{TrackFixture, TrackPhase};
 use sunrise_protocol::{
     entity_data::{Value, serializer},
     packets::configuration::ClientInformation,
@@ -39,7 +40,6 @@ fn players_receive_another_players_initial_main_hand_and_changes() {
         game_time: 0,
         sea_level: 63,
         world: &mut world,
-        entities: &[],
         next_entity: &mut next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],
@@ -65,16 +65,17 @@ fn players_receive_another_players_initial_main_hand_and_changes() {
             .filter(|(index, _, _)| *index == 15)
             .collect::<Vec<_>>()
     };
-    let rest = crate::lan::track::LevelAtRest::assert_at_rest(0).unwrap();
+    let mut fx = TrackFixture::new();
 
     hub.sync_player_state(1, &mut slab);
-    hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
-    if hub.take_drained_dirty(level).contains(&2) {
-        slab.body_parts(hub.guests[1].player)
-            .unwrap()
-            .body
-            .clear_synced_dirty_at_rest(&rest);
-    }
+    hub.track_level_entities(
+        ctx.level,
+        TrackPhase::Scheduled,
+        &fx.keys(),
+        &mut fx,
+        None,
+        &mut slab,
+    );
     assert_eq!(received(), [(15, serializer::HUMANOID_ARM, Value::Id(0))]);
 
     // Update through the play-phase ClientInformation handler. Right is the
@@ -98,13 +99,14 @@ fn players_receive_another_players_initial_main_hand_and_changes() {
             &mut slab,
         );
         hub.sync_player_state(1, &mut slab);
-        hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
-        if hub.take_drained_dirty(level).contains(&2) {
-            slab.body_parts(hub.guests[1].player)
-                .unwrap()
-                .body
-                .clear_synced_dirty_at_rest(&rest);
-        }
+        hub.track_level_entities(
+            ctx.level,
+            TrackPhase::Scheduled,
+            &fx.keys(),
+            &mut fx,
+            None,
+            &mut slab,
+        );
         assert_eq!(received(), expected);
     }
 }

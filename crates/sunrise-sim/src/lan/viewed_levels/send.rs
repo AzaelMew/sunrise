@@ -5,7 +5,8 @@
 //! once nothing of it is left. Its entities go in the tracking pass (`entities`).
 use super::super::{
     PlayerProgress,
-    hub::{Hub, TickCtx, clock_sync::game_time_body, levels::HubLevelId},
+    entity::TrackPhase,
+    hub::{Hub, StorePass, TickCtx, clock_sync::game_time_body, levels::HubLevelId},
     weather,
 };
 use super::view::View;
@@ -152,39 +153,46 @@ impl Hub {
     /// The level pass of a level nobody is in but some player's client views (a `Ticking` area
     /// ticked it, or a view pass): its changes go to the viewers, then its viewed-level sending.
     /// False, and nothing done, while nobody views it.
-    pub fn viewed_pass(&mut self, ctx: &mut TickCtx, players: &mut impl PlayerProgress) -> bool {
-        self.viewed_pass_inner(ctx, None, players)
+    pub fn viewed_pass(
+        &mut self,
+        ctx: &mut TickCtx,
+        phase: TrackPhase,
+        players: &mut impl PlayerProgress,
+    ) -> bool {
+        self.viewed_pass_inner(ctx, None, phase, players)
     }
 
-    /// `viewed_pass` driven directly against `store`'s K9 tracker at rest.
+    /// `viewed_pass` for a store-backed level, driven by its `store` pass: None is an invariant failure that sends nothing.
     pub fn viewed_pass_in_store(
         &mut self,
         ctx: &mut TickCtx,
-        store: &mut crate::store::entity_store::EntityStore<crate::store::occupant::ServerOccupant>,
-        rest: &crate::lan::track::LevelAtRest,
+        store: Option<StorePass<'_, '_>>,
+        phase: TrackPhase,
         players: &mut impl PlayerProgress,
     ) -> bool {
         self.levels[ctx.level].store_backed = true;
-        self.viewed_pass_inner(ctx, Some((store, rest)), players)
+        self.viewed_pass_inner(ctx, store, phase, players)
     }
 
     fn viewed_pass_inner(
         &mut self,
         ctx: &mut TickCtx,
-        store_pass: Option<(
-            &mut crate::store::entity_store::EntityStore<crate::store::occupant::ServerOccupant>,
-            &crate::lan::track::LevelAtRest,
-        )>,
+        store: Option<StorePass<'_, '_>>,
+        phase: TrackPhase,
         players: &mut impl PlayerProgress,
     ) -> bool {
         if !self.viewed_broadcast_in(ctx.level, ctx.world, true) {
             return false;
         }
         self.send_viewed(ctx, &*players);
-        if let Some((store, rest)) = store_pass {
-            self.track_store_level(ctx.level, store, rest, ctx.entities, None, players);
-        } else if !self.levels[ctx.level].is_store_backed() {
-            self.track_level_entities(ctx.level, ctx.entities, None, players);
+        match store {
+            Some(pass) => {
+                self.track_store_level(ctx.level, pass, phase, &ctx.world.chunks, None, players)
+            }
+            None if self.levels[ctx.level].is_store_backed() => {
+                self.missing_store_pass(ctx.level);
+            }
+            None => self.track_level_guests(ctx.level, phase, None, players),
         }
         true
     }

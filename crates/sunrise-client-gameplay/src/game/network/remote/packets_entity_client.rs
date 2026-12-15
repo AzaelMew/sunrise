@@ -171,34 +171,34 @@ impl ClientEntityEffects<'_, '_> {
         let at = bed.and_then(|head| self.game.sleeping_position(self.lp, head));
         if let Some(m) = mob_in_mut(&self.game.client.replicas, self.lp, self.wire) {
             m.extra.ints[1] = code;
-            if bed.is_some() {
-                if let Some(key) = self.game.client.replicas.key_by_wire_i32(self.wire) {
-                    let yaw = self
-                        .game
-                        .client
-                        .replica_store
-                        .view()
-                        .base(key)
-                        .map_or(m.previous_yaw, |base| base.yaw);
-                    let mut edit = self.game.client.replica_store.edit();
-                    if let Some(at) = at {
-                        edit.set_position(ClientOccupant(key), at);
-                    }
-                    if let Some((mut live, _)) = edit.turn_view(key) {
-                        live.set_rotation(yaw, 0.0);
-                    }
-                    edit.commit();
-                    if let Some(pose) = self.game.client.replicas.live_pose_mut(key) {
-                        if let Some(at) = at {
-                            pose.old_pos = at;
-                        }
-                        pose.old_pitch = 0.0;
-                    }
-                }
+            if bed.is_some()
+                && let Some(key) = self.game.client.replicas.key_by_wire_i32(self.wire)
+            {
+                let old = self.game.client.replicas.old_living(key);
+                let yaw = self
+                    .game
+                    .client
+                    .replica_store
+                    .view()
+                    .base(key)
+                    .map(|base| base.yaw)
+                    .or(old.map(|old| old.yaw));
+                let mut edit = self.game.client.replica_store.edit();
                 if let Some(at) = at {
-                    m.previous = at;
+                    edit.set_position(ClientOccupant(key), at);
                 }
-                m.previous_head_pitch = 0.0;
+                if let Some(yaw) = yaw
+                    && let Some((mut live, _)) = edit.turn_view(key)
+                {
+                    live.set_rotation(yaw, 0.0);
+                }
+                edit.commit();
+                if let Some(pose) = self.game.client.replicas.live_pose_mut(key) {
+                    if let Some(at) = at {
+                        pose.old_pos = at;
+                    }
+                    pose.old_pitch = 0.0;
+                }
             }
         }
     }

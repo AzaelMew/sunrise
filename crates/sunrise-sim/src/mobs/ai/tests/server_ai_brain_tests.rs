@@ -106,12 +106,14 @@ fn one_tick(
 ) -> After {
     let mut level = crate::health::TestLevel::new(0);
     let mut events = Vec::new();
+    let old_pos = m.server_old().pos;
     tick(
         &mut MobTurn {
             mob: &mut m,
             base: &mut base,
             synced: &mut synced,
         },
+        old_pos,
         w,
         &mut level.level(),
         &mut events,
@@ -524,12 +526,14 @@ fn a_converted_piglin_takes_no_block_effects_after_its_conversion() {
                 // Walking, and pressed onto the floor so that the move lands it there.
                 base.velocity = Vec3::new(0.3, -0.08, 0.0);
                 m.extra.counter2 = conversion;
+                let old_pos = m.server_old().pos;
                 tick(
                     &mut MobTurn {
                         mob: &mut m,
                         base: &mut base,
                         synced: &mut synced,
                     },
+                    old_pos,
                     &world,
                     &mut level.level(),
                     &mut events,
@@ -579,12 +583,14 @@ fn a_moving_brutes_fight_growl_comes_from_before_travel() {
         m.extra.piglin.activity = Activity::Idle;
         base.velocity = Vec3::new(0.3, 0.0, 0.0);
         let before = [base.position().x, base.position().y, base.position().z];
+        let old_pos = m.server_old().pos;
         tick(
             &mut MobTurn {
                 mob: &mut m,
                 base: &mut base,
                 synced: &mut synced,
             },
+            old_pos,
             &world,
             &mut level.level(),
             &mut events,

@@ -55,12 +55,11 @@ impl crate::game::ClientGame<'_> {
                 if let Some(player) = lp.common.pl.player.as_mut() {
                     player.head_yaw = head;
                 }
-                let model = self
-                    .client
-                    .player_model
+                self.client
+                    .player_model_old
                     .as_mut()
-                    .expect("fixture player model");
-                model.previous_head_pitch = pitch_old;
+                    .expect("fixture player model's old pose")
+                    .pitch = pitch_old;
                 if let Some((local, _)) = self.client.replicas.local() {
                     let mut edit = self.client.replica_store.edit();
                     if let Some((mut live, _)) = edit.turn_view(local) {
@@ -77,18 +76,25 @@ impl crate::game::ClientGame<'_> {
                 boat.previous_yaw = yaw_old;
             }
             _ => {
-                if let Some(m) = key.and_then(|key| lp.common.lv.bodies.mobs.get_mut(key)) {
-                    m.previous_yaw = yaw_old;
-                    m.previous_head_pitch = pitch_old;
+                let Some(key) = key else {
+                    return;
+                };
+                if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
                     m.head_yaw = head;
-                    m.previous_head_yaw = head_old;
-                    if let Some(key) = key {
-                        let mut edit = self.client.replica_store.edit();
-                        if let Some((mut live, _)) = edit.turn_view(key) {
-                            live.set_rotation(yaw, pitch);
-                        }
-                        edit.commit();
+                    let pose = self
+                        .client
+                        .replicas
+                        .live_pose_mut(key)
+                        .expect("fixture mob's live pose");
+                    pose.old_yaw = yaw_old;
+                    pose.old_pitch = pitch_old;
+                    pose.head_yaw = head;
+                    pose.old_head_yaw = head_old;
+                    let mut edit = self.client.replica_store.edit();
+                    if let Some((mut live, _)) = edit.turn_view(key) {
+                        live.set_rotation(yaw, pitch);
                     }
+                    edit.commit();
                 }
             }
         }
@@ -97,11 +103,10 @@ impl crate::game::ClientGame<'_> {
     fn passenger_snapshot(&self, lp: &crate::game::ClientTurn) -> Value {
         let mut out = serde_json::Map::new();
         if let Some(player) = lp.common.pl.player.as_ref() {
-            let model = self
+            let model_old = self
                 .client
-                .player_model
-                .as_ref()
-                .expect("fixture player model");
+                .player_model_old
+                .expect("fixture player model's old pose");
             let model_pitch = self
                 .client
                 .replicas
@@ -117,7 +122,7 @@ impl crate::game::ClientGame<'_> {
                     "xRotO": hex(self.client.rope_rot_old.1),
                     "yHeadRot": hex(player.head_yaw),
                     "modelPitch": hex(model_pitch),
-                    "modelPitchO": hex(model.previous_head_pitch),
+                    "modelPitchO": hex(model_old.pitch),
                 }),
             );
         }
@@ -125,16 +130,17 @@ impl crate::game::ClientGame<'_> {
             let key = self.client.replicas.key_by_wire_i32(id);
             let mob = key.and_then(|key| lp.common.lv.bodies.mobs.get(key));
             let base = key.and_then(|key| self.client.replica_store.view().base(key).copied());
-            if let (Some(m), Some(base)) = (mob, base) {
+            let old = key.and_then(|key| self.client.replicas.old_living(key));
+            if let (Some(m), Some(base), Some(old)) = (mob, base, old) {
                 out.insert(
                     name.into(),
                     json!({
                         "yRot": hex(base.yaw),
-                        "yRotO": hex(m.previous_yaw),
+                        "yRotO": hex(old.yaw),
                         "xRot": hex(base.pitch),
-                        "xRotO": hex(m.previous_head_pitch),
+                        "xRotO": hex(old.pitch),
                         "yHeadRot": hex(m.head_yaw),
-                        "yHeadRotO": hex(m.previous_head_yaw),
+                        "yHeadRotO": hex(old.head_yaw),
                     }),
                 );
             }

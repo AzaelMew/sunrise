@@ -205,14 +205,13 @@ pub(crate) mod tests {
             game.tick_potion_cloud_body(lp, cloud_key).unwrap();
             assert_eq!(lp.common.lv.bodies.clouds.get(cloud_key).unwrap().age, 1);
 
-            let mut states = sunrise_sim::lan::entity::States::default();
-            game.lan_object_states(lp, &mut states, false, 0);
-            let cloud = states
-                .as_slice()
-                .iter()
-                .find(|e| e.id as u32 == id)
-                .unwrap();
-            let entry = cloud.dirty_meta.iter().find(|e| e.index == 10).unwrap();
+            let row = sunrise_sim::lan::track::TrackKey::Entity(sunrise_sim::lan::track::TrackTag { id });
+            let dirty_meta = game
+                .with_lan_live(lp, |live, _| {
+                    sunrise_sim::lan::entity::TrackSource::drain_dirty(live, row).data
+                })
+                .expect("a hub at rest");
+            let entry = dirty_meta.iter().find(|e| e.index == 10).unwrap();
             let Value::Particle(particle) = &entry.value else {
                 panic!("typed cloud was not tracked");
             };

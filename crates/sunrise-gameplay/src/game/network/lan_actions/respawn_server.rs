@@ -889,7 +889,6 @@ impl crate::game::ServerGame<'_> {
         let ctx = TickCtx {
             level: lp.lv.hub_level(),
             world: &mut lp.common.lv.world,
-            entities: &[],
             next_entity: &mut self.server.next_entity,
             game_time: self.common.level_data.game_time,
             spawn: world_spawn,

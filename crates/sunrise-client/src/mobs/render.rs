@@ -3,7 +3,7 @@
 //! scale, and extra layers (sheep wool, spider eyes, drowned/stray outer
 //! layers, villager overlays, collars...).
 use super::{
-    Mob, MobSyncedRef, ModelNormals, Part, Species,
+    Mob, MobSyncedRef, ModelNormals, OldLiving, Part, Species,
     anim::{self, Poses},
     living::wrap,
     skin::Paint,
@@ -55,6 +55,8 @@ pub trait RenderDataSource {
     fn riding(&self, _id: u32) -> Riding {
         Riding::default()
     }
+    /// `EntityRenderer.getRenderOffset` of `m` this frame, sampled once and shared by its model, shadow and flames.
+    fn render_offset(&self, m: &Mob, base: &EntityBase, alpha: f32) -> glam::DVec3;
     fn synced_flags(&self, _id: u32) -> super::cem_anim::SyncedFlags {
         super::cem_anim::SyncedFlags::default()
     }
@@ -122,6 +124,7 @@ pub trait ModelPosed {
         &self,
         mob: &Mob,
         base: &EntityBase,
+        old: OldLiving,
         synced: MobSyncedRef<'_>,
         partial: f32,
         camera: Option<glam::DVec3>,
@@ -154,6 +157,7 @@ pub fn native_living_model_posed(
 fn model_posed(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     partial: f32,
     camera: Option<glam::DVec3>,
@@ -181,6 +185,7 @@ fn model_posed(
     observer.posed(
         m,
         base,
+        old,
         synced,
         partial,
         camera,
@@ -1135,16 +1140,25 @@ impl Layer {
     }
 }
 /// Camera-relative entity root translation (`EntityRenderDispatcher.submit`), rounded to `f32`.
-pub fn origin_transform(m: &Mob, base: &EntityBase, alpha: f32, camera: glam::DVec3) -> glam::Mat4 {
+pub fn origin_transform(
+    base: &EntityBase,
+    old: OldLiving,
+    alpha: f32,
+    camera: glam::DVec3,
+    offset: glam::DVec3,
+) -> glam::Mat4 {
     let a = f64::from(alpha);
     let p = glam::DVec3::new(
-        m.previous.x + (base.position().x - m.previous.x) * a,
-        m.previous.y + (base.position().y - m.previous.y) * a,
-        m.previous.z + (base.position().z - m.previous.z) * a,
+        old.pos.x + (base.position().x - old.pos.x) * a,
+        old.pos.y + (base.position().y - old.pos.y) * a,
+        old.pos.z + (base.position().z - old.pos.z) * a,
     ) - camera
-        + enderman_render_offset(m, base, alpha)
-        + super::shulker::render_offset(m, base, alpha);
+        + offset;
     glam::Mat4::from_translation(p.as_vec3())
+}
+/// `EntityRenderer.getRenderOffset`'s one sampler (creepy enderman jitter, shulker peek); only a frame's offset owner calls it.
+pub fn sample_render_offset(m: &Mob, base: &EntityBase, alpha: f32) -> glam::DVec3 {
+    enderman_render_offset(m, base, alpha) + super::shulker::render_offset(m, base, alpha)
 }
 
 /// Root poses for an invisible illusioner's four mirror images: first rounds the camera-relative
@@ -1153,10 +1167,12 @@ pub fn origin_transform(m: &Mob, base: &EntityBase, alpha: f32, camera: glam::DV
 pub fn illusioner_mirror_origins(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     alpha: f32,
     camera: glam::DVec3,
+    offset: glam::DVec3,
 ) -> [glam::Mat4; super::illusioner::COPIES] {
-    let origin = origin_transform(m, base, alpha, camera);
+    let origin = origin_transform(base, old, alpha, camera, offset);
     super::illusioner::mirror_offsets(m, base, alpha).map(|off| {
         origin
             * glam::Mat4::from_translation(glam::Vec3::new(
@@ -1171,30 +1187,34 @@ pub fn illusioner_mirror_origins(
 fn drawn_state(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     data: &dyn RenderDataSource,
 ) -> anim::State<'static> {
     let riding = data.riding(base.id.get());
-    anim::state(m, base, synced, riding.vehicle, riding.ridden, alpha)
+    anim::state(m, base, synced, riding.vehicle, riding.ridden, alpha, old)
 }
 
 /// The mob's root transform (LivingEntityRenderer.submit + setupRotations).
 pub fn base_transform(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     riding: Riding,
     alpha: f32,
     camera: glam::DVec3,
+    offset: glam::DVec3,
 ) -> glam::Mat4 {
     base_transform_at(
         m,
         base,
+        old,
         synced,
         riding,
         alpha,
-        origin_transform(m, base, alpha, camera),
+        origin_transform(base, old, alpha, camera, offset),
     )
 }
 /// `EndermanRenderer.getRenderOffset`: a creepy (angry) enderman is moved by
@@ -1220,12 +1240,13 @@ fn enderman_render_offset(m: &Mob, base: &EntityBase, alpha: f32) -> glam::DVec3
 pub fn base_transform_at(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     riding: Riding,
     alpha: f32,
     origin: glam::Mat4,
 ) -> glam::Mat4 {
-    let mut body = anim::body_rot(m, riding.vehicle, alpha);
+    let mut body = anim::body_rot(m, riding.vehicle, alpha, old);
     if shaking(m, synced) {
         // LivingEntityRenderer.setupRotations: a rapid wobble.
         let ticks = (base.tick_count as f32 + alpha).floor();
@@ -1285,7 +1306,7 @@ pub fn base_transform_at(
         root *= glam::Mat4::from_rotation_z(f * flip_degrees(m).to_radians());
     } else if synced.auto_spin_attack() {
         // Riptide: lying along the look direction, spinning 75 degrees a tick.
-        let pitch = m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * alpha;
+        let pitch = old.pitch + (base.pitch - old.pitch) * alpha;
         root *= glam::Mat4::from_rotation_x((-90.0 - pitch).to_radians())
             * glam::Mat4::from_rotation_y(((base.tick_count as f32 + alpha) * -75.0).to_radians());
     } else if anim::upside_down(synced) && m.pose() != mod_api::Pose::Sleeping {
@@ -1298,7 +1319,7 @@ pub fn base_transform_at(
     // IronGolemRenderer.setupRotations, after LivingEntityRenderer's: the body
     // tilts side to side while it walks.
     if m.species() == Species::IronGolem {
-        let s = anim::state(m, base, synced, riding.vehicle, riding.ridden, alpha);
+        let s = anim::state(m, base, synced, riding.vehicle, riding.ridden, alpha, old);
         if s.speed >= 0.01 {
             let wp = s.pos + 6.0;
             let triangle_wave = ((wp % 13.0 - 6.5).abs() - 3.25) / 3.25;
@@ -1309,11 +1330,11 @@ pub fn base_transform_at(
     if synced.fall_flying() {
         let ticks = m.extra.fall_fly_ticks as f32 + alpha;
         let scale = (ticks * ticks / 100.0).min(1.0);
-        let pitch = m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * alpha;
+        let pitch = old.pitch + (base.pitch - old.pitch) * alpha;
         if !synced.auto_spin_attack() {
             root *= glam::Mat4::from_rotation_x((scale * (-90.0 - pitch)).to_radians());
         }
-        let yaw = m.previous_head_yaw + wrap(m.head_yaw - m.previous_head_yaw) * alpha;
+        let yaw = old.head_yaw + wrap(m.head_yaw - old.head_yaw) * alpha;
         let (look_x, look_z) = (-(yaw.to_radians()).msin(), (yaw.to_radians()).mcos());
         let v = m
             .extra
@@ -1336,7 +1357,7 @@ pub fn base_transform_at(
         // the middle of the box while swimming.
         let amount = m.extra.swim.amount(alpha);
         if amount > 0.0 {
-            let pitch = m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * alpha;
+            let pitch = old.pitch + (base.pitch - old.pitch) * alpha;
             let middle = glam::Vec3::new(0.0, m.height() / 2.0, 0.0);
             root *= glam::Mat4::from_translation(middle)
                 * glam::Mat4::from_rotation_x((amount * (-10.0 - pitch)).to_radians())
@@ -1346,7 +1367,7 @@ pub fn base_transform_at(
         // AvatarRenderer.setupRotations: tip forward with the swim amount,
         // following the pitch in water, then lie along the swimming box.
         let amount = m.extra.swim.amount(alpha);
-        let pitch = m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * alpha;
+        let pitch = old.pitch + (base.pitch - old.pitch) * alpha;
         let target = if m.extra.swim.in_water {
             -90.0 - pitch
         } else {
@@ -1357,7 +1378,7 @@ pub fn base_transform_at(
             root *= glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.0, 0.3));
         }
     }
-    root *= species_rotations(m, base, alpha);
+    root *= species_rotations(m, base, old, alpha);
     root *= glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0));
     root *= species_scale(m, alpha);
     root * glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.501, 0.0))
@@ -1400,19 +1421,19 @@ fn flip_degrees(m: &Mob) -> f32 {
         _ => 90.0,
     }
 }
-fn species_rotations(m: &Mob, base: &EntityBase, alpha: f32) -> glam::Mat4 {
+fn species_rotations(m: &Mob, base: &EntityBase, old: OldLiving, alpha: f32) -> glam::Mat4 {
     match m.species() {
         Species::Cat => super::tame::cat_rotations(m, alpha),
-        Species::Panda => super::panda::rotations(m, base, alpha),
+        Species::Panda => super::panda::rotations(m, base, alpha, old),
         Species::Shulker => super::shulker::rotations(m),
         // FoxRenderer.setupRotations: the body follows a pounce's pitch.
         Species::Fox if super::fox::flag(m, super::fox::POUNCING | super::fox::FACEPLANTED) => {
-            let pitch = m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * alpha;
+            let pitch = old.pitch + (base.pitch - old.pitch) * alpha;
             glam::Mat4::from_rotation_x((-pitch).to_radians())
         }
         // PhantomRenderer.setupRotations: the body follows its pitch.
         Species::Phantom => {
-            let pitch = m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * alpha;
+            let pitch = old.pitch + (base.pitch - old.pitch) * alpha;
             glam::Mat4::from_rotation_x(pitch.to_radians())
         }
         _ => glam::Mat4::IDENTITY,
@@ -1738,6 +1759,7 @@ pub fn put(
 pub fn render(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
@@ -1746,7 +1768,19 @@ pub fn render(
     data: &dyn RenderDataSource,
     out: &mut Vec<Vertex>,
 ) {
-    render_with(m, base, synced, alpha, camera, atlas, light, data, &[], out);
+    render_with(
+        m,
+        base,
+        old,
+        synced,
+        alpha,
+        camera,
+        atlas,
+        light,
+        data,
+        &[],
+        out,
+    );
 }
 /// `render` plus extra layers posed like the body (`HumanoidArmorLayer`:
 /// the armour model's parts copy the body's): (model, texture rect, colour,
@@ -1755,6 +1789,7 @@ pub fn render(
 pub fn render_with(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
@@ -1767,6 +1802,7 @@ pub fn render_with(
     render_with_frame(
         m,
         base,
+        old,
         synced,
         alpha,
         camera,
@@ -1853,6 +1889,7 @@ impl<'a> FrameDraw<'a> {
 pub fn render_with_frame(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
@@ -1868,14 +1905,30 @@ pub fn render_with_frame(
     // an illusioner shows its four mirror images instead.
     if synced.invisible() {
         if m.species() == Species::Illusioner {
-            let bases = illusioner_mirror_origins(m, base, alpha, camera)
-                .into_iter()
-                .map(|origin| {
-                    base_transform_at(m, base, synced, data.riding(base.id.get()), alpha, origin)
-                });
+            let bases = illusioner_mirror_origins(
+                m,
+                base,
+                old,
+                alpha,
+                camera,
+                data.render_offset(m, base, alpha),
+            )
+            .into_iter()
+            .map(|origin| {
+                base_transform_at(
+                    m,
+                    base,
+                    old,
+                    synced,
+                    data.riding(base.id.get()),
+                    alpha,
+                    origin,
+                )
+            });
             render_visible(
                 m,
                 base,
+                old,
                 synced,
                 alpha,
                 Some(camera),
@@ -1898,16 +1951,19 @@ pub fn render_with_frame(
     render_visible(
         m,
         base,
+        old,
         synced,
         alpha,
         Some(camera),
         [base_transform(
             m,
             base,
+            old,
             synced,
             data.riding(base.id.get()),
             alpha,
             camera,
+            data.render_offset(m, base, alpha),
         )],
         atlas,
         light,
@@ -1926,6 +1982,7 @@ pub fn render_with_frame(
 pub fn render_skinned(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
@@ -1940,6 +1997,7 @@ pub fn render_skinned(
         render_with_frame(
             m,
             base,
+            old,
             synced,
             alpha,
             camera,
@@ -1955,16 +2013,19 @@ pub fn render_skinned(
     render_visible(
         m,
         base,
+        old,
         synced,
         alpha,
         Some(camera),
         [base_transform(
             m,
             base,
+            old,
             synced,
             data.riding(base.id.get()),
             alpha,
             camera,
+            data.render_offset(m, base, alpha),
         )],
         atlas,
         light,
@@ -1984,6 +2045,7 @@ pub fn render_skinned(
 pub fn cape(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     root: glam::Mat4,
@@ -1996,16 +2058,16 @@ pub fn cape(
     let Some(model) = tables.models.layer(&m.kind.id, "player#cape") else {
         return;
     };
-    let s = drawn_state(m, base, synced, alpha, data).drawn_from(m, base, synced, &data);
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
     let mut poses = Poses::new(model);
     anim::setup(m, base, synced, &s, &mut poses, &tables.data.animations);
     let a = f64::from(alpha);
     let at = [
-        m.previous.x + (base.position().x - m.previous.x) * a,
-        m.previous.y + (base.position().y - m.previous.y) * a,
-        m.previous.z + (base.position().z - m.previous.z) * a,
+        old.pos.x + (base.position().x - old.pos.x) * a,
+        old.pos.y + (base.position().y - old.pos.y) * a,
+        old.pos.z + (base.position().z - old.pos.z) * a,
     ];
-    let body = anim::body_rot(m, data.riding(base.id.get()).vehicle, alpha);
+    let body = anim::body_rot(m, data.riding(base.id.get()).vehicle, alpha, old);
     // LivingEntityRenderState.fallFlyingScale.
     let ticks = m.extra.fall_fly_ticks as f32 + alpha;
     let gliding = (ticks * ticks / 100.0).clamp(0.0, 1.0);
@@ -2029,6 +2091,7 @@ pub fn cape(
 pub fn ears(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     root: glam::Mat4,
@@ -2044,7 +2107,7 @@ pub fn ears(
     let Some(model) = tables.models.layer(&m.kind.id, "player#ears") else {
         return;
     };
-    let s = drawn_state(m, base, synced, alpha, data).drawn_from(m, base, synced, &data);
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
     let mut poses = Poses::new(model);
     anim::setup(m, base, synced, &s, &mut poses, &tables.data.animations);
     // LivingEntityRenderer.getOverlayCoords(state, 0.0F).
@@ -2105,6 +2168,7 @@ fn snap_to_face(value: f32) -> f32 {
 pub fn stuck_in_body(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     id: i32,
     alpha: f32,
@@ -2125,8 +2189,17 @@ pub fn stuck_in_body(
     let Some(visuals) = tables.models.get(&m.kind.id) else {
         return;
     };
-    let root = base_transform(m, base, synced, data.riding(base.id.get()), alpha, camera);
-    let s = drawn_state(m, base, synced, alpha, data).drawn_from(m, base, synced, &data);
+    let root = base_transform(
+        m,
+        base,
+        old,
+        synced,
+        data.riding(base.id.get()),
+        alpha,
+        camera,
+        data.render_offset(m, base, alpha),
+    );
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
     let (model_key, _) = body_with_variants(m, synced, visuals, data.variants());
     let model = visuals.layer(&model_key).unwrap_or(&visuals.model);
     let mut poses = Poses::new(model);
@@ -2183,6 +2256,7 @@ pub fn stuck_in_body(
 pub fn shoulder_parrot(
     avatar: &Mob,
     avatar_base: &EntityBase,
+    avatar_old: OldLiving,
     synced: MobSyncedRef<'_>,
     riding: Riding,
     parrot: &ClientMobVisuals,
@@ -2207,6 +2281,7 @@ pub fn shoulder_parrot(
             riding.vehicle,
             riding.ridden,
             alpha,
+            avatar_old,
         )
     };
     let mut poses = Poses::new(model);
@@ -2242,6 +2317,7 @@ fn shoulder_parrot_texture(variant: i32) -> String {
 pub fn render_layers(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
@@ -2252,10 +2328,20 @@ pub fn render_layers(
     frame: &mut FrameDraw<'_>,
     out: &mut Vec<Vertex>,
 ) {
-    let root = base_transform(m, base, synced, data.riding(base.id.get()), alpha, camera);
+    let root = base_transform(
+        m,
+        base,
+        old,
+        synced,
+        data.riding(base.id.get()),
+        alpha,
+        camera,
+        data.render_offset(m, base, alpha),
+    );
     render_visible(
         m,
         base,
+        old,
         synced,
         alpha,
         Some(camera),
@@ -2275,6 +2361,7 @@ pub fn render_layers(
 pub fn render_posed(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     origin: glam::Mat4,
@@ -2283,10 +2370,19 @@ pub fn render_posed(
     data: &dyn RenderDataSource,
     out: &mut Vec<Vertex>,
 ) {
-    let root = base_transform_at(m, base, synced, data.riding(base.id.get()), alpha, origin);
+    let root = base_transform_at(
+        m,
+        base,
+        old,
+        synced,
+        data.riding(base.id.get()),
+        alpha,
+        origin,
+    );
     render_visible(
         m,
         base,
+        old,
         synced,
         alpha,
         None,
@@ -2394,6 +2490,7 @@ fn paints_with_jem(layers: &[Layer], i: usize, body: [&str; 2]) -> bool {
 fn posed_body(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     data: &dyn RenderDataSource,
@@ -2401,7 +2498,7 @@ fn posed_body(
 ) -> Option<PosedBody> {
     let tables = data.mob_tables();
     let visuals = tables.models.get(&m.kind.id)?;
-    let s = drawn_state(m, base, synced, alpha, data).drawn_from(m, base, synced, &data);
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
     let (model_key, _) = body_with_variants(m, synced, visuals, data.variants());
     let custom = tables
         .data
@@ -2480,6 +2577,7 @@ pub fn stock_item_layers(
 pub fn render_extra_layers(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
@@ -2496,8 +2594,17 @@ pub fn render_extra_layers(
     else {
         return;
     };
-    let root = base_transform(m, base, synced, data.riding(base.id.get()), alpha, camera);
-    let s = drawn_state(m, base, synced, alpha, data).drawn_from(m, base, synced, &data);
+    let root = base_transform(
+        m,
+        base,
+        old,
+        synced,
+        data.riding(base.id.get()),
+        alpha,
+        camera,
+        data.render_offset(m, base, alpha),
+    );
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
     let mut poses = Poses::pooled();
     poses.reset(body.model());
     anim::setup(m, base, synced, &s, &mut poses, &data.mob_data().animations);
@@ -2518,6 +2625,7 @@ pub fn render_extra_layers(
     model_posed(
         m,
         base,
+        old,
         synced,
         alpha,
         Some(camera),
@@ -2561,6 +2669,7 @@ pub struct LayerFrame {
 pub fn render_equipment_layers(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     frame: LayerFrame,
     atlas: Atlas,
@@ -2581,8 +2690,17 @@ pub fn render_equipment_layers(
     else {
         return;
     };
-    let root = base_transform(m, base, synced, data.riding(base.id.get()), alpha, camera);
-    let s = drawn_state(m, base, synced, alpha, data).drawn_from(m, base, synced, &data);
+    let root = base_transform(
+        m,
+        base,
+        old,
+        synced,
+        data.riding(base.id.get()),
+        alpha,
+        camera,
+        data.render_offset(m, base, alpha),
+    );
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
     let cem = &body.cem;
     let body_model = body.model();
     let random = data
@@ -2645,6 +2763,7 @@ pub fn render_equipment_layers(
     model_posed(
         m,
         base,
+        old,
         synced,
         alpha,
         Some(camera),
@@ -2716,6 +2835,7 @@ pub fn render_equipment_layers(
                 model_posed(
                     m,
                     base,
+                    old,
                     synced,
                     alpha,
                     Some(camera),
@@ -2769,6 +2889,7 @@ pub fn render_equipment_layers(
 fn render_visible(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: Option<glam::DVec3>,
@@ -2810,6 +2931,7 @@ fn render_visible(
         render_selected(
             m,
             base,
+            old,
             synced,
             alpha,
             camera,
@@ -2845,6 +2967,7 @@ fn render_visible(
 fn render_selected(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: Option<glam::DVec3>,
@@ -2866,7 +2989,7 @@ fn render_selected(
     let equipment = data.equipment_layers(m, synced);
     let extra = if layers_shown(m) { extra } else { &[] };
     let overlay = u32::from(red_overlay(m));
-    let s = drawn_state(m, base, synced, alpha, data).drawn_from(m, base, synced, &data);
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
     let cem = &body.cem;
     let body_model = body.model();
     // OptiFine random textures and ETF blinking: the sprite a texture draws with instead, when
@@ -2922,6 +3045,7 @@ fn render_selected(
     model_posed(
         m,
         base,
+        old,
         synced,
         alpha,
         camera,
@@ -3143,6 +3267,7 @@ fn render_selected(
                 model_posed(
                     m,
                     base,
+                    old,
                     synced,
                     alpha,
                     camera,
@@ -3262,6 +3387,7 @@ fn render_selected(
         model_posed(
             m,
             base,
+            old,
             synced,
             alpha,
             camera,
@@ -3315,11 +3441,13 @@ fn energy_swirl(
 pub fn render_single(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     riding: Riding,
     models: &ClientMobModels,
     alpha: f32,
     camera: glam::DVec3,
+    offset: glam::DVec3,
     uv: [f32; 4],
     light: u32,
     out: &mut Vec<Vertex>,
@@ -3327,9 +3455,9 @@ pub fn render_single(
     let Some(visuals) = models.get(&m.kind.id) else {
         return;
     };
-    let root = base_transform(m, base, synced, riding, alpha, camera);
+    let root = base_transform(m, base, old, synced, riding, alpha, camera, offset);
     let overlay = body_overlay(m, alpha);
-    let s = anim::state(m, base, synced, riding.vehicle, riding.ridden, alpha);
+    let s = anim::state(m, base, synced, riding.vehicle, riding.ridden, alpha, old);
     let model = &visuals.model;
     let mut poses = Poses::new(model);
     anim::setup(
@@ -3541,6 +3669,7 @@ fn item_from_hand(mut t: glam::Mat4, m: &Mob, left: bool) -> glam::Mat4 {
 pub fn part_transforms_at(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     origins: &[glam::Mat4],
@@ -3549,12 +3678,20 @@ pub fn part_transforms_at(
     out: &mut [glam::Mat4],
 ) -> usize {
     let mut poses = Poses::pooled();
-    let Some(body) = posed_body(m, base, synced, alpha, data, &mut poses) else {
+    let Some(body) = posed_body(m, base, old, synced, alpha, data, &mut poses) else {
         return 0;
     };
     let mut written = 0;
     for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-        let root = base_transform_at(m, base, synced, data.riding(base.id.get()), alpha, origin);
+        let root = base_transform_at(
+            m,
+            base,
+            old,
+            synced,
+            data.riding(base.id.get()),
+            alpha,
+            origin,
+        );
         let Some(t) = part_matrix(&body.model, root, &poses, part, 0.0) else {
             return 0;
         };
@@ -3569,6 +3706,7 @@ pub fn part_transforms_at(
 pub fn part_transform(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
@@ -3576,8 +3714,8 @@ pub fn part_transform(
     part: &str,
 ) -> Option<glam::Mat4> {
     let mut out = [glam::Mat4::IDENTITY; 1];
-    let origin = origin_transform(m, base, alpha, camera);
-    (part_transforms_at(m, base, synced, alpha, &[origin], data, part, &mut out) == 1)
+    let origin = origin_transform(base, old, alpha, camera, data.render_offset(m, base, alpha));
+    (part_transforms_at(m, base, old, synced, alpha, &[origin], data, part, &mut out) == 1)
         .then_some(out[0])
 }
 /// `PlayerItemInHandLayer.renderItemHeldToEye` up to the item: the root and
@@ -3586,6 +3724,7 @@ pub fn part_transform(
 pub fn held_to_eye_matrix(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
@@ -3593,9 +3732,18 @@ pub fn held_to_eye_matrix(
     left: bool,
 ) -> Option<glam::Mat4> {
     use glam::{Mat4, Vec3};
-    let root = base_transform(m, base, synced, data.riding(base.id.get()), alpha, camera);
+    let root = base_transform(
+        m,
+        base,
+        old,
+        synced,
+        data.riding(base.id.get()),
+        alpha,
+        camera,
+        data.render_offset(m, base, alpha),
+    );
     let mut poses = Poses::pooled();
-    let body = posed_body(m, base, synced, alpha, data, &mut poses)?;
+    let body = posed_body(m, base, old, synced, alpha, data, &mut poses)?;
     let pitch =
         poses.get("head")[3].clamp(-std::f32::consts::FRAC_PI_6, std::f32::consts::FRAC_PI_2);
     poses.xrot("head", pitch);
@@ -3614,6 +3762,7 @@ pub fn held_to_eye_matrix(
 fn fox_item_transform_at(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     origin: glam::Mat4,
@@ -3621,13 +3770,20 @@ fn fox_item_transform_at(
     poses: &mut Poses,
 ) -> Option<glam::Mat4> {
     use glam::{Mat4, Vec3};
-    let s = drawn_state(m, base, synced, alpha, data).drawn_from(m, base, synced, &data);
-    let body = posed_body(m, base, synced, alpha, data, poses)?;
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
+    let body = posed_body(m, base, old, synced, alpha, data, poses)?;
     let head = *poses.get("head");
     let fox = super::fox::pose(m, base, alpha);
     let baby = m.is_baby();
-    let mut t = base_transform_at(m, base, synced, data.riding(base.id.get()), alpha, origin)
-        * Mat4::from_translation(Vec3::new(head[0], head[1], head[2]) / 16.0);
+    let mut t = base_transform_at(
+        m,
+        base,
+        old,
+        synced,
+        data.riding(base.id.get()),
+        alpha,
+        origin,
+    ) * Mat4::from_translation(Vec3::new(head[0], head[1], head[2]) / 16.0);
     if baby {
         t *= Mat4::from_scale(Vec3::splat(0.75));
     }
@@ -3698,6 +3854,7 @@ fn held_item_anchor(m: &Mob) -> HeldItemAnchor {
 pub fn held_item_transforms_at(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     origins: &[glam::Mat4],
@@ -3714,8 +3871,15 @@ pub fn held_item_transforms_at(
         };
         let mut written = 0;
         for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-            *dst = base_transform_at(m, base, synced, data.riding(base.id.get()), alpha, origin)
-                * offset;
+            *dst = base_transform_at(
+                m,
+                base,
+                old,
+                synced,
+                data.riding(base.id.get()),
+                alpha,
+                origin,
+            ) * offset;
             written += 1;
         }
         return written;
@@ -3727,7 +3891,8 @@ pub fn held_item_transforms_at(
         }
         let mut written = 0;
         for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-            let Some(t) = fox_item_transform_at(m, base, synced, alpha, origin, data, poses) else {
+            let Some(t) = fox_item_transform_at(m, base, old, synced, alpha, origin, data, poses)
+            else {
                 return 0;
             };
             *dst = t;
@@ -3741,7 +3906,7 @@ pub fn held_item_transforms_at(
         if left {
             return 0;
         }
-        let pitch = drawn_state(m, base, synced, alpha, data)
+        let pitch = drawn_state(m, base, old, synced, alpha, data)
             .drawn_from(m, base, synced, &data)
             .x_rot;
         let percent = pitch.abs() / 60.0;
@@ -3753,8 +3918,15 @@ pub fn held_item_transforms_at(
         let shift = glam::Mat4::from_translation(offset);
         let mut written = 0;
         for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-            *dst = base_transform_at(m, base, synced, data.riding(base.id.get()), alpha, origin)
-                * shift;
+            *dst = base_transform_at(
+                m,
+                base,
+                old,
+                synced,
+                data.riding(base.id.get()),
+                alpha,
+                origin,
+            ) * shift;
             written += 1;
         }
         return written;
@@ -3762,8 +3934,8 @@ pub fn held_item_transforms_at(
     if !super::illager::shows_item(m, synced) {
         return 0;
     }
-    let s = drawn_state(m, base, synced, alpha, data).drawn_from(m, base, synced, &data);
-    let Some(body) = posed_body(m, base, synced, alpha, data, poses) else {
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
+    let Some(body) = posed_body(m, base, old, synced, alpha, data, poses) else {
         return 0;
     };
     // WitchItemLayer.applyTranslation: a potion is held at the nose, any other
@@ -3778,8 +3950,15 @@ pub fn held_item_transforms_at(
         let potion = super::witch::holds_potion(item);
         let mut written = 0;
         for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-            let root =
-                base_transform_at(m, base, synced, data.riding(base.id.get()), alpha, origin);
+            let root = base_transform_at(
+                m,
+                base,
+                old,
+                synced,
+                data.riding(base.id.get()),
+                alpha,
+                origin,
+            );
             let t = if potion {
                 let Some(nose) = part_matrix(&body.model, root, poses, "nose", 0.0) else {
                     return 0;
@@ -3808,8 +3987,15 @@ pub fn held_item_transforms_at(
         }
         let mut written = 0;
         for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-            let root =
-                base_transform_at(m, base, synced, data.riding(base.id.get()), alpha, origin);
+            let root = base_transform_at(
+                m,
+                base,
+                old,
+                synced,
+                data.riding(base.id.get()),
+                alpha,
+                origin,
+            );
             let Some(t) = crossed_arms_matrix(&body.model, root, poses) else {
                 return 0;
             };
@@ -3851,7 +4037,15 @@ pub fn held_item_transforms_at(
         });
     let mut written = 0;
     for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-        let root = base_transform_at(m, base, synced, data.riding(base.id.get()), alpha, origin);
+        let root = base_transform_at(
+            m,
+            base,
+            old,
+            synced,
+            data.riding(base.id.get()),
+            alpha,
+            origin,
+        );
         let Some(mut t) = hand_base(m, &body.model, root, poses, body.anchors(), left) else {
             return 0;
         };
@@ -3873,6 +4067,7 @@ pub fn held_item_transforms_at(
 pub fn held_item_transform(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
@@ -3880,11 +4075,11 @@ pub fn held_item_transform(
     left: bool,
 ) -> Option<glam::Mat4> {
     let mut out = [glam::Mat4::IDENTITY; 1];
-    let origin = origin_transform(m, base, alpha, camera);
+    let origin = origin_transform(base, old, alpha, camera, data.render_offset(m, base, alpha));
     let mut poses = Poses::pooled();
     let origins = [origin];
     (held_item_transforms_at(
-        m, base, synced, alpha, &origins, data, left, &mut poses, &mut out,
+        m, base, old, synced, alpha, &origins, data, left, &mut poses, &mut out,
     ) == 1)
         .then_some(out[0])
 }
@@ -3919,7 +4114,7 @@ fn render_test_base_at(m: &Mob, id: u32, at: sunrise_core::geometry::Vec3) -> En
     let id = mod_api::EntityId::new(id).expect("a test mob's id is not zero");
     let max_air = sunrise_sim::store::base::DEFAULT_MAX_AIR;
     let mut base = EntityBase::new(id, m.kind.type_key, [0; 4], at, max_air);
-    base.yaw = m.previous_yaw;
+    base.yaw = m.server_old().yaw;
     base
 }
 
@@ -4005,6 +4200,7 @@ mod tests {
             render_with_frame(
                 &mob,
                 &mob_base,
+                mob.server_old(),
                 synced.read(),
                 0.5,
                 glam::DVec3::ZERO,
@@ -4175,6 +4371,7 @@ mod tests {
             base_transform_at(
                 m,
                 base,
+                m.server_old(),
                 work.read(),
                 Riding::default(),
                 alpha,
@@ -4323,6 +4520,7 @@ mod tests {
                     render_posed(
                         &mob,
                         &mob_base,
+                        mob.server_old(),
                         synced.read(),
                         0.5,
                         glam::Mat4::IDENTITY,
@@ -4335,6 +4533,7 @@ mod tests {
                     render(
                         &mob,
                         &mob_base,
+                        mob.server_old(),
                         synced.read(),
                         0.5,
                         glam::DVec3::ZERO,
@@ -4360,6 +4559,7 @@ mod tests {
             render(
                 &mob,
                 &mob_base,
+                mob.server_old(),
                 synced.read(),
                 0.5,
                 glam::DVec3::ZERO,
@@ -4410,6 +4610,7 @@ mod tests {
             render(
                 &mob,
                 &mob_base,
+                mob.server_old(),
                 render_test_synced(&mob).read(),
                 0.5,
                 glam::DVec3::ZERO,
@@ -4451,6 +4652,7 @@ mod tests {
             let t = held_item_transform(
                 &mob,
                 &mob_base,
+                mob.server_old(),
                 render_test_synced(&mob).read(),
                 0.5,
                 glam::DVec3::ZERO,
@@ -4498,6 +4700,7 @@ mod tests {
                 held_item_transform(
                     mob,
                     &mob_base,
+                    mob.server_old(),
                     render_test_synced(mob).read(),
                     1.0,
                     glam::DVec3::ZERO,
@@ -4531,9 +4734,11 @@ mod tests {
             let origin = base_transform(
                 &mob,
                 &mob_base,
+                mob.server_old(),
                 render_test_synced(&mob).read(),
                 Riding::default(),
                 1.0,
+                glam::DVec3::ZERO,
                 glam::DVec3::ZERO,
             )
             .transform_point3(glam::Vec3::ZERO);
@@ -4596,6 +4801,7 @@ mod tests {
             render_with(
                 &mob,
                 &mob_base,
+                mob.server_old(),
                 render_test_synced(&mob).read(),
                 0.5,
                 glam::DVec3::ZERO,
@@ -4893,7 +5099,7 @@ mod scroll_tests {
                     8.0 + 2.0 * f64::from(row),
                 );
                 let mut m = Mob::new(kinds[i as usize % 8].clone(), 180.0);
-                m.previous = at;
+                m.set_server_old_pos(at);
                 let mut base = render_test_base_at(&m, i + 1, at);
                 base.tick_count = i;
                 let work = render_test_synced(&m);
@@ -4917,6 +5123,7 @@ mod scroll_tests {
                 render_with(
                     m,
                     base,
+                    m.server_old(),
                     work.read(),
                     0.5,
                     camera,
@@ -4968,7 +5175,7 @@ mod scroll_tests {
                     m,
                     base,
                     work.read(),
-                    &anim::state(m, base, work.read(), None, false, 0.5),
+                    &anim::state(m, base, work.read(), None, false, 0.5, m.server_old()),
                     &mut poses,
                     &client_data.animations,
                 );
@@ -4983,7 +5190,7 @@ mod scroll_tests {
                     m,
                     base,
                     work.read(),
-                    &anim::state(m, base, work.read(), None, false, 0.5),
+                    &anim::state(m, base, work.read(), None, false, 0.5, m.server_old()),
                     &mut poses,
                     &client_data.animations,
                 );
@@ -4994,8 +5201,16 @@ mod scroll_tests {
         let draw_ms = median(Box::new(|| {
             body.clear();
             for ((m, base, work), (model, poses)) in mobs.iter().zip(&posed) {
-                let transform =
-                    base_transform(m, base, work.read(), Riding::default(), 0.5, camera);
+                let transform = base_transform(
+                    m,
+                    base,
+                    m.server_old(),
+                    work.read(),
+                    Riding::default(),
+                    0.5,
+                    camera,
+                    glam::DVec3::ZERO,
+                );
                 draw(
                     model,
                     transform,
@@ -5123,6 +5338,7 @@ mod emissive_tests {
             render_with(
                 &m,
                 &m_base,
+                m.server_old(),
                 render_test_synced(&m).read(),
                 0.0,
                 glam::DVec3::ZERO,
@@ -5173,6 +5389,7 @@ mod emissive_tests {
             render_with(
                 &m,
                 &m_base,
+                m.server_old(),
                 render_test_synced(&m).read(),
                 0.0,
                 glam::DVec3::ZERO,
@@ -5256,6 +5473,7 @@ mod emissive_tests {
         render_with(
             m,
             base,
+            m.server_old(),
             render_test_synced(m).read(),
             0.0,
             glam::DVec3::ZERO,
@@ -5399,6 +5617,7 @@ mod emissive_tests {
         render_with(
             &m,
             &m_base,
+            m.server_old(),
             render_test_synced(&m).read(),
             0.0,
             glam::DVec3::ZERO,
@@ -5480,6 +5699,7 @@ mod random_texture_tests {
         render_with(
             m,
             &base,
+            m.server_old(),
             render_test_synced(m).read(),
             0.0,
             glam::DVec3::ZERO,
@@ -5583,6 +5803,7 @@ mod random_texture_tests {
         let unscaled = base_transform_at(
             &m,
             &mob_base,
+            m.server_old(),
             work.read(),
             Riding::default(),
             0.5,
@@ -5593,6 +5814,7 @@ mod random_texture_tests {
         let scaled = base_transform_at(
             &m,
             &mob_base,
+            m.server_old(),
             work.read(),
             Riding::default(),
             0.5,
@@ -5615,6 +5837,7 @@ mod random_texture_tests {
             base_transform_at(
                 &m,
                 &mob_base,
+                m.server_old(),
                 work.read(),
                 Riding::default(),
                 0.5,
@@ -5643,6 +5866,7 @@ mod random_texture_tests {
         let unscaled = base_transform_at(
             &m,
             &mob_base,
+            m.server_old(),
             work.read(),
             Riding::default(),
             0.5,
@@ -5653,6 +5877,7 @@ mod random_texture_tests {
         let scaled = base_transform_at(
             &m,
             &mob_base,
+            m.server_old(),
             work.read(),
             Riding::default(),
             0.5,
@@ -5685,6 +5910,7 @@ mod random_texture_tests {
         let transform = base_transform_at(
             &m,
             &mob_base,
+            m.server_old(),
             render_test_synced(&m).read(),
             Riding::default(),
             0.5,
@@ -5776,12 +6002,22 @@ mod translate_to_hand_tests {
         let mob_base = render_test_base(&m);
         let work = render_test_synced(&m);
         let mut poses = Poses::default();
-        let posed = posed_body(&m, &mob_base, work.read(), alpha, &data, &mut poses).unwrap();
-        let base = base_transform(&m, &mob_base, work.read(), Riding::default(), alpha, camera);
+        let old = m.server_old();
+        let posed = posed_body(&m, &mob_base, old, work.read(), alpha, &data, &mut poses).unwrap();
+        let base = base_transform(
+            &m,
+            &mob_base,
+            old,
+            work.read(),
+            Riding::default(),
+            alpha,
+            camera,
+            data.render_offset(&m, &mob_base, alpha),
+        );
         for left in [false, true] {
             let hand = translate_to_hand(&m, &posed.model, base, &poses, left).unwrap();
             assert_eq!(
-                held_item_transform(&m, &mob_base, work.read(), alpha, camera, &data, left)
+                held_item_transform(&m, &mob_base, old, work.read(), alpha, camera, &data, left)
                     .unwrap(),
                 item_from_hand(hand, &m, left)
             );
@@ -6129,7 +6365,7 @@ mod compile_part_tests {
         let (m, _) = mob(Species::Zombie, model.clone(), &[]);
         let mob_base = render_test_base(&m);
         let work = render_test_synced(&m);
-        let state = anim::state(&m, &mob_base, work.read(), None, false, 0.5);
+        let state = anim::state(&m, &mob_base, work.read(), None, false, 0.5, m.server_old());
         let mut poses = Poses::new(&model);
         setup_installed(
             &m,
@@ -6251,6 +6487,7 @@ mod compile_part_tests {
         render_with_frame(
             &m,
             &mob_base,
+            m.server_old(),
             work.read(),
             0.5,
             glam::DVec3::ZERO,
@@ -6305,6 +6542,7 @@ mod compile_part_tests {
                 render_skinned(
                     &m,
                     &mob_base,
+                    m.server_old(),
                     work.read(),
                     0.5,
                     glam::DVec3::ZERO,

@@ -17,7 +17,7 @@ use sunrise_sim::{
     },
 };
 use sunrise_world::attribute_map::ValueKind;
-use sunrise_world::attributes::Modifier;
+use sunrise_world::attributes::{Modifier, entity::Catalog};
 
 /// The ids of the speed modifiers [`speed_transients`] reads, in its order.
 const SPEED_TRANSIENTS: [&str; 4] = [
@@ -136,6 +136,124 @@ fn gear_knockback(items: &Items, worn: &[Option<&ItemStack>; 6]) -> Vec<(f64, Op
     modifiers
 }
 
+/// The registry id of a client-syncable attribute the entity type has, by name (`AttributeMap.getInstance` is null for the others).
+pub(in crate::game) fn synced_attribute(
+    catalog: &Catalog,
+    entity: &str,
+    name: &str,
+) -> Option<i32> {
+    let id = catalog.id(name)?;
+    (catalog.attribute(id).syncable && catalog.default_base(entity, id).is_some())
+        .then(|| id.registry_id())
+}
+
+/// The type's base value of an attribute, as the instance starts.
+pub(in crate::game) fn attribute_default(catalog: &Catalog, entity: &str, name: &str) -> f64 {
+    catalog
+        .id(name)
+        .and_then(|id| catalog.default_base(entity, id))
+        .unwrap_or(0.0)
+}
+
+/// A mob's pairing instances: its live map's syncable ones (#941) plus movement speed, which its first `aiStep` creates, each modifier once.
+pub(in crate::game) fn mob_attributes(
+    catalog: &Arc<Catalog>,
+    m: &Mob,
+    mob_synced: MobSyncedRef<'_>,
+    speeds: &mut SpeedByType,
+    out: &mut Vec<AttributeSnapshot>,
+) {
+    let kind = m.kind.id.as_str();
+    // Movement speed is read up to three times below: its instance and default are looked up once per type and snapshot.
+    let (synced, default) = *speeds
+        .0
+        .entry(Arc::as_ptr(&m.kind) as usize)
+        .or_insert_with(|| {
+            (
+                synced_attribute(catalog, kind, Attr::MovementSpeed.id()),
+                finalize::default_value(m, Attr::MovementSpeed),
+            )
+        });
+    let speed = synced.map(|a| {
+        (
+            a,
+            finalize::base_value_with(m, Attr::MovementSpeed, || default),
+        )
+    });
+    if let Some((a, base)) = speed {
+        instance(out, a, base);
+    }
+    // The live map's syncable instances (built by this read on first use) are sent once, with their own base.
+    let _ = m.extra.live.read(
+        catalog,
+        kind,
+        Attr::MovementSpeed.id(),
+        sunrise_world::attribute_map::ValueKind::Computed,
+        || {
+            sunrise_sim::entity_nbt::attribute_entries(m)
+                .into_iter()
+                .map(|(_, e)| e)
+                .collect()
+        },
+    );
+    if let Some(live) = m.extra.live.built() {
+        for s in syncable_snapshots(live) {
+            let (attribute, base) = (s.attribute, s.base);
+            *instance(out, attribute, base) = s;
+        }
+    }
+    // AbstractHorse.randomizeAttributes rolls the jump base (`vector[0]`), so the instance is synced for `getCustomJump`.
+    if let Some(jump) = rolled_jump_base(m)
+        && let Some(a) = synced_attribute(catalog, kind, Attr::JumpStrength.id())
+    {
+        instance(out, a, jump).base = jump;
+    }
+    let Some((a, base)) = speed else {
+        return;
+    };
+    let [baby, drinking, suffocating, sprinting] = speed_transients(m, mob_synced);
+    // `setBaby` runs at spawn, before any effect, so the baby modifier goes before the effects' ones.
+    if let Some((amount, op)) = baby {
+        add_before_effects(out, a, base, wire_modifier(SPEED_TRANSIENTS[0], amount, op));
+    }
+    // Witch.setUsingItem, Strider.setSuffocating and LivingEntity.setSprinting re-add theirs when the state starts.
+    let states = [drinking, suffocating, sprinting];
+    for (id, state) in SPEED_TRANSIENTS[1..].iter().zip(states) {
+        if let Some((amount, op)) = state {
+            add_last(out, a, base, wire_modifier(id, amount, op));
+        }
+    }
+}
+
+/// An armor stand's synced instances: movement speed (its first `aiStep`) and its live map's, built by the read on first use.
+pub(in crate::game) fn stand_attributes(
+    catalog: &Arc<Catalog>,
+    live: &LivingAttributes,
+    out: &mut Vec<AttributeSnapshot>,
+) {
+    const KIND: &str = "minecraft:armor_stand";
+    if let Some(a) = synced_attribute(catalog, KIND, "minecraft:movement_speed") {
+        instance(
+            out,
+            a,
+            attribute_default(catalog, KIND, "minecraft:movement_speed"),
+        );
+    }
+    let _ = live.read(
+        catalog,
+        KIND,
+        "minecraft:movement_speed",
+        sunrise_world::attribute_map::ValueKind::Computed,
+        Vec::new,
+    );
+    if let Some(map) = live.built() {
+        for s in syncable_snapshots(map) {
+            let (attribute, base) = (s.attribute, s.base);
+            *instance(out, attribute, base) = s;
+        }
+    }
+}
+
 impl ServerGame<'_> {
     /// Each mob's gear knockback modifiers, which `Mob::knockback_resistance` adds to the
     /// mob's attribute at each push. A worn or held stack is read again only when it changed
@@ -168,25 +286,7 @@ impl ServerGame<'_> {
         }
     }
 
-    /// The registry id of a client-syncable attribute the entity type has
-    /// (`AttributeMap.getInstance` is null for the others), by name.
-    fn synced_attribute(&self, entity: &str, name: &str) -> Option<i32> {
-        let catalog = self.common.motion.attributes();
-        let id = catalog.id(name)?;
-        (catalog.attribute(id).syncable && catalog.default_base(entity, id).is_some())
-            .then(|| id.registry_id())
-    }
-
-    /// The type's base value of an attribute, as the instance starts.
-    fn attribute_default(&self, entity: &str, name: &str) -> f64 {
-        let catalog = self.common.motion.attributes();
-        catalog
-            .id(name)
-            .and_then(|id| catalog.default_base(entity, id))
-            .unwrap_or(0.0)
-    }
-
-    /// A mob's pairing instances: its live map's syncable ones (#941) plus movement speed, which its first `aiStep` creates, each modifier once.
+    /// [`mob_attributes`] over this game's attribute catalog.
     pub fn mob_attributes(
         &self,
         m: &Mob,
@@ -194,75 +294,7 @@ impl ServerGame<'_> {
         speeds: &mut SpeedByType,
         out: &mut Vec<AttributeSnapshot>,
     ) {
-        let kind = m.kind.id.as_str();
-        // Movement speed is synced for nearly every mob, and read up to three
-        // times below: its instance and the type's default are looked up by
-        // name once per type and snapshot, its base once per mob.
-        let (synced, default) = *speeds
-            .0
-            .entry(Arc::as_ptr(&m.kind) as usize)
-            .or_insert_with(|| {
-                (
-                    self.synced_attribute(kind, Attr::MovementSpeed.id()),
-                    finalize::default_value(m, Attr::MovementSpeed),
-                )
-            });
-        let speed = synced.map(|a| {
-            (
-                a,
-                finalize::base_value_with(m, Attr::MovementSpeed, || default),
-            )
-        });
-        if let Some((a, base)) = speed {
-            instance(out, a, base);
-        }
-        // The live map's syncable instances: `/attribute`'s writes, the
-        // save's, a mod's modifiers and every worn or held stack's own
-        // `attribute_modifiers`, components included. An immutable read
-        // builds the map if this is its first use; the tick's equipment pass
-        // keeps its stacks current. What the map holds is sent once, with the
-        // base its instance has — never derived again beside it.
-        let _ = m.extra.live.read(
-            self.common.motion.attributes(),
-            kind,
-            Attr::MovementSpeed.id(),
-            sunrise_world::attribute_map::ValueKind::Computed,
-            || {
-                sunrise_sim::entity_nbt::attribute_entries(m)
-                    .into_iter()
-                    .map(|(_, e)| e)
-                    .collect()
-            },
-        );
-        if let Some(live) = m.extra.live.built() {
-            for s in syncable_snapshots(live) {
-                let (attribute, base) = (s.attribute, s.base);
-                *instance(out, attribute, base) = s;
-            }
-        }
-        // AbstractHorse.randomizeAttributes rolls a horse's jump strength as
-        // its base (kept in `vector[0]`), so the instance is synced: its
-        // rider's client jumps it (`getCustomJump`).
-        if let Some(jump) = rolled_jump_base(m)
-            && let Some(a) = self.synced_attribute(kind, Attr::JumpStrength.id())
-        {
-            instance(out, a, jump).base = jump;
-        }
-        let Some((a, base)) = speed else {
-            return;
-        };
-        let [baby, drinking, suffocating, sprinting] = speed_transients(m, mob_synced);
-        // `setBaby` runs at spawn, before any effect, so the baby modifier goes before the effects' ones.
-        if let Some((amount, op)) = baby {
-            add_before_effects(out, a, base, wire_modifier(SPEED_TRANSIENTS[0], amount, op));
-        }
-        // Witch.setUsingItem, Strider.setSuffocating and LivingEntity.setSprinting re-add theirs when the state starts.
-        let states = [drinking, suffocating, sprinting];
-        for (id, state) in SPEED_TRANSIENTS[1..].iter().zip(states) {
-            if let Some((amount, op)) = state {
-                add_last(out, a, base, wire_modifier(id, amount, op));
-            }
-        }
+        mob_attributes(self.common.motion.attributes(), m, mob_synced, speeds, out);
     }
 
     /// Keeps a mob's state speed modifiers and rolled jump base in its live map, dirtying the instance as `AttributeInstance` does on each change.
@@ -370,38 +402,6 @@ impl ServerGame<'_> {
                 continue;
             };
             self.sync_mob_transient_attributes(m, synced);
-        }
-    }
-
-    /// An armor stand's synced instances: movement speed (its first
-    /// `aiStep`), and the live map's — its equipment's per-stack modifiers
-    /// and what `/attribute` changed — built by the read if this is its
-    /// first use.
-    pub(in crate::game) fn stand_attributes(
-        &self,
-        live: &sunrise_sim::living_attributes::LivingAttributes,
-        out: &mut Vec<AttributeSnapshot>,
-    ) {
-        const KIND: &str = "minecraft:armor_stand";
-        if let Some(a) = self.synced_attribute(KIND, "minecraft:movement_speed") {
-            instance(
-                out,
-                a,
-                self.attribute_default(KIND, "minecraft:movement_speed"),
-            );
-        }
-        let _ = live.read(
-            self.common.motion.attributes(),
-            KIND,
-            "minecraft:movement_speed",
-            sunrise_world::attribute_map::ValueKind::Computed,
-            Vec::new,
-        );
-        if let Some(map) = live.built() {
-            for s in syncable_snapshots(map) {
-                let (attribute, base) = (s.attribute, s.base);
-                *instance(out, attribute, base) = s;
-            }
         }
     }
 

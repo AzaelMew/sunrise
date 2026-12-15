@@ -158,12 +158,14 @@ fn no_ai_sleeper() -> Option<Mob> {
         ));
         let mut test_level = crate::health::TestLevel::new(0);
         let level = &mut test_level.level();
+        let old_pos = m.server_old().pos;
         tick(
             &mut MobTurn {
                 mob: &mut m,
                 base: &mut base,
                 synced: &mut synced,
             },
+            old_pos,
             w,
             level,
             &mut events,

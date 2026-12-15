@@ -370,7 +370,8 @@ pub(crate) mod tests {
                         .mobs
                         .get(entity_key(lp2, 12).unwrap())
                         .unwrap()
-                        .previous,
+                        .server_old()
+                        .pos,
                     at(game, lp2)
                 );
                 // No ground below (outside the floor): it stays.

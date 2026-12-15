@@ -529,31 +529,42 @@ impl crate::game::ClientGame<'_> {
             sunrise_core::jmath::atan(f64::from((cy - self.client.cursor.1) / 40.0)) as f32;
         let at = base.position();
         let mut m = mob.clone();
-        m.previous = at;
         m.body_yaw = 180.0 + x_angle * 20.0;
-        m.previous_body_yaw = m.body_yaw;
         m.head_yaw = m.body_yaw + x_angle * 20.0;
-        m.previous_head_yaw = m.head_yaw;
         let mut posed = *base;
         posed.pitch = -y_angle * 20.0;
-        m.previous_head_pitch = posed.pitch;
+        // The preview's own previous-tick pose: held still where it is drawn.
+        let old = sunrise_sim::mobs::OldLiving {
+            pos: at,
+            yaw: posed.yaw,
+            pitch: posed.pitch,
+            head_yaw: m.head_yaw,
+            body_yaw: m.body_yaw,
+        };
         m.hurt_time = 0;
         m.death_time = 0;
         let camera = glam::DVec3::new(at.x, at.y, at.z);
         let atlas = &self.client.gui.atlas;
         let lookup = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
         let mut verts = Vec::new();
+        let data = super::humanoid_setup_anim::HiddenLayersData {
+            game: self,
+            hidden_layers: super::stock_layer_mask::StockLayerMask::EMPTY,
+            lp,
+            offset: sunrise_client::mobs::render::sample_render_offset(&m, &posed, 1.0),
+        };
         // A screen preview: custom entity model animations see is_in_gui = 1.
         sunrise_client::mobs::cem_anim::in_gui(|| {
             sunrise_client::mobs::render::render_with(
                 &m,
                 &posed,
+                old,
                 synced,
                 1.0,
                 camera,
                 &lookup,
                 240 | 240 << 8,
-                &crate::game::client_side::ClientAtRef { g: self, lp },
+                &data,
                 &[],
                 &mut verts,
             );

@@ -245,6 +245,28 @@ fn a_frames_item_turns_with_vanillas_wrap_and_other_kinds_are_refused() {
     });
 }
 
+/// What the tracker would send for entity `id` now: its dirty slots, then its non-default values.
+fn tracked_entries(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+) -> Vec<sunrise_sim::lan::track::DataEntry> {
+    use sunrise_sim::lan::{
+        entity::TrackSource as _,
+        track::{TrackKey, TrackTag},
+    };
+    let row = TrackKey::Entity(TrackTag { id });
+    game.with_lan_live(lp, |live, keys| {
+        assert!(keys.contains(&row), "the hanging entity is tracked");
+        let mut entries = live.drain_dirty(row).data;
+        let mut current = Vec::new();
+        live.non_default(row, &mut current);
+        entries.extend(current);
+        entries
+    })
+    .expect("a hub at rest")
+}
+
 /// The facing (`HangingEntity.DATA_DIRECTION`, entry 8) the tracker holds for entity `id`: its
 /// value, or the default it sends once the value is left out (`ServerEntity.sendDirtyEntityData`).
 fn tracked_facing(
@@ -253,18 +275,8 @@ fn tracked_facing(
     id: u32,
 ) -> Option<i32> {
     use sunrise_protocol::entity_data::Value;
-    let mut states = sunrise_sim::lan::entity::States::default();
-    game.lan_object_states(lp, &mut states, false, 0);
-    let state = states
-        .as_slice()
-        .iter()
-        .find(|e| e.id == id as i32)
-        .expect("the hanging entity is tracked");
-    let entry = state
-        .dirty_meta
-        .iter()
-        .chain(state.pairing_meta.iter().flat_map(|p| p.as_slice()))
-        .find(|m| m.index == 8)?;
+    let entries = tracked_entries(game, lp, id);
+    let entry = entries.iter().find(|m| m.index == 8)?;
     match entry.value {
         Value::Id(facing) => Some(facing),
         _ => None,
@@ -332,22 +344,12 @@ fn a_frame_is_hidden_and_shown_through_its_handle() {
             let tracked_flags =
                 |game: &mut sunrise_gameplay::game::ServerGame<'_>,
                  lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
-                    let mut states = sunrise_sim::lan::entity::States::default();
-                    game.lan_object_states(lp, &mut states, false, 0);
-                    let state = states
-                        .as_slice()
-                        .iter()
-                        .find(|e| e.id == FRAME as i32)
-                        .expect("the frame is tracked");
-                    state
-                        .pairing_meta
-                        .as_ref()?
-                        .as_slice()
-                        .iter()
-                        .find_map(|m| match (m.index, &m.value) {
+                    tracked_entries(game, lp, FRAME).iter().find_map(|m| {
+                        match (m.index, &m.value) {
                             (0, Value::Byte(flags)) => Some(*flags),
                             _ => None,
-                        })
+                        }
+                    })
                 };
             assert_eq!(game.entity_is_invisible(lp, frame), Some(false));
             assert!(game.entity_set_invisible(lp, frame, true));

@@ -350,16 +350,18 @@ fn carry_over(
     to_base: &mut EntityBase,
     to_synced: &mut MobSyncedWork,
 ) {
-    to.previous = from_base.position();
     to_base.velocity = from_base.velocity;
-    to.previous_yaw = from_base.yaw;
     to_base.yaw = from_base.yaw;
     to_base.pitch = from_base.pitch;
     to.body_yaw = from.body_yaw;
-    to.previous_body_yaw = from.body_yaw;
     to.head_yaw = from.head_yaw;
-    to.previous_head_yaw = from.head_yaw;
-    to.previous_head_pitch = from_base.pitch;
+    to.set_server_old(sunrise_sim::mobs::OldLiving {
+        pos: from_base.position(),
+        yaw: from_base.yaw,
+        pitch: from_base.pitch,
+        head_yaw: from.head_yaw,
+        body_yaw: from.body_yaw,
+    });
     to_base.fall_distance = from_base.fall_distance;
     to.hurt_time = from.hurt_time;
     to_base.flags.set(

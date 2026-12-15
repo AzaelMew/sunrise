@@ -15,7 +15,7 @@ use sunrise_client::{
         Lan, NetConfig, OwnerProfile,
         chunks::ChunkEncoder,
         data::SyncData,
-        entity::EntityState,
+        entity::{FixtureRow, TrackFixture, TrackPhase},
         guest::InboxItem,
         hub::{HostEvent, Hub, HubConfig, TickCtx},
     },
@@ -239,12 +239,11 @@ impl Server {
             .expect("the guest boards the vehicle");
     }
 
-    fn tick(&mut self, entities: &[EntityState]) {
+    fn tick(&mut self, entities: &[FixtureRow]) {
         let mut ctx = TickCtx {
             level: self.level,
             sea_level: 63,
             world: &mut self.world,
-            entities,
             next_entity: &mut self.next_entity,
             game_time: 0,
             spawn: [8.5, f64::from(MIN_Y + 5), 8.5],
@@ -262,6 +261,20 @@ impl Server {
             ticking: None,
         };
         let events = self.hub.tick(&mut ctx, &mut self.slab, &self.riding);
+        if !entities.is_empty() {
+            let mut world = TrackFixture::new();
+            for row in entities {
+                world.push(row.clone());
+            }
+            self.hub.track_level_entities(
+                self.level,
+                TrackPhase::Scheduled,
+                &world.keys(),
+                &mut world,
+                None,
+                &mut self.slab,
+            );
+        }
         for event in events {
             match event {
                 HostEvent::Joined(conn, _) => {
@@ -1193,14 +1206,12 @@ fn guests_see_each_other_and_the_world_entities() {
     let resources = prepared_test_root::prepared_root(&[SERVER_INPUTS]);
     let mut s = server(&resources);
     let port = s.hub.lan.port;
-    let zombie = EntityState {
-        id: 500,
-        uuid: 9,
-        kind: mod_api::__private::entity_types::ZOMBIE,
-        position: [12.0, f64::from(MIN_Y + 5), 12.0],
-        on_ground: true,
-        ..EntityState::default()
-    };
+    let mut zombie = FixtureRow::new(500, 9, mod_api::__private::entity_types::ZOMBIE).at([
+        12.0,
+        f64::from(MIN_Y + 5),
+        12.0,
+    ]);
+    zombie.on_ground = true;
     let first = thread::spawn(move || {
         let mut bot = connect(port, "Alex", false)?;
         bot.c
@@ -1795,7 +1806,6 @@ fn a_respawned_guest_is_immune_until_its_client_loads_the_world() {
         level: s.level,
         sea_level: 63,
         world: &mut s.world,
-        entities: &[],
         next_entity: &mut s.next_entity,
         game_time: 0,
         spawn: at,

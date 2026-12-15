@@ -693,24 +693,24 @@ pub fn snap_spawn(m: &mut Mob, base: &mut EntityBase) {
 /// lid, and, off a vehicle and other than toward the block the current slide
 /// remembers, starts the 6-tick slide from the block it was in before the
 /// packet and snaps `previous` so ordinary interpolation does not also run.
-pub fn client_set_pos(m: &mut Mob, base: &mut EntityBase, x: f64, y: f64, z: f64) {
+pub fn client_set_pos(m: &mut Mob, base: &mut EntityBase, x: f64, y: f64, z: f64) -> bool {
     let old = block_pos(base);
     if !set_pos(m, base, Vec3::new(x, y, z)) {
-        return;
+        return false;
     }
     let pos = block_pos(base);
     if m.extra.passenger {
-        return;
+        return false;
     }
     let remembered = [m.extra.scratch[1], m.extra.scratch[2], m.extra.scratch[3]];
     if m.extra.scratch[0] > 0 && pos == remembered {
-        return;
+        return false;
     }
     m.extra.scratch[1] = old[0];
     m.extra.scratch[2] = old[1];
     m.extra.scratch[3] = old[2];
     m.extra.scratch[0] = 6;
-    m.previous = base.position();
+    true
 }
 /// `Shulker.getRenderPosition`: while the slide has ticks left, the model is
 /// pulled back toward the block it left by `((ticks - partial) / 6)^2`,
@@ -1489,9 +1489,8 @@ mod tests {
         m.base.tick_count = 10;
         m.set_position(Vec3::new(0.5, 0.0, 0.5));
         m.previous = m.base.position();
-        client_set_pos(&mut m.mob, &mut m.base, 3.2, 1.0, 0.4);
+        assert!(client_set_pos(&mut m.mob, &mut m.base, 3.2, 1.0, 0.4));
         assert_eq!(m.base.position(), Vec3::new(3.5, 1.0, 0.5));
-        assert_eq!(m.previous, m.base.position());
         assert_eq!(m.extra.scratch[0], 6);
         assert_eq!(
             render_offset(&m.mob, &m.base, 0.0),
@@ -1514,7 +1513,7 @@ mod tests {
         m.extra.passenger = true;
         m.extra.counter = 30;
         m.set_position(Vec3::new(0.5, 0.0, 0.5));
-        client_set_pos(&mut m.mob, &mut m.base, 2.25, 0.4, 0.5);
+        assert!(!client_set_pos(&mut m.mob, &mut m.base, 2.25, 0.4, 0.5));
         assert_eq!(m.base.position(), Vec3::new(2.25, 0.4, 0.5));
         assert_eq!(m.extra.counter, 0);
         assert_eq!(m.extra.scratch[0], 0);
@@ -1532,7 +1531,8 @@ mod tests {
         m.head_yaw = 90.0;
         // It moved, so a body that follows the mob would turn with it.
         m.previous = Vec3::new(1.0, 0.0, 0.0);
-        m.mob.body_rotation_tick(&m.base);
+        let old = m.server_old();
+        assert!(m.mob.body_rotation_tick(&m.base, old));
         assert_eq!(
             m.body_yaw, 0.0,
             "the shulker's body stays square to the block"
@@ -1542,7 +1542,8 @@ mod tests {
         let mut other = TestMob::new(2, kind(), Vec3::ZERO, 0.0);
         other.base.yaw = 90.0;
         other.previous = Vec3::new(1.0, 0.0, 0.0);
-        other.mob.body_rotation_tick(&other.base);
+        let old = other.server_old();
+        assert!(!other.mob.body_rotation_tick(&other.base, old));
         assert_eq!(other.body_yaw, 90.0);
     }
 
@@ -1779,8 +1780,10 @@ mod saved_bytes_tests {
                 let (mut level, mut events) = (crate::health::TestLevel::new(0), Vec::new());
                 for row in &ticks[1..] {
                     let tick = row["tick"].as_u64().unwrap();
+                    let old_pos = m.server_old().pos;
                     assert!(super::super::ai::tick(
                         &mut m.turn(),
+                        old_pos,
                         w,
                         &mut level.level(),
                         &mut events

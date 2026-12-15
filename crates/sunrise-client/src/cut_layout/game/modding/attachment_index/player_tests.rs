@@ -68,8 +68,8 @@ fn saved_placement_respawn_removal_and_reconnect_publish_player_rows() {
                 &Default::default(),
             );
             guests.update_all(|g| g.placed = false);
-            game.lan_guest_joined(lp, 12, &[], [0.5, 64.0, 0.5], None);
-            game.lan_guest_joined(lp, 13, &[], [0.5, 64.0, 0.5], None);
+            game.lan_guest_joined(lp, 12, [0.5, 64.0, 0.5], None);
+            game.lan_guest_joined(lp, 13, [0.5, 64.0, 0.5], None);
             let before = snapshot(game, Dim::Overworld);
             assert_eq!(before.len(), 1);
             assert_eq!(before[0].entry.read(&VALUE), Ok(&31));
@@ -144,7 +144,7 @@ fn saved_placement_respawn_removal_and_reconnect_publish_player_rows() {
                 .hub
                 .guests
                 .push(replacement, &mut server.players);
-            game.lan_guest_joined(lp, 99, &[], [0.5, 64.0, 0.5], None);
+            game.lan_guest_joined(lp, 99, [0.5, 64.0, 0.5], None);
             if let Some(map) = game.server.players.attachments_mut(removed.player) {
                 map.retire();
             }

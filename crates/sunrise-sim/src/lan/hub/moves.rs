@@ -834,6 +834,7 @@ impl Hub {
                 (*body.yaw, *body.pitch) = (yaw, pitch);
                 let was_in = g.ticket_chunk(body.view());
                 g.release_tickets();
+                g.moved = true;
                 let now_in = g.ticket_chunk(body.view());
                 if was_in != now_in {
                     passenger_moved = Some(now_in);

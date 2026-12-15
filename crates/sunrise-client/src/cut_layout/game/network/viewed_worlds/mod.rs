@@ -584,6 +584,7 @@ pub(crate) mod tests {
         use sunrise_level::chunk::{ExtraLevel, ExtraLevels, LevelShape};
         use sunrise_sim::lan::{
             Out, PlayerSender,
+            entity::TrackPhase,
             hub::game_event::{RAIN_LEVEL, START_RAINING, STOP_RAINING, THUNDER_LEVEL},
             viewed_levels::areas::{ChunkArea, ChunkAreaMode},
         };
@@ -709,7 +710,7 @@ pub(crate) mod tests {
                             lp.common.lv.world.weather.set_levels(rain, thunder);
                             let (mut ctx, players) = server.server_ctx_and_players(lp);
                             ctx.level = viewed_row;
-                            let _ = hub.tick_level(&mut ctx, None, players);
+                            let _ = hub.tick_level(&mut ctx, TrackPhase::Scheduled, None, players);
                             deliver_viewer_packets(game, lp2);
                             let view = &viewed(game, 0).unwrap().weather;
                             assert_eq!((view.rain_level.1, view.thunder_level.1), (rain, thunder));
@@ -745,7 +746,7 @@ pub(crate) mod tests {
                         assert!(level.set_weather_levels(&mut sunrise_gameplay::game::server_side::ServerAt { g: server, lp }, 0.75, 0.5));
                         let (mut ctx, players) = server.server_ctx_and_players(lp);
                         ctx.level = cleared_row;
-                        assert!(hub.viewed_pass(&mut ctx, players));
+                        assert!(hub.viewed_pass(&mut ctx, TrackPhase::Scheduled, players));
                         deliver_viewer_packets(game, lp2);
                         let slot = game
                             .client

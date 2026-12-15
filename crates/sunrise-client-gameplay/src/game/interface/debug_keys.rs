@@ -1349,7 +1349,7 @@ impl crate::game::ClientGame<'_> {
                 lerp(pose.old_pos.z, now.z),
             ];
             let view = (
-                lerpf(m.previous_head_pitch, base.pitch),
+                lerpf(pose.old_pitch, base.pitch),
                 lerpf(pose.old_head_yaw, pose.head_yaw),
             );
             g.hitbox(

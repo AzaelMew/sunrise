@@ -32,7 +32,7 @@ impl Hub {
                     self.sync_progress(i, slab);
                 }
             }
-            events.extend(self.tick_level(ctx, None, slab));
+            events.extend(self.tick_level(ctx, TrackPhase::Scheduled, None, slab));
             self.finish_tracking_pass(ctx.level, slab);
             self.end_tick();
         }
@@ -224,63 +224,63 @@ impl Hub {
     pub fn tick_level(
         &mut self,
         ctx: &mut TickCtx,
+        phase: TrackPhase,
         entity_attachments: Option<
             &crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
         >,
         players: &mut impl PlayerProgress,
     ) -> Vec<HostEvent> {
-        self.tick_level_inner(ctx, None, entity_attachments, true, players)
+        self.tick_level_inner(ctx, None, phase, entity_attachments, true, players)
     }
 
-    /// `tick_level` driven directly against `store`'s K9 tracker at rest.
+    /// `tick_level` for a store-backed level: `store` is its tracker split with the world adapter, None when unavailable.
     pub fn tick_level_in_store(
         &mut self,
         ctx: &mut TickCtx,
-        store: &mut crate::store::entity_store::EntityStore<crate::store::occupant::ServerOccupant>,
-        rest: &super::super::track::LevelAtRest,
+        store: Option<StorePass<'_, '_>>,
+        phase: TrackPhase,
         entity_attachments: Option<
             &crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
         >,
         players: &mut impl PlayerProgress,
     ) -> Vec<HostEvent> {
         self.levels[ctx.level].store_backed = true;
-        self.tick_level_inner(ctx, Some((store, rest)), entity_attachments, true, players)
+        self.tick_level_inner(ctx, store, phase, entity_attachments, true, players)
     }
 
     /// The level snapshot when `ServerPlayer.doTick` will run after all levels.
     pub fn tick_level_before_connections(
         &mut self,
         ctx: &mut TickCtx,
+        phase: TrackPhase,
         entity_attachments: Option<
             &crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
         >,
         players: &mut impl PlayerProgress,
     ) -> Vec<HostEvent> {
-        self.tick_level_inner(ctx, None, entity_attachments, false, players)
+        self.tick_level_inner(ctx, None, phase, entity_attachments, false, players)
     }
 
-    /// `tick_level_before_connections` driven directly against `store`'s K9 tracker at rest.
+    /// `tick_level_before_connections` for a store-backed level, as [`Self::tick_level_in_store`].
     pub fn tick_level_before_connections_in_store(
         &mut self,
         ctx: &mut TickCtx,
-        store: &mut crate::store::entity_store::EntityStore<crate::store::occupant::ServerOccupant>,
-        rest: &super::super::track::LevelAtRest,
+        store: Option<StorePass<'_, '_>>,
+        phase: TrackPhase,
         entity_attachments: Option<
             &crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
         >,
         players: &mut impl PlayerProgress,
     ) -> Vec<HostEvent> {
         self.levels[ctx.level].store_backed = true;
-        self.tick_level_inner(ctx, Some((store, rest)), entity_attachments, false, players)
+        self.tick_level_inner(ctx, store, phase, entity_attachments, false, players)
     }
 
     fn tick_level_inner(
         &mut self,
         ctx: &mut TickCtx,
-        store_pass: Option<(
-            &mut crate::store::entity_store::EntityStore<crate::store::occupant::ServerOccupant>,
-            &super::super::track::LevelAtRest,
-        )>,
+        store: Option<StorePass<'_, '_>>,
+        phase: TrackPhase,
         entity_attachments: Option<
             &crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
         >,
@@ -305,10 +305,10 @@ impl Hub {
                 self.ticking = (ctx.tick_rate, ctx.tick_frozen);
                 self.stepping = ctx.tick_steps.revision;
             }
-            let viewed = if let Some((store, rest)) = store_pass {
-                self.viewed_pass_in_store(ctx, store, rest, players)
+            let viewed = if self.levels[level].is_store_backed() {
+                self.viewed_pass_in_store(ctx, store, phase, players)
             } else {
-                self.viewed_pass(ctx, players)
+                self.viewed_pass(ctx, phase, players)
             };
             if viewed {
                 return Vec::new();
@@ -360,25 +360,21 @@ impl Hub {
             self.sync_containers(level, ctx.world, players)
         });
         self.sync_hidden(&*players);
-        let should_track = store_pass.is_some()
-            || (!self.levels[level].is_store_backed()
-                && (publish_players || !ctx.entities.is_empty()));
-        if should_track {
-            self.sync_level_guest_live_metadata(level, players);
-            crate::spans::time("lan_track_entities", || {
-                if let Some((store, rest)) = store_pass {
-                    self.track_store_level(
-                        ctx.level,
-                        store,
-                        rest,
-                        ctx.entities,
-                        entity_attachments,
-                        players,
-                    );
-                } else if !self.levels[level].is_store_backed() {
-                    self.track_level_entities(ctx.level, ctx.entities, entity_attachments, players);
-                }
-            });
+        let store_backed = self.levels[level].is_store_backed();
+        if store_backed || publish_players {
+            let _span = crate::spans::guard("lan_track_entities");
+            match store {
+                Some(pass) => self.track_store_level(
+                    level,
+                    pass,
+                    phase,
+                    &ctx.world.chunks,
+                    entity_attachments,
+                    players,
+                ),
+                None if store_backed => self.missing_store_pass(level),
+                None => self.track_level_guests(level, phase, entity_attachments, players),
+            }
         }
         if publish_players {
             if self.native_tracking.iter().any(|b| !b.held.is_empty()) {
@@ -1081,36 +1077,6 @@ impl Hub {
                 g.send_chunks_biomes_body(body);
             }
         }
-    }
-
-    /// The clients `level`'s tracker could pair an idle entity with, as (guest row, x and z, view range in blocks); false when one tracks from areas.
-    pub fn idle_viewers(
-        &self,
-        level: HubLevelId,
-        players: &impl PlayerBodies,
-        out: &mut Vec<(usize, [f64; 2], i32)>,
-    ) -> bool {
-        out.clear();
-        if self.viewed_here(level) {
-            return false;
-        }
-        let dimension = self.row(level).key.id();
-        for (i, g) in self.guests.as_slice().iter().enumerate() {
-            if !g.watches_level(dimension) {
-                continue;
-            }
-            if !g.viewed.own.sources.is_empty() {
-                out.clear();
-                return false;
-            }
-            let at = players
-                .body_view(g.player)
-                .expect(NO_RECORD)
-                .body
-                .position();
-            out.push((i, [at[0], at[2]], g.view_distance * 16));
-        }
-        true
     }
 
     /// `ChunkHolder.broadcastChanges` where `ServerChunkCache.tick` runs it,

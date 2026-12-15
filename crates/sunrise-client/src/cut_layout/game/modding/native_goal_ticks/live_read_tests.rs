@@ -502,7 +502,7 @@ fn body_yaw_targets_live_living_owners_and_respects_overrides() {
                 .mobs
                 .get(entity_key(lp, 40).unwrap())
                 .unwrap();
-            assert_eq!(body.previous_body_yaw, 5.0);
+            assert_eq!(body.server_old().body_yaw, 5.0);
             assert!(
                 !lp.common
                     .lv

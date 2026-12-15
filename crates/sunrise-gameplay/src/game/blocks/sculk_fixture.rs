@@ -544,7 +544,7 @@ impl crate::game::ServerGame<'_> {
             );
             base.yaw = spec.yaw;
             let mut m = Mob::new(kind, spec.yaw);
-            m.previous = position;
+            m.set_server_old_pos(position);
             let mut synced = sunrise_sim::mobs::MobSyncedWork::for_mob(
                 &m,
                 Some(world_variants!(game)),

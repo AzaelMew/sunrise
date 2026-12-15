@@ -194,7 +194,7 @@ mod tests {
                 let guest = host.hub.guests.remove(0, &mut game.server.players);
                 let event = sunrise_sim::lan::hub::HostEvent::Left(Box::new(guest));
                 let host = game.server.lan.take().unwrap();
-                game.server.lan = game.lan_process_events(lp, host, [event], &[], [0.5, 64.0, 0.5]);
+                game.server.lan = game.lan_process_events(lp, host, [event], [0.5, 64.0, 0.5]);
             });
         });
     }

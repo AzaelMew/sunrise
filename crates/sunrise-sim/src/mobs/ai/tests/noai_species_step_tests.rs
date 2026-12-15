@@ -36,12 +36,14 @@ fn noai_mobs_still_run_their_own_ai_step() {
             let (mut level, mut events) = (crate::health::TestLevel::new(0), Vec::new());
             let (mut bee, mut bee_base, mut bee_synced) = mob("minecraft:bee", 2.5);
             super::super::bee::st(&mut bee).stay_out_of_hive = 20;
+            let old_pos = bee.server_old().pos;
             assert!(tick(
                 &mut MobTurn {
                     mob: &mut bee,
                     base: &mut bee_base,
                     synced: &mut bee_synced,
                 },
+                old_pos,
                 w,
                 &mut level.level(),
                 &mut events
@@ -51,12 +53,14 @@ fn noai_mobs_still_run_their_own_ai_step() {
             let (mut trader, mut trader_base, mut trader_synced) =
                 mob("minecraft:wandering_trader", 8.5);
             trader.extra.ints[5] = 20;
+            let old_pos = trader.server_old().pos;
             assert!(tick(
                 &mut MobTurn {
                     mob: &mut trader,
                     base: &mut trader_base,
                     synced: &mut trader_synced,
                 },
+                old_pos,
                 w,
                 &mut level.level(),
                 &mut events
@@ -65,12 +69,14 @@ fn noai_mobs_still_run_their_own_ai_step() {
 
             let (mut guardian, mut guardian_base, mut guardian_synced) =
                 mob("minecraft:guardian", 14.5);
+            let old_pos = guardian.server_old().pos;
             assert!(tick(
                 &mut MobTurn {
                     mob: &mut guardian,
                     base: &mut guardian_base,
                     synced: &mut guardian_synced,
                 },
+                old_pos,
                 w,
                 &mut level.level(),
                 &mut events
@@ -80,12 +86,14 @@ fn noai_mobs_still_run_their_own_ai_step() {
 
             let (mut camel, mut camel_base, mut camel_synced) = mob("minecraft:camel", 24.5);
             camel.extra.camel_sitting = true;
+            let old_pos = camel.server_old().pos;
             assert!(tick(
                 &mut MobTurn {
                     mob: &mut camel,
                     base: &mut camel_base,
                     synced: &mut camel_synced,
                 },
+                old_pos,
                 w,
                 &mut level.level(),
                 &mut events
@@ -135,12 +143,14 @@ fn a_saved_noai_bee_with_extreme_hive_and_anger_ticks() {
         w.game_time = -1;
         assert!(super::super::bee::angry(&bee, &w));
         let (mut level, mut events) = (crate::health::TestLevel::new(0), Vec::new());
+        let old_pos = bee.server_old().pos;
         assert!(tick(
             &mut MobTurn {
                 mob: &mut bee,
                 base: &mut bee_base,
                 synced: &mut bee_synced,
             },
+            old_pos,
             &w,
             &mut level.level(),
             &mut events
@@ -184,12 +194,14 @@ fn a_saved_noai_bee_with_extreme_ticks_frozen_thaws_like_vanilla() {
             assert!(bee_synced.no_ai());
             assert_eq!(bee_synced.ticks_frozen(), saved_ticks);
             let (mut level, mut events) = (crate::health::TestLevel::new(0), Vec::new());
+            let old_pos = bee.server_old().pos;
             tick(
                 &mut MobTurn {
                     mob: &mut bee,
                     base: &mut bee_base,
                     synced: &mut bee_synced,
                 },
+                old_pos,
                 w,
                 &mut level.level(),
                 &mut events,

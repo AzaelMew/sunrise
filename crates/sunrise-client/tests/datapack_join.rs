@@ -173,7 +173,6 @@ impl Host {
             level: self.level,
             sea_level: 63,
             world: &mut self.world,
-            entities: &[],
             next_entity: &mut self.next_entity,
             game_time: 0,
             spawn: [8.5, f64::from(MIN_Y + 5), 8.5],

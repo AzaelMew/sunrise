@@ -31,7 +31,7 @@ use crate::store::synced::write::SyncedMut;
 use mod_api::EntityTypeKey;
 use std::sync::Arc;
 use sunrise_core::nbt::Tag;
-use sunrise_protocol::entity_data::Profile;
+use sunrise_protocol::entity_data::{Particle, Profile};
 
 /// The shared-flag bits vanilla `set`s directly; on-fire, swimming and glowing are derived at write-back.
 const HELD_SHARED: u8 = SHARED_FLAG_SHIFT_KEY_DOWN
@@ -1117,10 +1117,118 @@ fn derived_shared(m: &Mob, base: &EntityBase) -> u8 {
     if m.species() == Species::Drowned && m.extra.flag {
         flags |= SHARED_FLAG_SWIMMING;
     }
-    if m.is_currently_glowing() {
+    // `setGlowingTag` writes the tag at once; the Glowing effect's part waits for `project_dirty_effects`.
+    let projected = base.synced().shared_flags & SHARED_FLAG_GLOWING != 0;
+    if m.has_glowing_tag || (projected && m.has_effect(GLOWING)) {
         flags |= SHARED_FLAG_GLOWING;
     }
     flags
+}
+
+const GLOWING: &str = "minecraft:glowing";
+
+/// The wire particles `LivingEntity.updateSynchronizedMobEffectParticles` shows; inline for up to four effects.
+type EffectParticles = smallvec::SmallVec<[Particle; 4]>;
+
+/// `MobEffect.createParticleOptions` of `effect` on the wire; `None` for an effect the registry lacks.
+fn effect_particle(effect: &str, ambient: bool) -> Option<Particle> {
+    use crate::store::synced::types::ENTITY_EFFECT_PARTICLE_ID;
+    use sunrise_protocol::entity_data::ParticleData;
+    let id = match effect.trim_start_matches("minecraft:") {
+        "trial_omen" => 124,
+        "raid_omen" => 123,
+        "wind_charged" => 32,
+        "weaving" => 63,
+        "oozing" => 62,
+        "infested" => 40,
+        name => {
+            let def = sunrise_game_data::potions::effect(name)?;
+            // MobEffect.AMBIENT_ALPHA is 38 of 255.
+            let alpha = if ambient { 38 } else { 255 };
+            let argb = (alpha << 24) | def.shown_color() as i32;
+            return Some(Particle {
+                id: ENTITY_EFFECT_PARTICLE_ID,
+                data: Some(ParticleData::Color(argb)),
+            });
+        }
+    };
+    Some(Particle { id, data: None })
+}
+
+/// `m`'s visible effect particles and `areAllEffectsAmbient`, or the native mods' kept answer for them.
+fn effect_particles_of(m: &Mob, out: &mut EffectParticles) -> bool {
+    use sunrise_protocol::entity_data::Value;
+    if let Some(modified) = &m.extra.modified_effect_particles {
+        let mut ambient = false;
+        for (index, _, value) in &modified.meta {
+            match (*index, value) {
+                (10, Value::Particles(list)) => {
+                    out.extend(list.iter().map(std::borrow::Cow::into_owned));
+                }
+                (11, Value::Bool(flag)) => ambient = *flag,
+                _ => {}
+            }
+        }
+        return ambient;
+    }
+    let mut all_ambient = true;
+    for effect in &m.extra.effects {
+        if m.extra.hidden_effects.contains(&effect.id) {
+            continue;
+        }
+        let ambient = m.extra.ambient_effects.contains(&effect.id);
+        all_ambient &= ambient;
+        out.extend(effect_particle(effect.id, ambient));
+    }
+    all_ambient
+}
+
+/// `LivingEntity.updateDirtyEffects` (from `updateDataBeforeSync`): invisibility, effect particles and ambience, then glowing.
+pub fn project_dirty_effects<O: Occupant>(m: &mut Mob, synced: &mut SyncedMut<'_, O>) {
+    use crate::store::synced::identity::IdentityAssign;
+    use crate::store::synced::types::{Identified, SlotParticle, SlotParticles};
+    if !m.effects_dirty {
+        return;
+    }
+    let any = !m.extra.effects.is_empty();
+    if let Some(mut v) = synced.view::<LivingEntityC>() {
+        if any {
+            let mut next = EffectParticles::new();
+            let ambient = effect_particles_of(m, &mut next);
+            let current = v
+                .get_identified(LivingEntityC::DATA_EFFECT_PARTICLES)
+                .value();
+            let same = current.0.len() == next.len()
+                && current.0.iter().zip(&next).all(|(a, b)| a.value().0 == *b);
+            if !same {
+                let list = next.into_iter().map(|p| Identified::fresh(SlotParticle(p)));
+                let _ = v.assign(
+                    LivingEntityC::DATA_EFFECT_PARTICLES,
+                    IdentityAssign::Distinct(SlotParticles(list.collect())),
+                );
+            }
+            let _ = v.set(LivingEntityC::DATA_EFFECT_AMBIENCE_ID, ambient);
+        } else {
+            let _ = v.assign(
+                LivingEntityC::DATA_EFFECT_PARTICLES,
+                IdentityAssign::CanonicalDefault,
+            );
+        }
+    }
+    if let Some(mut v) = synced.view::<EntityC>() {
+        let stored = v.get(EntityC::DATA_SHARED_FLAGS_ID) as u8;
+        let mut want = stored;
+        set_bit(
+            &mut want,
+            SHARED_FLAG_INVISIBLE,
+            m.has_effect("minecraft:invisibility"),
+        );
+        set_bit(&mut want, SHARED_FLAG_GLOWING, m.is_currently_glowing());
+        if want != stored {
+            let _ = v.set(EntityC::DATA_SHARED_FLAGS_ID, want as i8);
+        }
+    }
+    m.effects_dirty = false;
 }
 
 fn pose_id(m: &Mob) -> i32 {
@@ -1992,5 +2100,39 @@ mod tests {
         assert_eq!(work.sync_requests(), SyncBits::EMPTY);
         work.set_pending_removal(Some(RemovalReason::Killed));
         assert_eq!(work.read().pending_removal(), Some(RemovalReason::Killed));
+    }
+
+    #[test]
+    fn project_dirty_effects_writes_glowing_and_its_particle_before_sync() {
+        use sunrise_protocol::entity_data::ParticleData;
+        let mut rig = Rig::new();
+        let mut mob = cow();
+        let key = rig.admit(&mob);
+        rig.clean(key);
+        mob.load_effect(crate::mobs::StoredEffect::new("minecraft:glowing", 200, 0));
+        let rest = rig.store.level_at_rest().expect("no journal scope is open");
+        {
+            let (_, _, mut io) = rig.store.split_for_k9_pass(&rest);
+            let mut synced = io
+                .synced(ServerOccupant::Entity(key))
+                .expect("the mob is live");
+            project_dirty_effects(&mut mob, &mut synced);
+        }
+        assert!(!mob.effects_dirty);
+        let shared = rig.store.base(key).expect("the mob is live").synced();
+        assert_eq!(shared.shared_flags & (1 << 6), 1 << 6, "glowing");
+        assert_eq!(shared.shared_flags & (1 << 5), 0, "not invisible");
+        let living = rig.store.body(key).and_then(FamilyBody::living);
+        let living = living.expect("a cow is living");
+        // Glowing's colour 0x94A061 at full alpha, as `minecraft:entity_effect` (id 28).
+        let want = Particle {
+            id: 28,
+            data: Some(ParticleData::Color(0xFF94_A061_u32 as i32)),
+        };
+        let particles = &living.data_effect_particles.value().0;
+        let shown: Vec<_> = particles.iter().map(|p| p.value().0.clone()).collect();
+        assert_eq!(shown, [want]);
+        assert!(!living.data_effect_ambience_id);
+        assert_eq!(rig.dirty_slots(key), [0, 10]);
     }
 }

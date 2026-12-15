@@ -7,7 +7,7 @@ use crate::game::ServerGame;
 use crate::game::server_side::players::ServerPlayersRef;
 use sunrise_core::geometry::{Aabb, Vec3};
 pub(in crate::game) use sunrise_gameplay::lan::mob_players::{
-    Present, guest_bounds, omen_of, player_for,
+    Present, guest_bounds, omen_of, player_for_in,
 };
 use sunrise_gameplay_common::game::fishing_common;
 use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
@@ -810,8 +810,41 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sunrise_gameplay::lan::mob_players::{choose, guest_view};
+    use sunrise_gameplay::lan::mob_players::{choose, choose_in, guest_view, player_for};
+    use sunrise_gameplay::lan::player_grid::PlayerGrid;
     use sunrise_sim::mobs::{Mob, PlayerView};
+    use sunrise_sim::store::base::EntityBase;
+
+    /// [`choose`] over the scan, checked against the grid the mob turn reads.
+    fn choose_both(
+        at: Vec3,
+        targeting: bool,
+        aimed: bool,
+        host: Option<&PlayerView>,
+        guests: &GuestViews,
+        bound: Option<u32>,
+    ) -> Option<u32> {
+        let mut grid = PlayerGrid::default();
+        grid.refresh(host, guests);
+        let seen = choose_in(at, targeting, aimed, &grid, bound);
+        assert_eq!(seen, choose(at, targeting, aimed, host, guests, bound));
+        seen
+    }
+
+    /// [`player_for`] over the scan, checked against the grid the mob turn reads.
+    fn player_both(
+        m: &Mob,
+        base: &EntityBase,
+        host: Option<&PlayerView>,
+        guests: &GuestViews,
+        bound: Option<u32>,
+    ) -> Option<u32> {
+        let mut grid = PlayerGrid::default();
+        grid.refresh(host, guests);
+        let seen = player_for_in(m, base, &grid, bound);
+        assert_eq!(seen, player_for(m, base, host, guests, bound));
+        seen
+    }
 
     #[test]
     fn a_guests_view_keeps_who_hurt_them_and_who_they_hurt() {
@@ -871,19 +904,25 @@ mod tests {
         let host = view(10.0, false);
         let guests = vec![(7, view(3.0, false)), (8, view(-5.0, false))];
         assert_eq!(
-            choose(MOB, false, false, Some(&host), &guests, None),
+            choose_both(MOB, false, false, Some(&host), &guests, None),
             Some(7)
         );
         // A creative guest is passed over for the host further away.
         let guests = vec![(7, view(3.0, true))];
-        assert_eq!(choose(MOB, false, false, Some(&host), &guests, None), None);
+        assert_eq!(
+            choose_both(MOB, false, false, Some(&host), &guests, None),
+            None
+        );
         // Nobody targetable: the nearest one is still seen.
         let host = view(10.0, true);
         assert_eq!(
-            choose(MOB, false, false, Some(&host), &guests, None),
+            choose_both(MOB, false, false, Some(&host), &guests, None),
             Some(7)
         );
-        assert_eq!(choose(MOB, false, false, None, &Vec::new(), None), None);
+        assert_eq!(
+            choose_both(MOB, false, false, None, &Vec::new(), None),
+            None
+        );
     }
 
     #[test]
@@ -891,19 +930,19 @@ mod tests {
         let host = view(1.0, false);
         let guests = vec![(7, view(12.0, false))];
         assert_eq!(
-            choose(MOB, true, true, Some(&host), &guests, Some(7)),
+            choose_both(MOB, true, true, Some(&host), &guests, Some(7)),
             Some(7)
         );
         // Gone creative while only recently hurt by them: the mob looks again.
         let guests = vec![(7, view(12.0, true))];
         assert_eq!(
-            choose(MOB, true, false, Some(&host), &guests, Some(7)),
+            choose_both(MOB, true, false, Some(&host), &guests, Some(7)),
             None
         );
         // Without a target the nearest player wins.
         let guests = vec![(7, view(12.0, false))];
         assert_eq!(
-            choose(MOB, false, false, Some(&host), &guests, Some(7)),
+            choose_both(MOB, false, false, Some(&host), &guests, Some(7)),
             None
         );
     }
@@ -922,19 +961,22 @@ mod tests {
             host.alive = alive;
             host.spectator = spectator;
             // The host it targets: kept, not swapped for the guest.
-            assert_eq!(choose(MOB, true, true, Some(&host), &guests, None), None);
+            assert_eq!(
+                choose_both(MOB, true, true, Some(&host), &guests, None),
+                None
+            );
             // A targeted guest in the same state: kept too.
             let mut guest = host.clone();
             guest.position = Vec3::new(18.0, 64.0, 0.0);
             let near = view(2.0, false);
             assert_eq!(
-                choose(MOB, true, true, Some(&near), &vec![(7, guest)], Some(7)),
+                choose_both(MOB, true, true, Some(&near), &vec![(7, guest)], Some(7)),
                 Some(7)
             );
         }
         // A targeted guest who left: the mob looks again.
         assert_eq!(
-            choose(MOB, true, true, Some(&view(2.0, false)), &guests, Some(9)),
+            choose_both(MOB, true, true, Some(&view(2.0, false)), &guests, Some(9)),
             None
         );
     }
@@ -948,7 +990,7 @@ mod tests {
         let ticks = |host: &PlayerView, rounds: &[GuestViews], start: Option<u32>| {
             let mut bound = start;
             for guests in rounds {
-                bound = choose(MOB, true, true, Some(host), guests, bound);
+                bound = choose_both(MOB, true, true, Some(host), guests, bound);
                 let order: Vec<u32> = guests.iter().map(|g| g.0).collect();
                 assert_eq!(bound, start, "with guests {order:?}");
             }
@@ -984,22 +1026,22 @@ mod tests {
         cow.extra.leash = Some(sunrise_sim::mobs::leash::Holder::Player);
         cow.extra.leash_player = Some(holder.uuid);
         let guests = vec![(7, holder.clone()), (8, nearby.clone())];
-        assert_eq!(player_for(&cow, &base, None, &guests, None), Some(7));
+        assert_eq!(player_both(&cow, &base, None, &guests, None), Some(7));
         assert_eq!(
-            player_for(&cow, &base, Some(&holder), &vec![(8, nearby)], None),
+            player_both(&cow, &base, Some(&holder), &vec![(8, nearby)], None),
             None
         );
     }
 
     /// The mob of the prepared resources' type `kind` (None without them).
-    fn mob_of(kind: &str) -> Option<(Mob, sunrise_sim::store::base::EntityBase)> {
+    fn mob_of(kind: &str) -> Option<(Mob, EntityBase)> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/sunrise-client")
             .join(sunrise_core::VANILLA_VERSION);
         let types = sunrise_sim::mobs::MobTypes::load(&root).ok()?;
         let t = std::sync::Arc::new(types.types.get(kind)?.clone());
         let mob = Mob::new(t, 0.0);
-        let base = sunrise_sim::store::base::EntityBase::new(
+        let base = EntityBase::new(
             mod_api::EntityId::new(22).unwrap(),
             mob.kind.type_key,
             [0; 4],
@@ -1025,10 +1067,10 @@ mod tests {
         golem.extra.angry_at = Some(Who::Player);
         // The attacker (conn 7) ran off; a bystander (conn 8) is nearer.
         let guests = vec![(7, view(30.0, false)), (8, view(3.0, false))];
-        assert_eq!(player_for(&golem, &base, None, &guests, Some(7)), Some(7));
+        assert_eq!(player_both(&golem, &base, None, &guests, Some(7)), Some(7));
         // Calm again (`stopBeingAngry`): the nearest player is seen.
         golem.extra.anger = 0;
         golem.extra.angry_at = None;
-        assert_eq!(player_for(&golem, &base, None, &guests, Some(7)), Some(8));
+        assert_eq!(player_both(&golem, &base, None, &guests, Some(7)), Some(8));
     }
 }

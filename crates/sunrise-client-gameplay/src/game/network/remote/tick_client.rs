@@ -46,6 +46,17 @@ impl crate::game::ClientGame<'_> {
             &facts,
         )
     }
+    /// The old living pose of the replica still bound at `key` takes its current body and turn (a skipped turn, or the observation before Pre); a removed or replaced row takes no write.
+    fn snap_skipped(&mut self, lp: &crate::game::ClientTurn, key: EntityKey) {
+        if let Some(base) = self.replica_base(key)
+            && let Some(m) = lp.common.lv.bodies.mobs.get(key)
+        {
+            let _ = self
+                .client
+                .replicas
+                .snap_living(key, &base, m.head_yaw, m.body_yaw);
+        }
+    }
     /// The replica store's base row of `key`, copied.
     fn replica_base(&self, key: EntityKey) -> Option<EntityBase> {
         self.client.replica_store.view().base(key).copied()
@@ -932,33 +943,6 @@ impl crate::game::ClientGame<'_> {
         self.count_untold_client_ticks(lp, running, &frozen_ticking);
         self.consume_display_latches();
         self.tick_displays(lp, running);
-        if running {
-            let displays = &self.client.display_render.0;
-            self.client
-                .replicas
-                .advance_old_poses(&self.client.replica_store.view(), |key| {
-                    displays.contains(key)
-                });
-            for i in self.client.interactions.values_mut() {
-                crate::game::client_side::interactions::snapshot_previous(i);
-            }
-            self.tick_remote_ominous_item_spawners(lp);
-        } else {
-            // ClientLevel.tickPassenger: non-players in a player-bearing passenger tree still tick.
-            for &(key, wire) in &frozen_ticking {
-                if !self.client.display_render.0.contains(key)
-                    && let Some(base) = self.replica_base(key)
-                    && let Some(pose) = self.client.replicas.live_pose_mut(key)
-                {
-                    pose.advance_old(&base);
-                }
-                if let Some(i) = self.client.interactions.get_mut(&(wire.get() as i32)) {
-                    crate::game::client_side::interactions::snapshot_previous(i);
-                }
-            }
-        }
-        // EntityTickEvent.Pre and .Post bracket each mob and remote player right around its own turn below.
-        let mut round = self.native_tick_round(lp);
         // The mount this client steers ticks in `remote_ride`, as its authoritative side.
         let driven = self
             .client
@@ -975,6 +959,37 @@ impl crate::game::ClientGame<'_> {
                     .map(ClientOccupant::key)
             })
             .filter(|&vehicle| self.controls_vehicle(vehicle));
+        // Each living body but the driven mount takes its old pose in its own turn below, not in bulk.
+        let mobs = &lp.common.lv.bodies.mobs;
+        let steps_own_living = |key: EntityKey| driven != Some(key) && mobs.get(key).is_some();
+        if running {
+            let displays = &self.client.display_render.0;
+            self.client
+                .replicas
+                .advance_old_poses(&self.client.replica_store.view(), |key| {
+                    displays.contains(key) || steps_own_living(key)
+                });
+            for i in self.client.interactions.values_mut() {
+                crate::game::client_side::interactions::snapshot_previous(i);
+            }
+            self.tick_remote_ominous_item_spawners(lp);
+        } else {
+            // ClientLevel.tickPassenger: non-players in a player-bearing passenger tree still tick.
+            for &(key, wire) in &frozen_ticking {
+                if !self.client.display_render.0.contains(key)
+                    && !steps_own_living(key)
+                    && let Some(base) = self.replica_base(key)
+                    && let Some(pose) = self.client.replicas.live_pose_mut(key)
+                {
+                    pose.advance_old(&base);
+                }
+                if let Some(i) = self.client.interactions.get_mut(&(wire.get() as i32)) {
+                    crate::game::client_side::interactions::snapshot_previous(i);
+                }
+            }
+        }
+        // EntityTickEvent.Pre and .Post bracket each mob and remote player right around its own turn below.
+        let mut round = self.native_tick_round(lp);
         let told = round.told_listening();
         let mob_keys: Vec<EntityKey> = lp
             .common
@@ -1216,22 +1231,15 @@ impl crate::game::ClientGame<'_> {
                     .remote
                     .as_ref()
                     .is_some_and(|r| self.entity_ticks_while_frozen(lp, r, id));
-            let sync_previous = |this: &Self, lp: &mut crate::game::ClientTurn| {
-                if let Some(base) = this.replica_base(key)
-                    && let Some(m) = lp.common.lv.bodies.mobs.get_mut(key)
-                {
-                    m.previous = base.position();
-                }
-            };
             let passenger = match eligibility {
                 TickEligibility::Skip => {
-                    sync_previous(self, lp);
+                    self.snap_skipped(lp, key);
                     continue;
                 }
                 TickEligibility::Root => false,
                 TickEligibility::Passenger if ticks_frozen => true,
                 TickEligibility::Passenger => {
-                    sync_previous(self, lp);
+                    self.snap_skipped(lp, key);
                     continue;
                 }
             };
@@ -1240,7 +1248,7 @@ impl crate::game::ClientGame<'_> {
                 self.count_client_tick(id);
             }
             if round.canceled(id) {
-                sync_previous(self, lp);
+                self.snap_skipped(lp, key);
                 continue;
             }
             let kind = told.then(|| {
@@ -1253,9 +1261,11 @@ impl crate::game::ClientGame<'_> {
             if let Some(kind) = &kind
                 && round.pre()
             {
+                // `ClientLevel.tickNonPassenger` sets the old pose before Pre, which may read it.
+                self.snap_skipped(lp, key);
                 let ticks = self.native_tick_pre_one(lp, &mut round, id, kind.id());
                 if !ticks || lp.common.lv.bodies.mobs.get(key).is_none() {
-                    sync_previous(self, lp);
+                    self.snap_skipped(lp, key);
                     continue;
                 }
                 if let Some(base) = self.replica_base(key)
@@ -1336,19 +1346,21 @@ impl crate::game::ClientGame<'_> {
             let Some(synced) = mob_synced_ref(&self.client.replica_store, key) else {
                 continue;
             };
+            // The effective pre-motion pose, once per tick after Pre, which may have moved the body.
+            let Some(old) = self
+                .client
+                .replicas
+                .snap_living(key, &base, m.head_yaw, m.body_yaw)
+            else {
+                continue;
+            };
             let section_from = base.position();
-            let previous_position = base.position();
             if player {
                 // AvatarRenderer.extractRenderState: isSpectator, from the player list.
                 m.extra.spectator = spectator_player;
             }
-            m.previous = previous_position;
             // `Entity.deltaMovementOnPreviousTick`: the elytra's flight yaw lerps from it.
             m.extra.previous_velocity = base.velocity;
-            m.previous_yaw = base.yaw;
-            m.previous_body_yaw = m.body_yaw;
-            m.previous_head_yaw = m.head_yaw;
-            m.previous_head_pitch = base.pitch;
             m.previous_limb_speed = m.limb_speed;
             base.tick_count = base.tick_count.wrapping_add(1);
             if m.species() == sunrise_sim::mobs::Species::Rabbit {
@@ -1519,23 +1531,34 @@ impl crate::game::ClientGame<'_> {
             sunrise_sim::mobs::aquatic::squid_client_step(m, &mut base, synced, &mut mob_fx);
             // LivingEntity.tick's tickHeadTurn: a mob's BodyRotationControl, a player's walk and look.
             if player {
-                remote_player_head_turn(m, &base);
+                remote_player_head_turn(m, &base, old);
                 // LivingEntity.tick: the glide count, wings and swim amount.
-                m.tick_avatar_pose(&base, synced, base.flags.contains(BaseFlags::IN_WATER));
+                m.tick_avatar_pose(&base, synced, base.flags.contains(BaseFlags::IN_WATER), old);
                 // LivingEntity.tick: a sleeper's xRot is 0.
                 if m.extra.ints[1] != 0 {
-                    m.previous_head_pitch = 0.0;
                     base.pitch = 0.0;
                 }
-            } else if synced.alive()
-                && !sunrise_sim::mobs::ai::client_body_control(m, &base, synced, &self.mob_rides())
-            {
-                remote_player_head_turn(m, &base);
+            } else if synced.alive() {
+                match sunrise_sim::mobs::ai::client_body_control(
+                    m,
+                    &base,
+                    synced,
+                    &self.mob_rides(),
+                    old,
+                ) {
+                    None => remote_player_head_turn(m, &base, old),
+                    Some(true) => {
+                        if let Some(pose) = self.client.replicas.live_pose_mut(key) {
+                            pose.old_body_yaw = 0.0;
+                        }
+                    }
+                    Some(false) => {}
+                }
             }
             // WalkAnimationState.update from the horizontal distance.
             let d = sunrise_core::geometry::length(
-                base.position().x - previous_position.x,
-                base.position().z - previous_position.z,
+                base.position().x - old.pos.x,
+                base.position().z - old.pos.z,
             ) as f32;
             let (target, factor) = if m.species() == sunrise_sim::mobs::Species::Frog {
                 (sunrise_sim::mobs::frog::walk_target(m, d), 0.4)
@@ -1554,7 +1577,7 @@ impl crate::game::ClientGame<'_> {
             }
             // The animation states a server computes in its own `ai_step`,
             // and the particles vanilla draws on the client.
-            sunrise_sim::mobs::sync::client_tick(m, &base, synced, game_time, &mut mob_fx);
+            sunrise_sim::mobs::sync::client_tick(m, &base, synced, old, game_time, &mut mob_fx);
             match m.species() {
                 // WitherBoss.aiStep: the side heads turn toward their targets.
                 sunrise_sim::mobs::Species::Wither => {
@@ -1584,9 +1607,6 @@ impl crate::game::ClientGame<'_> {
             let section_id = id;
             let section_to = base.position();
             let sleeping_player = player && m.extra.ints[1] != 0;
-            if sleeping_player {
-                m.previous = section_to;
-            }
             let head_yaw = m.head_yaw;
             let is_shulker = m.species() == sunrise_sim::mobs::Species::Shulker;
             {
@@ -2319,6 +2339,8 @@ mod previous_tests {
     use sunrise_core::geometry::Vec3;
     use sunrise_level::chunk::Chunk;
     use sunrise_protocol::packets::play::{self, Clientbound as C};
+    use sunrise_sim::mobs::OldLiving;
+    use sunrise_sim::store::base::RemovalReason;
     use sunrise_sim::store::key::EntityKey;
     use sunrise_sim::store::occupant::ClientOccupant;
 
@@ -2380,21 +2402,19 @@ mod previous_tests {
         edit.flush();
     }
 
-    fn previous(lp: &ClientTurn, key: EntityKey) -> Vec3 {
-        lp.common
-            .lv
-            .bodies
-            .mobs
-            .get(key)
-            .expect("the mob body")
-            .previous
+    fn previous(game: &ClientGame<'_>, key: EntityKey) -> Vec3 {
+        game.client
+            .replicas
+            .old_living(key)
+            .expect("the live pose")
+            .pos
     }
 
     fn step(i: u32) -> Vec3 {
         Vec3::new(3.0 + 0.25 * f64::from(i), 64.0, 2.5)
     }
 
-    /// A remote mob and a remote player each carry `Mob::previous` to where their tick began, every tick.
+    /// A remote mob and a remote player each carry their live pose's old position to where their tick began, every tick.
     #[test]
     #[ignore = "daily"]
     fn a_remote_mob_and_player_advance_their_previous_position_every_tick() {
@@ -2413,7 +2433,7 @@ mod previous_tests {
                         }
                         game.tick_remote_entities(lp, true);
                         for key in [mob, player] {
-                            assert_eq!(previous(lp, key), step(i), "tick {i}");
+                            assert_eq!(previous(game, key), step(i), "tick {i}");
                         }
                     }
                 })
@@ -2421,7 +2441,7 @@ mod previous_tests {
         });
     }
 
-    /// A mob riding a moving horse carries `Mob::previous` along with the seat it left, every tick.
+    /// A mob riding a moving horse carries its live pose's old position along with the seat it left, every tick.
     #[test]
     #[ignore = "daily"]
     fn a_mounted_mob_advances_its_previous_position_every_tick() {
@@ -2440,19 +2460,103 @@ mod previous_tests {
                         move_to(game, horse, step(i));
                         game.tick_remote_entities(lp, true);
                         game.client_position_riders(lp);
-                        let old = game
-                            .client
-                            .replicas
-                            .live_pose(rider)
-                            .expect("the rider's pose")
-                            .old_pos;
-                        let now = previous(lp, rider);
-                        assert_eq!(now, old, "tick {i}");
+                        let now = previous(game, rider);
                         if let Some(before) = last {
                             assert_eq!(now.x - before, 0.25, "tick {i}");
                         }
                         last = Some(now.x);
                     }
+                })
+            });
+        });
+    }
+
+    fn turn(game: &mut ClientGame<'_>, lp: &mut ClientTurn, key: EntityKey, i: u32) {
+        let yaw = 10.0 * i as f32;
+        let mut edit = game.client.replica_store.edit();
+        if let Some((mut live, _)) = edit.turn_view(key) {
+            live.set_rotation(yaw, 5.0 + i as f32);
+        }
+        edit.flush();
+        let m = lp.common.lv.bodies.mobs.get_mut(key).expect("the mob body");
+        (m.head_yaw, m.body_yaw) = (yaw + 20.0, yaw - 15.0);
+    }
+
+    fn current(game: &ClientGame<'_>, lp: &ClientTurn, key: EntityKey) -> OldLiving {
+        let base = game.replica_base(key).expect("the replica base");
+        let m = lp.common.lv.bodies.mobs.get(key).expect("the mob body");
+        OldLiving {
+            pos: base.position(),
+            yaw: base.yaw,
+            pitch: base.pitch,
+            head_yaw: m.head_yaw,
+            body_yaw: m.body_yaw,
+        }
+    }
+
+    fn pose_of(game: &ClientGame<'_>, key: EntityKey) -> (OldLiving, i32, u32) {
+        let pose = game.client.replicas.live_pose(key).expect("the live pose");
+        let ticks = game.replica_base(key).expect("the replica base").tick_count;
+        (pose.old_living(), pose.tick_count, ticks)
+    }
+
+    /// Every skipped living turn snaps the exact live row's old pose to its current one without ageing it; a removed or replaced row takes no write.
+    #[test]
+    #[ignore = "daily"]
+    fn skipped_pose_snap_matrix() {
+        mod_platform::testing::with_mods(Default::default(), || {
+            with_client_game(|game| {
+                game.with_here(|game, lp| {
+                    let _server = logged_client(game, lp);
+                    game.client
+                        .streaming
+                        .insert_remote(&mut lp.common.lv.world, Chunk::empty(0, 0));
+                    let root = add_entity(game, lp, 521, "minecraft:zombie");
+                    let horse = add_entity(game, lp, 522, "minecraft:horse");
+                    let rider = add_entity(game, lp, 523, "minecraft:zombie");
+                    let player = add_entity(game, lp, 524, "minecraft:player");
+                    game.remote_set_passengers(lp, 522, vec![523]);
+                    for (i, key) in [root, rider].into_iter().enumerate() {
+                        move_to(game, key, step(i as u32 + 1));
+                        turn(game, lp, key, i as u32 + 1);
+                        let (_, ages, ticks) = pose_of(game, key);
+                        game.tick_remote_entities(lp, false);
+                        let (old, ages_after, ticks_after) = pose_of(game, key);
+                        assert_eq!(old, current(game, lp, key), "frozen skip {i}");
+                        assert_eq!((ages_after, ticks_after), (ages, ticks), "frozen skip {i}");
+                    }
+                    move_to(game, root, step(5));
+                    turn(game, lp, root, 5);
+                    let (_, ages, ticks) = pose_of(game, root);
+                    game.snap_skipped(lp, root);
+                    assert_eq!(pose_of(game, root), (current(game, lp, root), ages, ticks));
+                    let kept = game.client.replicas.live_pose(horse).unwrap().old_living();
+                    let horse_body = lp.common.lv.bodies.mobs.remove(horse).unwrap();
+                    move_to(game, horse, step(6));
+                    game.snap_skipped(lp, horse);
+                    let after = game.client.replicas.live_pose(horse).unwrap().old_living();
+                    assert_eq!(after, kept, "removed during Pre");
+                    lp.common.lv.bodies.mobs.insert(horse, horse_body);
+                    let wire = game.client.replicas.wire_of_key(root).unwrap();
+                    let client = &mut game.client;
+                    client.replicas.retire_local(
+                        &mut client.replica_store,
+                        &mut client.endpoint_facts,
+                        wire,
+                        RemovalReason::Discarded,
+                    );
+                    let reused = add_entity(game, lp, 525, "minecraft:zombie");
+                    let fresh = game.client.replicas.live_pose(reused).unwrap().old_living();
+                    game.snap_skipped(lp, root);
+                    assert_eq!(game.client.replicas.old_living(root), None);
+                    assert_eq!(game.client.replicas.old_living(reused), Some(fresh));
+                    lp.common.lv.bodies.mobs.get_mut(player).unwrap().extra.ints[1] = 1;
+                    move_to(game, player, step(7));
+                    turn(game, lp, player, 7);
+                    game.tick_remote_entities(lp, true);
+                    let pose = game.client.replicas.live_pose(player).unwrap();
+                    let now = game.replica_base(player).unwrap().position();
+                    assert_eq!((pose.old_pos, pose.old_pitch), (now, 0.0), "sleeper");
                 })
             });
         });

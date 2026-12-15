@@ -900,7 +900,7 @@ mod tests {
                 guest.expected = true;
             })
             .unwrap();
-        game.lan_guest_joined(lp, CONN, &[], PREPARED, Some(PREPARED_SPAWN));
+        game.lan_guest_joined(lp, CONN, PREPARED, Some(PREPARED_SPAWN));
     }
 
     /// Drive a configured join through the packet handler and check that each observed hook

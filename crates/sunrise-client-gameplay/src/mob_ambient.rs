@@ -6,7 +6,7 @@ use std::f32::consts::PI;
 use sunrise_client::mobs::{Mob, MobEvent, Species, bee};
 use sunrise_core::geometry::trig::Mth;
 use sunrise_core::random::RandomSource;
-use sunrise_sim::mobs::MobSyncedRef;
+use sunrise_sim::mobs::{MobSyncedRef, OldLiving};
 use sunrise_sim::store::base::{BaseFlags, EntityBase};
 
 /// `Enderman.aiStep`, `Endermite.aiStep` and `Blaze.aiStep` on a client:
@@ -16,12 +16,13 @@ use sunrise_sim::store::base::{BaseFlags, EntityBase};
 pub fn client_ai_step(
     m: &mut Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     out: &mut Vec<MobEvent>,
 ) {
     let species = m.species();
     if species == Species::Dolphin {
-        dolphin_trail(m, base, synced, out);
+        dolphin_trail(m, base, old, synced, out);
         return;
     }
     if !matches!(
@@ -77,6 +78,7 @@ pub fn client_ai_step(
 fn dolphin_trail(
     m: &mut Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     out: &mut Vec<MobEvent>,
 ) {
@@ -87,7 +89,7 @@ fn dolphin_trail(
         return;
     }
     // Entity.getViewVector(0).
-    let view = m.view_vector();
+    let view = m.view_vector(old);
     let yaw = base.yaw * (PI / 180.0);
     let (c, s) = (f64::from(yaw.mcos() * 0.3), f64::from(yaw.msin() * 0.3));
     let back = f64::from(1.2 - m.random.next_float() * 0.7);
@@ -204,7 +206,14 @@ mod tests {
 
     fn trail(m: &mut Mob, base: &EntityBase, synced: &MobSyncedWork) -> Vec<[f64; 3]> {
         let mut out = Vec::new();
-        client_ai_step(m, base, synced.read(), &mut out);
+        let old = OldLiving {
+            pos: base.position(),
+            yaw: 0.0,
+            pitch: 0.0,
+            head_yaw: 0.0,
+            body_yaw: 0.0,
+        };
+        client_ai_step(m, base, old, synced.read(), &mut out);
         out.into_iter()
             .map(|e| match e {
                 MobEvent::ParticleAt { kind, at, velocity } => {

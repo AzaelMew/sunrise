@@ -89,6 +89,7 @@ pub mod seen_grid;
 pub mod sheep_dye;
 pub mod shulker;
 pub mod sniffer;
+pub mod spawn_cap;
 pub mod spawn_rules;
 pub mod spawn_selection;
 pub mod spawner;
@@ -1042,13 +1043,13 @@ pub struct Mob {
     /// Entity-owned registration metadata; content clones are detached.
     pub attachment_lifetime: sunrise_mod_runtime::attachments::AttachmentLifetime,
     pub kind: Arc<MobType>,
-    pub previous: Vec3,
-    pub previous_yaw: f32,
+    pub(crate) previous: Vec3,
+    pub(crate) previous_yaw: f32,
     pub body_yaw: f32,
-    pub previous_body_yaw: f32,
+    pub(crate) previous_body_yaw: f32,
     pub head_yaw: f32,
-    pub previous_head_yaw: f32,
-    pub previous_head_pitch: f32,
+    pub(crate) previous_head_yaw: f32,
+    pub(crate) previous_head_pitch: f32,
     pub ground: sunrise_world::ground_support::GroundState,
     pub vertical_collision_below: bool,
     /// Footstep, splash and landing bookkeeping, retained across teleports.
@@ -2444,7 +2445,7 @@ impl Mob {
         row.bed = villager.then_some(m.extra.bed).flatten();
         row.yaw = base.yaw;
         row.velocity = base.velocity;
-        row.known_speed = base.position().subtract(m.previous);
+        row.known_speed = ai::known_speed(base, m.server_old().pos);
         row.leash = m.extra.leash;
         row.caravan = caravan::head_of(m);
         row.school = (m.extra.leader, m.extra.followers);
@@ -5015,7 +5016,7 @@ impl Mob {
         // draws after `super.hurtServer` (an enderman's or a shulker's
         // teleport), and its silverfish come out where the mob was hurt.
         if success && self.has_effect("minecraft:infested") {
-            let look = self.view_vector();
+            let look = self.view_vector(self.server_old());
             let velocities = infested_silverfish(&mut self.random, look);
             if !velocities.is_empty() {
                 let at = self.center(base).components();
@@ -5166,13 +5167,28 @@ impl Mob {
         level: &mut DamageLevel<'_>,
         events: &mut Vec<MobEvent>,
     ) -> bool {
+        let old_pos = self.server_old().pos;
+        self.drive_tick(old_pos, base, synced, w, level, events)
+    }
+    /// [`Self::tick`] with the previous tick's position given, for a client that predicts the mob from its own pose.
+    pub fn drive_tick(
+        &mut self,
+        old_pos: Vec3,
+        base: &mut EntityBase,
+        synced: &mut MobSyncedWork,
+        w: &MobWorld,
+        level: &mut DamageLevel<'_>,
+        events: &mut Vec<MobEvent>,
+    ) -> bool {
         self.prepare_tick(base, synced);
         let mut turn = MobTurn {
             mob: self,
             base,
             synced,
         };
-        neutral_anger::around_tick(&mut turn, w.game_time, |t| ai::tick(t, w, level, events))
+        neutral_anger::around_tick(&mut turn, w.game_time, |t| {
+            ai::tick(t, old_pos, w, level, events)
+        })
     }
     /// [`Self::tick`], stopping after `LivingEntity.updatingUsingItem` raised stabs, for the
     /// caller to settle them (the last events in `events`) before the mob moves;
@@ -5187,12 +5203,13 @@ impl Mob {
     ) -> ai::UntilStab {
         self.prepare_tick(base, synced);
         neutral_anger::before_tick(self, base, w.game_time);
+        let old_pos = self.server_old().pos;
         let turn = &mut MobTurn {
             mob: self,
             base,
             synced,
         };
-        let progress = ai::tick_until_stab(turn, w, level, events);
+        let progress = ai::tick_until_stab(turn, old_pos, w, level, events);
         if matches!(progress, ai::UntilStab::Complete(_)) {
             neutral_anger::after_tick(turn.mob, turn.base, turn.synced.read(), w.game_time);
         }
@@ -5945,7 +5962,53 @@ impl SwimAnimation {
     }
 }
 
+/// One side's previous-tick pose of a living entity (`xo`/`yo`/`zo`, `yRotO`, `xRotO`, `yHeadRotO`, `yBodyRotO`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OldLiving {
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub head_yaw: f32,
+    pub body_yaw: f32,
+}
+
 impl Mob {
+    /// The server's previous-tick pose, read by value before any column is lent mutably.
+    pub fn server_old(&self) -> OldLiving {
+        OldLiving {
+            pos: self.previous,
+            yaw: self.previous_yaw,
+            pitch: self.previous_head_pitch,
+            head_yaw: self.previous_head_yaw,
+            body_yaw: self.previous_body_yaw,
+        }
+    }
+
+    /// Replaces the server's previous-tick pose (a spawn, conversion, teleport or transfer that sets `xo`/`yRotO`/`yHeadRotO`/`yBodyRotO` explicitly).
+    pub fn set_server_old(&mut self, old: OldLiving) {
+        self.previous = old.pos;
+        self.previous_yaw = old.yaw;
+        self.previous_head_pitch = old.pitch;
+        self.previous_head_yaw = old.head_yaw;
+        self.previous_body_yaw = old.body_yaw;
+    }
+
+    /// Replaces only the server's previous-tick position (`xo`/`yo`/`zo`), leaving the old angles.
+    pub fn set_server_old_pos(&mut self, pos: Vec3) {
+        self.previous = pos;
+    }
+
+    /// `Entity.setOldPosAndRot` with `LivingEntity`'s old head and body on the server: the current values become the previous tick's.
+    pub fn snap_server_old(&mut self, base: &EntityBase) {
+        self.set_server_old(OldLiving {
+            pos: base.position(),
+            yaw: base.yaw,
+            pitch: base.pitch,
+            head_yaw: self.head_yaw,
+            body_yaw: self.body_yaw,
+        });
+    }
+
     /// The part of `LivingEntity.tick` and `aiStep` that animates another
     /// player from its synched pose and flags: the glide count, the wings
     /// (`elytraAnimationState`) and the swim amount (`updateSwimAmount`).
@@ -5954,8 +6017,9 @@ impl Mob {
         base: &EntityBase,
         synced: MobSyncedRef<'_>,
         in_water: bool,
+        old: OldLiving,
     ) {
-        let (p, v) = (self.previous, base.velocity);
+        let (p, v) = (old.pos, base.velocity);
         let on_ground_alive = base.flags.contains(BaseFlags::ON_GROUND) && synced.alive();
         let (fall_flying, crouching) = (synced.fall_flying(), synced.crouching());
         let e = &mut *self.extra;

@@ -130,8 +130,10 @@ fn a_horse_in_vines_is_still_pushable() {
                 let mut m = crate::mobs::TestMob::new(1, kind, Vec3::new(1.5, 2.0, 1.5), 0.0);
                 m.base.flags.set(BaseFlags::ON_GROUND, true);
                 let mut events = Vec::new();
+                let old_pos = m.server_old().pos;
                 crate::mobs::ai::tick(
                     &mut m.turn(),
+                    old_pos,
                     w,
                     &mut crate::health::TestLevel::new(1).level(),
                     &mut events,

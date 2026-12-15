@@ -597,13 +597,19 @@ mod tests {
                             .unwrap()
                             .is_empty()
                         );
-                        let mut tracked = sunrise_sim::lan::entity::States::default();
-                        game.lan_entities(lp, &mut tracked, false, 0);
-                        assert!(!tracked.as_slice().iter().any(|e| e.id == hidden.wire_id()));
+                        let row = |id: u32| {
+                            sunrise_sim::lan::track::TrackKey::Entity(
+                                sunrise_sim::lan::track::TrackTag { id },
+                            )
+                        };
+                        let tracked = game
+                            .with_lan_live(lp, |_, keys| keys.to_vec())
+                            .expect("a hub at rest");
+                        assert!(!tracked.contains(&row(hidden.id().get())));
                         game.tick_mobs(lp).unwrap();
-                        let (row, _) = falling_row(lp, hidden.id().get()).unwrap();
+                        let (fall, _) = falling_row(lp, hidden.id().get()).unwrap();
                         assert_eq!(
-                            row.age, 0,
+                            fall.age, 0,
                             "an admitted entity in a non-ticking section does not tick"
                         );
 
@@ -674,9 +680,11 @@ mod tests {
                             .len(),
                             1
                         );
-                        game.lan_entities(lp, &mut tracked, false, 0);
-                        assert!(tracked.as_slice().iter().any(|e| e.id == hidden.wire_id()));
-                        assert!(tracked.as_slice().iter().any(|e| e.id == high.wire_id()));
+                        let tracked = game
+                            .with_lan_live(lp, |_, keys| keys.to_vec())
+                            .expect("a hub at rest");
+                        assert!(tracked.contains(&row(hidden.id().get())));
+                        assert!(tracked.contains(&row(high.id().get())));
                     })
                 });
             },

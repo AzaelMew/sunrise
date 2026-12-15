@@ -3488,28 +3488,46 @@ impl<'a, O: OccupantKey> StoreQueryView<'a, O> {
     }
 }
 
-/// View of entity synced columns and at-rest runtime sync bits split out from `EntityStore`'s tracker for K9 passes.
-pub struct StoreTrackRead<'a> {
-    bases: &'a SplitColumn<EntityBase>,
+/// At-rest I/O split from `EntityStore`'s tracker for one K9 pass: short reborrows only, never held across a drain.
+pub struct StoreTrackIo<'a> {
+    bases: &'a mut SplitColumn<EntityBase>,
     runtime: &'a mut SlotColumn<RuntimeBits>,
-    cold: &'a SlotColumn<ColdBase>,
-    bodies: &'a SplitSlotColumn<FamilyBody>,
-    players: &'a PlayerTable,
+    cold: &'a mut SlotColumn<ColdBase>,
+    bodies: &'a mut SplitSlotColumn<FamilyBody>,
+    players: &'a mut PlayerTable,
     directory: &'a EntityDirectory,
     riding: &'a RidingGraph<ServerOccupant>,
+    changes: &'a mut StoreChangeLog,
 }
 
-impl<'a> StoreTrackRead<'a> {
+impl<'a> StoreTrackIo<'a> {
     pub fn riding(&self) -> &'a RidingGraph<ServerOccupant> {
         self.riding
+    }
+
+    pub fn directory(&self) -> &'a EntityDirectory {
+        self.directory
     }
 
     pub fn by_id(&self, id: EntityId) -> Option<ServerOccupant> {
         self.directory.by_id(id)
     }
 
-    pub fn base(&self, key: EntityKey) -> Option<&'a EntityBase> {
+    pub fn base(&self, key: EntityKey) -> Option<&EntityBase> {
         self.bases.get(key)
+    }
+
+    pub fn cold(&self, key: EntityKey) -> Option<&ColdBase> {
+        self.cold.get(key)
+    }
+
+    pub fn body(&self, key: EntityKey) -> Option<&FamilyBody> {
+        self.bases.get(key)?;
+        self.bodies.get(key)
+    }
+
+    pub fn player_body(&self, body: PlayerBody) -> Option<&PlayerSyncedBody> {
+        self.players.get(body)
     }
 
     #[inline]
@@ -3536,46 +3554,92 @@ impl<'a> StoreTrackRead<'a> {
         true
     }
 
-    pub fn pack_non_default(
-        &self,
-        id: u32,
-        player_entity: Option<&PlayerEntity>,
-        out: &mut Vec<DataEntry>,
-    ) -> bool {
-        if let Some(entity) = player_entity {
-            crate::lan::track::pack_player_entity_non_default(entity, out);
-            return true;
-        }
-        let Some(eid) = EntityId::new(id) else {
-            return false;
-        };
-        match self.directory.by_id(eid) {
-            Some(ServerOccupant::Entity(key)) => {
-                if let (Some(base), Some(body)) = (self.bases.get(key), self.bodies.get(key)) {
-                    crate::lan::track::pack::pack_entity_non_default_parts(
-                        layout_kind_spec(base.kind, Some(body)).kind,
-                        base.synced(),
-                        self.cold.get(key),
-                        body,
-                        out,
-                    );
-                    return true;
-                }
+    /// `SynchedEntityData.isDirty` of `occupant`'s synched slots.
+    pub fn has_dirty_data(&self, occupant: ServerOccupant) -> bool {
+        match occupant {
+            ServerOccupant::Entity(key) => {
+                self.bases
+                    .get(key)
+                    .is_some_and(|base| base.synced().dirty != 0)
+                    || self.body(key).is_some_and(|body| body.header().any_dirty())
             }
-            Some(ServerOccupant::Player(body)) => {
-                if let Some(player) = self.players.get(body) {
-                    crate::lan::track::pack::pack_player_parts_non_default(
-                        player.synced_base(),
-                        player.cold(),
-                        player.synced_slots(),
-                        out,
-                    );
-                    return true;
-                }
-            }
-            None => {}
+            ServerOccupant::Player(body) => self.players.get(body).is_some_and(|player| {
+                player.synced_base().dirty != 0 || player.synced_slots().header.any_dirty()
+            }),
         }
-        false
+    }
+
+    /// `SynchedEntityData.packDirty`: appends `occupant`'s dirty slots in slot order and clears the latches it packed.
+    pub fn drain_dirty_data(&mut self, occupant: ServerOccupant, out: &mut Vec<DataEntry>) {
+        match occupant {
+            ServerOccupant::Entity(key) => {
+                let (Some(base), Some(body)) = (self.bases.get_mut(key), self.bodies.get_mut(key))
+                else {
+                    return;
+                };
+                crate::lan::track::pack::pack_entity_dirty_parts(
+                    base.kind,
+                    base.synced(),
+                    self.cold.get(key),
+                    body,
+                    out,
+                );
+                base.synced_mut().clear_dirty();
+                clear_synced_header(body.header_mut());
+            }
+            ServerOccupant::Player(body) => {
+                let Some(player) = self.players.get_mut(body) else {
+                    return;
+                };
+                crate::lan::track::pack::pack_player_parts_dirty(
+                    &player.base,
+                    &player.cold,
+                    &player.synced,
+                    out,
+                );
+                player.base.clear_dirty();
+                clear_synced_header(&mut player.synced.header);
+            }
+        }
+    }
+
+    /// Clears exactly the consumed dirty latches (`base` slot bits, `header` bits) of player `body`'s store copy at rest, leaving newer dirt.
+    pub fn clear_player_dirty_slots(&mut self, body: PlayerBody, base: u8, header: u64) {
+        if let Some(player) = self.players.get_mut(body) {
+            player.base.dirty &= !base;
+            player.synced.header.dirty &= !header;
+        }
+    }
+
+    /// Appends `occupant`'s non-default synched values (`getNonDefaultValues`); false when absent.
+    pub fn pack_non_default(&self, occupant: ServerOccupant, out: &mut Vec<DataEntry>) -> bool {
+        match occupant {
+            ServerOccupant::Entity(key) => {
+                let (Some(base), Some(body)) = (self.bases.get(key), self.bodies.get(key)) else {
+                    return false;
+                };
+                crate::lan::track::pack::pack_entity_non_default_parts(
+                    base.kind,
+                    base.synced(),
+                    self.cold.get(key),
+                    body,
+                    out,
+                );
+                true
+            }
+            ServerOccupant::Player(body) => {
+                let Some(player) = self.players.get(body) else {
+                    return false;
+                };
+                crate::lan::track::pack::pack_player_parts_non_default(
+                    player.synced_base(),
+                    player.cold(),
+                    player.synced_slots(),
+                    out,
+                );
+                true
+            }
+        }
     }
 }
 
@@ -4921,7 +4985,7 @@ impl EntityStore<ServerOccupant> {
     ) -> (
         &mut TrackOrder<PlayerBody>,
         &mut Vec<TrackOutput>,
-        StoreTrackRead<'_>,
+        StoreTrackIo<'_>,
     ) {
         assert!(
             !self.journal.is_open(),
@@ -4937,12 +5001,13 @@ impl EntityStore<ServerOccupant> {
             riding,
             tracker,
             tracker_stream,
+            changes,
             ..
         } = self;
         (
             tracker,
             tracker_stream,
-            StoreTrackRead {
+            StoreTrackIo {
                 bases,
                 runtime,
                 cold,
@@ -4950,6 +5015,7 @@ impl EntityStore<ServerOccupant> {
                 players,
                 directory,
                 riding,
+                changes,
             },
         )
     }
@@ -5132,8 +5198,25 @@ impl EntityStore<ClientOccupant> {
     }
 }
 
-impl<O: OccupantKey> SyncedHost<O> for EntityStore<O> {
-    fn has_class(&self, occupant: O, class: ClassId) -> Option<bool> {
+/// Read borrows of the columns that hold synced slots, shared by every store-backed `SyncedHost`.
+#[derive(Clone, Copy)]
+struct SyncedCols<'a> {
+    bases: &'a SplitColumn<EntityBase>,
+    cold: &'a SlotColumn<ColdBase>,
+    bodies: &'a SplitSlotColumn<FamilyBody>,
+    players: &'a PlayerTable,
+}
+
+/// Mutable borrows of the same columns as [`SyncedCols`].
+struct SyncedColsMut<'a> {
+    bases: &'a mut SplitColumn<EntityBase>,
+    cold: &'a mut SlotColumn<ColdBase>,
+    bodies: &'a mut SplitSlotColumn<FamilyBody>,
+    players: &'a mut PlayerTable,
+}
+
+impl<'a> SyncedCols<'a> {
+    fn has_class<O: OccupantKey>(&self, occupant: O, class: ClassId) -> Option<bool> {
         if let Some(key) = occupant.entity_key() {
             let base = self.bases.get(key)?;
             if base.is_removed() {
@@ -5154,7 +5237,7 @@ impl<O: OccupantKey> SyncedHost<O> for EntityStore<O> {
         None
     }
 
-    fn read_plain(&self, occupant: O, index: u8) -> Option<SyncedWireValue> {
+    fn read_plain<O: OccupantKey>(&self, occupant: O, index: u8) -> Option<SyncedWireValue> {
         if let Some(key) = occupant.entity_key() {
             let base = self.bases.get(key)?;
             return if index < 8 {
@@ -5174,33 +5257,11 @@ impl<O: OccupantKey> SyncedHost<O> for EntityStore<O> {
         None
     }
 
-    fn write_plain(
-        &mut self,
+    fn identified_slot<O: OccupantKey>(
+        self,
         occupant: O,
         index: u8,
-        value: SyncedWireValue,
-    ) -> Option<SyncedWireValue> {
-        if let Some(key) = occupant.entity_key() {
-            return if index < 8 {
-                let base = self.bases.get_mut(key)?;
-                let cold = self.cold.get_mut(key);
-                write_base_slot(base.synced_mut(), cold, index, value)
-            } else {
-                self.bodies.get_mut(key)?.write_plain(index, value)
-            };
-        }
-        if let Some(body) = occupant.player_body() {
-            let player = self.players.get_mut(body)?;
-            return if index < 8 {
-                write_base_slot(&mut player.base, Some(&mut player.cold), index, value)
-            } else {
-                player.write_plain(index, value)
-            };
-        }
-        None
-    }
-
-    fn identified_slot(&self, occupant: O, index: u8) -> Option<IdentifiedSlotRef<'_>> {
+    ) -> Option<IdentifiedSlotRef<'a>> {
         if let Some(key) = occupant.entity_key() {
             return self.bodies.get(key)?.identified_slot(index);
         }
@@ -5210,17 +5271,7 @@ impl<O: OccupantKey> SyncedHost<O> for EntityStore<O> {
         None
     }
 
-    fn identified_slot_mut(&mut self, occupant: O, index: u8) -> Option<IdentifiedSlotMut<'_>> {
-        if let Some(key) = occupant.entity_key() {
-            return self.bodies.get_mut(key)?.identified_slot_mut(index);
-        }
-        if let Some(body) = occupant.player_body() {
-            return self.players.get_mut(body)?.identified_slot_mut(index);
-        }
-        None
-    }
-
-    fn is_dirty(&self, occupant: O, index: u8) -> bool {
+    fn is_dirty<O: OccupantKey>(&self, occupant: O, index: u8) -> bool {
         if let Some(key) = occupant.entity_key() {
             return if index < 8 {
                 self.bases
@@ -5246,7 +5297,57 @@ impl<O: OccupantKey> SyncedHost<O> for EntityStore<O> {
         false
     }
 
-    fn set_dirty(&mut self, occupant: O, index: u8, dirty: bool) {
+    fn slot_spec<O: OccupantKey>(&self, occupant: O, index: u8) -> Option<&'static SlotSpec> {
+        let spec = match occupant.entity_key() {
+            Some(key) => layout_kind_spec(self.bases.get(key)?.kind, self.bodies.get(key)),
+            None => kind_spec(vt::PLAYER)?,
+        };
+        spec.layout.slots.get(usize::from(index))
+    }
+}
+
+impl<'a> SyncedColsMut<'a> {
+    fn write_plain<O: OccupantKey>(
+        self,
+        occupant: O,
+        index: u8,
+        value: SyncedWireValue,
+    ) -> Option<SyncedWireValue> {
+        if let Some(key) = occupant.entity_key() {
+            return if index < 8 {
+                let base = self.bases.get_mut(key)?;
+                let cold = self.cold.get_mut(key);
+                write_base_slot(base.synced_mut(), cold, index, value)
+            } else {
+                self.bodies.get_mut(key)?.write_plain(index, value)
+            };
+        }
+        if let Some(body) = occupant.player_body() {
+            let player = self.players.get_mut(body)?;
+            return if index < 8 {
+                write_base_slot(&mut player.base, Some(&mut player.cold), index, value)
+            } else {
+                player.write_plain(index, value)
+            };
+        }
+        None
+    }
+
+    fn identified_slot_mut<O: OccupantKey>(
+        self,
+        occupant: O,
+        index: u8,
+    ) -> Option<IdentifiedSlotMut<'a>> {
+        if let Some(key) = occupant.entity_key() {
+            return self.bodies.get_mut(key)?.identified_slot_mut(index);
+        }
+        if let Some(body) = occupant.player_body() {
+            return self.players.get_mut(body)?.identified_slot_mut(index);
+        }
+        None
+    }
+
+    fn set_dirty<O: OccupantKey>(self, occupant: O, index: u8, dirty: bool) {
         if let Some(key) = occupant.entity_key() {
             if index < 8 {
                 if let Some(base) = self.bases.get_mut(key) {
@@ -5271,6 +5372,70 @@ impl<O: OccupantKey> SyncedHost<O> for EntityStore<O> {
             }
         }
     }
+}
+
+/// The change reason a synced write records: a held-value grant or an ordinary write.
+const fn synced_write_reason(bypass: bool) -> ChangeReason {
+    if bypass {
+        ChangeReason::SyncedBypass
+    } else {
+        ChangeReason::SyncedWrite
+    }
+}
+
+impl<O: OccupantKey> EntityStore<O> {
+    fn synced_cols(&self) -> SyncedCols<'_> {
+        SyncedCols {
+            bases: &self.bases,
+            cold: &self.cold,
+            bodies: &self.bodies,
+            players: &self.players,
+        }
+    }
+
+    fn synced_cols_mut(&mut self) -> SyncedColsMut<'_> {
+        SyncedColsMut {
+            bases: &mut self.bases,
+            cold: &mut self.cold,
+            bodies: &mut self.bodies,
+            players: &mut self.players,
+        }
+    }
+}
+
+impl<O: OccupantKey> SyncedHost<O> for EntityStore<O> {
+    fn has_class(&self, occupant: O, class: ClassId) -> Option<bool> {
+        self.synced_cols().has_class(occupant, class)
+    }
+
+    fn read_plain(&self, occupant: O, index: u8) -> Option<SyncedWireValue> {
+        self.synced_cols().read_plain(occupant, index)
+    }
+
+    fn write_plain(
+        &mut self,
+        occupant: O,
+        index: u8,
+        value: SyncedWireValue,
+    ) -> Option<SyncedWireValue> {
+        self.synced_cols_mut().write_plain(occupant, index, value)
+    }
+
+    fn identified_slot(&self, occupant: O, index: u8) -> Option<IdentifiedSlotRef<'_>> {
+        self.synced_cols().identified_slot(occupant, index)
+    }
+
+    fn identified_slot_mut(&mut self, occupant: O, index: u8) -> Option<IdentifiedSlotMut<'_>> {
+        self.synced_cols_mut().identified_slot_mut(occupant, index)
+    }
+
+    fn is_dirty(&self, occupant: O, index: u8) -> bool {
+        self.synced_cols().is_dirty(occupant, index)
+    }
+
+    fn set_dirty(&mut self, occupant: O, index: u8, dirty: bool) {
+        self.synced_cols_mut().set_dirty(occupant, index, dirty);
+    }
 
     fn journal(&mut self) -> Option<&mut dyn SyncedJournalSink<O>> {
         Some(&mut self.journal)
@@ -5283,12 +5448,101 @@ impl<O: OccupantKey> SyncedHost<O> for EntityStore<O> {
     }
 
     fn observe_write(&mut self, occupant: O, _index: u8, bypass: bool) {
-        let reason = if bypass {
-            ChangeReason::SyncedBypass
-        } else {
-            ChangeReason::SyncedWrite
-        };
-        self.observe(occupant, ChangeDomain::StoreSynced, reason);
+        self.observe(
+            occupant,
+            ChangeDomain::StoreSynced,
+            synced_write_reason(bypass),
+        );
+    }
+}
+
+impl StoreTrackIo<'_> {
+    fn synced_cols(&self) -> SyncedCols<'_> {
+        SyncedCols {
+            bases: &*self.bases,
+            cold: &*self.cold,
+            bodies: &*self.bodies,
+            players: &*self.players,
+        }
+    }
+
+    fn synced_cols_mut(&mut self) -> SyncedColsMut<'_> {
+        SyncedColsMut {
+            bases: &mut *self.bases,
+            cold: &mut *self.cold,
+            bodies: &mut *self.bodies,
+            players: &mut *self.players,
+        }
+    }
+
+    /// Mutable synced-slot access for `updateDataBeforeSync`; the store is at rest, so nothing journals.
+    pub fn synced(&mut self, o: ServerOccupant) -> Option<SyncedMut<'_, ServerOccupant>> {
+        SyncedMut::new(self, o)
+    }
+}
+
+impl SyncedHost<ServerOccupant> for StoreTrackIo<'_> {
+    fn has_class(&self, occupant: ServerOccupant, class: ClassId) -> Option<bool> {
+        self.synced_cols().has_class(occupant, class)
+    }
+
+    fn read_plain(&self, occupant: ServerOccupant, index: u8) -> Option<SyncedWireValue> {
+        self.synced_cols().read_plain(occupant, index)
+    }
+
+    fn write_plain(
+        &mut self,
+        occupant: ServerOccupant,
+        index: u8,
+        value: SyncedWireValue,
+    ) -> Option<SyncedWireValue> {
+        self.synced_cols_mut().write_plain(occupant, index, value)
+    }
+
+    fn identified_slot(
+        &self,
+        occupant: ServerOccupant,
+        index: u8,
+    ) -> Option<IdentifiedSlotRef<'_>> {
+        self.synced_cols().identified_slot(occupant, index)
+    }
+
+    fn identified_slot_mut(
+        &mut self,
+        occupant: ServerOccupant,
+        index: u8,
+    ) -> Option<IdentifiedSlotMut<'_>> {
+        self.synced_cols_mut().identified_slot_mut(occupant, index)
+    }
+
+    fn is_dirty(&self, occupant: ServerOccupant, index: u8) -> bool {
+        self.synced_cols().is_dirty(occupant, index)
+    }
+
+    fn set_dirty(&mut self, occupant: ServerOccupant, index: u8, dirty: bool) {
+        self.synced_cols_mut().set_dirty(occupant, index, dirty);
+    }
+
+    fn journal(&mut self) -> Option<&mut dyn SyncedJournalSink<ServerOccupant>> {
+        None
+    }
+
+    fn run_on_set(&mut self, occupant: ServerOccupant, index: u8) {
+        // `StoreEffects` needs the whole store, which the K9 split has lent out.
+        assert!(
+            self.synced_cols()
+                .slot_spec(occupant, index)
+                .is_none_or(|slot| slot.on_set.is_empty()),
+            "synced slot {index} has on_set effects the K9 split cannot run"
+        );
+    }
+
+    fn observe_write(&mut self, occupant: ServerOccupant, _index: u8, bypass: bool) {
+        self.changes.note(
+            Some(occupant),
+            ChangeDomain::StoreSynced,
+            synced_write_reason(bypass),
+        );
     }
 }
 
@@ -5345,11 +5599,7 @@ impl<O: OccupantKey> EntityStore<O> {
     }
 
     fn slot_spec(&self, occupant: O, index: u8) -> Option<&'static SlotSpec> {
-        let spec = match occupant.entity_key() {
-            Some(key) => layout_kind_spec(self.bases.get(key)?.kind, self.bodies.get(key)),
-            None => kind_spec(vt::PLAYER)?,
-        };
-        spec.layout.slots.get(usize::from(index))
+        self.synced_cols().slot_spec(occupant, index)
     }
 
     /// The latches `key`'s body has raised; zero for a gone entity or a body that carries none.

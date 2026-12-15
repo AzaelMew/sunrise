@@ -1,5 +1,6 @@
 //! Sound delivery, seed order and emitter lifetime through the real hub.
 use super::*;
+use crate::lan::entity::{FixtureRow, TrackFixture, TrackPhase};
 use mod_api::__private::entity_types;
 use sunrise_core::random::RandomSource;
 
@@ -35,7 +36,6 @@ fn a_trident_joining_after_tracking_is_paired_before_its_throw_sound() {
         game_time: 0,
         sea_level: 63,
         world: &mut world,
-        entities: &[],
         next_entity: &mut next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],
@@ -51,22 +51,29 @@ fn a_trident_joining_after_tracking_is_paired_before_its_throw_sound() {
         streaming: None,
         ticking: None,
     };
-    hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
+    let mut fx = TrackFixture::new();
+    hub.track_level_entities(
+        ctx.level,
+        TrackPhase::Scheduled,
+        &fx.keys(),
+        &mut fx,
+        None,
+        &mut slab,
+    );
     while rx.try_recv().is_ok() {}
-    let trident = EntityState {
-        id: 37,
-        uuid: 37,
-        kind: entity_types::TRIDENT,
-        position: [0.5, 65.5, 0.5],
-        velocity: [0.25, 0.0, 0.0],
-        ..EntityState::default()
-    };
-    hub.note_joined(level, std::slice::from_ref(&trident), None, &mut slab);
+    let position = [0.5, 65.5, 0.5];
+    fx.push(
+        FixtureRow::new(37, 37, entity_types::TRIDENT)
+            .at(position)
+            .moving([0.25, 0.0, 0.0]),
+    );
+    let keys = fx.keys();
+    hub.note_joined(level, &keys, &mut fx, None, &mut slab);
     hub.captured_sound(
         level,
         &sunrise_game_data::sound_source::ServerSound {
             event: "minecraft:item.trident.throw".into(),
-            position: trident.position,
+            position,
             volume: 1.0,
             pitch: 1.0,
             source: 7,
@@ -111,7 +118,7 @@ fn a_trident_joining_after_tracking_is_paired_before_its_throw_sound() {
     );
     hub.native_tracking.clear();
     hub.attachment_snapshots.clear();
-    hub.note_joined(level, std::slice::from_ref(&trident), None, &mut slab);
+    hub.note_joined(level, &keys, &mut fx, None, &mut slab);
     hub.collect_tracking();
     assert!(hub.native_tracking.is_empty());
     assert!(hub.attachment_snapshots.is_empty());
@@ -127,25 +134,20 @@ fn a_captured_sound_reaches_the_client_before_its_emitter_is_removed() {
     );
     let (mut hub, rx, mut slab) = hub_with_sync(sync);
     hub.guests.update(0, |g| g.sent_chunks.insert((0, 0)));
-    let mooshroom = EntityState {
-        id: 37,
-        uuid: 37,
-        kind: entity_types::MOOSHROOM,
-        position: [0.5, 64.0, 0.5],
-        ..EntityState::default()
-    };
+    let position = [0.5, 64.0, 0.5];
+    let mut fx =
+        TrackFixture::new().with(FixtureRow::new(37, 37, entity_types::MOOSHROOM).at(position));
     let mut world = World::new(sunrise_world::registry::BlockStateId(0), 0);
     let border = crate::worldborder::WorldBorder::default();
     let mut next_entity = 38;
     let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
-    let mut ctx = TickCtx {
+    let ctx = TickCtx {
         level,
         game_time: 0,
         sea_level: 63,
         world: &mut world,
-        entities: std::slice::from_ref(&mooshroom),
         next_entity: &mut next_entity,
-        spawn: mooshroom.position,
+        spawn: position,
         spawn_angle: [0.0; 2],
         spawn_dimension: "minecraft:overworld",
         difficulty: 2,
@@ -159,15 +161,22 @@ fn a_captured_sound_reaches_the_client_before_its_emitter_is_removed() {
         streaming: None,
         ticking: None,
     };
-    hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
+    hub.track_level_entities(
+        ctx.level,
+        TrackPhase::Scheduled,
+        &fx.keys(),
+        &mut fx,
+        None,
+        &mut slab,
+    );
     assert!(hub.guests[0].tracker.is_tracking(37));
     while rx.try_recv().is_ok() {}
     // This is the current game's end-of-tick order: tracking sees the
     // discarded mooshroom, then lan_flush_effects drains the level sounds.
-    ctx.entities = &[];
+    fx.remove(37);
     let sound = sunrise_game_data::sound_source::ServerSound {
         event: "minecraft:entity.mooshroom.shear".into(),
-        position: mooshroom.position,
+        position,
         volume: 1.0,
         pitch: 1.0,
         source: 7,
@@ -176,8 +185,15 @@ fn a_captured_sound_reaches_the_client_before_its_emitter_is_removed() {
         seed: None,
     };
     let mut sounds = vec![sound];
-    hub.prepare_captured_sounds(level, &mut sounds, ctx.entities, &slab);
-    hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
+    hub.prepare_captured_sounds(level, &mut sounds, &fx.keys(), &fx, &slab);
+    hub.track_level_entities(
+        ctx.level,
+        TrackPhase::Scheduled,
+        &fx.keys(),
+        &mut fx,
+        None,
+        &mut slab,
+    );
     for sound in sounds {
         hub.captured_sound(level, &sound, None, &slab);
     }
@@ -218,38 +234,21 @@ fn a_new_pair_does_not_reorder_sounds_or_remove_an_old_emitter_early() {
             );
             let (mut hub, rx, mut slab) = hub_with_sync(sync);
             hub.guests.update(0, |g| g.sent_chunks.insert((0, 0)));
-            let old = EntityState {
-                id: 37,
-                uuid: 37,
-                kind: entity_types::MOOSHROOM,
-                position: [0.5, 64.0, 0.5],
-                ..EntityState::default()
-            };
-            let other = EntityState {
-                id: 39,
-                uuid: 39,
-                ..old.clone()
-            };
-            let fresh = EntityState {
-                id: 38,
-                uuid: 38,
-                kind: entity_types::HAPPY_GHAST,
-                ..old.clone()
-            };
+            let position = [0.5, 64.0, 0.5];
+            let mut fx = TrackFixture::new()
+                .with(FixtureRow::new(37, 37, entity_types::MOOSHROOM).at(position))
+                .with(FixtureRow::new(39, 39, entity_types::MOOSHROOM).at(position));
             let mut world = World::new(sunrise_world::registry::BlockStateId(0), 0);
             let border = crate::worldborder::WorldBorder::default();
             let mut next_entity = 40;
-            let previous = [old.clone(), other];
-            let current = [fresh];
             let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
-            let mut ctx = TickCtx {
+            let ctx = TickCtx {
                 level,
                 game_time: 0,
                 sea_level: 63,
                 world: &mut world,
-                entities: &previous,
                 next_entity: &mut next_entity,
-                spawn: old.position,
+                spawn: position,
                 spawn_angle: [0.0; 2],
                 spawn_dimension: "minecraft:overworld",
                 difficulty: 2,
@@ -263,7 +262,14 @@ fn a_new_pair_does_not_reorder_sounds_or_remove_an_old_emitter_early() {
                 streaming: None,
                 ticking: None,
             };
-            hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
+            hub.track_level_entities(
+                ctx.level,
+                TrackPhase::Scheduled,
+                &fx.keys(),
+                &mut fx,
+                None,
+                &mut slab,
+            );
             assert!(hub.guests[0].tracker.is_tracking(37));
             assert!(hub.guests[0].tracker.is_tracking(39));
             while rx.try_recv().is_ok() {}
@@ -271,7 +277,7 @@ fn a_new_pair_does_not_reorder_sounds_or_remove_an_old_emitter_early() {
             let mut random = LegacyRandom::new(0);
             let old_sound = sunrise_game_data::sound_source::ServerSound {
                 event: "minecraft:entity.mooshroom.shear".into(),
-                position: old.position,
+                position,
                 volume: 1.0,
                 pitch: 1.0,
                 source: 7,
@@ -291,10 +297,19 @@ fn a_new_pair_does_not_reorder_sounds_or_remove_an_old_emitter_early() {
                 vec![old_sound, fresh_sound]
             };
             let holding = batching.then(crate::lan::Holding::start);
-            ctx.entities = &current;
-            hub.prepare_captured_sounds(level, &mut sounds, ctx.entities, &slab);
+            fx.remove(37);
+            fx.remove(39);
+            fx.push(FixtureRow::new(38, 38, entity_types::HAPPY_GHAST).at(position));
+            hub.prepare_captured_sounds(level, &mut sounds, &fx.keys(), &fx, &slab);
             assert_eq!(sounds.len(), if new_first { 2 } else { 1 });
-            hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
+            hub.track_level_entities(
+                ctx.level,
+                TrackPhase::Scheduled,
+                &fx.keys(),
+                &mut fx,
+                None,
+                &mut slab,
+            );
             for sound in sounds {
                 hub.captured_sound(level, &sound, None, &slab);
             }
@@ -394,11 +409,8 @@ fn direct_removals_split_the_sound_emitters_and_do_not_leak_into_the_next_batch(
                 ..sound
             },
         ];
-        let fresh = EntityState {
-            id: 38,
-            ..EntityState::default()
-        };
-        hub.prepare_captured_sounds(level, &mut sounds, std::slice::from_ref(&fresh), &slab);
+        let fx = TrackFixture::new().with(FixtureRow::new(38, 38, entity_types::TRIDENT));
+        hub.prepare_captured_sounds(level, &mut sounds, &fx.keys(), &fx, &slab);
         let removal = C::RemoveEntities(play::RemoveEntities { ids: vec![37, 99] });
         if targeted {
             hub.send_to(1, &removal);
@@ -668,13 +680,8 @@ fn a_late_spawn_pairs_with_the_only_held_viewer_before_the_next_pass() {
     assert!(!hub.guests.iter().any(|g| hub.here(level, g)));
     assert!(hub.guests.iter().any(|g| hub.watches(level, g)));
 
-    let trident = EntityState {
-        id: 37,
-        uuid: 37,
-        kind: entity_types::TRIDENT,
-        position: [0.5, 65.5, 0.5],
-        ..EntityState::default()
-    };
+    let mut fx = TrackFixture::new()
+        .with(FixtureRow::new(37, 37, entity_types::TRIDENT).at([0.5, 65.5, 0.5]));
     let change = AttachmentSync {
         namespace: "test".into(),
         name: "flight".into(),
@@ -691,7 +698,8 @@ fn a_late_spawn_pairs_with_the_only_held_viewer_before_the_next_pass() {
             .unwrap();
         hub.note_joined(
             level,
-            &[trident],
+            &fx.keys(),
+            &mut fx,
             Some(&[(37, store.attachments)].into_iter().collect()),
             &mut slab,
         );
@@ -746,13 +754,8 @@ fn late_pairing_is_one_publication_amid_concurrent_reliable_replies() {
         g.sent_chunks.insert((0, 0));
         g.sender = sender.clone();
     });
-    let trident = EntityState {
-        id: 37,
-        uuid: 37,
-        kind: entity_types::TRIDENT,
-        position: [0.5, 65.5, 0.5],
-        ..EntityState::default()
-    };
+    let mut fx = TrackFixture::new()
+        .with(FixtureRow::new(37, 37, entity_types::TRIDENT).at([0.5, 65.5, 0.5]));
     let mut map = Attachments::default();
     map.apply_sync(AttachmentSync {
         namespace: "test".into(),
@@ -777,7 +780,7 @@ fn late_pairing_is_one_publication_amid_concurrent_reliable_replies() {
         });
         ready.wait();
         crate::lan::entity::with_synced_tags(&["test:flight"], || {
-            hub.note_joined(level, &[trident], Some(&maps), &mut slab); // No Holding guard.
+            hub.note_joined(level, &fx.keys(), &mut fx, Some(&maps), &mut slab); // No Holding guard.
         });
     });
     let queued: Vec<_> = inspect().iter().map(|body| decode_packet(body)).collect();

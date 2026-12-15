@@ -1,6 +1,7 @@
 //! Axolotl-specific damage, animation and prey rules; activities live in animal_brain.
 use super::{
-    Mob, MobEvent, MobSyncedRef, MobWorld, Species, Who, animal_brain, keyframes::AnimationState,
+    Mob, MobEvent, MobSyncedRef, MobWorld, OldLiving, Species, Who, animal_brain,
+    keyframes::AnimationState,
 };
 use crate::store::base::{BaseFlags, EntityBase};
 use sunrise_core::random::RandomSource;
@@ -148,12 +149,11 @@ impl Animation {
         ((1.0 - sunrise_core::jmath::cos(f64::from(x) * std::f64::consts::PI)) / 2.0) as f32
     }
 }
-pub fn tick_animation(m: &mut Mob, base: &EntityBase) {
+pub fn tick_animation(m: &mut Mob, base: &EntityBase, old: OldLiving) {
     if m.species() != Species::Axolotl {
         return;
     }
-    let moving =
-        m.limb_speed > 1.0e-5 || base.yaw != m.previous_yaw || base.pitch != m.previous_head_pitch;
+    let moving = m.limb_speed > 1.0e-5 || base.yaw != old.yaw || base.pitch != old.pitch;
     let baby = m.is_baby();
     m.extra.axolotl.tick(
         baby,

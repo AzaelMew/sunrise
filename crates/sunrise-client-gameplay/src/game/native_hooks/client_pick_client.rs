@@ -95,6 +95,20 @@ pub(in crate::game) fn native_can_rider_interact(
     crate::game::native_hooks::fire::fire_can_rider_interact(call);
 }
 
+/// A pick target's ticked feet position (`None` when unresolved) and yaw/pitch (zero when missing), resolved independently.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickPose {
+    pub position: Option<[f64; 3]>,
+    pub rotation: [f32; 2],
+}
+
+impl PickPose {
+    pub(in crate::game) const UNRESOLVED: Self = Self {
+        position: None,
+        rotation: [0.0; 2],
+    };
+}
+
 pub(in crate::game) struct ResidentClientPickEntity {
     pub(in crate::game) kind: Option<mod_api::EntityTypeKey>,
     pub(in crate::game) position: [f64; 3],
@@ -154,36 +168,6 @@ impl crate::game::ClientGame<'_> {
             .replicas
             .key_by_wire(mod_api::EntityId::new(id)?)?;
         column.get(key).map(|body| (key, body))
-    }
-
-    fn client_pick_at<T>(&self, column: &SlotColumn<T>, id: u32) -> Option<[f64; 3]> {
-        let (key, _) = self.client_pick_body(column, id)?;
-        self.client_pick_point(key)
-    }
-
-    fn client_pick_turn<T>(&self, column: &SlotColumn<T>, id: u32) -> Option<[f32; 2]> {
-        let (key, _) = self.client_pick_body(column, id)?;
-        self.client_pick_angles(key)
-    }
-
-    fn client_pick_point(&self, key: EntityKey) -> Option<[f64; 3]> {
-        let p = self.client.replica_store.base(key)?.position();
-        Some([p.x, p.y, p.z])
-    }
-
-    fn client_pick_angles(&self, key: EntityKey) -> Option<[f32; 2]> {
-        let base = self.client.replica_store.base(key)?;
-        Some([base.yaw, base.pitch])
-    }
-
-    fn client_pick_centre(&self, key: EntityKey) -> Option<[f64; 3]> {
-        let bounds = self.client.replica_store.bounds(key)?;
-        let (lo, hi) = (bounds.min_position(), bounds.max_position());
-        Some([
-            (lo.x + hi.x) / 2.0,
-            (lo.y + hi.y) / 2.0,
-            (lo.z + hi.z) / 2.0,
-        ])
     }
 
     /// The sole mod-output geometry boundary. Occlusion is intentionally not reapplied.
@@ -355,115 +339,15 @@ impl crate::game::ClientGame<'_> {
         }
     }
 
-    fn client_target_position(
-        &self,
-        lp: &crate::game::ClientTurn,
-        target: Target,
-    ) -> Option<[f64; 3]> {
-        let bodies = &lp.common.lv.bodies;
-        match target {
-            Target::Player => lp
-                .common
-                .pl
-                .player
-                .as_ref()
-                .map(|p| [p.position.x, p.position.y, p.position.z]),
-            Target::Guest(_) => None,
-            Target::Mob(id) => self.client_pick_at(&bodies.mobs, id),
-            Target::Item(id) => self.client_pick_at(&bodies.items, id),
-            Target::Orb(id) => self.client_pick_at(&bodies.orbs, id),
-            Target::Projectile(id) => self.client_pick_at(&bodies.projectiles, id),
-            Target::Stand(id) => self.client_pick_at(&bodies.armor_stands, id),
-            Target::Frame(id) => self
-                .client_pick_body(&bodies.item_frames, id)
-                .and_then(|(key, _)| self.client_pick_centre(key)),
-            Target::Painting(id) => self
-                .client_pick_body(&bodies.paintings, id)
-                .and_then(|(key, _)| self.client_pick_centre(key)),
-            Target::Boat(id) => self.client_pick_at(&bodies.boats, id),
-            Target::Cart(id) => self.client_pick_at(&bodies.carts, id),
-            Target::Other(id) => self
-                .client
-                .interactions
-                .get(&(id as i32))
-                .map(|e| [e.position.x, e.position.y, e.position.z])
-                .or_else(|| {
-                    self.client
-                        .remote
-                        .is_some()
-                        .then(|| self.client.tracked(id as i32))
-                        .flatten()
-                        .map(|(_, p)| p)
-                }),
-            Target::Crystal(id) => self.client_pick_at(&bodies.crystals, id),
-            Target::Dragon(id) => self.client_pick_at(&bodies.dragons, id),
-            Target::Cushion(id) => self.client_pick_at(&bodies.cushions, id),
-            Target::DragonPart(id) => bodies.dragons.iter().next().and_then(|(key, d)| {
-                if self
-                    .client
-                    .replica_store
-                    .view()
-                    .body(key)
-                    .is_some_and(sunrise_sim::store::entity_store::FamilyBody::is_dead_or_dying)
-                {
-                    return None;
-                }
-                let wire = self.client.replicas.wire_of_key(key)?.get();
-                let i = sunrise_gameplay_common::game::dragon_common::dragon_part_index(wire, id)?;
-                let p = d.parts[i].0;
-                Some([p.x, p.y, p.z])
-            }),
-            Target::Tnt(id) => self.client_pick_at(&bodies.tnts, id),
-            Target::Falling(id) => self.client_pick_at(&bodies.falling, id),
-            Target::Rocket(id) => self.client_pick_at(&bodies.rockets, id),
-            Target::Cloud(id) => self.client_pick_at(&bodies.clouds, id),
-            Target::Bolt(id) => self.client_pick_at(&bodies.bolts, id),
-            Target::Hook(id) => mod_api::EntityId::new(id)
-                .and_then(|wire| self.client.replicas.key_by_wire(wire))
-                .filter(|&key| lp.common.lv.bodies.hooks.contains(key))
-                .and_then(|key| self.client.replica_store.view().base(key))
-                .map(|base| {
-                    let p = base.position();
-                    [p.x, p.y, p.z]
-                })
-                .or_else(|| {
-                    self.client
-                        .remote
-                        .is_some()
-                        .then(|| self.client.tracked(id as i32))
-                        .flatten()
-                        .map(|(_, p)| p)
-                }),
-            Target::Trident(id) => self.client_pick_at(&bodies.tridents, id),
-            Target::Fangs(id) => self.client_pick_at(&bodies.fangs, id),
-            Target::Spawner(id) => self.client_pick_at(&bodies.ominous_spawners, id),
-            Target::Eye(id) => self.client_pick_at(&bodies.eyes, id),
-            Target::Knot(id) => self
-                .client
+    /// Where `target` stood and faced at the last tick, read once for a pick; never the renderer's interpolation.
+    pub fn client_pick_pose(&self, lp: &crate::game::ClientTurn, target: Target) -> PickPose {
+        let tracked_position = |id: u32| {
+            self.client
                 .remote
                 .is_some()
                 .then(|| self.client.tracked(id as i32))
                 .flatten()
-                .map(|(_, p)| p),
-            Target::General(id) => self
-                .client
-                .remote
-                .as_ref()?
-                .general
-                .rows
-                .get(&(id as i32))
-                .map(|row| row.position),
-        }
-    }
-
-    fn client_target_rotation(&self, lp: &crate::game::ClientTurn, target: Target) -> [f32; 2] {
-        use sunrise_sim::entity_nbt::loaded_rotation;
-        let bodies = &lp.common.lv.bodies;
-        let saved_rotation = |id| {
-            let store = &lp.common.lv.store;
-            sunrise_gameplay_common::game::commands_common::entity_key_of(store, id)
-                .and_then(|key| store.raw(key))
-                .map_or([0.0; 2], loaded_rotation)
+                .map(|(_, p)| p)
         };
         let tracked_rotation = |id: u32| {
             self.client
@@ -476,74 +360,49 @@ impl crate::game::ClientGame<'_> {
                 .map_or([0.0; 2], |b| [b.yaw, b.pitch])
         };
         match target {
-            Target::Player => [lp.common.pl.yaw, lp.common.pl.pitch],
-            Target::Guest(_) => [0.0; 2],
-            Target::Mob(id) => self
-                .client_pick_body(&bodies.mobs, id)
-                .and_then(|(key, _)| self.client_pick_angles(key))
-                .unwrap_or([0.0; 2]),
-            Target::Item(id) => self.client_pick_turn(&bodies.items, id).unwrap_or([0.0; 2]),
-            Target::Orb(id) => self.client_pick_turn(&bodies.orbs, id).unwrap_or([0.0; 2]),
-            Target::Projectile(id) => self
-                .client_pick_turn(&bodies.projectiles, id)
-                .unwrap_or([0.0; 2]),
-            Target::Stand(id) => self
-                .client_pick_turn(&bodies.armor_stands, id)
-                .unwrap_or([0.0; 2]),
-            Target::Frame(id) => self
-                .client_pick_body(&bodies.item_frames, id)
-                .map_or([0.0; 2], |(_, a)| a.entity_rotation()),
-            Target::Painting(id) => self
-                .client_pick_body(&bodies.paintings, id)
-                .map_or([0.0; 2], |(_, a)| {
-                    [f32::from(a.facing) * 90.0, saved_rotation(id)[1]]
-                }),
-            Target::Boat(id) => self.client_pick_turn(&bodies.boats, id).unwrap_or([0.0; 2]),
-            Target::Cart(id) => self.client_pick_turn(&bodies.carts, id).unwrap_or([0.0; 2]),
-            Target::Fangs(id) => self
-                .client_pick_turn(&bodies.fangs, id)
-                .map_or([0.0; 2], |[yaw, _]| [yaw, saved_rotation(id)[1]]),
-            Target::Crystal(id) => self
-                .client_pick_turn(&bodies.crystals, id)
-                .unwrap_or([0.0; 2]),
-            Target::Cloud(id) => saved_rotation(id),
-            Target::Bolt(id) => self.client_pick_turn(&bodies.bolts, id).unwrap_or([0.0; 2]),
-            Target::Dragon(id) => self
-                .client_pick_turn(&bodies.dragons, id)
-                .unwrap_or([0.0; 2]),
-            Target::Tnt(id) => self
-                .client_pick_body(&bodies.tnts, id)
-                .map_or([0.0; 2], |(_, a)| a.rotation),
-            Target::Cushion(id) => self
-                .client_pick_turn(&bodies.cushions, id)
-                .map_or([0.0; 2], |[yaw, _]| [yaw, saved_rotation(id)[1]]),
-            Target::Falling(id) => self
-                .client_pick_body(&bodies.falling, id)
-                .map_or([0.0; 2], |(_, a)| a.rotation),
-            Target::Rocket(id) => self
-                .client_pick_body(&bodies.rockets, id)
-                .map_or([0.0; 2], |(_, a)| a.rotation),
-            Target::Trident(id) => self
-                .client_pick_turn(&bodies.tridents, id)
-                .unwrap_or([0.0; 2]),
-            Target::Eye(id) => self.client_pick_turn(&bodies.eyes, id).unwrap_or([0.0; 2]),
-            Target::Spawner(id) => self
-                .client_pick_body(&bodies.ominous_spawners, id)
-                .and_then(|(_, a)| a.raw.as_deref())
-                .map_or([0.0; 2], sunrise_sim::entity_nbt::rotation),
-            Target::Hook(id) => tracked_rotation(id),
-            Target::Other(id) => self
-                .client
-                .interactions
-                .get(&(id as i32))
-                .map_or_else(|| tracked_rotation(id), |e| [e.yaw, e.pitch]),
+            Target::Player => PickPose {
+                position: lp
+                    .common
+                    .pl
+                    .player
+                    .as_ref()
+                    .map(|p| [p.position.x, p.position.y, p.position.z]),
+                rotation: [lp.common.pl.yaw, lp.common.pl.pitch],
+            },
+            Target::Guest(_) => PickPose::UNRESOLVED,
+            Target::Hook(id) => PickPose {
+                position: self
+                    .client_typed_pick_pose(lp, target)
+                    .and_then(|pose| pose.position)
+                    .or_else(|| tracked_position(id)),
+                rotation: tracked_rotation(id),
+            },
+            Target::Knot(id) => PickPose {
+                position: tracked_position(id),
+                rotation: [0.0; 2],
+            },
+            Target::Other(id) => match self.client.interactions.get(&(id as i32)) {
+                Some(e) => PickPose {
+                    position: Some([e.position.x, e.position.y, e.position.z]),
+                    rotation: [e.yaw, e.pitch],
+                },
+                None => PickPose {
+                    position: tracked_position(id),
+                    rotation: tracked_rotation(id),
+                },
+            },
             Target::General(id) => self
                 .client
                 .remote
                 .as_ref()
                 .and_then(|r| r.general.rows.get(&(id as i32)))
-                .map_or([0.0; 2], |row| row.rotation),
-            Target::DragonPart(_) | Target::Knot(_) => [0.0; 2],
+                .map_or(PickPose::UNRESOLVED, |row| PickPose {
+                    position: Some(row.position),
+                    rotation: row.rotation,
+                }),
+            typed => self
+                .client_typed_pick_pose(lp, typed)
+                .unwrap_or(PickPose::UNRESOLVED),
         }
     }
 
@@ -570,11 +429,11 @@ impl crate::game::ClientGame<'_> {
     ) -> Option<ResidentClientPickEntity> {
         let (kind, position, rotation) =
             if let Some(target) = self.native_client_entity_target(lp, subject) {
-                let position = self.client_target_position(lp, target)?;
+                let pose = self.client_pick_pose(lp, target);
                 (
                     self.client_target_kind_key(lp, target),
-                    position,
-                    self.client_target_rotation(lp, target),
+                    pose.position?,
+                    pose.rotation,
                 )
             } else if let Ok((remote, id)) = self.native_client_entity_context(subject)
                 && let Some(row) = remote.general.rows.get(&id)

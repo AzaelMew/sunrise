@@ -1111,8 +1111,11 @@ impl Projectile {
                 | ProjectileKind::Thrown(_)
         )
     }
-    /// `Entity.isOnFire`. `WitherSkull.isOnFire` and `ShulkerBullet.isOnFire` always return false.
+    /// `Entity.isOnFire`: an arrow reads its own `AbstractArrow` state, which the metadata writes. `WitherSkull.isOnFire` and `ShulkerBullet.isOnFire` always return false.
     pub fn on_fire(&self) -> bool {
+        if let Some(arrow) = &self.arrow {
+            return arrow.on_fire();
+        }
         !matches!(
             self.kind,
             ProjectileKind::WitherSkull { .. } | ProjectileKind::ShulkerBullet { .. }

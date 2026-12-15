@@ -265,6 +265,7 @@ pub(crate) mod tests {
                         for missing_avatar in [false, true] {
                             if missing_avatar {
                                 game.client.player_model = None;
+                                game.client.player_model_old = None;
                             }
                             state.mode.store(0, Relaxed);
                             let (items, item_runs) = game.hand_geometry(lp, 0.0);

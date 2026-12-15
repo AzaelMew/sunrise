@@ -57,7 +57,7 @@ pub(crate) fn spawn_ink(m: &mut Mob, base: &EntityBase, synced: MobSyncedRef<'_>
     let to_radians = (std::f64::consts::PI / 180.0) as f32;
     let (x_rot, y_rot) = (
         m.anim.vo[X_BODY_ROT] * to_radians,
-        -m.previous_body_yaw * to_radians,
+        -m.server_old().body_yaw * to_radians,
     );
     let rotate = |v: Vec3| v.rotate_x(x_rot).rotate_y(y_rot);
     let pos = rotate(Vec3::new(0.0, -1.0, 0.0)).add_vector(base.position());

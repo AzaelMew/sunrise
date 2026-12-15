@@ -393,15 +393,6 @@ pub(super) fn tick_effects_until_hurt(
             break;
         }
     }
-    if m.effects_dirty {
-        let invisible = m.has_effect("minecraft:invisibility");
-        if synced.invisible() != invisible {
-            synced.request_sync(SyncBits::NEEDS);
-        }
-        synced.set_invisible(invisible);
-        m.effects_dirty = false;
-    }
-
     let max_absorption = crate::mobs::armor::max_absorption(m);
     if max_absorption != pass.max_absorption {
         m.absorption = m.absorption.min(max_absorption);

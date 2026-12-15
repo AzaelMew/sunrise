@@ -39,6 +39,7 @@ pub(super) fn run(args: &[String]) -> sunrise_client::Result<()> {
         let pose = render::base_transform_at(
             &mob,
             &base,
+            mob.server_old(),
             synced.read(),
             render::Riding::default(),
             1.0,

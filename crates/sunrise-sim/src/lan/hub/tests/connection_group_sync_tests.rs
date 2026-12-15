@@ -1,4 +1,5 @@
 use super::*;
+use crate::lan::entity::TrackPhase;
 use crate::lan::hub::levels::HubLevelId;
 use crate::lan::viewed_levels::areas::{ChunkArea, ChunkAreaMode};
 use sunrise_protocol::{
@@ -139,7 +140,6 @@ fn in_tick(level: HubLevelId, world: &mut World, f: impl FnOnce(&mut TickCtx<'_>
         game_time: 0,
         sea_level: 63,
         world,
-        entities: &[],
         next_entity: &mut 10,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],
@@ -379,7 +379,7 @@ fn viewed_group_bundle_keeps_a_normal_scoped_run_first_and_omits_metadata_withou
     let level = hub.register_level(sunrise_core::level_key::LevelKey::NETHER);
     let mut world = grouped_world();
     in_tick(level, &mut world, |ctx| {
-        assert!(hub.viewed_pass(ctx, &mut slab))
+        assert!(hub.viewed_pass(ctx, TrackPhase::Scheduled, &mut slab))
     });
     let scoped = |body: &[u8]| {
         let C::CustomPayload(cp) = decode(body) else {

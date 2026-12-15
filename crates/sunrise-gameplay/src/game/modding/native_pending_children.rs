@@ -224,7 +224,7 @@ impl PendingChildWrite for PendingMob {
         }
         let at = Vec3::new(position[0], position[1], position[2]);
         self.base.set_unpublished_position(at);
-        self.mob.previous = at;
+        self.mob.set_server_old_pos(at);
         Ok(())
     }
 
@@ -234,11 +234,13 @@ impl PendingChildWrite for PendingMob {
             return Err(UnspawnedMobError::Invalid);
         }
         self.base.yaw = yaw;
-        self.mob.previous_yaw = yaw;
         self.mob.body_yaw = yaw;
-        self.mob.previous_body_yaw = yaw;
         self.mob.head_yaw = yaw;
-        self.mob.previous_head_yaw = yaw;
+        let mut old = self.mob.server_old();
+        old.yaw = yaw;
+        old.body_yaw = yaw;
+        old.head_yaw = yaw;
+        self.mob.set_server_old(old);
         Ok(())
     }
 
@@ -297,7 +299,7 @@ fn construct_pending_mob(
     );
     base.yaw = spec.yaw;
     let mut mob = Mob::with_random(kind, spec.yaw, random);
-    mob.previous = position;
+    mob.set_server_old_pos(position);
     let mut synced = MobSyncedWork::for_mob(&mob, Some(resources.variants()));
     finalize::set_baby(&mut mob, &mut base, &mut synced, spec.baby);
     if let Some(size) = spec.size {
@@ -512,16 +514,17 @@ fn valid_child(
     let mob = &child.mob;
     let species = mob.species();
     let position = child.base.position();
+    let old = mob.server_old();
     child.dimension == dimension
         && resources.mob_types().contains_key(&mob.kind.id)
         && super::native_mobs::spawnable([position.x, position.y, position.z])
         && [
             child.base.yaw,
-            mob.previous_yaw,
+            old.yaw,
             mob.body_yaw,
-            mob.previous_body_yaw,
+            old.body_yaw,
             mob.head_yaw,
-            mob.previous_head_yaw,
+            old.head_yaw,
         ]
         .into_iter()
         .all(f32::is_finite)

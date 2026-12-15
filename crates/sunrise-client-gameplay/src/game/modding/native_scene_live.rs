@@ -31,7 +31,7 @@ use sunrise_core::geometry::Vec3 as Position;
 use sunrise_gameplay_common::game::api_values::TryIntoEngine as _;
 use sunrise_level::particle_options::ParticleOptions;
 use sunrise_level::{chunk::Chunk, world::World};
-use sunrise_sim::mobs::{Mob, MobSyncedWork};
+use sunrise_sim::mobs::{Mob, MobSyncedWork, OldLiving};
 use sunrise_sim::store::base::EntityBase;
 
 /// How many scenes the game keeps: a guide page rarely shows more. The one drawn
@@ -62,6 +62,8 @@ struct Live {
     mobs: Vec<(EntityBase, Mob, MobSyncedWork)>,
     /// The render pose of each scene entity, in the same order, set each frame.
     poses: Vec<OwnedPose>,
+    /// The scene's own previous-tick pose of each scene entity, in the same order, set each frame.
+    olds: Vec<OldLiving>,
     /// Geometry scratch, kept so a frame allocates none.
     verts: Vec<Vertex>,
 }
@@ -375,10 +377,16 @@ impl crate::game::ClientGame<'_> {
         l.frame = frame;
         self.advance_live_scene(l, clock, &added);
         {
-            let Live { mobs, poses, .. } = &mut *l;
+            let Live {
+                mobs, poses, olds, ..
+            } = &mut *l;
             poses.clear();
+            olds.clear();
             for (index, ((base, mob, _), e)) in (0u32..).zip(mobs.iter_mut().zip(&scene.entities)) {
-                poses.push(pose(base, mob, e, clock).ok_or(SceneError::UnknownType { index })?);
+                let (at, old) =
+                    pose(base, mob, e, clock).ok_or(SceneError::UnknownType { index })?;
+                poses.push(at);
+                olds.push(old);
             }
         }
         self.draw_live(lp, batch, rect, blocks, annotations, view, l, clock.partial)
@@ -402,6 +410,7 @@ impl crate::game::ClientGame<'_> {
             entities,
             mobs,
             poses,
+            olds,
             verts,
             ..
         } = l;
@@ -415,8 +424,11 @@ impl crate::game::ClientGame<'_> {
             view,
             Some(scene_clock),
             |quads, render_view| {
-                for (((base, mob, synced), pose), entity) in
-                    mobs.iter().zip(poses.iter()).zip(entities.iter())
+                for ((((base, mob, synced), pose), old), entity) in mobs
+                    .iter()
+                    .zip(poses.iter())
+                    .zip(olds.iter())
+                    .zip(entities.iter())
                 {
                     verts.clear();
                     // `DrawContext::entity`'s submission, in the scene's coordinates.
@@ -424,6 +436,7 @@ impl crate::game::ClientGame<'_> {
                         lp,
                         mob,
                         base,
+                        *old,
                         synced.read(),
                         scene_wire(entity),
                         pose,
@@ -526,6 +539,7 @@ impl crate::game::ClientGame<'_> {
             engine,
             mobs,
             poses: Vec::new(),
+            olds: Vec::new(),
             verts: Vec::new(),
         })
     }
@@ -604,24 +618,29 @@ impl crate::game::ClientGame<'_> {
     }
 }
 
-/// `mob` placed and turned as `e` says, at the clock's tick (its age, which idle
-/// animations read): no tick moves it. Returns its render pose, None for an unknown type.
+/// `mob` placed and turned as `e` says, at the clock's tick (its age, which idle animations read): no tick moves it. Returns its render and old pose, None for an unknown type.
 fn pose(
     base: &mut EntityBase,
     mob: &mut Mob,
     e: &mod_api::SceneEntity,
     clock: SceneClock,
-) -> Option<OwnedPose> {
+) -> Option<(OwnedPose, OldLiving)> {
     let kind = mod_api::__private::resolved_entity_type_key(&mob.kind.id)?;
     let [x, y, z] = e.pos;
     let at = Position::new(x, y, z);
-    mob.previous = at;
-    (base.yaw, mob.previous_yaw) = (e.yaw, e.yaw);
-    (mob.body_yaw, mob.previous_body_yaw) = (e.yaw, e.yaw);
-    (mob.head_yaw, mob.previous_head_yaw) = (e.head_yaw, e.head_yaw);
-    (base.pitch, mob.previous_head_pitch) = (e.head_pitch, e.head_pitch);
+    base.yaw = e.yaw;
+    mob.body_yaw = e.yaw;
+    mob.head_yaw = e.head_yaw;
+    base.pitch = e.head_pitch;
     base.tick_count = clock.tick as u32;
-    Some(OwnedPose {
+    let old = OldLiving {
+        pos: at,
+        yaw: e.yaw,
+        pitch: e.head_pitch,
+        head_yaw: e.head_yaw,
+        body_yaw: e.yaw,
+    };
+    let pose = OwnedPose {
         pos: at,
         old_pos: at,
         yaw: e.yaw,
@@ -632,7 +651,8 @@ fn pose(
         old_head_yaw: e.head_yaw,
         eye_height: mob.eye_height() as f32,
         kind,
-    })
+    };
+    Some((pose, old))
 }
 
 /// The wire id a scene entity draws with: its handle's for a client's entity, `u32::MAX` for one made for drawing.

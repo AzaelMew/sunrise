@@ -4,6 +4,7 @@ use super::{
     body_color, render_visible, render_with_frame,
 };
 use crate::mesher::Vertex;
+use sunrise_sim::mobs::OldLiving;
 use sunrise_sim::store::base::EntityBase;
 
 /// `Entity.isInvisibleTo` is false for a spectator, and for a teammate of a
@@ -17,6 +18,7 @@ use sunrise_sim::store::base::EntityBase;
 pub fn render_seen_invisible(
     m: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
@@ -31,7 +33,7 @@ pub fn render_seen_invisible(
     // draws its mirrors in the normal render type, not a translucent body.
     if m.species() == Species::Illusioner {
         render_with_frame(
-            m, base, synced, alpha, camera, atlas, light, data, extra, frame, out,
+            m, base, old, synced, alpha, camera, atlas, light, data, extra, frame, out,
         );
         return;
     }
@@ -39,16 +41,19 @@ pub fn render_seen_invisible(
     render_visible(
         m,
         base,
+        old,
         synced,
         alpha,
         Some(camera),
         [base_transform(
             m,
             base,
+            old,
             synced,
             data.riding(base.id.get()),
             alpha,
             camera,
+            data.render_offset(m, base, alpha),
         )],
         atlas,
         light,

@@ -443,7 +443,7 @@ mod precheck_envelope_tests {
     use sunrise_client::mobs::render;
     use sunrise_client::mobs_render::{ClientMobData, ClientMobModels, ClientMobRender};
     use sunrise_core::geometry::Vec3;
-    use sunrise_sim::mobs::{Mob, MobSyncedWork, MobTypes, Species};
+    use sunrise_sim::mobs::{Mob, MobSyncedWork, MobTypes, OldLiving, Species};
     use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
 
     #[test]
@@ -467,7 +467,8 @@ mod precheck_envelope_tests {
         let mut checked = 0;
         for kind in types.types.values() {
             for sample in 0..12 {
-                let mut mob = Mob::new(Arc::new(kind.clone()), 37.0);
+                let yaw = 37.0;
+                let mut mob = Mob::new(Arc::new(kind.clone()), yaw);
                 let mut base = EntityBase::new(
                     mod_api::EntityId::new(1).unwrap(),
                     mob.kind.type_key,
@@ -475,7 +476,14 @@ mod precheck_envelope_tests {
                     Vec3::new(1.5, 64.0, 3.25),
                     DEFAULT_MAX_AIR,
                 );
-                mob.previous = Vec3::new(1.25, 64.25, 3.0);
+                // The probe's own previous-tick pose: a step back, unturned since spawn.
+                let old = OldLiving {
+                    pos: Vec3::new(1.25, 64.25, 3.0),
+                    yaw,
+                    pitch: 0.0,
+                    head_yaw: yaw,
+                    body_yaw: yaw,
+                };
                 base.tick_count = sample * 37;
                 mob.limb_speed = 0.8;
                 mob.limb_position = sample as f32 * 1.7;
@@ -513,6 +521,7 @@ mod precheck_envelope_tests {
                     render::render_with(
                         &mob,
                         &base,
+                        old,
                         synced.read(),
                         partial,
                         camera,

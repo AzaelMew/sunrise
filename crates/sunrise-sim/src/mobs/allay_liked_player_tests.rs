@@ -95,8 +95,10 @@ fn a_loaded_finite_liked_player_saves_its_own_time_to_live() {
             }
             let tag = saved_tag(Some(Some(2)), false);
             let mut m = load(types, &tag);
+            let old_pos = m.server_old().pos;
             crate::mobs::ai::tick(
                 &mut m.turn(),
+                old_pos,
                 w,
                 &mut crate::health::TestLevel::new(1).level(),
                 &mut Vec::new(),
@@ -126,8 +128,10 @@ fn a_finite_liked_player_expires_only_under_ai() {
                 let mut m = load(types, &tag);
                 let mut seen = vec![saved_memory(&m, None).map(|(_, t)| t)];
                 for _ in 0..3 {
+                    let old_pos = m.server_old().pos;
                     crate::mobs::ai::tick(
                         &mut m.turn(),
+                        old_pos,
                         w,
                         &mut crate::health::TestLevel::new(1).level(),
                         &mut Vec::new(),
@@ -186,8 +190,10 @@ fn a_given_item_makes_the_liked_player_permanent_again() {
             let mine = Some(Tag::IntArray(actor.to_vec()));
             assert_eq!(saved_memory(&m, Some(&tag)), Some((mine.clone(), None)));
             for _ in 0..4 {
+                let old_pos = m.server_old().pos;
                 crate::mobs::ai::tick(
                     &mut m.turn(),
+                    old_pos,
                     w,
                     &mut crate::health::TestLevel::new(1).level(),
                     &mut Vec::new(),
@@ -220,8 +226,10 @@ fn never_expiring_readded_and_replaced_liked_players() {
         |_, _| {},
         |w, types| {
             let step = |m: &mut crate::mobs::TestMob| {
+                let old_pos = m.server_old().pos;
                 crate::mobs::ai::tick(
                     &mut m.turn(),
+                    old_pos,
                     w,
                     &mut crate::health::TestLevel::new(1).level(),
                     &mut Vec::new(),

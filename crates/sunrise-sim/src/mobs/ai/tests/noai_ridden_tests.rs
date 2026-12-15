@@ -172,12 +172,14 @@ fn a_ridden_noai_donkey_travels_and_turns_with_its_rider() {
                     client: row.client_auth,
                     ..Default::default()
                 });
+                let old_pos = state.mob.server_old().pos;
                 assert!(tick(
                     &mut MobTurn {
                         mob: &mut state.mob,
                         base: &mut state.mob_base,
                         synced: &mut state.mob_synced,
                     },
+                    old_pos,
                     w,
                     &mut state.level.level(),
                     &mut state.events

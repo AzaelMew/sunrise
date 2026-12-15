@@ -299,6 +299,7 @@ mod tests {
             tracked: Arc::new(crate::lan::entity::Tracked {
                 uuid: u128::from(id),
                 kind: Arc::from("minecraft:zombie"),
+                holder: sunrise_mod_runtime::attachments::Holder::Entity(id),
             }),
             general: None,
         })

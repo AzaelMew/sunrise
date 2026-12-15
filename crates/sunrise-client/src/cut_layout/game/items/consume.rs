@@ -500,7 +500,7 @@ pub(crate) mod fox_consumption_hook_tests {
                         "base tick must not repeat after the callback"
                     );
                     assert_eq!(
-                        first.previous,
+                        first.server_old().pos,
                         Vec3::new(4.5, 64.0, 4.5),
                         "the normal teleport resets interpolation before resumed movement"
                     );
@@ -516,7 +516,7 @@ pub(crate) mod fox_consumption_hook_tests {
                         &*next.extra.main_hand_stack().unwrap().item,
                         "minecraft:stone"
                     );
-                    assert_eq!(next.previous, Vec3::new(12.5, 64.0, 8.5));
+                    assert_eq!(next.server_old().pos, Vec3::new(12.5, 64.0, 8.5));
                     assert!(entity_key(lp, 202).is_none());
                     let last_key = entity_key(lp, 204).unwrap();
                     let last = lp.common.lv.bodies.mobs.get(last_key).unwrap();

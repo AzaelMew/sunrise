@@ -1,4 +1,6 @@
 use crate::game::ClientGame;
+#[cfg(feature = "client")]
+use crate::game::client_side::replicas::ReplicaColumn;
 use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_core::position::BlockPos;
 use sunrise_gameplay_common::game::{
@@ -9,6 +11,7 @@ use sunrise_gameplay_common::game::{
 };
 use sunrise_sim::entities::{ArmorStand, Cushion, ItemEntity, ItemFrame, Painting};
 use sunrise_sim::mobs::{Mob, MobSyncedRef};
+#[cfg(all(test, feature = "client"))]
 use sunrise_sim::store::classes_generated::kind_spec;
 use sunrise_sim::store::family::Family;
 use sunrise_sim::store::key::EntityKey;
@@ -164,19 +167,13 @@ impl ClientGame<'_> {
         let local = self.client.replicas.local().map(|(key, _)| key);
         let local_shown = self.player_model_shown(lp);
         let view = self.client.replica_store.view();
-        let general_rows = self.client.remote.as_ref().map(|r| &r.general.rows);
         for occupant in view.tick_list().iter_live() {
             let key = occupant.0;
-            let Some(base) = view.base(key) else {
-                continue;
-            };
             let family = if Some(key) == local {
                 local_shown.then_some(DrawFamily::LocalPlayer)
             } else {
                 remote_draw_family(
-                    kind_spec(base.kind).map(|spec| spec.family),
-                    lp.common.lv.bodies.mobs.contains(key),
-                    general_rows.is_some_and(|rows| rows.contains_key(&(base.id.get() as i32))),
+                    self.client.replicas.column_of(key),
                     draw_general,
                     draw_crystals,
                 )
@@ -424,35 +421,29 @@ pub enum DrawFamily {
     Rocket,
 }
 
-/// Runtime bodies decide before `kind_spec`, which files players under `Other` and has no row for mod kinds.
+/// The draw family of a replica's placed column; unplaced, stale and model-less columns draw nothing here.
 #[cfg(feature = "client")]
 fn remote_draw_family(
-    spec: Option<Family>,
-    is_mob: bool,
-    is_general_row: bool,
+    column: Option<ReplicaColumn>,
     draw_general: bool,
     draw_crystals: bool,
 ) -> Option<DrawFamily> {
-    if is_mob {
-        return Some(DrawFamily::Mob);
-    }
-    if draw_general && is_general_row {
-        return Some(DrawFamily::RemoteGeneral);
-    }
-    match spec {
-        Some(Family::Mob) => Some(DrawFamily::Mob),
-        Some(Family::Item) => Some(DrawFamily::Item),
-        Some(Family::Orb) => Some(DrawFamily::Orb),
-        Some(Family::Falling) => Some(DrawFamily::Falling),
-        Some(Family::Tnt) => Some(DrawFamily::Tnt),
-        Some(Family::ArmorStand) => Some(DrawFamily::ArmorStand),
-        Some(Family::Boat) => Some(DrawFamily::Boat),
-        Some(Family::Cart) => Some(DrawFamily::Cart),
-        Some(Family::Trident) => Some(DrawFamily::Trident),
-        Some(Family::Rocket) => Some(DrawFamily::Rocket),
-        Some(Family::Dragon) => Some(DrawFamily::Dragon),
-        Some(Family::Crystal) => draw_crystals.then_some(DrawFamily::Crystal),
-        Some(Family::General) => draw_general.then_some(DrawFamily::RemoteGeneral),
+    match column? {
+        ReplicaColumn::Body(Family::Mob) => Some(DrawFamily::Mob),
+        ReplicaColumn::Body(Family::Item) => Some(DrawFamily::Item),
+        ReplicaColumn::Body(Family::Orb) => Some(DrawFamily::Orb),
+        ReplicaColumn::Body(Family::Falling) => Some(DrawFamily::Falling),
+        ReplicaColumn::Body(Family::Tnt) => Some(DrawFamily::Tnt),
+        ReplicaColumn::Body(Family::ArmorStand) => Some(DrawFamily::ArmorStand),
+        ReplicaColumn::Body(Family::Boat) => Some(DrawFamily::Boat),
+        ReplicaColumn::Body(Family::Cart) => Some(DrawFamily::Cart),
+        ReplicaColumn::Body(Family::Trident) => Some(DrawFamily::Trident),
+        ReplicaColumn::Body(Family::Rocket) => Some(DrawFamily::Rocket),
+        ReplicaColumn::Body(Family::Dragon) => Some(DrawFamily::Dragon),
+        ReplicaColumn::Body(Family::Crystal) => draw_crystals.then_some(DrawFamily::Crystal),
+        ReplicaColumn::General | ReplicaColumn::Body(Family::General) => {
+            draw_general.then_some(DrawFamily::RemoteGeneral)
+        }
         _ => None,
     }
 }
@@ -474,19 +465,20 @@ mod tests {
     fn runtime_bodies_draw_when_kind_spec_misses() {
         let player = kind_spec(mod_api::__private::entity_types::PLAYER).map(|spec| spec.family);
         assert_eq!(player, Some(Family::Other));
+        let mob = Some(ReplicaColumn::Body(Family::Mob));
+        assert_eq!(remote_draw_family(mob, true, true), Some(DrawFamily::Mob));
+        assert_eq!(remote_draw_family(None, true, true), None);
         assert_eq!(
-            remote_draw_family(player, true, false, true, true),
-            Some(DrawFamily::Mob)
-        );
-        assert_eq!(remote_draw_family(player, false, false, true, true), None);
-        assert_eq!(
-            remote_draw_family(None, true, false, true, true),
-            Some(DrawFamily::Mob)
-        );
-        assert_eq!(
-            remote_draw_family(None, false, true, true, true),
+            remote_draw_family(Some(ReplicaColumn::General), true, true),
             Some(DrawFamily::RemoteGeneral)
         );
-        assert_eq!(remote_draw_family(None, false, true, false, true), None);
+        assert_eq!(
+            remote_draw_family(Some(ReplicaColumn::General), false, true),
+            None
+        );
+        assert_eq!(
+            remote_draw_family(Some(ReplicaColumn::Body(Family::Crystal)), true, false),
+            None
+        );
     }
 }

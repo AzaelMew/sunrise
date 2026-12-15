@@ -805,8 +805,8 @@ impl Mob {
     /// `getPosition(partialTick)`, the position the frame draws, not this
     /// tick's. A mob walking across a cell boundary is drawn lit by the cell it
     /// is drawn in.
-    pub fn light_probe(&self, base: &EntityBase, partial: f64) -> [i32; 3] {
-        eye_probe_cell(self.previous, base.position(), self.eye_height(), partial)
+    pub fn light_probe(&self, base: &EntityBase, partial: f64, old: super::OldLiving) -> [i32; 3] {
+        eye_probe_cell(old.pos, base.position(), self.eye_height(), partial)
     }
     pub fn width(&self) -> f32 {
         self.dims().0 as f32
@@ -2843,14 +2843,19 @@ impl Mob {
         )
     }
     /// LivingEntity.updateWalkAnimation (client calculateEntityAnimation).
-    pub(crate) fn update_walk_animation(&mut self, base: &EntityBase, synced: MobSyncedRef<'_>) {
+    pub(crate) fn update_walk_animation(
+        &mut self,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        old: super::OldLiving,
+    ) {
         let dy = if self.kind.flags.omnidirectional {
-            base.position().y - self.previous.y
+            base.position().y - old.pos.y
         } else {
             0.0
         };
-        let dx = base.position().x - self.previous.x;
-        let dz = base.position().z - self.previous.z;
+        let dx = base.position().x - old.pos.x;
+        let dz = base.position().z - old.pos.z;
         let distance = (dx * dx + dy * dy + dz * dz).sqrt() as f32;
         self.previous_limb_speed = self.limb_speed;
         if synced.alive() {

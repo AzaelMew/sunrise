@@ -1396,7 +1396,7 @@ impl Goal for Wander {
                     v.map(|c| c / len)
                 }
             }
-            None => m.view_vector(),
+            None => m.view_vector(m.server_old()),
         };
         let max_rad = f64::from(std::f32::consts::FRAC_PI_2);
         let at = m

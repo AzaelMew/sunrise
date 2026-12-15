@@ -2585,7 +2585,7 @@ pub(crate) mod tests {
                         mode.set_mode(sunrise_core::game_mode::GameMode::Survival);
                         *mode.abilities = Default::default();
                     }
-                    game.lan_guest_joined(lp, 13, &[], [0.0, 64.0, 0.0], None);
+                    game.lan_guest_joined(lp, 13, [0.0, 64.0, 0.0], None);
                     let key = game
                         .server
                         .lan

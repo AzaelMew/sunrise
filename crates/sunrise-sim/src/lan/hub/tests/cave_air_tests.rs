@@ -62,7 +62,6 @@ fn a_guest_hovering_in_cave_air_is_kicked_for_flying() {
         game_time: 0,
         sea_level: 63,
         world: &mut world,
-        entities: &[],
         next_entity: &mut next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],

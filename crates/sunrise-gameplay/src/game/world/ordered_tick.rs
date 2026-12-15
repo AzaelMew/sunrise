@@ -63,6 +63,7 @@ pub struct TickWalkState {
     pub(in crate::game) world_inputs_dirty: bool,
     pub(in crate::game) leash_boats_dirty: bool,
     pub(in crate::game) guests: sunrise_gameplay_common::lan::mob_players::GuestViews,
+    pub(in crate::game) grid: sunrise_gameplay::lan::player_grid::PlayerGrid,
     pub(in crate::game) guest_conns_scratch: Vec<(u32, u128, [f64; 3])>,
     pub(in crate::game) guest_ids: Vec<(u32, u32)>,
     // LOOKUP

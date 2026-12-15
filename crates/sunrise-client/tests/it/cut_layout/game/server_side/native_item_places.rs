@@ -699,7 +699,7 @@ pub(crate) mod tests {
                 worn.trims[gear::CHEST] =
                     Some(("minecraft:gold".into(), "minecraft:sentry".into()));
                 first_mob(lp).first_tick = false;
-                // Track once to pair, again to cache a full idle state, then confirm it can go bare.
+                // Track once to pair, again to settle, then confirm the row is outside ticking range.
                 for _ in 0..3 {
                     let mob_key = lp.common.lv.bodies.mobs.iter().next().unwrap().0;
                     let rest = lp.common.lv.store.level_at_rest().unwrap();
@@ -712,13 +712,16 @@ pub(crate) mod tests {
                 }
                 let host = game.server.lan.as_ref().unwrap();
                 assert!(host.hub.guests[0].tracker.is_tracking(id as i32));
-                assert!(
-                    lp.lv
-                        .lan_states
-                        .as_slice()
-                        .iter()
-                        .any(|state| state.id == id as i32 && state.bare)
-                );
+                let row =
+                    sunrise_sim::lan::track::TrackKey::Entity(sunrise_sim::lan::track::TrackTag {
+                        id,
+                    });
+                let idle = game
+                    .with_lan_live(lp, |live, _| {
+                        !sunrise_sim::lan::entity::TrackSource::facts(live, row).in_ticking_range
+                    })
+                    .unwrap();
+                assert!(idle);
                 rx.try_iter().for_each(drop);
 
                 game.start_audio_capture();

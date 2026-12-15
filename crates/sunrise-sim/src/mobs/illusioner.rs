@@ -457,7 +457,8 @@ mod tests {
             let mut level = fixture.level();
             let mut events = Vec::new();
             for _ in 0..5 {
-                crate::mobs::ai::tick(&mut m.turn(), w, &mut level, &mut events);
+                let old_pos = m.server_old().pos;
+                crate::mobs::ai::tick(&mut m.turn(), old_pos, w, &mut level, &mut events);
             }
             left = Some(m.extra.counter);
         });

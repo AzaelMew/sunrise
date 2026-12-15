@@ -188,7 +188,6 @@ impl crate::game::ClientGame<'_> {
         if (at.x - copy.x).powi(2) + (at.z - copy.z).powi(2) > 25.0 || (at.y - copy.y).abs() > 5.0 {
             return;
         }
-        m.previous = at;
         self.client
             .replica_store
             .edit()

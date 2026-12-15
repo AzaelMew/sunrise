@@ -9,7 +9,7 @@ static ALLOCATOR: sunrise_threads::GameAllocator = sunrise_threads::GAME_ALLOCAT
 
 struct Scene {
     level: Entities,
-    entities: Vec<EntityState>,
+    fixture: TrackFixture,
     trackers: Vec<Tracker>,
     out: Vec<Vec<super::super::Body>>,
     chunks: crate::fast_hash::FxHashSet<(i32, i32)>, // LOOKUP
@@ -19,22 +19,25 @@ impl Scene {
     fn new(viewers: usize, entities: usize) -> Self {
         Self {
             level: Entities::default(),
-            entities: (0..entities)
-                .map(|i| EntityState {
-                    id: i as i32 + 1,
-                    uuid: i as u128 + 1,
-                    kind: if i < viewers {
-                        entity_types::PLAYER
-                    } else {
-                        entity_types::ZOMBIE
-                    },
-                    position: [(i % 8) as f64, 64.0, ((i / 8) % 8) as f64],
-                    on_ground: true,
-                    pairing_meta: Some(PairingSnapshot::default()),
-                    sync: SyncBits::EMPTY,
-                    ..EntityState::default()
-                })
-                .collect(),
+            fixture: TrackFixture {
+                rows: (0..entities)
+                    .map(|i| {
+                        let kind = if i < viewers {
+                            entity_types::PLAYER
+                        } else {
+                            entity_types::ZOMBIE
+                        };
+                        let mut row = FixtureRow::new(i as i32 + 1, i as u128 + 1, kind).at([
+                            (i % 8) as f64,
+                            64.0,
+                            ((i / 8) % 8) as f64,
+                        ]);
+                        row.on_ground = true;
+                        row
+                    })
+                    .collect(),
+                riding: Riding::default(),
+            },
             trackers: (0..viewers).map(|_| Tracker::default()).collect(),
             out: vec![Vec::new(); viewers],
             chunks: (-2..=2)
@@ -44,10 +47,10 @@ impl Scene {
     }
 
     fn step(&mut self, tick: usize) -> Duration {
-        for (i, e) in self.entities.iter_mut().enumerate() {
-            e.position[0] = (i % 8) as f64 + (tick % 64) as f64 / 32.0;
-            e.yaw = (tick % 120) as f32 * 3.0;
-            e.head_yaw = e.yaw;
+        for (i, row) in self.fixture.rows.iter_mut().enumerate() {
+            row.position[0] = (i % 8) as f64 + (tick % 64) as f64 / 32.0;
+            row.yaw = (tick % 120) as f32 * 3.0;
+            row.head_yaw = row.yaw;
         }
         // Full-tick samples include a receiver pairing again, as on a respawn.
         if tick.is_multiple_of(8) {
@@ -72,20 +75,19 @@ impl Scene {
                 spectator: false,
                 permission: 0,
                 moved: true,
-                position: self.entities[i].position,
+                position: self.fixture.rows[i].position,
                 view_distance: 10,
                 chunks: &self.chunks,
                 tracker,
                 out,
             })
             .collect();
-        let riding = Riding::default();
+        let keys = self.fixture.keys();
         let codec_context = sunrise_mod_runtime::attachments::SharedCodecContext::empty();
         let started = Instant::now();
         self.level.tick_with_context(
-            &[],
-            &self.entities,
-            &riding,
+            &keys,
+            &mut self.fixture,
             &codec_context,
             &mut viewers,
             None,

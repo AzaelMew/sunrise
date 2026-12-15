@@ -368,8 +368,6 @@ pub struct Guest {
     pub carry_rejects: u32,
     // Entities.
     pub tracker: Tracker,
-    /// Converted tracking stacks, invalidated when their full source stack changes.
-    pub equipment_cache: super::equipment_cache::EquipmentCache,
     /// What a native mod's menu shows (`Slots::Native`), while one is open.
     pub native_menu: Vec<Option<ItemStack>>,
     /// What the client was told of each effect: id, amplifier, flags, and
@@ -859,7 +857,6 @@ impl Guest {
             carry_commit: None,
             carry_rejects: 0,
             tracker: Tracker::default(),
-            equipment_cache: Default::default(),
             native_menu: Vec::new(),
             sent_effects: Vec::new(),
             menu_sent: vec![None; 46],

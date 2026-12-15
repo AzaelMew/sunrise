@@ -118,10 +118,11 @@ fn setup_remote_overworld(
         portal_cooldown: 0,
         sea_level: 63,
     };
+    // handleLogin knows the player's id before ClientLevel.addEntity admits its replica.
+    game.client.remote.as_mut().unwrap().entity_id = player_id;
     game.enter_remote_dimension(lp, &spawn, RemoteDimensionEntry::Login, Reason::Other);
     let remote = game.client.remote.as_mut().unwrap();
     remote.logged_in = true;
-    remote.entity_id = player_id;
     remote.view_distance = 8;
     remote.level_load.finish();
     game.client.title.0 = None;
@@ -239,9 +240,7 @@ fn pin_entity_pose(
         }
         let bodies = &mut lp.common.lv.bodies;
         if let Some(m) = bodies.mobs.get_mut(key) {
-            m.previous = pos;
-            (m.previous_yaw, m.head_yaw, m.previous_head_yaw) = (yaw, yaw, yaw);
-            m.previous_head_pitch = pitch;
+            m.head_yaw = yaw;
         }
         if let Some(a) = bodies.armor_stands.get_mut(key) {
             a.previous = pos;
@@ -461,9 +460,10 @@ fn replay_witness_case(
         } else {
             let uid = camera_id as u32;
             if let Some(key) = game.client.replicas.key_by_wire_i32(camera_id)
-                && let Some(m) = lp.common.lv.bodies.mobs.get_mut(key)
+                && lp.common.lv.bodies.mobs.get(key).is_some()
+                && let Some(live) = game.client.replicas.live_pose_mut(key)
             {
-                m.previous = prev_v;
+                live.old_pos = prev_v;
             }
             if let Some((_, d)) = lp
                 .common
@@ -899,6 +899,10 @@ pub(crate) fn run_dynamic_redirectable_tag_controls_arrow_pick_and_in_ground_sto
                     "default tags do not include arrow in #minecraft:redirectable_projectile"
                 );
                 let arrow_type = entity_type_id(game, "minecraft:arrow");
+                // A real server syncs damage types in configuration; without them the tag update is refused.
+                Arc::make_mut(&mut game.client.remote.as_mut().unwrap().registries).add(
+                    sunrise_client_gameplay::game::client_side::remote_tags::built_in_damage_types(),
+                );
                 game.handle_packet(lp, C::UpdateTags(UpdateTags {
                     registries: vec![RegistryTags {
                         registry: "minecraft:entity_type".into(),
@@ -969,7 +973,7 @@ fn place_server_player(
     } else {
         let mut p = PlayerMotion::new(game.motion, v);
         p.entity_id = 1;
-        lp.common.pl.player.set_live(p);
+        game.hold_console_body(lp, Box::new(p));
     }
     game.previous_position = v;
     lp.common.pl.yaw = yaw;
@@ -1610,6 +1614,671 @@ pub(crate) fn run_singleplayer_and_unstored_pick_share_unified_query_and_root_ex
             client_scene(client_out_of_reach_tnt_occludes_chest);
             client_scene(client_block_at_exact_reach_fails);
         },
+    );
+}
+
+const PICK_SHADOW: [f32; 2] = [271.5, -41.25];
+const PICK_OWN: [f32; 2] = [123.5, 7.25];
+
+fn pick_spawn(id: i32) -> [f64; 3] {
+    [1.5 + f64::from(id % 8), 65.0, 1.5 + f64::from(id / 8 % 8)]
+}
+
+fn pick_ticked(id: i32) -> [f64; 3] {
+    let [x, y, z] = pick_spawn(id);
+    [x + 0.25, y + 0.5, z + 0.125]
+}
+
+fn pick_codec(id: i32) -> [f64; 3] {
+    let [x, y, z] = pick_spawn(id);
+    [x, y + 3.0, z]
+}
+
+fn pick_turn(id: i32) -> [f32; 2] {
+    [10.0 + id as f32 * 0.5, -(id as f32) * 0.25]
+}
+
+/// Moves `id`'s ticked base away from its spawn, previous pose and codec base so each source is told apart.
+fn diverge_pick_pose(game: &mut ClientGame<'_>, id: i32) -> EntityKey {
+    let key = game
+        .client
+        .replicas
+        .key_by_wire_i32(id)
+        .unwrap_or_else(|| panic!("entity {id} has a replica"));
+    let [x, y, z] = pick_ticked(id);
+    let [yaw, pitch] = pick_turn(id);
+    let mut edit = game.client.replica_store.edit();
+    let _ = edit.set_position(ClientOccupant(key), Vec3::new(x, y, z));
+    if let Some((mut actor, _)) = edit.turn_view(key) {
+        actor.set_rotation(yaw, pitch);
+    }
+    edit.flush();
+    let [cx, cy, cz] = pick_codec(id);
+    let live = game
+        .client
+        .replicas
+        .live_pose_mut(key)
+        .unwrap_or_else(|| panic!("entity {id} has a live pose"));
+    (live.old_pos, live.old_yaw, live.old_pitch) = (
+        Vec3::new(x - 1.0, y, z - 1.0),
+        PICK_SHADOW[0],
+        PICK_SHADOW[1],
+    );
+    live.codec_base = Vec3::new(cx, cy, cz);
+    key
+}
+
+/// Replaces `id`'s current bounds with `lo..lo + [0.75, 0.5, 0.25]` and returns their centre.
+fn adjust_pick_bounds(game: &mut ClientGame<'_>, id: i32, lo: [f64; 3]) -> [f64; 3] {
+    let key = game.client.replicas.key_by_wire_i32(id).unwrap();
+    let hi = [lo[0] + 0.75, lo[1] + 0.5, lo[2] + 0.25];
+    let mut edit = game.client.replica_store.edit();
+    let _ = edit.set_bounds(
+        ClientOccupant(key),
+        0.75,
+        0.5,
+        0.25,
+        sunrise_core::geometry::Aabb::new(
+            Vec3::new(lo[0], lo[1], lo[2]),
+            Vec3::new(hi[0], hi[1], hi[2]),
+        ),
+    );
+    edit.flush();
+    [lo[0] + 0.375, lo[1] + 0.25, lo[2] + 0.125]
+}
+
+fn assert_pick_pose(
+    game: &ClientGame<'_>,
+    lp: &ClientTurn,
+    arm: &str,
+    target: Target,
+    position: Option<[f64; 3]>,
+    rotation: [f32; 2],
+) {
+    let pose = game.client_pick_pose(lp, target);
+    assert_eq!(
+        (pose.position, pose.rotation),
+        (position, rotation),
+        "{arm}: {target:?}"
+    );
+}
+
+/// W-31: every `Target` arm reads its pick pose from the ticked replica base or its arm's own source, never shadow, previous or rendered poses.
+#[test]
+#[ignore = "daily"]
+fn pick_pose_matches_all_target_arms() {
+    run_pick_pose_matches_all_target_arms();
+}
+
+pub(crate) fn run_pick_pose_matches_all_target_arms() {
+    in_own_process(
+        "cut_layout::game::client_side::crosshair_pick_tests::pick_pose_matches_all_target_arms",
+        || client_scene(pick_pose_scene),
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn pick_pose_scene(game: &mut ClientGame<'_>, lp: &mut ClientTurn) {
+    let base_turned: [(i32, &str, fn(u32) -> Target); 13] = [
+        (20, "minecraft:pig", Target::Mob),
+        (21, "minecraft:item", Target::Item),
+        (22, "minecraft:experience_orb", Target::Orb),
+        (23, "minecraft:arrow", Target::Projectile),
+        (24, "minecraft:armor_stand", Target::Stand),
+        (25, "minecraft:oak_boat", Target::Boat),
+        (26, "minecraft:minecart", Target::Cart),
+        (27, "minecraft:end_crystal", Target::Crystal),
+        (28, "minecraft:ender_dragon", Target::Dragon),
+        (37, "minecraft:lightning_bolt", Target::Bolt),
+        (38, "minecraft:trident", Target::Trident),
+        (39, "minecraft:eye_of_ender", Target::Eye),
+        (59, "minecraft:fishing_bobber", Target::Hook),
+    ];
+    let saved_pitch: [(i32, &str, fn(u32) -> Target); 2] = [
+        (52, "minecraft:evoker_fangs", Target::Fangs),
+        (53, "minecraft:cushion", Target::Cushion),
+    ];
+    let own_turned: [(i32, &str, fn(u32) -> Target); 2] = [
+        (55, "minecraft:tnt", Target::Tnt),
+        (57, "minecraft:firework_rocket", Target::Rocket),
+    ];
+    for &(id, kind, _) in base_turned.iter().chain(&saved_pitch).chain(&own_turned) {
+        let data = if kind == "minecraft:fishing_bobber" {
+            1
+        } else {
+            0
+        };
+        add_entity_with_data(game, lp, id, kind, pick_spawn(id), 90.0, 30.0, data);
+    }
+    add_client_falling(game, lp, 56, pick_spawn(56));
+    for (id, kind) in [
+        (54, "minecraft:area_effect_cloud"),
+        (58, "minecraft:ominous_item_spawner"),
+        (60, "minecraft:leash_knot"),
+        (61, "minecraft:interaction"),
+    ] {
+        add_entity_with_data(game, lp, id, kind, pick_spawn(id), 90.0, 30.0, 0);
+    }
+    for (offset, data) in (0..6).enumerate() {
+        let id = 40 + offset as i32;
+        add_entity_with_data(
+            game,
+            lp,
+            id,
+            "minecraft:item_frame",
+            pick_spawn(id),
+            0.0,
+            0.0,
+            data,
+        );
+    }
+    for (offset, data) in [2, 3, 4, 5].into_iter().enumerate() {
+        let id = 46 + offset as i32;
+        add_entity_with_data(
+            game,
+            lp,
+            id,
+            "minecraft:painting",
+            pick_spawn(id),
+            0.0,
+            0.0,
+            data,
+        );
+    }
+
+    let mut keys = std::collections::BTreeMap::new();
+    for id in (20..=28).chain(37..=49).chain(52..=61) {
+        keys.insert(id, diverge_pick_pose(game, id));
+    }
+    let bodies = &mut lp.common.lv.bodies;
+    let far = Vec3::new(-300.0, 90.0, -300.0);
+    let b = bodies.boats.get_mut(keys[&25]).expect("boat row");
+    (b.yaw, b.pitch) = (PICK_SHADOW[0], PICK_SHADOW[1]);
+    let c = bodies.carts.get_mut(keys[&26]).expect("cart row");
+    (c.yaw, c.pitch) = (PICK_SHADOW[0], PICK_SHADOW[1]);
+    let p = bodies.projectiles.get_mut(keys[&23]).expect("arrow row");
+    (p.yaw, p.pitch) = (PICK_SHADOW[0], PICK_SHADOW[1]);
+    let t = bodies.tridents.get_mut(keys[&38]).expect("trident row");
+    (t.yaw, t.pitch) = (PICK_SHADOW[0], PICK_SHADOW[1]);
+    let h = bodies.hooks.get_mut(keys[&59]).expect("hook row");
+    (h.yaw, h.pitch) = (PICK_SHADOW[0], PICK_SHADOW[1]);
+    let crystal = bodies.crystals.get_mut(keys[&27]).expect("crystal row");
+    (crystal.position, crystal.rotation) = (far, PICK_SHADOW);
+    let dragon = bodies.dragons.get_mut(keys[&28]).expect("dragon row");
+    (dragon.position, dragon.yaw, dragon.pitch) = (far, PICK_SHADOW[0], PICK_SHADOW[1]);
+    bodies.tnts.get_mut(keys[&55]).expect("tnt row").rotation = PICK_OWN;
+    bodies
+        .falling
+        .get_mut(keys[&56])
+        .expect("falling row")
+        .rotation = PICK_OWN;
+    bodies
+        .rockets
+        .get_mut(keys[&57])
+        .expect("rocket row")
+        .rotation = PICK_OWN;
+    let frame_centres: Vec<[f64; 3]> = (0..6)
+        .map(|k| adjust_pick_bounds(game, 40 + k, [2.0 + f64::from(k), 70.0, 9.0]))
+        .collect();
+    let painting_centres: Vec<[f64; 3]> = (0..4)
+        .map(|k| adjust_pick_bounds(game, 46 + k, [2.0 + f64::from(k), 72.0, 11.0]))
+        .collect();
+    let interaction = game.client.interactions.get_mut(&61).expect("interaction");
+    (interaction.position, interaction.yaw, interaction.pitch) =
+        (Vec3::new(5.5, 66.0, 6.5), 45.0, 15.0);
+    let player = lp.common.pl.player.as_mut().expect("local player");
+    (player.position, player.yaw, player.pitch) = (Vec3::new(0.5, 64.0, 0.5), 200.0, 5.0);
+    (lp.common.pl.yaw, lp.common.pl.pitch) = (37.5, -12.25);
+
+    assert_pick_pose(
+        game,
+        lp,
+        "local feet, turn rotation",
+        Target::Player,
+        Some([0.5, 64.0, 0.5]),
+        [37.5, -12.25],
+    );
+    assert_pick_pose(game, lp, "guest", Target::Guest(0), None, [0.0; 2]);
+    for &(id, _, target) in &base_turned {
+        assert_pick_pose(
+            game,
+            lp,
+            "ticked base and base rotation",
+            target(id as u32),
+            Some(pick_ticked(id)),
+            pick_turn(id),
+        );
+    }
+    for &(id, _, target) in &saved_pitch {
+        assert_pick_pose(
+            game,
+            lp,
+            "base yaw and missing saved pitch",
+            target(id as u32),
+            Some(pick_ticked(id)),
+            [pick_turn(id)[0], 0.0],
+        );
+    }
+    for &(id, _, target) in &own_turned {
+        assert_pick_pose(
+            game,
+            lp,
+            "base position and body rotation",
+            target(id as u32),
+            Some(pick_ticked(id)),
+            PICK_OWN,
+        );
+    }
+    assert_pick_pose(
+        game,
+        lp,
+        "falling block body rotation",
+        Target::Falling(56),
+        Some(pick_ticked(56)),
+        PICK_OWN,
+    );
+    assert_pick_pose(
+        game,
+        lp,
+        "cloud missing saved rotation",
+        Target::Cloud(54),
+        Some(pick_ticked(54)),
+        [0.0; 2],
+    );
+    assert_pick_pose(
+        game,
+        lp,
+        "spawner missing raw",
+        Target::Spawner(58),
+        Some(pick_ticked(58)),
+        [0.0; 2],
+    );
+    let frame_rotations = [
+        [0.0, 90.0],
+        [0.0, -90.0],
+        [180.0, 0.0],
+        [0.0, 0.0],
+        [90.0, 0.0],
+        [270.0, 0.0],
+    ];
+    for (k, rotation) in frame_rotations.into_iter().enumerate() {
+        assert_pick_pose(
+            game,
+            lp,
+            "frame adjusted bounds centre and facing",
+            Target::Frame(40 + k as u32),
+            Some(frame_centres[k]),
+            rotation,
+        );
+    }
+    for (k, yaw) in [180.0, 0.0, 90.0, 270.0].into_iter().enumerate() {
+        assert_pick_pose(
+            game,
+            lp,
+            "painting adjusted bounds centre and facing",
+            Target::Painting(46 + k as u32),
+            Some(painting_centres[k]),
+            [yaw, 0.0],
+        );
+    }
+    for (part, id) in [(0usize, 29u32), (7, 36)] {
+        let p = lp.common.lv.bodies.dragons.get(keys[&28]).unwrap().parts[part].0;
+        assert_pick_pose(
+            game,
+            lp,
+            "live dragon part",
+            Target::DragonPart(id),
+            Some([p.x, p.y, p.z]),
+            [0.0; 2],
+        );
+    }
+    assert_pick_pose(
+        game,
+        lp,
+        "dragon part index out of range",
+        Target::DragonPart(37),
+        None,
+        [0.0; 2],
+    );
+    assert_pick_pose(
+        game,
+        lp,
+        "knot tracked codec position",
+        Target::Knot(60),
+        Some(pick_codec(60)),
+        [0.0; 2],
+    );
+    assert_pick_pose(
+        game,
+        lp,
+        "interaction current pose",
+        Target::Other(61),
+        Some([5.5, 66.0, 6.5]),
+        [45.0, 15.0],
+    );
+    assert_pick_pose(
+        game,
+        lp,
+        "other tracked",
+        Target::Other(20),
+        Some(pick_codec(20)),
+        pick_turn(20),
+    );
+    assert_pick_pose(
+        game,
+        lp,
+        "hook tracked only",
+        Target::Hook(20),
+        Some(pick_codec(20)),
+        pick_turn(20),
+    );
+    assert_pick_pose(
+        game,
+        lp,
+        "local key excluded",
+        Target::Other(1),
+        None,
+        [0.0; 2],
+    );
+    assert_pick_pose(
+        game,
+        lp,
+        "row of another family",
+        Target::Boat(20),
+        None,
+        [0.0; 2],
+    );
+    assert_pick_pose(game, lp, "missing body", Target::Item(999), None, [0.0; 2]);
+    assert_pick_pose(
+        game,
+        lp,
+        "missing general row",
+        Target::General(999),
+        None,
+        [0.0; 2],
+    );
+
+    lp.common
+        .lv
+        .bodies
+        .ominous_spawners
+        .get_mut(keys[&58])
+        .expect("spawner row")
+        .raw = Some(Box::new(sunrise_core::nbt::Tag::compound([(
+        "Rotation",
+        sunrise_sim::save::floats(&[33.0, -12.0]),
+    )])));
+    assert_pick_pose(
+        game,
+        lp,
+        "spawner raw rotation",
+        Target::Spawner(58),
+        Some(pick_ticked(58)),
+        [33.0, -12.0],
+    );
+
+    game.handle_packet(
+        lp,
+        C::SetEntityData(play::SetEntityData {
+            id: 28,
+            values: vec![(9, 3, EntityDataValue::Float(0.0))],
+        }),
+    )
+    .unwrap();
+    assert_pick_pose(
+        game,
+        lp,
+        "dying dragon has no parts",
+        Target::DragonPart(29),
+        None,
+        [0.0; 2],
+    );
+
+    lp.common
+        .lv
+        .bodies
+        .item_frames
+        .get_mut(keys[&43])
+        .expect("frame row")
+        .facing = 4;
+    lp.common
+        .lv
+        .bodies
+        .paintings
+        .get_mut(keys[&46])
+        .expect("painting row")
+        .facing = 3;
+    assert_pick_pose(
+        game,
+        lp,
+        "frame metadata-only facing change",
+        Target::Frame(43),
+        Some(frame_centres[3]),
+        [90.0, 0.0],
+    );
+    assert_pick_pose(
+        game,
+        lp,
+        "painting metadata-only facing change",
+        Target::Painting(46),
+        Some(painting_centres[0]),
+        [270.0, 0.0],
+    );
+
+    game.handle_packet(
+        lp,
+        C::RemoveEntities(play::RemoveEntities { ids: vec![21] }),
+    )
+    .unwrap();
+    assert_pick_pose(game, lp, "despawned item", Target::Item(21), None, [0.0; 2]);
+    let rebound = [9.5, 66.0, 9.5];
+    add_entity_with_data(game, lp, 21, "minecraft:tnt", rebound, 0.0, 0.0, 0);
+    assert_pick_pose(
+        game,
+        lp,
+        "id rebound to another family",
+        Target::Item(21),
+        None,
+        [0.0; 2],
+    );
+    assert_pick_pose(
+        game,
+        lp,
+        "rebound id reads its new row",
+        Target::Tnt(21),
+        Some(rebound),
+        [0.0; 2],
+    );
+
+    let remote = game.client.remote.take();
+    assert_pick_pose(
+        game,
+        lp,
+        "knot without remote",
+        Target::Knot(60),
+        None,
+        [0.0; 2],
+    );
+    assert_pick_pose(
+        game,
+        lp,
+        "other without remote",
+        Target::Other(20),
+        None,
+        [0.0; 2],
+    );
+    assert_pick_pose(
+        game,
+        lp,
+        "tracked hook without remote",
+        Target::Hook(20),
+        None,
+        [0.0; 2],
+    );
+    assert_pick_pose(
+        game,
+        lp,
+        "placed hook without remote",
+        Target::Hook(59),
+        Some(pick_ticked(59)),
+        [0.0; 2],
+    );
+    assert_pick_pose(
+        game,
+        lp,
+        "mob without remote",
+        Target::Mob(20),
+        Some(pick_ticked(20)),
+        pick_turn(20),
+    );
+    game.client.remote = remote;
+
+    lp.common.pl.player.clear();
+    assert_pick_pose(
+        game,
+        lp,
+        "player turn without feet",
+        Target::Player,
+        None,
+        [37.5, -12.25],
+    );
+}
+
+const SAVED_TURN: [f32; 2] = [301.25, 17.5];
+const REBIND_TURN: [f32; 2] = [123.5, 7.25];
+const REBIND_AT: [f64; 3] = [9.5, 66.0, 9.5];
+
+/// A body's saved rotation, not the live base turn, is its pick pose's rotation.
+#[test]
+#[ignore = "daily"]
+fn pick_pose_uses_saved_rotation_over_live_turn() {
+    in_own_process(
+        "cut_layout::game::client_side::crosshair_pick_tests::pick_pose_uses_saved_rotation_over_live_turn",
+        || client_scene(saved_rotation_scene),
+    );
+}
+
+fn saved_rotation_scene(game: &mut ClientGame<'_>, lp: &mut ClientTurn) {
+    for (id, kind) in [
+        (55, "minecraft:tnt"),
+        (57, "minecraft:firework_rocket"),
+        (58, "minecraft:ominous_item_spawner"),
+    ] {
+        add_entity_with_data(game, lp, id, kind, pick_spawn(id), 90.0, 30.0, 0);
+    }
+    add_client_falling(game, lp, 56, pick_spawn(56));
+    let mut keys = std::collections::BTreeMap::new();
+    for id in 55..=58 {
+        keys.insert(id, diverge_pick_pose(game, id));
+    }
+    for id in 55..=58 {
+        let live = game
+            .client
+            .replica_store
+            .view()
+            .base(keys[&id])
+            .map(|b| [b.yaw, b.pitch]);
+        assert_eq!(
+            live,
+            Some(pick_turn(id)),
+            "live turn of {id} differs from the saved one"
+        );
+    }
+    let bodies = &mut lp.common.lv.bodies;
+    bodies.tnts.get_mut(keys[&55]).expect("tnt row").rotation = SAVED_TURN;
+    bodies
+        .falling
+        .get_mut(keys[&56])
+        .expect("falling row")
+        .rotation = SAVED_TURN;
+    bodies
+        .rockets
+        .get_mut(keys[&57])
+        .expect("rocket row")
+        .rotation = SAVED_TURN;
+    bodies
+        .ominous_spawners
+        .get_mut(keys[&58])
+        .expect("spawner row")
+        .raw = Some(Box::new(sunrise_core::nbt::Tag::compound([(
+        "Rotation",
+        sunrise_sim::save::floats(&[33.0, -12.0]),
+    )])));
+    for (id, target, rotation) in [
+        (55, Target::Tnt(55), SAVED_TURN),
+        (56, Target::Falling(56), SAVED_TURN),
+        (57, Target::Rocket(57), SAVED_TURN),
+        (58, Target::Spawner(58), [33.0, -12.0]),
+    ] {
+        assert_pick_pose(
+            game,
+            lp,
+            "saved rotation over live turn",
+            target,
+            Some(pick_ticked(id)),
+            rotation,
+        );
+    }
+    lp.common
+        .lv
+        .bodies
+        .ominous_spawners
+        .get_mut(keys[&58])
+        .expect("spawner row")
+        .raw = None;
+    assert_pick_pose(
+        game,
+        lp,
+        "spawner without a saved rotation",
+        Target::Spawner(58),
+        Some(pick_ticked(58)),
+        [0.0; 2],
+    );
+}
+
+/// A wire id reused by a new replica key resolves to the new row, never the stale one.
+#[test]
+#[ignore = "daily"]
+fn pick_pose_follows_a_reused_wire_id_to_its_new_key() {
+    in_own_process(
+        "cut_layout::game::client_side::crosshair_pick_tests::pick_pose_follows_a_reused_wire_id_to_its_new_key",
+        || client_scene(rebind_scene),
+    );
+}
+
+fn rebind_scene(game: &mut ClientGame<'_>, lp: &mut ClientTurn) {
+    add_entity_with_data(game, lp, 20, "minecraft:pig", pick_spawn(20), 0.0, 0.0, 0);
+    let stale = diverge_pick_pose(game, 20);
+    assert_pick_pose(
+        game,
+        lp,
+        "first pig",
+        Target::Mob(20),
+        Some(pick_ticked(20)),
+        pick_turn(20),
+    );
+    game.handle_packet(
+        lp,
+        C::RemoveEntities(play::RemoveEntities { ids: vec![20] }),
+    )
+    .unwrap();
+    assert_pick_pose(game, lp, "despawned pig", Target::Mob(20), None, [0.0; 2]);
+    add_entity_with_data(game, lp, 20, "minecraft:pig", REBIND_AT, 0.0, 0.0, 0);
+    let fresh = game
+        .client
+        .replicas
+        .key_by_wire_i32(20)
+        .expect("the reused id has a replica");
+    assert_ne!(fresh, stale, "a reused wire id takes a new key");
+    assert!(lp.common.lv.bodies.mobs.get(stale).is_none());
+    pin_entity_pose(game, lp, 1, 20, REBIND_AT, REBIND_TURN[0], REBIND_TURN[1]);
+    assert_pick_pose(
+        game,
+        lp,
+        "reused id reads its new row",
+        Target::Mob(20),
+        Some(REBIND_AT),
+        REBIND_TURN,
     );
 }
 

@@ -98,6 +98,9 @@ impl crate::game::ClientGame<'_> {
         let Some(synced) = mob_synced_ref(&self.client.replica_store, key) else {
             return;
         };
+        let Some(old) = self.client.replicas.old_living(key) else {
+            return;
+        };
         let LivingFrame {
             camera,
             alpha,
@@ -135,7 +138,7 @@ impl crate::game::ClientGame<'_> {
         if let Some(view) = &self.client.view_frustum
             && beam.is_none()
         {
-            let (lo, hi) = super::super::entity_culling::cull_box(mob, base, alpha);
+            let (lo, hi) = super::super::entity_culling::cull_box(mob, base, old, alpha);
             let (lo, hi) = (
                 (lo - camera - glam::DVec3::splat(0.5)).as_vec3(),
                 (hi - camera + glam::DVec3::splat(0.5)).as_vec3(),
@@ -175,9 +178,9 @@ impl crate::game::ClientGame<'_> {
             && beam.is_none()
         {
             let at = Vec3::new(
-                pose.old_pos.x + (pose.pos.x - pose.old_pos.x) * alpha,
-                pose.old_pos.y + (pose.pos.y - pose.old_pos.y) * alpha,
-                pose.old_pos.z + (pose.pos.z - pose.old_pos.z) * alpha,
+                old.pos.x + (pose.pos.x - old.pos.x) * alpha,
+                old.pos.y + (pose.pos.y - old.pos.y) * alpha,
+                old.pos.z + (pose.pos.z - old.pos.z) * alpha,
             );
             let Some(bounds) = super::super::entity_client::mob_render_bounds(
                 mob,
@@ -216,6 +219,7 @@ impl crate::game::ClientGame<'_> {
             lp,
             mob,
             base,
+            old,
             synced,
             wire,
             pose,
@@ -245,6 +249,7 @@ impl crate::game::ClientGame<'_> {
                 lp,
                 mob,
                 base,
+                old,
                 synced,
                 wire,
                 pose,
@@ -259,6 +264,7 @@ impl crate::game::ClientGame<'_> {
             lp,
             mob,
             base,
+            old,
             synced,
             wire,
             pose,
@@ -283,10 +289,12 @@ impl crate::game::ClientGame<'_> {
                 sunrise_client::mobs::render::base_transform(
                     mob,
                     base,
+                    old,
                     synced,
                     self.mob_riding(base.id.get()),
                     alpha as f32,
                     camera,
+                    self.mob_render_offset(mob, base, alpha as f32),
                 ),
                 packed,
                 out,
@@ -307,6 +315,7 @@ impl crate::game::ClientGame<'_> {
             game: self,
             hidden_layers: hidden,
             lp,
+            offset: self.mob_render_offset(mob, base, alpha as f32),
         };
         frame_draw.capture_model = !modded
             && (added.is_some() || (listened && self.mob_render_post_listened(who.is_some())));
@@ -319,6 +328,7 @@ impl crate::game::ClientGame<'_> {
             sunrise_client::mobs::render::render_skinned(
                 mob,
                 base,
+                old,
                 synced,
                 alpha as f32,
                 camera,
@@ -335,6 +345,7 @@ impl crate::game::ClientGame<'_> {
                 sunrise_client::mobs::render::render_seen_invisible(
                     mob,
                     base,
+                    old,
                     synced,
                     alpha as f32,
                     camera,
@@ -349,6 +360,7 @@ impl crate::game::ClientGame<'_> {
                 sunrise_client::mobs::render::render_layers(
                     mob,
                     base,
+                    old,
                     synced,
                     alpha as f32,
                     camera,
@@ -363,6 +375,7 @@ impl crate::game::ClientGame<'_> {
                 sunrise_client::mobs::render::render_with_frame(
                     mob,
                     base,
+                    old,
                     synced,
                     alpha as f32,
                     camera,
@@ -398,6 +411,7 @@ impl crate::game::ClientGame<'_> {
                     lp,
                     mob,
                     base,
+                    old,
                     synced,
                     chest,
                     camera,
@@ -414,6 +428,7 @@ impl crate::game::ClientGame<'_> {
                     lp,
                     mob,
                     base,
+                    old,
                     synced,
                     who.name,
                     camera,
@@ -426,6 +441,7 @@ impl crate::game::ClientGame<'_> {
                 self.player_elytra_geometry(
                     mob,
                     base,
+                    old,
                     synced,
                     chest,
                     camera,
@@ -438,6 +454,7 @@ impl crate::game::ClientGame<'_> {
                 self.shoulder_parrots_geometry(
                     mob,
                     base,
+                    old,
                     synced,
                     camera,
                     alpha as f32,
@@ -446,14 +463,23 @@ impl crate::game::ClientGame<'_> {
                 );
             }
             if !hidden.contains(mod_api::StockLayer::SpinAttackEffect) {
-                self.spin_attack_geometry(mob, base, synced, camera, alpha as f32, packed, out);
+                self.spin_attack_geometry(
+                    mob,
+                    base,
+                    old,
+                    synced,
+                    camera,
+                    alpha as f32,
+                    packed,
+                    out,
+                );
             }
             let view = MobView {
                 camera,
                 alpha,
                 light: packed,
             };
-            self.stuck_in_body_geometry(lp, mob, base, synced, wire as i32, view, hidden, out);
+            self.stuck_in_body_geometry(lp, mob, base, old, synced, wire as i32, view, hidden, out);
         }
         // CustomHeadLayer (a pumpkin, skull or head item) included.
         if layers {
@@ -487,6 +513,7 @@ impl crate::game::ClientGame<'_> {
                 lp,
                 mob,
                 base,
+                old,
                 synced,
                 wire,
                 pose,
@@ -506,6 +533,7 @@ impl crate::game::ClientGame<'_> {
             lp,
             mob,
             base,
+            old,
             synced,
             wire,
             pose,
@@ -544,9 +572,9 @@ impl crate::game::ClientGame<'_> {
         {
             let a = alpha;
             let eye = glam::DVec3::new(
-                pose.old_pos.x + (pose.pos.x - pose.old_pos.x) * a,
-                pose.old_pos.y + (pose.pos.y - pose.old_pos.y) * a + f64::from(pose.eye_height),
-                pose.old_pos.z + (pose.pos.z - pose.old_pos.z) * a,
+                old.pos.x + (pose.pos.x - old.pos.x) * a,
+                old.pos.y + (pose.pos.y - old.pos.y) * a + f64::from(pose.eye_height),
+                old.pos.z + (pose.pos.z - old.pos.z) * a,
             ) - camera;
             sunrise_client::mobs_render::guardian_beam_geometry(
                 eye.as_vec3(),
@@ -755,7 +783,13 @@ mod tests {
                 eye_height: 1.62,
                 kind: mob.kind.type_key,
             };
-            mob.previous = pose.old_pos;
+            let old = sunrise_sim::mobs::OldLiving {
+                pos: pose.old_pos,
+                yaw: pose.old_yaw,
+                pitch: pose.old_pitch,
+                head_yaw: pose.old_head_yaw,
+                body_yaw: 0.0,
+            };
             let mut synced = MobSyncedWork::for_mob(&mob, None);
             synced.set_invisible(true);
             mob.extra.model_scale = scale;
@@ -775,6 +809,7 @@ mod tests {
             sunrise_client::mobs::render::render_with_frame(
                 &mob,
                 &base,
+                old,
                 synced.read(),
                 0.0,
                 camera,

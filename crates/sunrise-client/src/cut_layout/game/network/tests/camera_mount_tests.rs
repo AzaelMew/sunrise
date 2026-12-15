@@ -135,9 +135,7 @@ fn pin_pose(
         (pose.head_yaw, pose.old_head_yaw) = (45.0, 45.0);
     }
     if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
-        (m.previous, m.previous_yaw) = (at(), 45.0);
-        (m.head_yaw, m.previous_head_yaw) = (45.0, 45.0);
-        m.previous_head_pitch = 22.5;
+        m.head_yaw = 45.0;
     }
     if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
         (b.previous, b.yaw, b.previous_yaw, b.pitch) = (at(), 45.0, 45.0, 22.5);

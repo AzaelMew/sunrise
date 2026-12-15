@@ -791,13 +791,15 @@ fn sync_settled_body_shadows(
     match family {
         Family::Mob => {
             if let Some(m) = bodies.mobs.get_mut(dst) {
-                m.previous = pos;
-                m.previous_yaw = yaw;
                 m.body_yaw = yaw;
-                m.previous_body_yaw = yaw;
                 m.head_yaw = yaw;
-                m.previous_head_yaw = yaw;
-                m.previous_head_pitch = pitch;
+                m.set_server_old(sunrise_sim::mobs::OldLiving {
+                    pos,
+                    yaw,
+                    pitch,
+                    head_yaw: yaw,
+                    body_yaw: yaw,
+                });
             }
         }
         Family::Item => {

@@ -1147,6 +1147,7 @@ impl ClientGame<'_> {
                     c.on_rails = on_rails;
                 }
             }
+            self.tick_cart_lava(lp, key, to);
             if kind == super::minecarts::CartKind::Furnace
                 && fuel > 0
                 && lp

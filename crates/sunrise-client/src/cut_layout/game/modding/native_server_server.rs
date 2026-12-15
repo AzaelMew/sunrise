@@ -254,7 +254,7 @@ pub(crate) mod tests {
                     let unchanged = host.hub.commands_packet(0);
                     for (conn, rx) in [12, 13].into_iter().zip(receivers) {
                         if conn == 12 {
-                            game.lan_guest_joined(lp, conn, &[], [3.0, 64.0, 5.0], None);
+                            game.lan_guest_joined(lp, conn, [3.0, 64.0, 5.0], None);
                             assert!(
                                 game.server
                                     .lan

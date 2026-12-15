@@ -131,7 +131,7 @@ impl crate::game::ServerGame<'_> {
             self.walked(lp, entity)
                 .and_then(|(key, family)| {
                     let previous = match family {
-                        Family::Mob => lp.common.lv.bodies.mobs.get(key)?.previous,
+                        Family::Mob => lp.common.lv.bodies.mobs.get(key)?.server_old().pos,
                         _ => sunrise_gameplay_common::level_body!(
                             walked, get, &lp.common.lv.bodies, family, key, mob = none,
                             e => e.previous_position()

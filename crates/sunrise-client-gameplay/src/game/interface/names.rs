@@ -359,7 +359,15 @@ impl crate::game::ClientGame<'_> {
             let Some(base) = self.client.replica_store.view().base(key) else {
                 continue;
             };
-            let (lo, hi) = super::entity_culling::cull_box(m, base, alpha);
+            let history = if own_key == Some(key) {
+                self.client.player_model_old
+            } else {
+                self.client.replicas.old_living(key)
+            };
+            let Some(history) = history else {
+                continue;
+            };
+            let (lo, hi) = super::entity_culling::cull_box(m, base, history, alpha);
             let inflate = glam::DVec3::splat(0.5);
             if !name_tag_in_view(
                 frustum,

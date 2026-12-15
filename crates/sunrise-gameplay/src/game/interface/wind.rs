@@ -1014,6 +1014,9 @@ impl ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
     ) -> Result<()> {
         self.flush_smash_pushes(lp);
+        if self.server.wind_bursts.is_empty() {
+            return Ok(());
+        }
         let level = lp.lv.hub_level();
         let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.server.wind_bursts)
             .into_iter()

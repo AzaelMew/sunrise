@@ -53,7 +53,7 @@ ClientboundContainerSetSlotPacket.write	port	crates/sunrise-protocol/src/buf.rs:
 ClientboundDamageEventPacket.getSource	inline	crates/sunrise-client-gameplay/src/game/network/remote/packets_entity_client.rs::Game::apply_damage_event_packet	gap: minor: DamageSource is not rebuilt; the hurt sound comes from the host's sound packet
 ClientboundDebugSamplePacket.write	skip:debug		F3 debug chart sample; Sunrise has no debug subscription
 ClientboundEntityEventPacket.write	port	crates/sunrise-protocol/src/buf.rs::write	packet! EntityEvent {id Int, event Byte}
-ClientboundEntityPositionSyncPacket.of	port	crates/sunrise-sim/src/lan/entity.rs::emit_k9_update	builds the position sync for the LAN host
+ClientboundEntityPositionSyncPacket.of	port	crates/sunrise-sim/src/lan/entity.rs::send_changes	builds the position sync for the LAN host
 ClientboundGameEventPacket.write	port	crates/sunrise-protocol/src/buf.rs::write	packet! GameEvent {event UByte, param Float}
 ClientboundHurtAnimationPacket.write	port	crates/sunrise-protocol/src/buf.rs::write	packet! HurtAnimation {id VarInt, yaw Float}
 ClientboundLevelChunkPacketData.calculateChunkSize	skip:java		buffer sizing; Vec grows as sections are written
@@ -111,8 +111,8 @@ VecDelta.Stepped.hasDeltaZ	skip:other		no callers in vanilla
 VecDelta.Stepped.tryEncode	missing		minor: the LAN host sends only linear deltas (send_changes); no stepped path is encoded
 VecDelta.Linear.decode	inline	crates/sunrise-client-gameplay/src/game/network/remote/mod_client.rs::Game::apply_packet	MoveEntity arms: the delta applied to the tracked position (VecDelta::end)
 VecDelta.Stepped.decode	inline	crates/sunrise-client-gameplay/src/game/network/remote/mod_client.rs::Game::apply_packet	MoveEntity arms: each step applied to the previous step's position, with its ticks
-VecDeltaCodec.isDeltaTooBig	inline	crates/sunrise-sim/src/lan/entity.rs::emit_k9_update	the i16 range check on each delta
-VecDeltaCodec.tryEncode	inline	crates/sunrise-sim/src/lan/entity.rs::emit_k9_update	gap: minor: linear positions only; stepped paths are not encoded
+VecDeltaCodec.isDeltaTooBig	inline	crates/sunrise-sim/src/lan/entity.rs::send_changes	the i16 range check on each delta
+VecDeltaCodec.tryEncode	inline	crates/sunrise-sim/src/lan/entity.rs::send_changes	gap: minor: linear positions only; stepped paths are not encoded
 ClientIntent.byId	missing		minor: an unknown handshake intent is not rejected; the intent stays a raw number in handshake.rs
 ClientIntent.id	skip:other		constants STATUS, LOGIN and TRANSFER in handshake.rs
 ClientIntentionPacket.write	port	crates/sunrise-protocol/src/buf.rs::write	packet! Intention {protocol, host, port, intent}
@@ -126,8 +126,8 @@ ServerboundHelloPacket.write	port	crates/sunrise-protocol/src/buf.rs::write	logi
 ServerboundKeyPacket.write	port	crates/sunrise-protocol/src/buf.rs::write	login key packet! encrypted secret and challenge
 net/minecraft/network/syncher/EntityDataAccessor#equals	skip:java		typed accessor equality; Rust derives it
 SynchedEntityData.defineId	skip:other		entity data ids are fixed in code per entity type, not defined at class load
-SynchedEntityData.set	inline	crates/sunrise-sim/src/lan/entity.rs::emit_k9_update	gap: minor: no per-value dirty flag; the metadata list is compared each tick
-SynchedEntityData.packDirty	port	crates/sunrise-sim/src/lan/entity.rs::emit_k9_update	sends the changed metadata values
+SynchedEntityData.set	inline	crates/sunrise-sim/src/lan/entity.rs::emit_k9_dirty	gap: minor: no per-value dirty flag; the metadata list is compared each tick
+SynchedEntityData.packDirty	port	crates/sunrise-sim/src/lan/entity.rs::emit_k9_dirty	sends the changed metadata values
 SynchedEntityData.getNonDefaultValues	port	crates/sunrise-sim/src/lan/entity.rs::build_row	non-empty metadata goes out with the spawn
 SynchedEntityData.assignValues	inline	crates/sunrise-client-gameplay/src/game/network/remote/packets_entity_client.rs::Game::apply_set_entity_data_packet	applies the values to the entity by index
 SynchedEntityData.assignValue	inline	crates/sunrise-client-gameplay/src/game/network/remote/packets_entity_client.rs::Game::apply_set_entity_data_packet	gap: minor: no serializer type check

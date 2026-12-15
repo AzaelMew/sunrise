@@ -30,7 +30,7 @@ const MOB_WORLD_INPUTS: &[&str] = &[
 fn base_of(m: &Mob, id: u32, at: Vec3) -> EntityBase {
     let id = EntityId::new(id).expect("a test mob's id is not zero");
     let mut base = EntityBase::new(id, m.kind.type_key, [0; 4], at, DEFAULT_MAX_AIR);
-    base.yaw = m.previous_yaw;
+    base.yaw = m.server_old().yaw;
     base
 }
 
@@ -162,7 +162,7 @@ fn a_mob_tick_stops_at_its_stabs_before_the_mob_moves() {
         m.extra.using_item = main_hand_kinetic(&m).expect("an iron spear").delay_ticks + 1;
         let mut base = base_of(&m, 1, Vec3::new(0.0, 80.0, 0.0));
         // Last tick it ran 0.1 blocks toward the target (`Entity.lastKnownSpeed`).
-        m.previous = Vec3::new(0.0, 80.0, -0.1);
+        m.set_server_old_pos(Vec3::new(0.0, 80.0, -0.1));
         base.velocity = Vec3::new(0.0, 0.0, 0.1);
         (m, base, synced)
     };
@@ -197,6 +197,7 @@ fn a_mob_tick_stops_at_its_stabs_before_the_mob_moves() {
             let mut level = sunrise_sim::health::TestLevel::new(0);
             let mut events = Vec::new();
             // The stab, its memory and event 2: the base tick's sound is not one of them.
+            let old_pos = m.server_old().pos;
             assert_eq!(
                 ai::tick_until_stab(
                     &mut MobTurn {
@@ -204,6 +205,7 @@ fn a_mob_tick_stops_at_its_stabs_before_the_mob_moves() {
                         base: &mut base,
                         synced: &mut synced,
                     },
+                    old_pos,
                     w,
                     &mut level.level(),
                     &mut events
@@ -283,12 +285,14 @@ fn a_mob_tick_stops_at_its_stabs_before_the_mob_moves() {
 
             let (mut m, mut base, mut synced) = charging();
             let mut events = Vec::new();
+            let old_pos = m.server_old().pos;
             assert!(ai::tick(
                 &mut MobTurn {
                     mob: &mut m,
                     base: &mut base,
                     synced: &mut synced,
                 },
+                old_pos,
                 w,
                 &mut level.level(),
                 &mut events
@@ -300,6 +304,7 @@ fn a_mob_tick_stops_at_its_stabs_before_the_mob_moves() {
             let (mut m, mut base, mut synced) = charging();
             m.extra.using_item = 1;
             let mut events = Vec::new();
+            let old_pos = m.server_old().pos;
             assert_eq!(
                 ai::tick_until_stab(
                     &mut MobTurn {
@@ -307,6 +312,7 @@ fn a_mob_tick_stops_at_its_stabs_before_the_mob_moves() {
                         base: &mut base,
                         synced: &mut synced,
                     },
+                    old_pos,
                     w,
                     &mut level.level(),
                     &mut events

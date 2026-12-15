@@ -121,21 +121,18 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use crate::lan::entity::{Entities, EntityState, Riding, Tracker, Viewer};
+    use crate::lan::entity::{Entities, FixtureRow, TrackFixture, Tracker, Viewer};
+    use mod_api::__private::entity_types::ZOMBIE;
     use sunrise_protocol::viewed_levels::MAX_ENTITIES;
 
-    fn zombie(id: i32, chunk_x: i32) -> EntityState {
-        EntityState {
-            id,
-            kind: mod_api::__private::entity_types::ZOMBIE,
-            position: [f64::from(chunk_x) * 16.0 + 8.0, 64.0, 8.0],
-            ..Default::default()
-        }
+    fn zombie(id: i32, chunk_x: i32) -> FixtureRow {
+        let at = [f64::from(chunk_x) * 16.0 + 8.0, 64.0, 8.0];
+        FixtureRow::new(id, id as u128, ZOMBIE).at(at)
     }
 
     /// One tracking pass for a client viewing the level from an area at chunk (0, 0) of radius
     /// 10, every chunk of it sent: what it tracks.
-    fn track(level: &mut Entities, tracker: &mut Tracker, entities: &[EntityState]) {
+    fn track(level: &mut Entities, tracker: &mut Tracker, entities: &mut TrackFixture) {
         let chunks = (-10..=10)
             .flat_map(|x| (-10..=10).map(move |z| (x, z)))
             .collect();
@@ -156,10 +153,10 @@ mod tests {
             tracker,
             out: &mut out,
         }];
+        let present = entities.keys();
         level.tick_with_context(
-            &[],
+            &present,
             entities,
-            &Riding::default(),
             &sunrise_mod_runtime::attachments::SharedCodecContext::empty(),
             &mut viewer,
             None,
@@ -172,11 +169,11 @@ mod tests {
     #[test]
     fn a_view_tracks_an_entity_within_its_range_of_an_area_centre() {
         let (mut level, mut tracker) = (Entities::default(), Tracker::default());
-        track(
-            &mut level,
-            &mut tracker,
-            &[zombie(1, 7), zombie(2, 8), zombie(3, -7)],
-        );
+        let mut entities = TrackFixture::new()
+            .with(zombie(1, 7))
+            .with(zombie(2, 8))
+            .with(zombie(3, -7));
+        track(&mut level, &mut tracker, &mut entities);
         assert!(tracker.is_tracking(1) && tracker.is_tracking(3));
         assert!(!tracker.is_tracking(2));
     }
@@ -188,7 +185,11 @@ mod tests {
     fn a_player_tracks_from_its_own_levels_area_past_its_view() {
         let (mut level, mut tracker) = (Entities::default(), Tracker::default());
         let chunks = (0..=310).map(|x| (x, 0)).collect();
-        let entities = [zombie(1, 307), zombie(2, 308), zombie(3, 0)];
+        let mut entities = TrackFixture::new()
+            .with(zombie(1, 307))
+            .with(zombie(2, 308))
+            .with(zombie(3, 0));
+        let present = entities.keys();
         let mut out = Vec::new();
         let mut viewer = [Viewer {
             entity_id: -1,
@@ -207,9 +208,8 @@ mod tests {
             out: &mut out,
         }];
         level.tick_with_context(
-            &[],
-            &entities,
-            &Riding::default(),
+            &present,
+            &mut entities,
             &sunrise_mod_runtime::attachments::SharedCodecContext::empty(),
             &mut viewer,
             None,
@@ -224,12 +224,15 @@ mod tests {
     #[test]
     fn a_view_tracks_at_most_8192_entities() {
         let (mut level, mut tracker) = (Entities::default(), Tracker::default());
-        let mut many: Vec<EntityState> = (1..=8200).map(|id| zombie(id, 0)).collect();
-        track(&mut level, &mut tracker, &many);
+        let mut many = TrackFixture::new();
+        for id in 1..=8200 {
+            many.push(zombie(id, 0));
+        }
+        track(&mut level, &mut tracker, &mut many);
         assert_eq!((tracker.len(), MAX_ENTITIES), (8192, 8192));
         let first_left = (1..=8200).find(|&id| !tracker.is_tracking(id)).unwrap();
-        many.retain(|e| e.id != 1);
-        track(&mut level, &mut tracker, &many);
+        many.remove(1);
+        track(&mut level, &mut tracker, &mut many);
         assert_eq!(tracker.len(), 8192);
         assert!(!tracker.is_tracking(1) && tracker.is_tracking(first_left));
     }

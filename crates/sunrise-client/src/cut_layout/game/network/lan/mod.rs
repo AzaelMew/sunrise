@@ -307,7 +307,7 @@ pub(crate) mod world_spawn_join_tests {
                     &Default::default(),
                 );
                 guests.update(0, |g| g.placed = false);
-                game.lan_guest_joined(lp, 12, &[], [0.5, 64.0, 0.5], None);
+                game.lan_guest_joined(lp, 12, [0.5, 64.0, 0.5], None);
                 let g = &game.server.lan.as_ref().unwrap().hub.guests[0];
                 assert_eq!(g.dimension, "minecraft:the_nether");
                 let body = game.server.players.get(g.player).unwrap().body_view();

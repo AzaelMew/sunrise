@@ -239,13 +239,17 @@ impl crate::game::ClientGame<'_> {
             return;
         }
         let a = alpha as f32;
-        let interpolated_pitch =
-            self.client
-                .player_model
-                .as_ref()
-                .map_or(lp.common.pl.pitch, |model| {
-                    model.previous_head_pitch + a * (lp.common.pl.pitch - model.previous_head_pitch)
-                });
+        let interpolated_pitch = self
+            .client
+            .player_model
+            .as_ref()
+            .and_then(|_| {
+                let (key, _) = self.client.replicas.local()?;
+                self.client.replicas.old_living(key)
+            })
+            .map_or(lp.common.pl.pitch, |old| {
+                old.pitch + a * (lp.common.pl.pitch - old.pitch)
+            });
         // FirstPersonHandsAndItemsRenderer: the swing goes to the hand that
         // swings; each hand has its inverse arm height (the swap scale is 1
         // for every item but spears).

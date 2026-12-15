@@ -15,7 +15,6 @@ fn respawn_ctx<'a>(
         game_time: 0,
         sea_level: 63,
         world,
-        entities: &[],
         next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],

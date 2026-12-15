@@ -21,12 +21,14 @@ fn ravager_counters_tick_without_ai_and_stun_starts_a_full_roar() {
                 let mut test_level = crate::health::TestLevel::new(0);
                 let mut events = Vec::new();
                 for elapsed in 1..=22 {
+                    let old_pos = mob.server_old().pos;
                     tick(
                         &mut MobTurn {
                             mob: &mut mob,
                             base: &mut mob_base,
                             synced: &mut mob_synced,
                         },
+                        old_pos,
                         w,
                         &mut test_level.level(),
                         &mut events,

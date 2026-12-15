@@ -143,8 +143,7 @@ fn client_sleep_metadata_and_tick_preserve_shape_and_authoritative_positions() {
                     live.set_rotation(yaw, 30.0);
                     edit.flush();
                 }
-                let other = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
-                other.previous_head_pitch = 30.0;
+                game.client.replicas.live_pose_mut(key).unwrap().old_pitch = 30.0;
                 lp.common.pl.sleep_timer = 17;
                 deliver(game, lp, metadata(66, Some(head)));
                 deliver(game, lp, metadata(42, Some(head)));
@@ -165,11 +164,10 @@ fn client_sleep_metadata_and_tick_preserve_shape_and_authoritative_positions() {
                     at,
                     "other old position: {case:?}"
                 );
-                let other = lp.common.lv.bodies.mobs.get(key).unwrap();
                 assert_eq!(
                     (
                         game.client.replica_store.base(key).unwrap().pitch,
-                        other.previous_head_pitch
+                        game.client.replicas.live_pose(key).unwrap().old_pitch
                     ),
                     (0.0, 0.0)
                 );

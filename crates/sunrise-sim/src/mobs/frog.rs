@@ -1355,7 +1355,8 @@ mod tests {
         m.mob.previous = m.base.position();
         let p = m.base.position();
         m.set_position(Vec3::new(p.x + 0.02, p.y, p.z));
-        m.mob.update_walk_animation(&m.base, m.synced.read());
+        let old = m.server_old();
+        m.mob.update_walk_animation(&m.base, m.synced.read(), old);
         assert!((m.limb_speed - 0.5 * 0.4).abs() < 1e-6, "{}", m.limb_speed);
         assert!((m.limb_position - m.limb_speed).abs() < 1e-6);
 
@@ -1363,7 +1364,8 @@ mod tests {
         m.mob.previous = m.base.position();
         let p = m.base.position();
         m.set_position(Vec3::new(p.x + 0.1, p.y, p.z));
-        m.mob.update_walk_animation(&m.base, m.synced.read());
+        let old = m.server_old();
+        m.mob.update_walk_animation(&m.base, m.synced.read(), old);
         assert!((m.limb_speed - 0.4).abs() < 1e-6, "{}", m.limb_speed);
 
         let mut m = frog();
@@ -1371,7 +1373,8 @@ mod tests {
         m.mob.previous = m.base.position();
         let p = m.base.position();
         m.set_position(Vec3::new(p.x + 0.02, p.y, p.z));
-        m.mob.update_walk_animation(&m.base, m.synced.read());
+        let old = m.server_old();
+        m.mob.update_walk_animation(&m.base, m.synced.read(), old);
         assert_eq!(m.limb_speed, 0.0);
     }
 

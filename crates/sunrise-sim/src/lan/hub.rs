@@ -12,10 +12,14 @@ use super::{
     chunk_watch::{ChunkWatchKind, ChunkWatchLog},
     chunks::ChunkEncoder,
     data::SyncData,
-    entity::EntityState,
-    equipment_cache,
+    entity::{
+        DirtyBatch, RidingLookup, RidingWire, RowKey, TrackFacts, TrackIdentity, TrackPhase,
+        TrackSource,
+    },
     guest::{Guest, InboxItem, SentEffect, resident_stack},
     player_parts::NO_RECORD,
+    player_record::PlayerBody,
+    track::{LevelAtRest, PairingInputs, TrackKey, TrackOrder, TrackOutput},
     weather,
 };
 use crate::{
@@ -23,6 +27,7 @@ use crate::{
     collisions::SceneCollisions,
     effects::{EffectInstance, PlayerEffects},
     items::ItemStack,
+    store::entity_store::{StoreTrackIo, SyncBits},
     text::Text,
     ticket_levels::Occupant,
     world::World,
@@ -196,7 +201,6 @@ pub struct TickCtx<'a> {
     pub world: &'a mut World,
     /// The server's game time this tick.
     pub game_time: i64,
-    pub entities: &'a [EntityState],
     pub next_entity: &'a mut u32,
     /// Where new players appear.
     pub spawn: [f64; 3],
@@ -225,6 +229,408 @@ pub struct TickCtx<'a> {
     /// The level's ticket levels, for the third part of a chunk's readiness to send (ticking). None:
     /// every column counts as ticking.
     pub ticking: Option<crate::ticket_levels::Levels>,
+}
+
+/// The gameplay world's entity rows of a store-backed K9 call, over the `split_for_k9_pass` I/O the hub's player rows share.
+pub trait WorldTrackSource<'s>: TrackSource {
+    fn store_io(&mut self) -> &mut StoreTrackIo<'s>;
+    fn store_read(&self) -> &StoreTrackIo<'s>;
+    /// Replaces `out` with entity `k`'s live non-empty equipment slots in wire slot order (`pairing_live` leaves equipment to this).
+    fn equipment_live(&self, k: RowKey, out: &mut Vec<(u8, Option<ItemStack>)>);
+    /// `DistanceManager.inEntityTickingRange` of chunk (`chunk_x`, `chunk_z`) in this level's ticket levels.
+    fn in_entity_ticking_range(&self, chunk_x: i32, chunk_z: i32) -> bool;
+}
+
+/// A store-backed level's tracker split for one K9 call (`EntityStore::split_for_k9_pass`), with the world adapter over its I/O.
+pub struct StorePass<'p, 's> {
+    pub order: &'p mut TrackOrder<PlayerBody>,
+    pub stream: &'p mut Vec<TrackOutput>,
+    pub rest: &'p LevelAtRest,
+    pub world: &'p mut dyn WorldTrackSource<'s>,
+}
+
+enum HubWorld<'a, 's> {
+    Store(&'a mut dyn WorldTrackSource<'s>),
+    Standalone(&'a mut dyn TrackSource),
+}
+
+impl<'s> HubWorld<'_, 's> {
+    fn reborrow(&mut self) -> HubWorld<'_, 's> {
+        match self {
+            Self::Store(world) => HubWorld::Store(&mut **world),
+            Self::Standalone(world) => HubWorld::Standalone(&mut **world),
+        }
+    }
+}
+
+/// The world of a guest-only standalone pass: no entity rows, the hub's `riding` table.
+struct NoWorld<'r>(&'r super::entity::Riding);
+
+fn no_world_row(k: RowKey) -> ! {
+    unreachable!("a guest-only K9 pass has no entity row {}", k.id())
+}
+
+impl TrackSource for NoWorld<'_> {
+    fn admitted_key(&self, k: RowKey) -> Option<crate::store::key::EntityKey> {
+        no_world_row(k)
+    }
+    fn identity(&self, k: RowKey) -> TrackIdentity<'_> {
+        no_world_row(k)
+    }
+    fn facts(&self, k: RowKey) -> TrackFacts {
+        no_world_row(k)
+    }
+    fn before_sync(&mut self, k: RowKey) {
+        no_world_row(k)
+    }
+    fn meta_dirty(&self, k: RowKey) -> bool {
+        no_world_row(k)
+    }
+    fn non_default(&self, k: RowKey, _out: &mut Vec<super::track::DataEntry>) {
+        no_world_row(k)
+    }
+    fn pairing_live(&self, k: RowKey, _out: &mut PairingInputs) {
+        no_world_row(k)
+    }
+    fn drain_dirty(&mut self, k: RowKey) -> DirtyBatch {
+        no_world_row(k)
+    }
+    fn take_cart_steps(&mut self, k: RowKey, _out: &mut Vec<play::MinecartStep>) {
+        no_world_row(k)
+    }
+    fn ack_sync(&mut self, k: RowKey, _bits: SyncBits) {
+        no_world_row(k)
+    }
+    fn riding(&self) -> &dyn RidingLookup {
+        self.0
+    }
+}
+
+/// One placed guest's player row in a K9 call, and what its drain and ack owe the record once the call's borrows end.
+#[derive(Clone, Copy)]
+struct GuestTrack {
+    guest: usize,
+    id: u32,
+    body: PlayerBody,
+    uuid: u128,
+    hidden: Option<u8>,
+    attributes_ready: bool,
+    drained: bool,
+    /// The base and header dirty latches the call's one pack consumed.
+    consumed_base: u8,
+    consumed_header: u64,
+    attributes_drained: bool,
+    acked: SyncBits,
+}
+
+/// `PlayerSkinModelCustomization`'s data slot (16), as its bit in the synced header past the base slots.
+const MODEL_CUSTOMISATION_HEADER_BIT: u64 =
+    1 << (16 - crate::store::synced::receive::BASE_SLOT_COUNT);
+
+/// The hub's item stack encoder split off `Hub`, so a K9 call encodes live equipment beside its tracker borrows.
+#[derive(Clone, Copy)]
+struct StackEncoder<'a> {
+    sync: &'a SyncData,
+    ids: &'a crate::fast_hash::FxHashMap<Arc<str>, i32>, // LOOKUP
+    items: &'a crate::items::Items,
+}
+
+impl StackEncoder<'_> {
+    fn item_id(&self, name: &str) -> i32 {
+        match self.ids.get(name) {
+            Some(&id) => id,
+            None => (self.sync.builtin.get("minecraft:item"))
+                .and_then(|items| items.id(name))
+                .unwrap_or(0),
+        }
+    }
+
+    fn encode(
+        &self,
+        source: &ItemStack,
+        projected: &dyn Fn(&sunrise_world::component_value::consume_effects::Admitted),
+    ) -> sunrise_protocol::item::Stack {
+        resident_stack(
+            source,
+            &|name| self.item_id(name),
+            self.sync,
+            self.items,
+            projected,
+        )
+    }
+}
+
+/// The one `TrackSource` a hub K9 call runs: entity rows from the world, player rows from the placed guests' records.
+pub(in crate::lan) struct HubSource<'a, 's, P: ?Sized> {
+    world: HubWorld<'a, 's>,
+    players: &'a P,
+    guests: &'a mut [GuestTrack],
+    riders: &'a [(PlayerBody, i32)],
+    stacks: StackEncoder<'a>,
+}
+
+impl<'a, P: PlayerBodies + ?Sized> HubSource<'a, '_, P> {
+    fn world(&self) -> &dyn TrackSource {
+        match &self.world {
+            HubWorld::Store(world) => &**world,
+            HubWorld::Standalone(world) => &**world,
+        }
+    }
+
+    fn world_mut(&mut self) -> &mut dyn TrackSource {
+        match &mut self.world {
+            HubWorld::Store(world) => &mut **world,
+            HubWorld::Standalone(world) => &mut **world,
+        }
+    }
+
+    fn guest_at(&self, k: RowKey) -> usize {
+        let TrackKey::Player(track) = k else {
+            unreachable!("entity row {} is the world's", k.id())
+        };
+        (self.guests.iter())
+            .position(|g| g.id == track.id && g.body == track.body)
+            .expect("a K9 player row names a placed guest of this call")
+    }
+
+    /// The guest's body view, and its live entity when the row's body guard is still current.
+    fn guest_body(
+        &self,
+        at: usize,
+    ) -> (
+        BodyPartsRef<'a>,
+        Option<&'a super::player_body::PlayerEntity>,
+    ) {
+        let players: &'a P = self.players;
+        let body = self.guests[at].body;
+        let view = players.body_view(body.key).expect(NO_RECORD);
+        let entity = (view.body.current_guard() == Some(body.guard))
+            .then(|| view.body.state().entity())
+            .flatten();
+        (view, entity)
+    }
+
+    fn fill_seats(&self, id: i32, out: &mut PairingInputs) {
+        RidingLookup::passengers(self, id, &mut out.passengers);
+        out.vehicle = self.vehicle_of(id).map(|vehicle| {
+            let mut seats = Default::default();
+            RidingLookup::passengers(self, vehicle, &mut seats);
+            (vehicle, seats)
+        });
+    }
+}
+
+impl<P: PlayerBodies + ?Sized> RidingLookup for HubSource<'_, '_, P> {
+    fn passengers(&self, vehicle: i32, out: &mut smallvec::SmallVec<[i32; 4]>) {
+        match &self.world {
+            HubWorld::Store(world) => RidingLookup::passengers(
+                &RidingWire::new(world.store_read(), self.riders),
+                vehicle,
+                out,
+            ),
+            HubWorld::Standalone(world) => world.riding().passengers(vehicle, out),
+        }
+    }
+
+    fn vehicle_of(&self, passenger: i32) -> Option<i32> {
+        match &self.world {
+            HubWorld::Store(world) => {
+                RidingWire::new(world.store_read(), self.riders).vehicle_of(passenger)
+            }
+            HubWorld::Standalone(world) => world.riding().vehicle_of(passenger),
+        }
+    }
+}
+
+impl<P: PlayerBodies + ?Sized> TrackSource for HubSource<'_, '_, P> {
+    fn admitted_key(&self, k: RowKey) -> Option<crate::store::key::EntityKey> {
+        match k {
+            TrackKey::Entity(_) => self.world().admitted_key(k),
+            TrackKey::Player(_) => None,
+        }
+    }
+
+    fn identity(&self, k: RowKey) -> TrackIdentity<'_> {
+        match k {
+            TrackKey::Entity(_) => self.world().identity(k),
+            TrackKey::Player(_) => TrackIdentity {
+                uuid: self.guests[self.guest_at(k)].uuid,
+                custom_kind: None,
+                general: None,
+            },
+        }
+    }
+
+    fn facts(&self, k: RowKey) -> TrackFacts {
+        if let TrackKey::Entity(_) = k {
+            return self.world().facts(k);
+        }
+        let at = self.guest_at(k);
+        let g = self.guests[at];
+        let (view, entity) = self.guest_body(at);
+        let mode = self.players.mode_view(g.body.key).expect(NO_RECORD);
+        let motion = entity.map(|e| &e.motion);
+        let mut sync = motion.map_or(SyncBits::EMPTY, |m| m.sync_bits());
+        sync.remove(g.acked);
+        let position = view.body.position();
+        let in_ticking_range = match &self.world {
+            HubWorld::Store(world) => world.in_entity_ticking_range(
+                (position[0].floor() as i32) >> 4,
+                (position[2].floor() as i32) >> 4,
+            ),
+            // A standalone level has no ticket levels: every column ticks (`TickCtx::ticking` None).
+            HubWorld::Standalone(_) => true,
+        };
+        TrackFacts {
+            id: g.id as i32,
+            kind: mod_api::__private::entity_types::PLAYER,
+            position,
+            entity_position: position,
+            velocity: motion.map_or([0.0; 3], |m| [m.velocity.x, m.velocity.y, m.velocity.z]),
+            yaw: view.yaw,
+            pitch: view.pitch,
+            head_yaw: view.presence.head_yaw,
+            data: 0,
+            on_ground: view.body.on_ground(),
+            vertical_collision: false,
+            horizontal_collision: false,
+            precise: false,
+            sync_when_precise: false,
+            stepped: false,
+            improved_cart: false,
+            fall_flying: motion.is_some_and(|m| m.fall_flying),
+            acceleration: None,
+            leash: None,
+            sync,
+            in_ticking_range,
+            spectator: mode.spectator(),
+            watching: view.presence.watching,
+            hidden: g.hidden,
+        }
+    }
+
+    fn before_sync(&mut self, k: RowKey) {
+        // Players: `run_k9_level_tracking` projects effects first (`sync_level_guest_live_metadata`) and nothing writes during the pass.
+        if let TrackKey::Entity(_) = k {
+            self.world_mut().before_sync(k);
+        }
+    }
+
+    fn meta_dirty(&self, k: RowKey) -> bool {
+        if let TrackKey::Entity(_) = k {
+            return self.world().meta_dirty(k);
+        }
+        let at = self.guest_at(k);
+        !self.guests[at].drained
+            && (self.guest_body(at).1).is_some_and(crate::lan::track::player_entity_has_dirty_data)
+    }
+
+    fn non_default(&self, k: RowKey, out: &mut Vec<super::track::DataEntry>) {
+        if let TrackKey::Entity(_) = k {
+            return self.world().non_default(k, out);
+        }
+        out.clear();
+        if let Some(entity) = self.guest_body(self.guest_at(k)).1 {
+            crate::lan::track::pack_player_entity_non_default(entity, out);
+        }
+    }
+
+    fn pairing_live(&self, k: RowKey, out: &mut PairingInputs) {
+        let id = match k {
+            TrackKey::Entity(_) => {
+                self.world().pairing_live(k, out);
+                if let HubWorld::Store(world) = &self.world {
+                    let mut stacks = Vec::new();
+                    world.equipment_live(k, &mut stacks);
+                    out.equipment.clear();
+                    out.equipment.extend(stacks.iter().map(|(slot, stack)| {
+                        (
+                            *slot,
+                            stack.as_ref().map(|s| self.stacks.encode(s, &|_| ())),
+                        )
+                    }));
+                }
+                self.world().facts(k).id
+            }
+            TrackKey::Player(track) => {
+                let at = self.guest_at(k);
+                out.add.data = 0;
+                out.attributes.clear();
+                if let Some(entity) = self.guest_body(at).1 {
+                    (out.attributes).extend(super::attributes::syncable_snapshots(
+                        &entity.motion.attributes,
+                    ));
+                }
+                out.equipment.clear();
+                let record = self.players.view(track.body.key).expect(NO_RECORD);
+                for index in 0..EQUIPMENT_WIRE_SLOTS {
+                    if let Some(stack) = equipment_source(record, index) {
+                        out.equipment
+                            .push((index as u8, Some(self.stacks.encode(stack, &|_| ()))));
+                    }
+                }
+                out.leash_holder = None;
+                track.id as i32
+            }
+        };
+        self.fill_seats(id, out);
+    }
+
+    fn drain_dirty(&mut self, k: RowKey) -> DirtyBatch {
+        if let TrackKey::Entity(_) = k {
+            return self.world_mut().drain_dirty(k);
+        }
+        let at = self.guest_at(k);
+        let mut batch = DirtyBatch::default();
+        if self.guests[at].drained {
+            return batch;
+        }
+        let (mut consumed_base, mut consumed_header) = (0, 0);
+        if let Some(entity) = self.guest_body(at).1 {
+            if crate::lan::track::player_entity_has_dirty_data(entity) {
+                crate::lan::track::pack_player_entity_dirty(entity, &mut batch.data);
+                consumed_base = entity.synced_base().dirty;
+                consumed_header = entity.synced_slots().header.dirty;
+            }
+            let attributes = &entity.motion.attributes;
+            if self.guests[at].attributes_ready && !attributes.sync().is_empty() {
+                for handle in attributes.sync().values().flatten() {
+                    if let (Ok(key), Ok(instance)) =
+                        (attributes.attribute(handle), attributes.instance(handle))
+                    {
+                        (batch.attributes)
+                            .push(super::attributes::snapshot(key.attribute(), instance));
+                    }
+                }
+            }
+        }
+        let g = &mut self.guests[at];
+        g.drained = true;
+        g.consumed_base = consumed_base;
+        g.consumed_header = consumed_header;
+        g.attributes_drained = !batch.attributes.is_empty();
+        batch
+    }
+
+    fn take_cart_steps(&mut self, k: RowKey, out: &mut Vec<play::MinecartStep>) {
+        if let TrackKey::Entity(_) = k {
+            self.world_mut().take_cart_steps(k, out);
+        }
+    }
+
+    fn ack_sync(&mut self, k: RowKey, bits: SyncBits) {
+        match k {
+            TrackKey::Entity(_) => self.world_mut().ack_sync(k, bits),
+            TrackKey::Player(_) => {
+                let at = self.guest_at(k);
+                self.guests[at].acked |= bits;
+            }
+        }
+    }
+
+    fn riding(&self) -> &dyn RidingLookup {
+        self
+    }
 }
 
 /// Destination placement and viewed-level handoff after the command-tree send.
@@ -315,6 +721,14 @@ pub enum HostEvent {
     Warn(String),
     /// A server log error (LOGGER.error).
     Error(String),
+}
+
+/// One `MapItemSavedData.tickCarriedBy` an item frame's `ServerEntity.sendChanges` owes a player of its level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameMapTick {
+    pub level: HubLevelId,
+    pub frame: u32,
+    pub conn: u32,
 }
 
 /// The criteria `CriteriaTriggers.TICK` granted one player.
@@ -442,6 +856,8 @@ pub struct Hub {
     pub attachment_codec_context: sunrise_mod_runtime::attachments::SharedCodecContext,
     /// Criteria `CriteriaTriggers.TICK` granted to players, for the game to tell the mods.
     pub native_advancement_grants: Vec<TickGrants>,
+    /// Framed-map ticks of the levels' last scheduled passes, frame by frame then player by player, for the game to run before the players' `doTick`.
+    pub frame_map_ticks: Vec<FrameMapTick>,
     pub native_reload_pending: bool,
     /// Whether any native mod is loaded: `Input` and `Sneak` events only exist for them, so
     /// the hub queues none otherwise. The game sets it before each poll.
@@ -542,10 +958,8 @@ pub struct Hub {
     track_riders: Vec<(super::player_record::PlayerBody, i32)>,
     /// What one tick of entity tracking sends each guest, kept between ticks.
     entity_out: Vec<Vec<super::Body>>,
-    /// Placed guest indices and exact player bodies during entity tracking, kept between ticks.
-    track_placed: Vec<(usize, super::player_record::PlayerBody)>,
-    /// Guest entity states built during entity tracking, reused across ticks.
-    track_guest_states: super::entity::States,
+    /// The placed guests' player rows of the running K9 pass, reused across ticks.
+    track_guests: Vec<GuestTrack>,
     /// Reused viewer `(ConnIncarnation, ViewerCaps)` slice aligned with `tracking_viewers_and_views`.
     track_viewer_conns: Vec<(super::track::ConnIncarnation, super::track::ViewerCaps)>,
     /// Reused live id set for K9 admission/retirement reconciliation.
@@ -1145,8 +1559,7 @@ impl Hub {
             entity_types: Default::default(),
             track_riders: Vec::new(),
             entity_out: Vec::new(),
-            track_placed: Vec::new(),
-            track_guest_states: Default::default(),
+            track_guests: Vec::new(),
             track_viewer_conns: Vec::new(),
             track_present: Default::default(),
             track_gone: Vec::new(),
@@ -1170,6 +1583,7 @@ impl Hub {
             sync_attachments: false,
             attachment_codec_context: sunrise_mod_runtime::attachments::SharedCodecContext::empty(),
             native_advancement_grants: Vec::new(),
+            frame_map_ticks: Vec::new(),
             native_reload_pending: false,
             mods_loaded: false,
             hidden: Default::default(),
@@ -1332,27 +1746,16 @@ impl Hub {
         projected: &dyn Fn(&sunrise_world::component_value::consume_effects::Admitted),
     ) -> Option<sunrise_protocol::item::Stack> {
         let source = s.as_ref()?;
-        let item = source.item.clone();
-        let id = self.item_id(&item);
-        let sync = self.sync.clone();
-        // The stacks inside it (a bundle's contents, a crossbow's projectiles)
-        // have ids of their own.
-        let item_id = |name: &str| {
-            if name == &*item {
-                return id;
-            }
-            sync.builtin
-                .get("minecraft:item")
-                .and_then(|i| i.id(name))
-                .unwrap_or(0)
-        };
-        Some(resident_stack(
-            source,
-            &item_id,
-            &sync,
-            &self.encoder.items,
-            projected,
-        ))
+        self.item_id(&source.item);
+        Some(self.stack_encoder().encode(source, projected))
+    }
+
+    fn stack_encoder(&self) -> StackEncoder<'_> {
+        StackEncoder {
+            sync: &self.sync,
+            ids: &self.item_ids,
+            items: &self.encoder.items,
+        }
     }
 
     /// `PlayerList.broadcastAll`: send a packet to every placed player.
@@ -2994,111 +3397,9 @@ impl Hub {
         }
     }
 
-    /// A placed guest's tracker row input: place, packed synced slots, attribute dirt and equipment.
-    fn fill_guest_track_state(
-        &mut self,
-        i: usize,
-        body: super::player_record::PlayerBody,
-        state: &mut EntityState,
-        new_row: bool,
-        players: &impl PlayerProgress,
-    ) {
-        self.fill_guest_equipment(i, players, &mut state.equipment);
-        let g = &self.guests[i];
-        let view = players.body_view(body.key).expect(NO_RECORD);
-        let guard_matches = view.body.current_guard() == Some(body.guard);
-        let mode = players.mode_view(body.key).expect(NO_RECORD);
-        state.position = view.body.position();
-        state.yaw = view.yaw;
-        state.pitch = view.pitch;
-        state.head_yaw = view.presence.head_yaw;
-        state.on_ground = view.body.on_ground();
-        if guard_matches && let Some(entity) = view.body.state().entity() {
-            let dirty = crate::lan::track::player_entity_has_dirty_data(entity);
-            if dirty {
-                crate::lan::track::pack_player_entity_dirty(entity, &mut state.dirty_meta);
-            }
-            if new_row || dirty {
-                state.pairing_meta =
-                    Some(crate::lan::track::player_entity_pairing_snapshot(entity));
-            }
-        }
-        let motion = guard_matches.then(|| view.body.motion()).flatten();
-        if let Some(m) = motion {
-            state
-                .attributes
-                .extend(super::attributes::syncable_snapshots(&m.attributes));
-            if self.player_attributes_ready.contains(&body) && !m.attributes.sync().is_empty() {
-                for handle in m.attributes.sync().values().flatten() {
-                    if let (Ok(key), Ok(instance)) = (
-                        m.attributes.attribute(handle),
-                        m.attributes.instance(handle),
-                    ) {
-                        state
-                            .dirty_attributes
-                            .push(super::attributes::snapshot(key.attribute(), instance));
-                    }
-                }
-            }
-        }
-        state.velocity = motion.map_or([0.0; 3], |m| [m.velocity.x, m.velocity.y, m.velocity.z]);
-        state.sync = motion.map_or(crate::store::entity_store::SyncBits::EMPTY, |m| {
-            m.sync_bits()
-        });
-        state.fall_flying = motion.is_some_and(|m| m.fall_flying);
-        state.spectator = mode.spectator();
-        state.watching = view.presence.watching;
-        state.hidden = self.hidden.get(&g.uuid).copied();
-    }
-
-    /// Convert only equipment whose full typed source changed, including body and saddle.
-    fn fill_guest_equipment(
-        &mut self,
-        i: usize,
-        players: &impl PlayerRecords,
-        out: &mut Vec<(u8, Option<sunrise_protocol::item::Stack>)>,
-    ) {
-        out.clear();
-        let record = players.view(self.guests[i].player).expect(NO_RECORD);
-        let mut any = false;
-        for index in 0..equipment_cache::SLOTS {
-            let g = &self.guests[i];
-            let source = equipment_source(record, index);
-            if source.is_some() {
-                any = true;
-            }
-            if !g.equipment_cache.is_stale(index, source) {
-                continue;
-            }
-            let source = source.cloned();
-            let converted = self.stack(&source);
-            self.guests
-                .update(i, |g| g.equipment_cache.store(index, source, converted));
-        }
-        if any {
-            out.extend(self.guests[i].equipment_cache.iter_equipment());
-        }
-    }
-
-    #[cfg(test)]
-    fn guest_equipment(
-        &mut self,
-        i: usize,
-        players: &impl PlayerRecords,
-    ) -> Vec<(u8, Option<sunrise_protocol::item::Stack>)> {
-        let mut out = Vec::new();
-        self.fill_guest_equipment(i, players, &mut out);
-        out
-    }
-
     /// The entity ids whose dirty synced data `lvl`'s tracker drained, once for the caller to clear at rest.
     pub fn take_drained_dirty(&mut self, lvl: HubLevelId) -> Vec<i32> {
         self.levels[lvl].entities.take_drained_dirty()
-    }
-
-    /// Consuming per-row tracker acknowledgements from `level`'s last pass.
-    pub fn take_track_acks(&mut self, level: HubLevelId) -> Vec<crate::lan::entity::RowAck> {
-        self.levels[level].entities.take_row_acks()
     }
 
     /// Each guest's current player body with its entity id, then the host's (`console_rider`): the riders a `RidingWire` names.
@@ -3129,15 +3430,9 @@ impl Hub {
         }
     }
 
-    pub(in crate::lan) fn drain_retired_k9(
-        &mut self,
-        lvl: HubLevelId,
-        order: &mut super::track::TrackOrder<super::player_record::PlayerBody>,
-    ) {
-        let level = &mut self.levels[lvl].entities;
+    pub(in crate::lan) fn drain_retired_k9(&mut self, order: &mut TrackOrder<PlayerBody>) {
         for id in order.drain_retired() {
             self.equipment_sent.remove(&id);
-            level.drop_pending_equipment(id);
         }
     }
 
@@ -3161,6 +3456,7 @@ impl Hub {
                 }
                 drop_stream.clear();
                 let mut view = super::track::TrackingView::at_rest(order, rest, &mut drop_stream);
+                // ORDER-FREE: a Vec filled in tracker order above
                 for &id in &ids {
                     view.remove_viewer(id, conn);
                 }
@@ -3170,7 +3466,7 @@ impl Hub {
             }
             self.track_gone = ids;
         }
-        self.drain_retired_k9(lvl, order);
+        self.drain_retired_k9(order);
     }
 
     /// Flushes queued K9 viewer removals and entity retirements into `store`'s tracker at rest.
@@ -3190,64 +3486,120 @@ impl Hub {
         self.levels[level].store_backed = true;
     }
 
-    /// `ChunkMap.tick`'s K9 entity pass driven directly against `store`'s `TrackOrder` at rest.
+    /// `ChunkMap.tick`'s K9 pass over `lvl`'s store-backed tracker: guest rows from the hub, entity rows from `pass.world`.
     pub fn track_store_level(
         &mut self,
         lvl: HubLevelId,
-        store: &mut crate::store::entity_store::EntityStore<crate::store::occupant::ServerOccupant>,
-        rest: &super::track::LevelAtRest,
-        world_entities: &[EntityState],
+        pass: StorePass<'_, '_>,
+        phase: TrackPhase,
+        chunks: &sunrise_level::chunk_map::ChunkMap,
         entity_attachments: Option<
             &crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
         >,
         players: &mut impl PlayerProgress,
     ) {
         self.levels[lvl].store_backed = true;
-        let (order, stream, mut store_read) = store.split_for_k9_pass(rest);
+        let StorePass {
+            order,
+            stream,
+            rest,
+            world,
+        } = pass;
         self.run_k9_level_tracking(
             lvl,
             order,
             stream,
             rest,
-            Some(&store_read),
-            world_entities,
+            phase,
+            Some(chunks),
+            Some(HubWorld::Store(world)),
+            None,
             entity_attachments,
             players,
         );
-        for ack in self.levels[lvl].entities.row_acks() {
-            if let Some(key) = ack.key
-                && !ack.sync.is_empty()
-                && mod_api::EntityId::new(ack.id).and_then(|eid| store_read.by_id(eid))
-                    == Some(crate::store::occupant::ServerOccupant::Entity(key))
-            {
-                store_read.ack_sync(key, ack.sync);
-            }
-        }
     }
 
-    /// `ChunkMap.tick`'s K9 entity pass for `lvl` when the caller has no `EntityStore` handle.
+    /// `ChunkMap.tick`'s K9 pass for a standalone `lvl`: `present` lists `source`'s live rows in admission order.
     pub fn track_level_entities(
         &mut self,
         lvl: HubLevelId,
-        world_entities: &[EntityState],
+        phase: TrackPhase,
+        present: &[RowKey],
+        source: &mut impl TrackSource,
+        entity_attachments: Option<
+            &crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
+        >,
+        players: &mut impl PlayerProgress,
+    ) {
+        self.track_standalone(
+            lvl,
+            phase,
+            Some((present, source)),
+            entity_attachments,
+            players,
+        );
+    }
+
+    /// Moves `lvl`'s entities retired on entering an inaccessible section onto `out` (`ChunkMap.addEntity` admits them again once it is accessible).
+    pub fn take_inaccessible_entities(
+        &mut self,
+        lvl: HubLevelId,
+        out: &mut Vec<(crate::store::key::EntityKey, u32)>,
+    ) {
+        self.levels[lvl].entities.take_inaccessible(out);
+    }
+
+    /// [`Self::track_level_entities`] for a standalone level whose only rows are its guests.
+    pub(in crate::lan) fn track_level_guests(
+        &mut self,
+        lvl: HubLevelId,
+        phase: TrackPhase,
+        entity_attachments: Option<
+            &crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
+        >,
+        players: &mut impl PlayerProgress,
+    ) {
+        self.track_standalone(lvl, phase, None, entity_attachments, players);
+    }
+
+    /// A store-backed level reached a K9 call without its store pass: an invariant failure that leaves its dirt unspent.
+    pub(in crate::lan) fn missing_store_pass(&self, lvl: HubLevelId) {
+        log::error!(
+            "K9 call on store-backed level {} without its store pass; nothing sent",
+            self.row(lvl).key.id()
+        );
+    }
+
+    fn track_standalone(
+        &mut self,
+        lvl: HubLevelId,
+        phase: TrackPhase,
+        world: Option<(&[RowKey], &mut dyn TrackSource)>,
         entity_attachments: Option<
             &crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
         >,
         players: &mut impl PlayerProgress,
     ) {
         if self.levels[lvl].is_store_backed() {
+            self.missing_store_pass(lvl);
             return;
         }
         let mut order = std::mem::take(&mut self.levels[lvl].standalone_order);
         let mut stream = std::mem::take(&mut self.levels[lvl].standalone_stream);
-        let rest = super::track::LevelAtRest::assert_at_rest(0).expect("hub level tracker at rest");
+        let rest = LevelAtRest::assert_at_rest(0).expect("hub level tracker at rest");
+        let (present, world) = match world {
+            Some((present, source)) => (Some(present), Some(HubWorld::Standalone(source))),
+            None => (None, None),
+        };
         self.run_k9_level_tracking(
             lvl,
             &mut order,
             &mut stream,
             &rest,
+            phase,
             None,
-            world_entities,
+            world,
+            present,
             entity_attachments,
             players,
         );
@@ -3255,52 +3607,118 @@ impl Hub {
         self.levels[lvl].standalone_stream = stream;
     }
 
+    /// The placed guests of `lvl` as this call's player rows.
+    fn fill_guest_tracks(
+        &self,
+        lvl: HubLevelId,
+        players: &impl PlayerBodies,
+        out: &mut Vec<GuestTrack>,
+    ) {
+        out.clear();
+        for (i, g) in self.guests.iter().enumerate() {
+            if self.here(lvl, g)
+                && let Some(body) = players.current_player_body(g.player)
+                && g.body_present(self.body_of(i, players))
+            {
+                out.push(GuestTrack {
+                    guest: i,
+                    id: g.entity_id as u32,
+                    body,
+                    uuid: g.uuid,
+                    hidden: self.hidden.get(&g.uuid).copied(),
+                    attributes_ready: self.player_attributes_ready.contains(&body),
+                    drained: false,
+                    consumed_base: 0,
+                    consumed_header: 0,
+                    attributes_drained: false,
+                    acked: SyncBits::EMPTY,
+                });
+            }
+        }
+    }
+
+    /// Hands what the call's player drains and acks consumed to the guests' records (and the store's copy), after its borrows end.
+    fn settle_guest_tracks(
+        &mut self,
+        tracks: &[GuestTrack],
+        mut store: Option<&mut StoreTrackIo<'_>>,
+        players: &mut impl PlayerBodies,
+    ) {
+        for g in tracks {
+            if g.consumed_header & MODEL_CUSTOMISATION_HEADER_BIT != 0 {
+                self.guests.update(g.guest, |guest| {
+                    guest.sent_model_customisation = guest.info.model_customisation;
+                });
+            }
+            let consumed = g.consumed_base != 0 || g.consumed_header != 0;
+            if !consumed && !g.attributes_drained && g.acked.is_empty() {
+                continue;
+            }
+            if let Some(mut parts) = players.body_parts(g.body.key)
+                && parts.body.current_guard() == Some(g.body.guard)
+            {
+                if consumed && let Some(entity) = parts.body.entity_mut() {
+                    entity.base.synced_mut().dirty &= !g.consumed_base;
+                    entity.synced.header.dirty &= !g.consumed_header;
+                }
+                if let Some(motion) = parts.body.motion_mut() {
+                    if g.attributes_drained {
+                        motion.attributes.sync_mut().clear();
+                    }
+                    if !g.acked.is_empty() {
+                        motion.ack_sync(g.acked);
+                    }
+                }
+            }
+            if consumed && let Some(io) = store.as_deref_mut() {
+                io.clear_player_dirty_slots(g.body, g.consumed_base, g.consumed_header);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_k9_level_tracking(
         &mut self,
         lvl: HubLevelId,
-        order: &mut super::track::TrackOrder<super::player_record::PlayerBody>,
-        stream: &mut Vec<super::track::TrackOutput>,
-        rest: &super::track::LevelAtRest,
-        store_read: Option<&crate::store::entity_store::StoreTrackRead<'_>>,
-        world_entities: &[EntityState],
+        order: &mut TrackOrder<PlayerBody>,
+        stream: &mut Vec<TrackOutput>,
+        rest: &LevelAtRest,
+        phase: TrackPhase,
+        chunks: Option<&sunrise_level::chunk_map::ChunkMap>,
+        mut world: Option<HubWorld<'_, '_>>,
+        present_world: Option<&[RowKey]>,
         entity_attachments: Option<
             &crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
         >,
         players: &mut impl PlayerProgress,
     ) {
         let prepare_span = crate::spans::guard("lan_track_prepare");
+        self.sync_level_guest_live_metadata(lvl, players);
         let mut riders = std::mem::take(&mut self.track_riders);
         self.fill_rider_wires(&*players, &mut riders);
-        let wire = store_read.map(|read| super::entity::RidingWire::new(read, riders.as_slice()));
         self.apply_pending_k9_removals(lvl, order, rest);
         let dimension = self.row(lvl).key.id();
-        let mut placed = std::mem::take(&mut self.track_placed);
-        placed.clear();
-        for i in 0..self.guests.len() {
-            if self.here(lvl, &self.guests[i])
-                && let Some(body) = players.current_player_body(self.guests[i].player)
-                && self.guests[i].body_present(self.body_of(i, &*players))
-            {
-                placed.push((i, body));
-            }
-        }
-        let mut guest_states = std::mem::take(&mut self.track_guest_states);
-        guest_states.clear();
-        for &(i, body) in &placed {
-            let (entity_id, uuid) = (self.guests[i].entity_id, self.guests[i].uuid);
-            let new_row = !matches!(
-                order.match_player(entity_id as u32, &body),
-                super::track::RowMatch::Exact
-            );
-            let state = guest_states.add(entity_id, uuid, mod_api::__private::entity_types::PLAYER);
-            self.fill_guest_track_state(i, body, state, new_row, &*players);
-        }
+        let mut tracks = std::mem::take(&mut self.track_guests);
+        self.fill_guest_tracks(lvl, &*players, &mut tracks);
         let mut present = std::mem::take(&mut self.track_present);
         present.clear();
         let mut gone = std::mem::take(&mut self.track_gone);
         gone.clear();
+        let store_owns_entities = matches!(world, Some(HubWorld::Store(_)));
         {
+            let mut no_world = NoWorld(&self.riding);
+            let mut source = HubSource {
+                world: (world.as_mut())
+                    .map_or(HubWorld::Standalone(&mut no_world), HubWorld::reborrow),
+                players: &*players,
+                guests: &mut tracks,
+                riders: &riders,
+                stacks: StackEncoder {
+                    sync: &self.sync,
+                    ids: &self.item_ids,
+                    items: &self.encoder.items,
+                },
+            };
             let level = &mut self.levels[lvl].entities;
             let (types, sync, equipment_sent, player_attributes_ready) = (
                 &mut self.entity_types,
@@ -3308,18 +3726,18 @@ impl Hub {
                 &mut self.equipment_sent,
                 &mut self.player_attributes_ready,
             );
-            let riding: &dyn super::entity::RidingLookup = match &wire {
-                Some(wire) => wire,
-                None => &self.riding,
-            };
             let mut view = super::track::TrackingView::at_rest(order, rest, stream);
-            for (&(i, body), state) in placed.iter().zip(guest_states.as_slice()) {
-                let id = state.id as u32;
-                let conn = self.guests[i].incarnation();
+            for t in 0..source.guests.len() {
+                let GuestTrack {
+                    guest, id, body, ..
+                } = source.guests[t];
+                let key = TrackKey::Player(super::track::PlayerTrack { id, body });
+                let delivery =
+                    super::track::Delivery::TrackersAndSelf(self.guests[guest].incarnation());
                 match view.order().match_player(id, &body) {
                     super::track::RowMatch::Exact => {}
                     super::track::RowMatch::Replaced => {
-                        if let Some(super::track::TrackKey::Player(old_player)) =
+                        if let Some(TrackKey::Player(old_player)) =
                             view.order().get(id).map(|row| row.key)
                         {
                             player_attributes_ready.remove(&old_player.body);
@@ -3328,10 +3746,9 @@ impl Hub {
                         equipment_sent.remove(&id);
                         level.admit_k9(
                             &mut view,
-                            super::track::TrackKey::Player(super::track::PlayerTrack { id, body }),
-                            super::track::Delivery::TrackersAndSelf(conn),
-                            state,
-                            riding,
+                            key,
+                            delivery,
+                            &mut source,
                             super::track::Audience::new(),
                             |kind, custom| entity_type(types, sync, kind, custom),
                         );
@@ -3339,10 +3756,9 @@ impl Hub {
                     super::track::RowMatch::Gone => {
                         level.admit_k9(
                             &mut view,
-                            super::track::TrackKey::Player(super::track::PlayerTrack { id, body }),
-                            super::track::Delivery::TrackersAndSelf(conn),
-                            state,
-                            riding,
+                            key,
+                            delivery,
+                            &mut source,
                             super::track::Audience::new(),
                             |kind, custom| entity_type(types, sync, kind, custom),
                         );
@@ -3352,15 +3768,14 @@ impl Hub {
                     present.insert(id);
                 }
             }
-            for e in world_entities {
-                let id = e.id as u32;
+            for &key in present_world.unwrap_or_default() {
+                let id = key.id();
                 if !view.order().contains(id) {
                     level.admit_k9(
                         &mut view,
-                        super::track::TrackKey::Entity(super::track::TrackTag { id }),
+                        key,
                         super::track::Delivery::Trackers,
-                        e,
-                        riding,
+                        &mut source,
                         super::track::Audience::new(),
                         |kind, custom| entity_type(types, sync, kind, custom),
                     );
@@ -3369,41 +3784,25 @@ impl Hub {
                     present.insert(id);
                 }
             }
-            if view.order().len() > present.len() {
-                for (id, _) in view.order().iter() {
-                    if !present.contains(&id) {
-                        gone.push(id);
-                    }
-                }
-                for &id in &gone {
-                    level.retire_k9(&mut view, id);
-                    equipment_sent.remove(&id);
+            for (id, row) in view.order().iter() {
+                let owned = store_owns_entities && matches!(row.key, TrackKey::Entity(_));
+                if !owned && !present.contains(&id) {
+                    gone.push(id);
                 }
             }
-            for id in order.drain_retired() {
+            for &id in &gone {
+                level.retire_k9(&mut view, id);
                 equipment_sent.remove(&id);
-                level.drop_pending_equipment(id);
             }
         }
         self.track_present = present;
         self.track_gone = gone;
+        self.drain_retired_k9(order);
         let mut outs = std::mem::take(&mut self.entity_out);
         let mut views = self.view_outs(lvl);
         let here = |g: &Guest| g.watches_level(dimension);
-        let viewing = !views.is_empty();
         let mut viewer_meta = std::mem::take(&mut self.track_viewer_conns);
-        viewer_meta.clear();
-        for g in self.guests.iter() {
-            if here(g) || (viewing && super::viewed_levels::entities::tracks_view(g, dimension)) {
-                viewer_meta.push((
-                    g.incarnation(),
-                    super::track::ViewerCaps {
-                        sunrise_mod_particles: g.is_sunrise(),
-                    },
-                ));
-            }
-        }
-        outs.resize_with(self.guests.iter().filter(|g| here(g)).count(), Vec::new);
+        self.fill_level_viewers(dimension, !views.is_empty(), &mut viewer_meta, &mut outs);
         let (mut viewers, player_attachments) = self.guests.tracking_viewers_and_views(
             here,
             outs.iter_mut(),
@@ -3413,52 +3812,112 @@ impl Hub {
             &*players,
         );
         debug_assert_eq!(viewer_meta.len(), viewers.len());
-        let attachment_lookup = |e: &EntityState| {
-            if e.kind == mod_api::__private::entity_types::PLAYER {
-                player_attachments
-                    .get(&e.id)
-                    .map(|&(uuid, map)| (Holder::Player(uuid), map))
-            } else {
-                let id = u32::try_from(e.id).ok()?;
-                entity_attachments
-                    .and_then(|maps| maps.get(&id))
-                    .map(|map| (Holder::Entity(id), map))
-            }
-        };
+        let attachment_lookup =
+            |holder: Holder| attachments_of(holder, &player_attachments, entity_attachments);
         let attachments: Option<&crate::lan::entity::InitialAttachmentLookup<'_>> =
             self.sync_attachments.then_some(&attachment_lookup);
-        let level = &mut self.levels[lvl].entities;
-        level.range_percent = Some(self.entity_range_percent);
-        let codec_context = &self.attachment_codec_context;
-        let riding: &dyn super::entity::RidingLookup = match &wire {
-            Some(wire) => wire,
-            None => &self.riding,
-        };
-        drop(prepare_span);
-        level.run_k9_pass(
-            order,
-            stream,
-            rest,
-            store_read,
-            super::entity::Rows {
-                guests: guest_states.as_slice(),
-                world: world_entities,
-            },
-            riding,
-            codec_context,
-            &mut viewers,
-            &viewer_meta,
-            attachments,
-        );
+        {
+            let mut no_world = NoWorld(&self.riding);
+            let mut source = HubSource {
+                world: (world.as_mut())
+                    .map_or(HubWorld::Standalone(&mut no_world), HubWorld::reborrow),
+                players: &*players,
+                guests: &mut tracks,
+                riders: &riders,
+                stacks: StackEncoder {
+                    sync: &self.sync,
+                    ids: &self.item_ids,
+                    items: &self.encoder.items,
+                },
+            };
+            let level = &mut self.levels[lvl].entities;
+            level.range_percent = Some(self.entity_range_percent);
+            drop(prepare_span);
+            level.run_k9_pass(
+                order,
+                stream,
+                rest,
+                &mut source,
+                phase,
+                chunks,
+                &self.attachment_codec_context,
+                &mut viewers,
+                &viewer_meta,
+                attachments,
+            );
+        }
         drop(viewers);
         drop(player_attachments);
+        if phase.sends_changes() {
+            self.queue_frame_map_ticks(lvl);
+        }
         self.track_riders = riders;
         self.track_viewer_conns = viewer_meta;
         let send_span = crate::spans::guard("lan_track_send");
+        self.send_level_outputs(lvl, &mut outs, views);
+        self.entity_out = outs;
+        drop(send_span);
+        let store = match &mut world {
+            Some(HubWorld::Store(world)) => Some(world.store_io()),
+            _ => None,
+        };
+        self.settle_guest_tracks(&tracks, store, players);
+        self.track_guests = tracks;
+        self.drain_retired_k9(order);
+    }
+
+    /// Replaces `lvl`'s queued framed-map ticks with its pass's frames, each for every guest placed in the level (`level.players()`).
+    fn queue_frame_map_ticks(&mut self, lvl: HubLevelId) {
+        self.frame_map_ticks.retain(|t| t.level != lvl);
+        let dimension = self.row(lvl).key.id();
+        for &frame in self.levels[lvl].entities.frame_map_ticks() {
+            for g in self.guests.iter().filter(|g| g.placed_in(dimension)) {
+                self.frame_map_ticks.push(FrameMapTick {
+                    level: lvl,
+                    frame,
+                    conn: g.conn,
+                });
+            }
+        }
+    }
+
+    /// The viewers of `dimension`'s tracker in guest order (its guests, and its remote viewers when `viewing`), and one empty output per guest in it.
+    fn fill_level_viewers(
+        &self,
+        dimension: &'static str,
+        viewing: bool,
+        meta: &mut Vec<(super::track::ConnIncarnation, super::track::ViewerCaps)>,
+        outs: &mut Vec<Vec<super::Body>>,
+    ) {
+        meta.clear();
+        let mut here = 0;
+        for g in self.guests.iter() {
+            let local = g.watches_level(dimension);
+            here += usize::from(local);
+            if local || (viewing && super::viewed_levels::entities::tracks_view(g, dimension)) {
+                meta.push((
+                    g.incarnation(),
+                    super::track::ViewerCaps {
+                        sunrise_mod_particles: g.is_sunrise(),
+                    },
+                ));
+            }
+        }
+        outs.resize_with(here, Vec::new);
+    }
+
+    /// Sends one ordered delivery of `lvl`'s tracker stream: `outs` to its guests (held removals and cut trackers as the pass does), `views` to its remote viewers.
+    fn send_level_outputs(
+        &mut self,
+        lvl: HubLevelId,
+        outs: &mut [Vec<super::Body>],
+        views: Vec<Vec<super::Body>>,
+    ) {
+        let dimension = self.row(lvl).key.id();
         let hold = tracking_pass::tracking_listened();
         let mut rows = outs.iter_mut();
         for i in 0..self.guests.len() {
-            if !here(&self.guests[i]) {
+            if !self.guests[i].watches_level(dimension) {
                 continue;
             }
             let out = rows.next().expect("one output per visible guest");
@@ -3478,49 +3937,7 @@ impl Hub {
             self.hold_sound_removals(g.conn, out);
             g.sender.send_tracking_bodies(out);
         }
-        self.entity_out = outs;
         self.send_view_entities(lvl, views);
-        drop(send_span);
-        for (&(i, body), state) in placed.iter().zip(guest_states.as_slice()) {
-            let Some(ack) = self.levels[lvl]
-                .entities
-                .row_acks()
-                .iter()
-                .copied()
-                .find(|ack| ack.player_body == Some(body))
-            else {
-                continue;
-            };
-            let guard_matches = players
-                .body_view(body.key)
-                .is_some_and(|view| view.body.current_guard() == Some(body.guard));
-            if ack.drained_data
-                && guard_matches
-                && state.dirty_meta.iter().any(|entry| entry.index == 16)
-            {
-                self.guests.update(i, |g| {
-                    g.sent_model_customisation = g.info.model_customisation;
-                });
-            }
-            let clear_attrs = ack.drained_attributes
-                && self.player_attributes_ready.contains(&body)
-                && !state.dirty_attributes.is_empty();
-            if (clear_attrs || !ack.sync.is_empty())
-                && let Some(mut parts) = players.body_parts(body.key)
-                && parts.body.current_guard() == Some(body.guard)
-                && let Some(motion) = parts.body.motion_mut()
-            {
-                if clear_attrs {
-                    motion.attributes.sync_mut().clear();
-                }
-                if !ack.sync.is_empty() {
-                    motion.ack_sync(ack.sync);
-                }
-            }
-        }
-        self.track_guest_states = guest_states;
-        self.track_placed = placed;
-        self.drain_retired_k9(lvl, order);
     }
 
     /// ServerPlayer.stopSleepInBed: the wake-up animation goes to those around, then the wake-up fade (100) starts.
@@ -3737,9 +4154,6 @@ impl Hub {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
         for i in 0..self.guests.len() {
-            // Converted under the old registries, even if advancements are not loaded.
-            self.guests
-                .update(i, |g| g.equipment_cache = Default::default());
             // PlayerAdvancements.reload: isFirstPacket again, the progress
             // read against the new tree; a player whose advancements were
             // never loaded does that on their first tick.
@@ -4326,6 +4740,29 @@ fn listed_properties(
     }
 }
 
+/// A guest's UUID with its non-empty attachments.
+type PlayerAttachments<'m> = (u128, &'m sunrise_mod_runtime::attachments::Attachments);
+
+/// A tracked holder's initial synced attachments: a guest's by UUID, an entity's by id.
+fn attachments_of<'m>(
+    holder: Holder,
+    players: &crate::fast_hash::FxHashMap<i32, PlayerAttachments<'m>>, // LOOKUP
+    entities: Option<
+        &'m crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
+    >,
+) -> Option<&'m sunrise_mod_runtime::attachments::Attachments> {
+    match holder {
+        // ORDER-FREE: a UUID names at most one guest.
+        Holder::Player(uuid) => (players.values())
+            .find(|&&(owner, _)| owner == uuid)
+            .map(|&(_, map)| map),
+        Holder::Entity(id) => entities.and_then(|maps| maps.get(&id)),
+        _ => None,
+    }
+}
+
+const EQUIPMENT_WIRE_SLOTS: usize = 8;
+
 /// The source in wire slot order: hands, armor feet..head, body, saddle.
 fn equipment_source(player: PlayerPartsRef<'_>, index: usize) -> Option<&ItemStack> {
     let items = player.items;
@@ -4697,7 +5134,6 @@ pub(super) mod tests {
             game_time: 0,
             sea_level: 63,
             world: &mut world,
-            entities: &[],
             next_entity: &mut next_entity,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -5404,47 +5840,23 @@ pub(super) mod tests {
         let (mut hub, rx, mut slab) = hub_with_sync(sync);
         let own = hub.guests[0].entity_id;
         hub.guests.update(0, |g| g.sent_chunks.insert((0, 0)));
-        let near = EntityState {
-            id: 37,
-            uuid: 37,
-            kind: mod_api::__private::entity_types::MOOSHROOM,
-            position: [0.5, 64.0, 0.5],
-            ..EntityState::default()
-        };
+        use crate::lan::entity::{FixtureRow, TrackFixture};
+        let near = FixtureRow::new(37, 37, mod_api::__private::entity_types::MOOSHROOM)
+            .at([0.5, 64.0, 0.5]);
         // In a chunk the guest was not sent, so it is not tracked.
-        let untracked = EntityState {
-            id: 38,
-            uuid: 38,
-            position: [100.5, 64.0, 0.5],
-            ..near.clone()
-        };
-        let mut world = World::new(sunrise_world::registry::BlockStateId(0), 0);
-        let border = crate::worldborder::WorldBorder::default();
-        let mut next_entity = 39;
+        let mut untracked = near.clone().at([100.5, 64.0, 0.5]);
+        (untracked.id, untracked.uuid) = (38, 38);
+        let mut fx = TrackFixture::new().with(near).with(untracked);
         let level = overworld(&hub);
-        let entities = [near, untracked];
-        let ctx = TickCtx {
+        let present = fx.keys();
+        hub.track_level_entities(
             level,
-            game_time: 0,
-            sea_level: 63,
-            world: &mut world,
-            entities: &entities,
-            next_entity: &mut next_entity,
-            spawn: [0.5, 64.0, 0.5],
-            spawn_angle: [0.0; 2],
-            spawn_dimension: "minecraft:overworld",
-            difficulty: 2,
-            difficulty_locked: false,
-            clock_rate: 1.0,
-            tick_rate: 20.0,
-            tick_frozen: false,
-            tick_steps: Default::default(),
-            collision: None,
-            border: &border,
-            streaming: None,
-            ticking: None,
-        };
-        hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
+            TrackPhase::Scheduled,
+            &present,
+            &mut fx,
+            None,
+            &mut slab,
+        );
         assert!(hub.guests[0].tracker.is_tracking(37));
         assert!(!hub.guests[0].tracker.is_tracking(38));
         while rx.try_recv().is_ok() {}
@@ -5515,7 +5927,6 @@ pub(super) mod tests {
             game_time: 0,
             sea_level: 63,
             world,
-            entities: &[],
             next_entity: &mut next_entity,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -5592,7 +6003,6 @@ pub(super) mod tests {
             game_time: 0,
             sea_level: 63,
             world: &mut world,
-            entities: &[],
             next_entity: &mut next_entity,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -5688,7 +6098,6 @@ pub(super) mod tests {
             game_time: 0,
             sea_level: 63,
             world: &mut world,
-            entities: &[],
             next_entity: &mut next_entity,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -5889,7 +6298,6 @@ pub(super) mod tests {
             game_time: 0,
             sea_level: 63,
             world: &mut world,
-            entities: &[],
             next_entity: &mut next_entity,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -5905,7 +6313,7 @@ pub(super) mod tests {
             streaming: None,
             ticking: None,
         };
-        hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
+        hub.track_level_guests(ctx.level, TrackPhase::Scheduled, None, &mut slab);
         assert!(!hub.guests[0].tracker.is_tracking(2));
         assert!(hub.guests[1].tracker.ids().is_empty());
         {
@@ -5945,76 +6353,6 @@ pub(super) mod tests {
         };
         assert_eq!(update.entries.len(), 1);
         assert_eq!(update.entries[0].uuid, 1);
-    }
-
-    /// Exercise the compiled conversion path, including full component equality,
-    /// selection, removals and registry reload invalidation.
-    #[test]
-    fn equipment_is_converted_again_only_when_a_stack_changes() {
-        use sunrise_items::equipment::{BODY, SADDLE};
-        let (mut hub, _rx, mut slab) = hub_with_a_guest();
-        let key = hub.guests[0].player;
-        {
-            let g = slab.record_mut(key).unwrap();
-            g.inventory[0] = Some(ItemStack::new("minecraft:stone", 1));
-            g.selected = 0;
-            g.offhand = Some(ItemStack::new("minecraft:shield", 1));
-            g.armor[0] = Some(ItemStack::new("minecraft:iron_helmet", 1));
-            g.equipment[BODY] = Some(ItemStack::new("minecraft:white_carpet", 1));
-            g.equipment[SADDLE] = Some(ItemStack::new("minecraft:saddle", 1));
-        }
-        let first = hub.guest_equipment(0, &slab);
-        assert_eq!(
-            first.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
-            [0, 1, 5, 6, 7]
-        );
-        for _ in 0..3 {
-            assert_eq!(hub.guest_equipment(0, &slab), first);
-            for slot in 0..equipment_cache::SLOTS {
-                assert!(!hub.guests[0].equipment_cache.is_stale(
-                    slot,
-                    equipment_source(slab.record(key).unwrap().view(), slot)
-                ));
-            }
-        }
-        slab.record_mut(key).unwrap().inventory[0]
-            .as_mut()
-            .unwrap()
-            .count = 3;
-        let changed = hub.guest_equipment(0, &slab);
-        assert_ne!(changed, first);
-        let mut component_stack = ItemStack::new("minecraft:stone", 3);
-        let mut data = crate::item_data::StackData::default();
-        data.repair_cost = 7;
-        component_stack.extra = Some(Box::new(data));
-        slab.record_mut(key).unwrap().inventory[0] = Some(component_stack.clone());
-        assert!(
-            hub.guests[0]
-                .equipment_cache
-                .is_stale(0, Some(&component_stack))
-        );
-        let expected = hub.stack(&Some(component_stack));
-        assert_eq!(hub.guest_equipment(0, &slab)[0], (0, expected));
-        {
-            let g = slab.record_mut(key).unwrap();
-            g.selected = 1;
-            g.offhand = None;
-            g.equipment[BODY] = None;
-            g.equipment[SADDLE] = None;
-        }
-        let cleared = hub.guest_equipment(0, &slab);
-        assert_eq!(
-            cleared.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
-            [5]
-        );
-        assert!(!hub.guests[0].equipment_cache.is_stale(1, None));
-        hub.reload_resources(hub.sync.clone(), &mut AdvancementOwners::at_rest(&mut slab));
-        assert!(
-            hub.guests[0]
-                .equipment_cache
-                .is_stale(5, slab.record(key).unwrap().armor[0].as_ref())
-        );
-        assert_eq!(hub.guest_equipment(0, &slab), cleared);
     }
 
     /// `LivingEntity.collectEquipmentChanges` walks every `EquipmentSlot`: a
@@ -6062,7 +6400,6 @@ pub(super) mod tests {
             game_time: 0,
             sea_level: 63,
             world: &mut world,
-            entities: &[],
             next_entity: &mut next_entity,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -6078,7 +6415,7 @@ pub(super) mod tests {
             streaming: None,
             ticking: None,
         };
-        hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
+        hub.track_level_guests(ctx.level, TrackPhase::Scheduled, None, &mut slab);
         assert!(hub.guests[0].tracker.is_tracking(2));
         let slots = queued_play_packets(&rx)
             .filter_map(|packet| match packet {
@@ -6298,7 +6635,6 @@ pub(super) mod tests {
             game_time: 0,
             sea_level: 63,
             world: &mut world,
-            entities: &[],
             next_entity: &mut next_entity,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -6542,7 +6878,6 @@ pub(super) mod tests {
             game_time: 0,
             sea_level: 63,
             world: &mut world,
-            entities: &[],
             next_entity: &mut next_entity,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -6632,7 +6967,6 @@ pub(super) mod tests {
             game_time: 0,
             sea_level: 63,
             world: &mut world,
-            entities: &[],
             next_entity: &mut next_entity,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -6871,7 +7205,6 @@ pub(super) mod tests {
             game_time: 0,
             sea_level: 63,
             world,
-            entities: &[],
             next_entity: &mut next_entity,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -7029,7 +7362,6 @@ pub(super) mod tests {
             game_time: 0,
             sea_level: 63,
             world,
-            entities: &[],
             next_entity: &mut next_entity,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -7593,7 +7925,6 @@ pub(super) mod tests {
                 game_time: 0,
                 sea_level: 63,
                 world: &mut world,
-                entities: &[],
                 next_entity: &mut next_entity,
                 spawn: [0.5, 64.0, 0.5],
                 spawn_angle: [0.0; 2],
@@ -8167,7 +8498,6 @@ pub(super) mod tests {
             game_time: 0,
             sea_level: 63,
             world: &mut world,
-            entities: &[],
             next_entity: &mut next_entity,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -8183,7 +8513,7 @@ pub(super) mod tests {
             streaming: None,
             ticking: None,
         };
-        hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
+        hub.track_level_guests(ctx.level, TrackPhase::Scheduled, None, &mut slab);
         assert!(hub.guests[1].tracker.is_tracking(1));
         if held {
             assert!(!hub.guests[0].tracker.is_tracking(2));
@@ -8200,18 +8530,37 @@ pub(super) mod tests {
                 play::Clientbound::decode(id, reader.rest()).unwrap()
             })
             .collect();
+        let close = packets
+            .iter()
+            .skip(1)
+            .position(|p| matches!(p, play::Clientbound::BundleDelimiter(_)))
+            .map(|at| at + 2);
         assert!(
             matches!(packets.first(), Some(play::Clientbound::BundleDelimiter(_)))
-                && matches!(packets.last(), Some(play::Clientbound::BundleDelimiter(_))),
+                && close.is_some(),
             "expected player pairing wrapped in BundleDelimiter: {packets:?}"
         );
+        let (bundle, after) = packets.split_at(close.unwrap());
+        // ServerEntity.sendChanges at tickCount 0 follows the pairing: a zero move (tickCount % 60 == 0), then the dirty data.
         assert!(
-            packets
+            matches!(
+                after,
+                [
+                    play::Clientbound::MoveEntityPos(m),
+                    play::Clientbound::SetEntityData(d),
+                ] if m.0.id == 1
+                    && m.0.delta == Some(play::VecDelta::Linear([0, 0, 0]))
+                    && d.id == 1
+            ),
+            "expected the first sendChanges after the pairing bundle: {packets:?}"
+        );
+        assert!(
+            bundle
                 .iter()
                 .any(|p| matches!(p, play::Clientbound::AddEntity(a) if a.id == 1)),
             "expected AddEntity for tracked player: {packets:?}"
         );
-        let syncs: Vec<_> = packets
+        let syncs: Vec<_> = bundle
             .iter()
             .filter_map(|p| match p {
                 play::Clientbound::CustomPayload(c) if c.channel == attachment_sync::CHANNEL => {
@@ -8324,7 +8673,6 @@ pub(super) mod tests {
             game_time: 0,
             sea_level: 63,
             world: &mut world,
-            entities: &[],
             next_entity: &mut next_entity,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -8584,7 +8932,6 @@ pub(super) mod tests {
                 game_time: 1,
                 sea_level: 63,
                 world,
-                entities: &[],
                 next_entity: &mut next_entity,
                 spawn: [0.5, 64.0, 0.5],
                 spawn_angle: [0.0; 2],
@@ -8681,7 +9028,7 @@ pub(super) mod tests {
         Hub,
         Vec<std::sync::mpsc::Receiver<crate::lan::Out>>,
         crate::lan::TestSlab,
-        Vec<EntityState>,
+        crate::lan::entity::TrackFixture,
     ) {
         let mut sync = SyncData::empty();
         sync.builtin.registries.insert(
@@ -8730,16 +9077,18 @@ pub(super) mod tests {
             hub.guests.push(g, &mut slab);
             rxs.push(rx);
         }
-        let entities = (0..world_entities)
-            .map(|j| EntityState {
-                id: 1000 + j as i32,
-                uuid: 1000 + j as u128,
-                kind: mod_api::__private::entity_types::ZOMBIE,
-                position: [0.5 + (j % 8) as f64, 64.0, 0.5 + ((j / 8) % 8) as f64],
-                on_ground: true,
-                ..EntityState::default()
-            })
-            .collect();
+        let mut entities = crate::lan::entity::TrackFixture::new();
+        for j in 0..world_entities {
+            let row = entities.push(
+                crate::lan::entity::FixtureRow::new(
+                    1000 + j as i32,
+                    1000 + j as u128,
+                    mod_api::__private::entity_types::ZOMBIE,
+                )
+                .at([0.5 + (j % 8) as f64, 64.0, 0.5 + ((j / 8) % 8) as f64]),
+            );
+            row.on_ground = true;
+        }
         (hub, rxs, slab, entities)
     }
 
@@ -8753,15 +9102,153 @@ pub(super) mod tests {
         (lives, store)
     }
 
-    fn run_track_pass(
+    /// A store-backed test level's world rows: the store's split I/O beside fixture entities.
+    struct FixtureWorld<'s, 'f> {
+        io: StoreTrackIo<'s>,
+        fx: &'f mut crate::lan::entity::TrackFixture,
+        ticking: bool,
+    }
+
+    impl TrackSource for FixtureWorld<'_, '_> {
+        fn admitted_key(&self, k: RowKey) -> Option<crate::store::key::EntityKey> {
+            self.fx.admitted_key(k)
+        }
+        fn identity(&self, k: RowKey) -> TrackIdentity<'_> {
+            self.fx.identity(k)
+        }
+        fn facts(&self, k: RowKey) -> TrackFacts {
+            self.fx.facts(k)
+        }
+        fn before_sync(&mut self, k: RowKey) {
+            self.fx.before_sync(k)
+        }
+        fn meta_dirty(&self, k: RowKey) -> bool {
+            self.fx.meta_dirty(k)
+        }
+        fn non_default(&self, k: RowKey, out: &mut Vec<super::super::track::DataEntry>) {
+            self.fx.non_default(k, out)
+        }
+        fn pairing_live(&self, k: RowKey, out: &mut PairingInputs) {
+            self.fx.pairing_live(k, out)
+        }
+        fn drain_dirty(&mut self, k: RowKey) -> DirtyBatch {
+            self.fx.drain_dirty(k)
+        }
+        fn take_cart_steps(&mut self, k: RowKey, out: &mut Vec<play::MinecartStep>) {
+            self.fx.take_cart_steps(k, out)
+        }
+        fn ack_sync(&mut self, k: RowKey, bits: SyncBits) {
+            self.fx.ack_sync(k, bits)
+        }
+        fn riding(&self) -> &dyn RidingLookup {
+            self.fx.riding()
+        }
+    }
+
+    impl<'s> WorldTrackSource<'s> for FixtureWorld<'s, '_> {
+        fn store_io(&mut self) -> &mut StoreTrackIo<'s> {
+            &mut self.io
+        }
+        fn store_read(&self) -> &StoreTrackIo<'s> {
+            &self.io
+        }
+        fn equipment_live(&self, _k: RowKey, out: &mut Vec<(u8, Option<ItemStack>)>) {
+            out.clear();
+        }
+        fn in_entity_ticking_range(&self, _chunk_x: i32, _chunk_z: i32) -> bool {
+            self.ticking
+        }
+    }
+
+    /// Admits every row of `entities` into the store-backed level's tracker, as the game does at its transitions.
+    fn admit_scene(
         hub: &mut Hub,
         store: &mut crate::store::entity_store::EntityStore<crate::store::occupant::ServerOccupant>,
-        entities: &[EntityState],
+        entities: &mut crate::lan::entity::TrackFixture,
         slab: &mut crate::lan::TestSlab,
     ) {
         let level = overworld(hub);
+        let keys = entities.keys();
         let rest = store.level_at_rest().expect("test store at rest");
-        hub.track_store_level(level, store, &rest, entities, None, slab);
+        let (order, stream, io) = store.split_for_k9_pass(&rest);
+        let mut world = FixtureWorld {
+            io,
+            fx: entities,
+            ticking: true,
+        };
+        let pass = StorePass {
+            order,
+            stream,
+            rest: &rest,
+            world: &mut world,
+        };
+        hub.note_joined_in_store(level, pass, &keys, None, slab);
+    }
+
+    fn run_track_pass(
+        hub: &mut Hub,
+        store: &mut crate::store::entity_store::EntityStore<crate::store::occupant::ServerOccupant>,
+        phase: TrackPhase,
+        entities: &mut crate::lan::entity::TrackFixture,
+        slab: &mut crate::lan::TestSlab,
+    ) {
+        run_track_pass_ticking(hub, store, phase, entities, slab, true);
+    }
+
+    /// [`run_track_pass`] with every chunk in (`ticking`) or out of the entity-ticking range.
+    fn run_track_pass_ticking(
+        hub: &mut Hub,
+        store: &mut crate::store::entity_store::EntityStore<crate::store::occupant::ServerOccupant>,
+        phase: TrackPhase,
+        entities: &mut crate::lan::entity::TrackFixture,
+        slab: &mut crate::lan::TestSlab,
+        ticking: bool,
+    ) {
+        let chunks = fixture_chunks(entities);
+        run_track_pass_in(hub, store, phase, entities, slab, ticking, &chunks);
+    }
+
+    /// An empty loaded column under every fixture row.
+    fn fixture_chunks(
+        entities: &crate::lan::entity::TrackFixture,
+    ) -> sunrise_level::chunk_map::ChunkMap {
+        let mut chunks = sunrise_level::chunk_map::ChunkMap::default();
+        for row in &entities.rows {
+            let [x, _, z] = row.physical.unwrap_or(row.position);
+            let key = (
+                sunrise_core::mth::floor(x) >> 4,
+                sunrise_core::mth::floor(z) >> 4,
+            );
+            chunks.insert(key, Arc::new(Chunk::empty(key.0, key.1)));
+        }
+        chunks
+    }
+
+    /// [`run_track_pass_ticking`] over a caller-built `chunks`, so a measured pass excludes building them.
+    fn run_track_pass_in(
+        hub: &mut Hub,
+        store: &mut crate::store::entity_store::EntityStore<crate::store::occupant::ServerOccupant>,
+        phase: TrackPhase,
+        entities: &mut crate::lan::entity::TrackFixture,
+        slab: &mut crate::lan::TestSlab,
+        ticking: bool,
+        chunks: &sunrise_level::chunk_map::ChunkMap,
+    ) {
+        let level = overworld(hub);
+        let rest = store.level_at_rest().expect("test store at rest");
+        let (order, stream, io) = store.split_for_k9_pass(&rest);
+        let mut world = FixtureWorld {
+            io,
+            fx: entities,
+            ticking,
+        };
+        let pass = StorePass {
+            order,
+            stream,
+            rest: &rest,
+            world: &mut world,
+        };
+        hub.track_store_level(level, pass, phase, chunks, None, slab);
     }
 
     #[test]
@@ -8772,6 +9259,18 @@ pub(super) mod tests {
         let (_fresh_lives, mut fresh_store) = new_test_store();
         let level = overworld(&reused);
         let fresh_level = overworld(&fresh);
+        admit_scene(
+            &mut reused,
+            &mut reused_store,
+            &mut reused_entities,
+            &mut reused_slab,
+        );
+        admit_scene(
+            &mut fresh,
+            &mut fresh_store,
+            &mut fresh_entities,
+            &mut fresh_slab,
+        );
         for tick in 0..6usize {
             for (hub, slab, entities) in [
                 (&mut reused, &mut reused_slab, &mut reused_entities),
@@ -8783,13 +9282,12 @@ pub(super) mod tests {
                     move_to_xz(hub, slab, i, [x, z]);
                     parts_of(hub, slab, i).presence.sneaking = (tick + i).is_multiple_of(2);
                 }
-                for (j, e) in entities.iter_mut().enumerate() {
+                for (j, e) in entities.rows.iter_mut().enumerate() {
                     e.position[0] += 0.125;
                     e.yaw = ((tick * 15 + j) % 360) as f32;
                 }
             }
-            fresh.track_placed = Vec::new();
-            fresh.track_guest_states = Default::default();
+            fresh.track_guests = Vec::new();
             fresh.track_viewer_conns = Vec::new();
             fresh.track_present = Default::default();
             fresh.track_gone = Vec::new();
@@ -8798,13 +9296,15 @@ pub(super) mod tests {
             run_track_pass(
                 &mut reused,
                 &mut reused_store,
-                &reused_entities,
+                TrackPhase::Scheduled,
+                &mut reused_entities,
                 &mut reused_slab,
             );
             run_track_pass(
                 &mut fresh,
                 &mut fresh_store,
-                &fresh_entities,
+                TrackPhase::Scheduled,
+                &mut fresh_entities,
                 &mut fresh_slab,
             );
 
@@ -8818,8 +9318,7 @@ pub(super) mod tests {
         }
         assert_eq!(reused_store.tracker().len(), 6 + 24);
         assert_eq!(fresh_store.tracker().len(), 6 + 24);
-        assert!(reused.track_placed.capacity() >= 6);
-        assert_eq!(reused.track_guest_states.as_slice().len(), 6);
+        assert_eq!(reused.track_guests.len(), 6);
         assert!(reused.levels[level].entities.active_capacity() >= 6);
     }
 
@@ -8827,7 +9326,7 @@ pub(super) mod tests {
     #[test]
     fn track_entities_steady_state_allocations_do_not_grow_with_guest_count() {
         let measure_steady = |guests: usize, world_entities: usize, equipped: bool| {
-            let (mut hub, rxs, mut slab, entities) = tracking_scene(guests, world_entities);
+            let (mut hub, rxs, mut slab, mut entities) = tracking_scene(guests, world_entities);
             if equipped {
                 for i in 0..hub.guests.len() {
                     let key = hub.guests[i].player;
@@ -8837,29 +9336,37 @@ pub(super) mod tests {
                 }
             }
             let (_lives, mut store) = new_test_store();
+            admit_scene(&mut hub, &mut store, &mut entities, &mut slab);
             for _ in 0..2 {
-                run_track_pass(&mut hub, &mut store, &entities, &mut slab);
+                run_track_pass(
+                    &mut hub,
+                    &mut store,
+                    TrackPhase::Scheduled,
+                    &mut entities,
+                    &mut slab,
+                );
                 for rx in &rxs {
                     let _ = drain_wire_bytes(rx);
                 }
             }
             let level = overworld(&hub);
-            let placed_cap = hub.track_placed.capacity();
+            let placed_cap = hub.track_guests.capacity();
             let active_cap = hub.levels[level].entities.active_capacity();
+            let chunks = fixture_chunks(&entities);
             let (_, counts) = sunrise_threads::allocation_probe::measure(|| {
-                run_track_pass(&mut hub, &mut store, &entities, &mut slab);
+                run_track_pass_in(
+                    &mut hub,
+                    &mut store,
+                    TrackPhase::Scheduled,
+                    &mut entities,
+                    &mut slab,
+                    true,
+                    &chunks,
+                );
             });
             assert_eq!(store.tracker().len(), guests + world_entities);
-            assert!(hub.track_placed.capacity() >= placed_cap && placed_cap >= guests);
+            assert!(hub.track_guests.capacity() >= placed_cap && placed_cap >= guests);
             assert!(hub.levels[level].entities.active_capacity() >= active_cap);
-            if equipped {
-                let slots = &hub.track_guest_states.as_slice()[0].equipment;
-                assert_eq!(slots.len(), 2);
-                assert_eq!(slots[0].0, 0);
-                assert!(slots[0].1.is_some());
-                assert_eq!(slots[1].0, 5);
-                assert!(slots[1].1.is_some());
-            }
             counts
         };
 
@@ -9031,8 +9538,21 @@ pub(super) mod tests {
             let (mut plain_hub, mut plain_slab, plain_queued) = make_hub(false, true, false);
             let (_lives_a, mut store_a) = new_test_store();
             let (_lives_b, mut store_b) = new_test_store();
-            run_track_pass(&mut disabled_hub, &mut store_a, &[], &mut disabled_slab);
-            run_track_pass(&mut plain_hub, &mut store_b, &[], &mut plain_slab);
+            let mut no_entities = crate::lan::entity::TrackFixture::new();
+            run_track_pass(
+                &mut disabled_hub,
+                &mut store_a,
+                TrackPhase::Scheduled,
+                &mut no_entities,
+                &mut disabled_slab,
+            );
+            run_track_pass(
+                &mut plain_hub,
+                &mut store_b,
+                TrackPhase::Scheduled,
+                &mut no_entities,
+                &mut plain_slab,
+            );
             assert_eq!(disabled_queued(), plain_queued());
 
             #[cfg(not(feature = "tracker-send-bench"))]
@@ -9211,10 +9731,16 @@ pub(super) mod tests {
 
         let level = overworld(&hub);
         let (_lives, mut store) = new_test_store();
-        run_track_pass(&mut hub, &mut store, &[], &mut slab);
+        let mut no_entities = crate::lan::entity::TrackFixture::new();
+        run_track_pass(
+            &mut hub,
+            &mut store,
+            TrackPhase::Scheduled,
+            &mut no_entities,
+            &mut slab,
+        );
         let _ = drain_wire_bytes(&bob_rx);
         let _ = drain_wire_bytes(&ann_rx);
-        let _ = hub.take_track_acks(level);
 
         {
             let mut parts = parts_of(&hub, &mut slab, 0);
@@ -9223,13 +9749,38 @@ pub(super) mod tests {
             motion.request_sync(SyncBits::VELOCITY);
         }
         // Store-backed level must ignore track_level_entities and leave sync bits untouched.
-        hub.track_level_entities(level, &[], None, &mut slab);
+        hub.track_level_entities(
+            level,
+            TrackPhase::Scheduled,
+            &[],
+            &mut no_entities,
+            None,
+            &mut slab,
+        );
+        assert_eq!(
+            view_of(&hub, &slab, 0).body.motion().unwrap().sync_bits(),
+            SyncBits::VELOCITY
+        );
+        // A paused or view-only pass never manufactures a send: the request stays unspent.
+        run_track_pass(
+            &mut hub,
+            &mut store,
+            TrackPhase::VisibilityOnly,
+            &mut no_entities,
+            &mut slab,
+        );
         assert_eq!(
             view_of(&hub, &slab, 0).body.motion().unwrap().sync_bits(),
             SyncBits::VELOCITY
         );
 
-        run_track_pass(&mut hub, &mut store, &[], &mut slab);
+        run_track_pass(
+            &mut hub,
+            &mut store,
+            TrackPhase::Scheduled,
+            &mut no_entities,
+            &mut slab,
+        );
         assert_eq!(
             view_of(&hub, &slab, 0).body.motion().unwrap().sync_bits(),
             SyncBits::EMPTY
@@ -9242,10 +9793,6 @@ pub(super) mod tests {
             .collect();
         assert_eq!(self_motions.len(), 1);
         assert_eq!(tracker_motions.len(), 1);
-        let acks = hub.take_track_acks(level);
-        assert!(acks.iter().any(|ack| {
-            ack.id == 1 && ack.player_body.is_some() && ack.sync.contains(SyncBits::VELOCITY)
-        }));
 
         {
             let mut parts = parts_of(&hub, &mut slab, 0);
@@ -9253,13 +9800,56 @@ pub(super) mod tests {
             motion.velocity = Vec3::new(0.0, 0.75, 0.0);
             motion.request_sync(SyncBits::NEEDS);
         }
-        run_track_pass(&mut hub, &mut store, &[], &mut slab);
+        run_track_pass(
+            &mut hub,
+            &mut store,
+            TrackPhase::Scheduled,
+            &mut no_entities,
+            &mut slab,
+        );
         assert_eq!(
             view_of(&hub, &slab, 0).body.motion().unwrap().sync_bits(),
             SyncBits::EMPTY
         );
         assert!(
             !queued_play_packets(&bob_rx).any(|p| matches!(p, C::SetEntityMotion(m) if m.id == 1))
+        );
+        assert!(
+            queued_play_packets(&ann_rx).any(|p| matches!(p, C::SetEntityMotion(m) if m.id == 1))
+        );
+
+        // Outside the entity-ticking range a stationary player row skips sendChanges and keeps its request.
+        {
+            let mut parts = parts_of(&hub, &mut slab, 0);
+            let motion = parts.body.motion_mut().unwrap();
+            motion.velocity = Vec3::new(0.5, 0.0, 0.0);
+            motion.request_sync(SyncBits::VELOCITY);
+        }
+        run_track_pass_ticking(
+            &mut hub,
+            &mut store,
+            TrackPhase::Scheduled,
+            &mut no_entities,
+            &mut slab,
+            false,
+        );
+        assert_eq!(
+            view_of(&hub, &slab, 0).body.motion().unwrap().sync_bits(),
+            SyncBits::VELOCITY
+        );
+        assert!(
+            !queued_play_packets(&ann_rx).any(|p| matches!(p, C::SetEntityMotion(m) if m.id == 1))
+        );
+        run_track_pass(
+            &mut hub,
+            &mut store,
+            TrackPhase::Scheduled,
+            &mut no_entities,
+            &mut slab,
+        );
+        assert_eq!(
+            view_of(&hub, &slab, 0).body.motion().unwrap().sync_bits(),
+            SyncBits::EMPTY
         );
         assert!(
             queued_play_packets(&ann_rx).any(|p| matches!(p, C::SetEntityMotion(m) if m.id == 1))

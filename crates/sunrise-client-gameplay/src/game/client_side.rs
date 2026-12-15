@@ -465,6 +465,9 @@ pub(in crate::game) mod part_shearing_client;
 #[cfg(feature = "client")]
 #[path = "entities/passenger_rotation_fixture.rs"]
 pub(in crate::game) mod passenger_rotation_fixture;
+#[cfg(feature = "client")]
+#[path = "entities/replica_effects.rs"]
+pub(in crate::game) mod replica_effects;
 #[allow(dead_code)]
 #[path = "network/replica_facts.rs"]
 pub(in crate::game) mod replica_facts;
@@ -1290,8 +1293,6 @@ impl<'g> sunrise_gameplay_common::game::SideAt for ClientAt<'_, 'g> {
 /// Per-frame CPU geometry storage that `render_with_hooks` takes and returns to keep its capacity.
 #[derive(Default)]
 pub(in crate::game::client_side) struct FrameScratch {
-    /// Entity shadow casters: (placement pos, distance pos, radius, strength).
-    pub(in crate::game::client_side) shadow_casters: Vec<(glam::DVec3, glam::DVec3, f32, f32)>,
     /// Block entities the camera draws.
     pub(in crate::game::client_side) block_entity_camera: Vec<([i32; 3], u32)>,
     /// Block entities near enough to warm the GPU cache.
@@ -1545,6 +1546,9 @@ pub struct ClientState {
     /// Runs of `entity_vertices` by entity, for a shader pack's per-entity draws; recorded only
     /// while `pack_ids` is set (game/interface/shader_packs.rs).
     pub entity_spans: std::cell::RefCell<Vec<sunrise_client::gfx::pack_draw::EntitySpan>>,
+    /// Each mob's `getRenderOffset` this frame, sampled once and shared by its model, shadow and flames.
+    pub(in crate::game) mob_offsets:
+        std::cell::RefCell<sunrise_sim::store::column::SlotColumn<glam::DVec3>>,
     /// The runs of `entity_geometry`'s ordered pass, kept to reuse their storage.
     pub entity_runs: Vec<entity_client::DrawRun>,
     /// The keys `entity_runs` index, kept to reuse their storage.
@@ -1930,6 +1934,8 @@ pub struct ClientState {
     pub player_model: Option<Mob>,
     /// Synced slots paired with `player_model` (not in `replica_store`).
     pub player_model_synced: Option<sunrise_sim::mobs::MobSyncedWork>,
+    /// `player_model`'s previous-tick transform, owned by the detached model (never a replica's).
+    pub player_model_old: Option<sunrise_sim::mobs::OldLiving>,
 
     pub pending_entry: ClientOnly<Option<PendingWorldEntry>>,
     /// A pack reload staged on a worker until `drive_pack_reload` applies it.
@@ -2357,6 +2363,7 @@ impl ClientState {
             shadow_only_vertices: Default::default(),
             frame_batch_reserved_quads: Default::default(),
             entity_spans: Default::default(),
+            mob_offsets: Default::default(),
             entity_runs: Vec::new(),
             entity_run_keys: Vec::new(),
             entity_motion: Default::default(),
@@ -2556,6 +2563,7 @@ impl ClientState {
             darkness_blend: (0.0, 0.0),
             player_model: None,
             player_model_synced: None,
+            player_model_old: None,
             pending_entry: wc.pending_entry,
             pack_reload: wc.pack_reload,
             server_packs: wc.server_packs,

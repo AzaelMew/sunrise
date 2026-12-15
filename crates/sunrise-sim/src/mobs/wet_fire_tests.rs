@@ -45,8 +45,10 @@ fn step(mob: &mut TestMob, w: &MobWorld, environment: &str) -> (f32, i32, usize)
     mob.base.velocity = Vec3::ZERO;
     assert_eq!(in_rain(&mob.mob, &mob.base, &scene), scene.raining);
     let mut events = Vec::new();
+    let old_pos = mob.server_old().pos;
     assert!(tick(
         &mut mob.turn(),
+        old_pos,
         &scene,
         &mut crate::health::TestLevel::new(2).level(),
         &mut events

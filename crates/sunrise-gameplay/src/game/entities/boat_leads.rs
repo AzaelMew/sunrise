@@ -767,27 +767,6 @@ impl ServerGame<'_> {
             }
         }
     }
-
-    /// The leads on boats that hang on a player or a mob, for the entity
-    /// tracker: the holder's entity id (`ClientboundSetEntityLinkPacket`).
-    pub(in crate::game::server_side) fn boat_leash_link(
-        &self,
-        lp: &crate::game::server_side::ServerTurn,
-        b: &Boat,
-        guests: &[(u128, i32)],
-    ) -> Option<i32> {
-        match b.leash? {
-            Holder::Player => {
-                let uuid = self.boat_leash_player(b);
-                guests
-                    .iter()
-                    .find(|(u, _)| Some(sunrise_sim::lan::playerdata::uuid_ints(*u)) == uuid)
-                    .map(|&(_, id)| id)
-            }
-            Holder::Mob(id) | Holder::Boat(id) => Some(id as i32),
-            Holder::Knot(p) => fence_knot_id(lp, p).map(|id| id as i32),
-        }
-    }
 }
 
 impl ServerGame<'_> {

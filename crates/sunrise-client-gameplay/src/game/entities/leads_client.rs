@@ -125,7 +125,7 @@ impl ClientGame<'_> {
                 ropes.push(Rope {
                     holder,
                     here: lerp3(pose.old_pos, base.position()),
-                    body: body_of(m.previous_body_yaw, m.body_yaw),
+                    body: body_of(pose.old_living().body_yaw, m.body_yaw),
                     offset: leash::leash_offset(m, base),
                     quad: leash::supports_quad_leash(m.species())
                         .then(|| leash::quad_leash_offsets(m)),
@@ -179,7 +179,7 @@ impl ClientGame<'_> {
                 _ => None,
             };
             if let Some((roper, (_, roper_base, roper_pose), holder_points, own)) = quad {
-                let roper_body = body_of(roper.previous_body_yaw, roper.body_yaw);
+                let roper_body = body_of(roper_pose.old_living().body_yaw, roper.body_yaw);
                 let holder_pos = lerp3(roper_pose.old_pos, roper_base.position());
                 for (mine, theirs) in own.iter().zip(holder_points) {
                     let start = here + rot_y(glam::DVec3::from_array(*mine), -body);
@@ -368,13 +368,14 @@ impl ClientGame<'_> {
             alpha as f32,
         );
         let t = alpha as f32;
-        let y_rot = self.client.player_model.as_ref().map_or(
+        let own_body = self.client.player_model.as_ref().and_then(|m| {
+            let (key, _) = self.client.replicas.local()?;
+            Some((self.client.replicas.old_living(key)?.body_yaw, m.body_yaw))
+        });
+        let y_rot = own_body.map_or(
             f64::from(lp.common.pl.yaw * (std::f32::consts::PI / 180.0)),
-            |m| {
-                f64::from(
-                    (m.previous_body_yaw + t * (m.body_yaw - m.previous_body_yaw))
-                        * (std::f32::consts::PI / 180.0),
-                )
+            |(old_body, body)| {
+                f64::from((old_body + t * (body - old_body)) * (std::f32::consts::PI / 180.0))
             },
         );
         let feet = self.common.previous_position.lerp(p.position, alpha);

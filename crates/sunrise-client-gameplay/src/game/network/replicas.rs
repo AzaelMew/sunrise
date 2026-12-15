@@ -7,6 +7,7 @@ use sunrise_protocol::packets::play::AttributeSnapshot;
 use sunrise_sim::{
     fast_hash::FxHashMap,
     lan::view_transition::{InvalidTransition, RoleBinding, ViewEpoch, ViewRole, ViewTransition},
+    mobs::OldLiving,
     pose::SizeAnswer,
     store::{
         barrier::{BarrierActive, StoreBarrier},
@@ -197,6 +198,7 @@ pub struct LivePose {
     pub old_pitch: f32,
     pub head_yaw: f32,
     pub old_head_yaw: f32,
+    pub old_body_yaw: f32,
     pub codec_base: Vec3,
     pub tick_count: i32,
     pub size_answer: Option<SizeAnswer>,
@@ -214,6 +216,7 @@ impl LivePose {
             old_pitch: pitch,
             head_yaw: yaw,
             old_head_yaw: yaw,
+            old_body_yaw: yaw,
             codec_base: pos,
             tick_count: 0,
             size_answer: None,
@@ -235,6 +238,37 @@ impl LivePose {
         self.old_yaw = base.yaw;
         self.old_pitch = base.pitch;
         self.old_head_yaw = self.head_yaw;
+    }
+
+    /// The previous tick's living pose, read by value before any column is lent mutably.
+    pub fn old_living(&self) -> OldLiving {
+        OldLiving {
+            pos: self.old_pos,
+            yaw: self.old_yaw,
+            pitch: self.old_pitch,
+            head_yaw: self.old_head_yaw,
+            body_yaw: self.old_body_yaw,
+        }
+    }
+
+    /// `Entity.setOldPosAndRot` and `LivingEntity`'s old head and body: the current values become the previous tick's, leaving age, interpolation and codec alone.
+    pub fn snap_living(&mut self, base: &EntityBase, head: f32, body: f32) {
+        self.set_old_living(OldLiving {
+            pos: base.position(),
+            yaw: base.yaw,
+            pitch: base.pitch,
+            head_yaw: head,
+            body_yaw: body,
+        });
+    }
+
+    /// Replaces the previous tick's living pose with an explicitly supplied one (a seat placement or a detached preview's prior transform).
+    pub fn set_old_living(&mut self, old: OldLiving) {
+        self.old_pos = old.pos;
+        self.old_yaw = old.yaw;
+        self.old_pitch = old.pitch;
+        self.old_head_yaw = old.head_yaw;
+        self.old_body_yaw = old.body_yaw;
     }
 }
 
@@ -693,6 +727,26 @@ impl ReplicaRegistry {
 
     pub fn live_pose_mut(&mut self, key: EntityKey) -> Option<&mut LivePose> {
         self.live_poses.get_mut(key)
+    }
+
+    /// The previous tick's living pose of the replica still bound at exactly `key`.
+    pub fn old_living(&self, key: EntityKey) -> Option<OldLiving> {
+        self.live_serial(key)?;
+        self.live_poses.get(key).map(LivePose::old_living)
+    }
+
+    /// Snaps the living pose of the replica still bound at exactly `key`; a removed or replaced row takes no write.
+    pub fn snap_living(
+        &mut self,
+        key: EntityKey,
+        base: &EntityBase,
+        head: f32,
+        body: f32,
+    ) -> Option<OldLiving> {
+        self.live_serial(key)?;
+        let pose = self.live_poses.get_mut(key)?;
+        pose.snap_living(base, head, body);
+        Some(pose.old_living())
     }
 
     pub fn set_live_pose(&mut self, key: EntityKey, pose: LivePose) {

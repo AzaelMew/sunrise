@@ -30,8 +30,15 @@ fn no_action_times(types: &crate::mobs::MobTypes, w: &MobWorld<'_>, name: &str) 
     let mut events = Vec::new();
     let mut seen = Vec::with_capacity(201);
     for _ in 0..201 {
+        let old_pos = m.server_old().pos;
         assert!(
-            tick(&mut m.turn(), w, &mut test_level.level(), &mut events),
+            tick(
+                &mut m.turn(),
+                old_pos,
+                w,
+                &mut test_level.level(),
+                &mut events
+            ),
             "{name} went away"
         );
         seen.push(m.ai.no_action_time);

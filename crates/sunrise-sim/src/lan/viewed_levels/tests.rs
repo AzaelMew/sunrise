@@ -5,6 +5,7 @@ use super::view::LINGER;
 use crate::lan::{
     Out, PlayerBodies, PlayerRecords, TestSlab,
     data::SyncData,
+    entity::TrackPhase,
     guest::Guest,
     hub::{Hub, HubConfig, TickCtx, levels::HubLevelId},
 };
@@ -213,7 +214,6 @@ fn in_ctx<R>(level: HubLevelId, world: &mut World, f: impl FnOnce(&mut TickCtx) 
         game_time: 0,
         sea_level: 63,
         world,
-        entities: &[],
         next_entity: &mut next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],
@@ -235,7 +235,9 @@ fn in_ctx<R>(level: HubLevelId, world: &mut World, f: impl FnOnce(&mut TickCtx) 
 /// One pass of `level`.
 fn run_level(hub: &mut Rig, level: HubLevelId, world: &mut World) {
     in_ctx(level, world, |ctx| {
-        let _ = hub.hub.tick_level(ctx, None, &mut hub.slab);
+        let _ = hub
+            .hub
+            .tick_level(ctx, TrackPhase::Scheduled, None, &mut hub.slab);
     });
 }
 
@@ -1737,7 +1739,9 @@ fn an_own_level_area_sends_its_columns_though_its_ticket_only_loads_them() {
     }
     in_ctx(level, &mut world, |ctx| {
         ctx.ticking = Some(levels);
-        let _ = hub.hub.tick_level(ctx, None, &mut hub.slab);
+        let _ = hub
+            .hub
+            .tick_level(ctx, TrackPhase::Scheduled, None, &mut hub.slab);
     });
     let mut far: Vec<_> = (got_own(&rx[0]).into_iter())
         .filter_map(|g| match g {

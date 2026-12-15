@@ -140,7 +140,6 @@ fn a_client_and_a_server_that_disagree_about_a_parts_state_get_a_correction() {
         game_time: 0,
         sea_level: 63,
         world: &mut walled,
-        entities: &[],
         next_entity: &mut next_entity,
         spawn: [20.5, 5.0, 20.5],
         spawn_angle: [0.0; 2],

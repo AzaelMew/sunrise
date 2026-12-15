@@ -336,7 +336,7 @@ impl crate::game::ServerGame<'_> {
                     let old_age = key
                         .and_then(|k| lp.common.lv.store.base(k))
                         .map_or(0, |b| b.tick_count);
-                    slot.previous = loaded_base.position();
+                    slot.set_server_old_pos(loaded_base.position());
                     // Wolf.readAdditionalSaveData initializes persistent anger at
                     // the live level clock, just as load_mob does on admission.
                     if slot.species() == sunrise_sim::mobs::Species::Wolf {

@@ -395,26 +395,11 @@ impl Hub {
         if items.is_empty() {
             return;
         }
-        self.levels[level]
-            .entities
-            .note_sent_equipment(id as u32, &items);
         self.send_to_tracking(
             level,
             id,
             &C::SetEquipment(play::SetEquipment { id, slots: items }),
         );
-    }
-
-    /// Records changed equipment slots on the tracker without sending `SetEquipment` (e.g. after event 55 hand swap).
-    pub fn note_sent_equipment(
-        &mut self,
-        level: HubLevelId,
-        id: i32,
-        items: &[(u8, Option<sunrise_protocol::item::Stack>)],
-    ) {
-        self.levels[level]
-            .entities
-            .note_sent_equipment(id as u32, items);
     }
 
     /// `ServerPlayer.crit` (`magicCrit` when `magic`): send the victim's

@@ -11,7 +11,7 @@ use sunrise_client::{
 use sunrise_core::geometry::trig::Mth as _;
 use sunrise_gameplay_common::game::item_abilities::{ItemAbilitiesGameExt1 as _, ability};
 use sunrise_items::items::ItemStack;
-use sunrise_sim::mobs::{Mob, MobRides as _, MobSyncedRef, Species};
+use sunrise_sim::mobs::{Mob, MobRides as _, MobSyncedRef, OldLiving, Species};
 use sunrise_sim::store::base::EntityBase;
 
 #[derive(Clone, Copy)]
@@ -88,19 +88,21 @@ fn cull_back_quads(out: &mut Vec<Vertex>, first: usize) {
 fn layer_origins(
     mob: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
+    offset: glam::DVec3,
     in_world: bool,
 ) -> ([glam::Mat4; sunrise_sim::mobs::illusioner::COPIES], usize) {
     if in_world && mob.species() == Species::Illusioner && synced.invisible() {
         (
-            render::illusioner_mirror_origins(mob, base, alpha, camera),
+            render::illusioner_mirror_origins(mob, base, old, alpha, camera, offset),
             sunrise_sim::mobs::illusioner::COPIES,
         )
     } else {
         let mut origins = [glam::Mat4::IDENTITY; sunrise_sim::mobs::illusioner::COPIES];
-        origins[0] = render::origin_transform(mob, base, alpha, camera);
+        origins[0] = render::origin_transform(base, old, alpha, camera, offset);
         (origins, 1)
     }
 }
@@ -234,11 +236,17 @@ impl ClientGame<'_> {
         let Some((pole, flag)) = &self.client.entity_models.banner else {
             return;
         };
-        let (origins, origin_count) = layer_origins(mob, base, synced, alpha as f32, camera, true);
+        let Some(old) = self.client.replicas.old_living(base.key()) else {
+            return;
+        };
+        let offset = self.mob_render_offset(mob, base, alpha as f32);
+        let (origins, origin_count) =
+            layer_origins(mob, base, old, synced, alpha as f32, camera, offset, true);
         let mut heads = [glam::Mat4::IDENTITY; sunrise_sim::mobs::illusioner::COPIES];
         let head_count = render::part_transforms_at(
             mob,
             base,
+            old,
             synced,
             alpha as f32,
             &origins[..origin_count],
@@ -341,14 +349,20 @@ impl ClientGame<'_> {
         if draw_head {
             self.captain_banner_geometry(lp, wire, mob, base, synced, camera, alpha, light, out);
         }
+        let Some(old) = self.client.replicas.old_living(base.key()) else {
+            return;
+        };
+        let offset = self.mob_render_offset(mob, base, alpha as f32);
         self.held_item_geometry(
             lp,
             wire,
             pose,
             mob,
             base,
+            old,
             synced,
             view,
+            offset,
             true,
             hidden_layers,
             skin,
@@ -367,7 +381,7 @@ impl ClientGame<'_> {
         );
         if draw_head {
             self.head_item_geometry(
-                lp, wire, pose, mob, base, synced, camera, alpha, light, true, out,
+                lp, wire, pose, mob, base, old, synced, camera, offset, alpha, light, true, out,
             );
         }
         self.golem_flower_geometry(lp, mob, base, synced, camera, alpha, light, out);
@@ -382,7 +396,16 @@ impl ClientGame<'_> {
             // CarriedBlockLayer: OverlayTexture.NO_OVERLAY, never the hurt tint;
             // the block's baked model (seed 42) on the unit cube, not centred.
             let riding = self.mob_riding(base.id.get());
-            let root = render::base_transform(mob, base, synced, riding, alpha as f32, camera);
+            let root = render::base_transform(
+                mob,
+                base,
+                old,
+                synced,
+                riding,
+                alpha as f32,
+                camera,
+                offset,
+            );
             let t = carried_block_matrix(root);
             // Preserve cross models (flowers, fungi) and state properties (facing).
             self.block_layer_vertices(state, 42, t, light, out);
@@ -436,9 +459,13 @@ impl ClientGame<'_> {
                 }
             }
         }
+        let Some(old) = self.client.replicas.old_living(base.key()) else {
+            return;
+        };
         let Some(head) = render::part_transform(
             mob,
             base,
+            old,
             synced,
             alpha as f32,
             camera,
@@ -525,9 +552,13 @@ impl ClientGame<'_> {
         else {
             return;
         };
+        let Some(old) = self.client.replicas.old_living(base.key()) else {
+            return;
+        };
         let Some(arm) = render::part_transform(
             mob,
             base,
+            old,
             synced,
             alpha as f32,
             camera,
@@ -572,9 +603,13 @@ impl ClientGame<'_> {
         else {
             return;
         };
+        let Some(old) = self.client.replicas.old_living(base.key()) else {
+            return;
+        };
         let Some(head) = render::part_transform(
             mob,
             base,
+            old,
             synced,
             alpha as f32,
             camera,
@@ -632,9 +667,13 @@ impl ClientGame<'_> {
             return;
         };
         let alpha = alpha as f32;
+        let Some(old) = self.client.replicas.old_living(base.key()) else {
+            return;
+        };
         let Some(head) = render::part_transform(
             mob,
             base,
+            old,
             synced,
             alpha,
             camera,
@@ -648,7 +687,8 @@ impl ClientGame<'_> {
         let at = |x: f32, y: f32, z: f32| Mat4::from_translation(Vec3::new(x, y, z));
         let spin = |degrees: f32| Mat4::from_rotation_y(degrees.to_radians());
         let riding = self.mob_riding(base.id.get());
-        let root = render::base_transform(mob, base, synced, riding, alpha, camera);
+        let offset = self.mob_render_offset(mob, base, alpha);
+        let root = render::base_transform(mob, base, old, synced, riding, alpha, camera, offset);
         let transforms = [
             root * at(0.2, -0.35, 0.5) * spin(-48.0) * flip * unit,
             root * at(0.2, -0.35, 0.5)
@@ -679,8 +719,10 @@ impl ClientGame<'_> {
         pose: &OwnedPose,
         mob: &Mob,
         base: &EntityBase,
+        old: OldLiving,
         synced: MobSyncedRef<'_>,
         view: MobView,
+        offset: glam::DVec3,
         in_world: bool,
         hidden_layers: StockLayerMask,
         mut skin: Option<&mut super::creatures::Skinned>,
@@ -692,8 +734,16 @@ impl ClientGame<'_> {
             light,
         } = view;
         let rides = self.mob_rides();
-        let (origins, origin_count) =
-            layer_origins(mob, base, synced, alpha as f32, camera, in_world);
+        let (origins, origin_count) = layer_origins(
+            mob,
+            base,
+            old,
+            synced,
+            alpha as f32,
+            camera,
+            offset,
+            in_world,
+        );
         let mut body_poses = sunrise_sim::mobs::anim::Poses::pooled();
         // ItemInHandLayer submits with OverlayTexture.NO_OVERLAY: no hurt tint.
         for (slot, off_hand) in [
@@ -722,6 +772,7 @@ impl ClientGame<'_> {
                     rides.vehicle(wire),
                     rides.passenger_count(wire) > 0,
                     alpha as f32,
+                    old,
                 )
                 .swing
                     < 1.0e-5
@@ -731,6 +782,7 @@ impl ClientGame<'_> {
                 let Some(t) = render::held_to_eye_matrix(
                     mob,
                     base,
+                    old,
                     synced,
                     alpha as f32,
                     camera,
@@ -745,6 +797,7 @@ impl ClientGame<'_> {
                 let n = render::held_item_transforms_at(
                     mob,
                     base,
+                    old,
                     synced,
                     alpha as f32,
                     &origins[..origin_count],
@@ -937,8 +990,10 @@ impl ClientGame<'_> {
         pose: &OwnedPose,
         mob: &Mob,
         base: &EntityBase,
+        old: OldLiving,
         synced: MobSyncedRef<'_>,
         camera: glam::DVec3,
+        offset: glam::DVec3,
         alpha: f64,
         light: u32,
         lit: bool,
@@ -975,11 +1030,13 @@ impl ClientGame<'_> {
         if !local_player && sunrise_sim::mobs::gear::enchanted(mob, sunrise_sim::mobs::gear::HEAD) {
             stack.enchant("minecraft:unbreaking", 1);
         }
-        let (origins, origin_count) = layer_origins(mob, base, synced, alpha as f32, camera, lit);
+        let (origins, origin_count) =
+            layer_origins(mob, base, old, synced, alpha as f32, camera, offset, lit);
         let mut heads = [glam::Mat4::IDENTITY; sunrise_sim::mobs::illusioner::COPIES];
         let head_count = render::part_transforms_at(
             mob,
             base,
+            old,
             synced,
             alpha as f32,
             &origins[..origin_count],
@@ -1056,6 +1113,7 @@ impl ClientGame<'_> {
                             rides.passenger_count(wire) > 0,
                             mount,
                             alpha as f32,
+                            old,
                         ),
                     }
                 },
@@ -1135,9 +1193,13 @@ fn worn_head_animation(
     ridden: bool,
     mount: Option<&Mob>,
     alpha: f32,
+    old: OldLiving,
 ) -> f32 {
     mount.map_or_else(
-        || sunrise_sim::mobs::anim::state(wearer, wearer_base, synced, vehicle, ridden, alpha).pos,
+        || {
+            sunrise_sim::mobs::anim::state(wearer, wearer_base, synced, vehicle, ridden, alpha, old)
+                .pos
+        },
         |v| sunrise_sim::mobs::anim::walk_position(v, alpha),
     )
 }
@@ -1190,17 +1252,24 @@ mod tests {
         );
         wearer.limb_position = 1.0;
         wearer.limb_speed = 0.5;
+        let old = OldLiving {
+            pos: base.position(),
+            yaw: base.yaw,
+            pitch: base.pitch,
+            head_yaw: wearer.head_yaw,
+            body_yaw: wearer.body_yaw,
+        };
         horse.limb_position = 4.0;
         horse.limb_speed = 1.0;
         // Walking on its own: its own position (1 - 0.5 * 0.5).
         assert_eq!(
-            worn_head_animation(&wearer, &base, synced.read(), None, false, None, 0.5),
+            worn_head_animation(&wearer, &base, synced.read(), None, false, None, 0.5, old),
             0.75
         );
         // Riding the horse (a passenger's own position is 0): the horse's.
         wearer.extra.passenger = true;
         assert_eq!(
-            worn_head_animation(&wearer, &base, synced.read(), None, false, None, 0.5),
+            worn_head_animation(&wearer, &base, synced.read(), None, false, None, 0.5, old),
             0.0
         );
         assert_eq!(
@@ -1211,7 +1280,8 @@ mod tests {
                 Some(7),
                 false,
                 Some(&horse),
-                0.5
+                0.5,
+                old
             ),
             3.5
         );
@@ -1225,7 +1295,8 @@ mod tests {
                 Some(7),
                 false,
                 Some(&horse),
-                0.5
+                0.5,
+                old
             ),
             3.5
         );

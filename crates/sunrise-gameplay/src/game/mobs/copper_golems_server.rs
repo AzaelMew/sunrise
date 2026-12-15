@@ -504,11 +504,13 @@ impl ServerGame<'_> {
         }
         if let Some(key) = self.mob_key_by_id(lp, id) {
             if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
-                m.previous_yaw = yaw;
                 m.body_yaw = yaw;
-                m.previous_body_yaw = yaw;
                 m.head_yaw = yaw;
-                m.previous_head_yaw = yaw;
+                let mut old = m.server_old();
+                old.yaw = yaw;
+                old.body_yaw = yaw;
+                old.head_yaw = yaw;
+                m.set_server_old(old);
             }
             if let Some(mut base) = lp.common.lv.store.base(key).copied() {
                 base.yaw = yaw;

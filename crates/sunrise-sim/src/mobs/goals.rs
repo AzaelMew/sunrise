@@ -200,12 +200,12 @@ impl Mob {
         }
     }
     /// `Entity.getViewVector(0)`: `calculateViewVector(xRotO, yHeadRotO)`.
-    pub fn view_vector(&self) -> [f64; 3] {
+    pub fn view_vector(&self, old: super::OldLiving) -> [f64; 3] {
         use sunrise_core::geometry::trig::Mth;
         let to_rad = std::f32::consts::PI / 180.0;
-        let x = self.previous_head_pitch * to_rad;
+        let x = old.pitch * to_rad;
         // LivingEntity.getViewYRot(0): the head's yaw of the last tick.
-        let y = -self.previous_head_yaw * to_rad;
+        let y = -old.head_yaw * to_rad;
         let (y_cos, y_sin, x_cos, x_sin) = (y.mcos(), y.msin(), x.mcos(), x.msin());
         [
             f64::from(y_sin * x_cos),
@@ -334,7 +334,7 @@ impl Mob {
     /// `WaterAvoidingRandomFlyingGoal.getPosition`: a hover spot ahead, else
     /// any air or water spot ahead.
     pub fn flying_stroll_pos(&mut self, base: &EntityBase, w: &MobWorld) -> Option<[f64; 3]> {
-        let [xd, _, zd] = self.view_vector();
+        let [xd, _, zd] = self.view_vector(self.server_old());
         let max_rad = f64::from(std::f32::consts::FRAC_PI_2);
         self.hover_random_pos(base, w, 8, 7, xd, zd, max_rad, 3, 1)
             .or_else(|| self.air_and_water_random_pos(base, w, 8, 4, -2, xd, zd))
@@ -2077,7 +2077,8 @@ mod eat_block_tests {
             let level = &mut test_level.level();
             let mut events = Vec::new();
             for _ in 0..6000 {
-                crate::mobs::ai::tick(&mut m.turn(), w, level, &mut events);
+                let old_pos = m.server_old().pos;
+                crate::mobs::ai::tick(&mut m.turn(), old_pos, w, level, &mut events);
             }
             out = Some(events);
         });
@@ -2913,7 +2914,8 @@ mod breed_xp_tests {
             let level = &mut test_level.level();
             let mut events = Vec::new();
             for _ in 0..600 {
-                crate::mobs::ai::tick(&mut m.turn(), w, level, &mut events);
+                let old_pos = m.server_old().pos;
+                crate::mobs::ai::tick(&mut m.turn(), old_pos, w, level, &mut events);
                 if events
                     .iter()
                     .any(|e| matches!(e, MobEvent::Breed { parent: 1, .. }))

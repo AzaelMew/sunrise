@@ -107,19 +107,6 @@ pub fn server_occupant_matches_incarnation(occupant: ServerOccupant, entity: Ent
     server_occupant_incarnation(occupant) == Some(entity.incarnation())
 }
 
-/// Whether a world position sits in a loaded chunk column of `chunks`.
-pub fn entity_section_accessible(
-    chunks: &sunrise_level::chunk_map::ChunkMap,
-    [x, _, z]: [f64; 3],
-) -> bool {
-    x.is_finite()
-        && z.is_finite()
-        && chunks.contains_key(&(
-            sunrise_core::mth::floor(x) >> 4,
-            sunrise_core::mth::floor(z) >> 4,
-        ))
-}
-
 impl crate::game::CommonGame<'_> {
     /// The name of a dimension's key.
     pub fn dimension_key_id(&self, key: DimensionKey) -> Option<&str> {
@@ -1125,7 +1112,7 @@ pub trait NativeEntityRefsCommonGameExt5<'__sg>: crate::game::SideGame<'__sg> {
         lp: &crate::game::Turn<Self::TurnSide>,
         pos: [f64; 3],
     ) -> bool {
-        entity_section_accessible(&lp.common.lv.world.chunks, pos)
+        sunrise_sim::lan::entity::entity_section_accessible(&lp.common.lv.world.chunks, pos)
     }
 
     /// Whether `target` is discoverable through `LevelEntityGetter`.

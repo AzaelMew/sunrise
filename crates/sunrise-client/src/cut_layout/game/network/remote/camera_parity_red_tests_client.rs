@@ -1948,8 +1948,8 @@ pub(in crate::game) fn run_review_followup_camera_parity_26_3() {
                 game.tick_fov(lp);
             }
             if let Some(k) = game.client.replicas.key_by_wire_i32(407) {
-                if let Some(m) = lp.common.lv.bodies.mobs.get_mut(k) {
-                    m.previous = sunrise_core::geometry::Vec3::new(0.0, 64.0, 0.0);
+                if let Some(pose) = game.client.replicas.live_pose_mut(k) {
+                    pose.old_pos = sunrise_core::geometry::Vec3::new(0.0, 64.0, 0.0);
                 }
                 let _ = game.client.replica_store.edit().set_position(
                     sunrise_sim::store::occupant::ClientOccupant(k),

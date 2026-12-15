@@ -267,9 +267,9 @@ pub(crate) mod tests {
         }
         edit.commit();
         let m = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
-        (m.previous_yaw, m.body_yaw) = (10.0, 20.0);
-        (m.head_yaw, m.previous_head_yaw) = (30.0, -170.5);
-        m.previous_head_pitch = 95.0;
+        (m.body_yaw, m.head_yaw) = (20.0, 30.0);
+        let pose = game.client.replicas.live_pose_mut(key).unwrap();
+        (pose.old_yaw, pose.old_head_yaw, pose.old_pitch) = (10.0, -170.5, 95.0);
     }
 
     /// `AbstractHorse::addPassenger` snaps the local player and its old look to the horse's view.
@@ -296,7 +296,7 @@ pub(crate) mod tests {
                     game.remote_set_passengers(lp, 8, vec![7]);
                     assert_eq!((lp.common.pl.yaw, lp.common.pl.pitch), (-170.5, 90.0));
                     assert_eq!(game.client.rope_rot_old, (-170.5, 90.0));
-                    let model = game.client.player_model.as_ref().unwrap();
+                    let model_old_pitch = game.client.player_model_old.as_ref().unwrap().pitch;
                     let local_pitch = game
                         .client
                         .replicas
@@ -304,7 +304,7 @@ pub(crate) mod tests {
                         .and_then(|(k, _)| game.client.replica_store.view().base(k))
                         .unwrap()
                         .pitch;
-                    assert_eq!((model.previous_head_pitch, local_pitch), (90.0, 90.0));
+                    assert_eq!((model_old_pitch, local_pitch), (90.0, 90.0));
                     // A second list snaps again, to the view the horse reports now.
                     let mount_key = key_of(game, 8);
                     let mount_yaw = game
@@ -319,9 +319,15 @@ pub(crate) mod tests {
                         actor.set_rotation(mount_yaw, -40.0);
                     }
                     edit.commit();
-                    let mount = lp.common.lv.bodies.mobs.get_mut(mount_key).unwrap();
-                    (mount.head_yaw, mount.previous_head_yaw) = (30.0, 30.0);
-                    mount.previous_head_pitch = -40.0;
+                    lp.common
+                        .lv
+                        .bodies
+                        .mobs
+                        .get_mut(mount_key)
+                        .unwrap()
+                        .head_yaw = 30.0;
+                    let pose = game.client.replicas.live_pose_mut(mount_key).unwrap();
+                    (pose.old_head_yaw, pose.old_pitch) = (30.0, -40.0);
                     (lp.common.pl.yaw, lp.common.pl.pitch) = (0.0, 25.0);
                     game.remote_set_passengers(lp, 8, vec![7]);
                     assert_eq!((lp.common.pl.yaw, lp.common.pl.pitch), (30.0, -40.0));
@@ -383,19 +389,22 @@ pub(crate) mod tests {
                         actor.set_rotation(rider_yaw, -40.0);
                     }
                     edit.commit();
-                    let rider = lp.common.lv.bodies.mobs.get_mut(rider_key).unwrap();
-                    rider.previous_head_pitch = -40.0;
+                    game.client
+                        .replicas
+                        .live_pose_mut(rider_key)
+                        .unwrap()
+                        .old_pitch = -40.0;
                     (lp.common.pl.yaw, lp.common.pl.pitch) = (0.0, 25.0);
                     game.remote_set_passengers(lp, 8, vec![7, 9, 10, 11, 12, 13]);
                     assert_eq!((lp.common.pl.yaw, lp.common.pl.pitch), (-170.5, 90.0));
-                    let rider = lp.common.lv.bodies.mobs.get(rider_key).unwrap();
+                    let rider = game.client.replicas.live_pose(rider_key).unwrap();
                     let rider_base = game.client.replica_store.view().base(rider_key).unwrap();
                     assert_eq!(
                         (
                             rider_base.yaw,
-                            rider.previous_yaw,
+                            rider.old_yaw,
                             rider_base.pitch,
-                            rider.previous_head_pitch
+                            rider.old_pitch
                         ),
                         (-170.5, -170.5, 90.0, 90.0)
                     );
@@ -604,27 +613,40 @@ pub(crate) mod tests {
                     let mount_key = key_of(game, 8);
                     let mount_base = game.client.replica_store.view().base(mount_key).unwrap();
                     assert_eq!((mount_base.yaw, mount_base.pitch), (60.0, 5.0));
-                    let mount = lp.common.lv.bodies.mobs.get_mut(mount_key).unwrap();
-                    (mount.head_yaw, mount.previous_head_yaw) = (60.0, 60.0);
+                    lp.common
+                        .lv
+                        .bodies
+                        .mobs
+                        .get_mut(mount_key)
+                        .unwrap()
+                        .head_yaw = 60.0;
+                    game.client
+                        .replicas
+                        .live_pose_mut(mount_key)
+                        .unwrap()
+                        .old_head_yaw = 60.0;
                     (lp.common.pl.yaw, lp.common.pl.pitch) = (0.0, 25.0);
                     game.remote_set_passengers(lp, 8, vec![7, 9]);
                     assert_eq!((lp.common.pl.yaw, lp.common.pl.pitch), (60.0, 5.0));
                     // `setOldRot` keeps a non-finite old pitch, so `absSnapRotationTo` keeps each rider's pitch.
-                    let mount = lp.common.lv.bodies.mobs.get_mut(mount_key).unwrap();
-                    mount.previous_head_pitch = f32::NAN;
+                    game.client
+                        .replicas
+                        .live_pose_mut(mount_key)
+                        .unwrap()
+                        .old_pitch = f32::NAN;
                     lp.common.pl.pitch = 25.0;
                     game.remote_set_passengers(lp, 8, vec![7, 9]);
                     assert_eq!((lp.common.pl.yaw, lp.common.pl.pitch), (60.0, 25.0));
                     assert_eq!(game.client.rope_rot_old, (60.0, 25.0));
                     let rider_key = key_of(game, 9);
-                    let rider = lp.common.lv.bodies.mobs.get(rider_key).unwrap();
+                    let rider = game.client.replicas.live_pose(rider_key).unwrap();
                     let rider_base = game.client.replica_store.view().base(rider_key).unwrap();
                     assert_eq!(
                         (
                             rider_base.yaw,
-                            rider.previous_yaw,
+                            rider.old_yaw,
                             rider_base.pitch,
-                            rider.previous_head_pitch
+                            rider.old_pitch
                         ),
                         (60.0, 60.0, 5.0, 5.0)
                     );

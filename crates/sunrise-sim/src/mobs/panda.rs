@@ -6,7 +6,7 @@
 //! (`MAIN_GENE_ID`, `HIDDEN_GENE_ID`); the rest is [`State`], whose `flags`,
 //! `unhappy`, `sneeze` and `eat` are the synched data a server sends.
 use super::{
-    EntityBase, Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobWorld, Species, Who,
+    EntityBase, Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobWorld, OldLiving, Species, Who,
     body_anim::Panda as Pose,
     finalize::{self, Attr},
     goals::{
@@ -582,13 +582,13 @@ pub fn pose(m: &Mob, partial: f32) -> Pose {
 }
 /// `PandaRenderer.setupRotations` after the common ones: the roll over, the
 /// sit up and the lie on its back, and a scared panda's shiver.
-pub fn rotations(m: &Mob, base: &EntityBase, partial: f32) -> glam::Mat4 {
+pub fn rotations(m: &Mob, base: &EntityBase, partial: f32, old: OldLiving) -> glam::Mat4 {
     use glam::{Mat4, Vec3};
     let Some(s) = get(m) else {
         return Mat4::IDENTITY;
     };
     let baby = m.is_baby();
-    let x_rot = m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * partial;
+    let x_rot = old.pitch + (base.pitch - old.pitch) * partial;
     let mut t = Mat4::IDENTITY;
     let translate = |y: f32| Mat4::from_translation(Vec3::new(0.0, y, 0.0));
     let tilt = |degrees: f32| Mat4::from_rotation_x(degrees * DEG_TO_RAD);

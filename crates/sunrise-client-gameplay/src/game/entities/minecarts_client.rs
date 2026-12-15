@@ -173,6 +173,16 @@ pub(in crate::game) fn accumulate_rotation(c: &mut Minecart, base: &EntityBase, 
         c.rotation_offset %= 360.0;
     }
 }
+/// `AbstractMinecart.tick`'s lava check on a client cart after its behaviour and fluid update: `isInLava` is false on the first tick, then `lavaIgnite` keeps the longer fire and clears the frost; leaving lava clears nothing.
+pub(in crate::game) fn ignite_in_lava(c: &mut Minecart, lava_height: f64) {
+    let first_tick = std::mem::replace(&mut c.first_tick, false);
+    if lava_height > 0.0 && !first_tick {
+        c.fire_ticks = c.fire_ticks.max(LAVA_IGNITE_TICKS);
+        c.ticks_frozen = 0;
+    }
+}
+/// `Entity.lavaIgnite`: `igniteForSeconds(15)`.
+const LAVA_IGNITE_TICKS: i32 = 300;
 /// `Minecart.positionRider`: double rotLerp, then round back to float.
 /// Only yaw follows; the player's pitch and manual look remain their own.
 pub(in crate::game) fn rotate_passenger(c: &mut Minecart, yaw: &mut f32) {
@@ -191,6 +201,31 @@ pub(in crate::game) fn rotate_passenger(c: &mut Minecart, yaw: &mut f32) {
 }
 
 impl ClientGame<'_> {
+    /// The lava check of a client cart's tick, scanned where the cart stands at the end of its move and never at frame time.
+    pub(in crate::game) fn tick_cart_lava(
+        &self,
+        lp: &mut crate::game::ClientTurn,
+        key: EntityKey,
+        at: Vec3,
+    ) {
+        let lv = &mut lp.common.lv;
+        let Some(c) = lv.bodies.carts.get_mut(key) else {
+            return;
+        };
+        let bounds = c.bounds_at(at);
+        let mut scratch_velocity = Vec3::ZERO;
+        let (_, lava, _) = sunrise_sim::entities::update_entity_fluids(
+            bounds,
+            at,
+            bounds.max_position().y,
+            &mut scratch_velocity,
+            &lv.world,
+            &self.common.res.motion().fluids,
+            &self.common.loop_context,
+        );
+        ignite_in_lava(c, lava);
+    }
+
     pub(in crate::game) fn client_cart_rail_direction(
         &self,
         lp: &crate::game::ClientTurn,
@@ -901,3 +936,39 @@ use sunrise_gameplay_common::game::cart_rails::CartRailsGameExt1 as _;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::minecarts::MinecartRailGameExt as _;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cart() -> Minecart {
+        let mut cart = Minecart::new(CartKind::Rideable, Vec3::ZERO);
+        cart.first_tick = false;
+        cart
+    }
+
+    #[test]
+    fn minecart_lava_is_client_local() {
+        let mut first = Minecart::new(CartKind::Rideable, Vec3::ZERO);
+        ignite_in_lava(&mut first, 0.5);
+        assert_eq!(first.fire_ticks, 0, "isInLava is false on the first tick");
+        assert!(!first.first_tick);
+
+        let mut cart = cart();
+        ignite_in_lava(&mut cart, 0.0);
+        assert_eq!(cart.fire_ticks, 0, "no lava, no fire");
+        cart.ticks_frozen = 40;
+        ignite_in_lava(&mut cart, 0.0);
+        assert_eq!(cart.fire_ticks, 0, "frozen ticks alone never ignite");
+        assert_eq!(cart.ticks_frozen, 40);
+
+        ignite_in_lava(&mut cart, 0.5);
+        assert_eq!((cart.fire_ticks, cart.ticks_frozen), (300, 0));
+        ignite_in_lava(&mut cart, 0.0);
+        assert_eq!(cart.fire_ticks, 300, "leaving lava clears nothing");
+
+        cart.fire_ticks = 1000;
+        ignite_in_lava(&mut cart, 0.5);
+        assert_eq!(cart.fire_ticks, 1000, "the longer fire wins");
+    }
+}

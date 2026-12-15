@@ -25,8 +25,9 @@ fn husk(types: &crate::mobs::MobTypes, no_ai: bool, chest_damage: Option<u32>) -
 fn tick_once(m: &mut TestMob, w: &MobWorld) {
     let mut fixture = crate::health::TestLevel::new(2).with_items(crate::items::Items::empty());
     let mut events = Vec::new();
+    let old_pos = m.server_old().pos;
     assert!(
-        tick(&mut m.turn(), w, &mut fixture.level(), &mut events),
+        tick(&mut m.turn(), old_pos, w, &mut fixture.level(), &mut events),
         "still in the level"
     );
 }
@@ -187,8 +188,10 @@ fn a_glider_wears_on_the_twentieth_and_fortieth_glide_ticks() {
             let mut worn_at = Vec::new();
             for t in 1..=40 {
                 let mut events = Vec::new();
+                let old_pos = m.server_old().pos;
                 assert!(tick(
                     &mut m.turn(),
+                    old_pos,
                     w,
                     &mut crate::health::TestLevel::new(2)
                         .with_items(crate::items::Items::empty())
@@ -335,8 +338,10 @@ fn a_gliding_mob_posts_elytra_glide_on_every_tenth_glide_tick() {
             let mut glided_at = Vec::new();
             for t in 1..=40 {
                 let mut events = Vec::new();
+                let old_pos = m.server_old().pos;
                 assert!(tick(
                     &mut m.turn(),
+                    old_pos,
                     w,
                     &mut crate::health::TestLevel::new(2)
                         .with_items(crate::items::Items::empty())

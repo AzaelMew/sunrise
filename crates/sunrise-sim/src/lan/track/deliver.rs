@@ -131,6 +131,7 @@ pub fn encode_output_for_caps(output: &TrackOutput, caps: ViewerCaps) -> SmallVe
                 .encode(),
             );
         }
+        TrackOutput::FrameMapTick { .. } => {}
         TrackOutput::Broadcast { packet, .. } => match packet {
             Clientbound::SetEntityData(data) if !caps.sunrise_mod_particles => {
                 let entries: Vec<DataEntry> = data

@@ -1625,6 +1625,7 @@ fn humanoid_arm_pose_mod_reads_mob_state_and_changes_the_model() {
     }
     fn arms(
         read: sunrise_sim::mobs::MobRead<'_>,
+        old: sunrise_sim::mobs::OldLiving,
         models: &sunrise_client::mobs_render::ClientMobModels,
     ) -> [[f32; 9]; 2] {
         let mut poses = Poses::new(models.model(&read.mob.kind.id).unwrap());
@@ -1632,7 +1633,7 @@ fn humanoid_arm_pose_mod_reads_mob_state_and_changes_the_model() {
             read.mob,
             read.base,
             read.synced,
-            &anim::state(read.mob, read.base, read.synced, None, false, 0.0),
+            &anim::state(read.mob, read.base, read.synced, None, false, 0.0, old),
             &mut poses,
             &HashMap::new(),
         );
@@ -1731,6 +1732,7 @@ fn humanoid_arm_pose_mod_reads_mob_state_and_changes_the_model() {
                                 k,
                             )
                             .unwrap(),
+                            game.client.replicas.old_living(k).unwrap(),
                             models,
                         )
                     })
@@ -1749,6 +1751,7 @@ fn humanoid_arm_pose_mod_reads_mob_state_and_changes_the_model() {
                                     k,
                                 )
                                 .unwrap(),
+                                game.client.replicas.old_living(k).unwrap(),
                                 models,
                             )
                         })
@@ -1781,6 +1784,7 @@ fn humanoid_arm_pose_mod_reads_mob_state_and_changes_the_model() {
                                 keys[0],
                             )
                             .unwrap(),
+                            game.client.replicas.old_living(keys[0]).unwrap(),
                             models,
                         );
                         assert!((posed[1][3] + std::f32::consts::PI).abs() < 1e-6);
@@ -1792,7 +1796,8 @@ fn humanoid_arm_pose_mod_reads_mob_state_and_changes_the_model() {
                                 k,
                             )
                             .unwrap();
-                            assert_eq!(arms(read, models), *expected);
+                            let old = game.client.replicas.old_living(k).unwrap();
+                            assert_eq!(arms(read, old, models), *expected);
                         }
                     }
                     let empty = Mob::new(
@@ -1827,6 +1832,7 @@ fn humanoid_arm_pose_mod_reads_mob_state_and_changes_the_model() {
                                 k,
                             )
                             .unwrap(),
+                            game.client.replicas.old_living(k).unwrap(),
                             models,
                         )
                     })

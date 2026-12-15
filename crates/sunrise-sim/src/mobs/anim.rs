@@ -1,7 +1,7 @@
 //! Model animation: ports of each vanilla `EntityModel.setupAnim` family
 //! (quadrupeds, humanoids, creepers, spiders, chickens...) applied to a map of
 //! part poses before the model is drawn.
-use super::{Mob, MobSyncedRef, keyframes::AnimationState, living::wrap};
+use super::{Mob, MobSyncedRef, OldLiving, keyframes::AnimationState, living::wrap};
 use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::store::base::EntityBase;
 use mod_api::HumanoidPart;
@@ -608,6 +608,8 @@ pub struct State<'a> {
     pub vehicle: Option<u32>,
     /// `Entity.isVehicle`: a player or a mob rides it.
     pub ridden: bool,
+    /// The mob's previous-tick pose the frame interpolates from.
+    pub old: OldLiving,
 }
 
 impl State<'static> {
@@ -661,13 +663,13 @@ pub fn walk_position(m: &Mob, alpha: f32) -> f32 {
 /// `LivingEntityRenderer.extractRenderState`'s `bodyRot` (`solveBodyRot`):
 /// the rider of a living vehicle is drawn from the vehicle's body and its own
 /// head, any other mob from its own body.
-pub fn body_rot(m: &Mob, vehicle: Option<u32>, alpha: f32) -> f32 {
+pub fn body_rot(m: &Mob, vehicle: Option<u32>, alpha: f32, old: OldLiving) -> f32 {
     match m.extra.vehicle_body.filter(|v| vehicle == Some(v.0)) {
         Some((_, before, now)) => {
-            let head = m.previous_head_yaw + wrap(m.head_yaw - m.previous_head_yaw) * alpha;
+            let head = old.head_yaw + wrap(m.head_yaw - old.head_yaw) * alpha;
             super::riders::solve_body_rot(head, before + wrap(now - before) * alpha)
         }
-        None => m.previous_body_yaw + wrap(m.body_yaw - m.previous_body_yaw) * alpha,
+        None => old.body_yaw + wrap(m.body_yaw - old.body_yaw) * alpha,
     }
 }
 pub fn state(
@@ -677,9 +679,10 @@ pub fn state(
     vehicle: Option<u32>,
     ridden: bool,
     alpha: f32,
+    old: OldLiving,
 ) -> State<'static> {
-    let body = body_rot(m, vehicle, alpha);
-    let head = m.previous_head_yaw + wrap(m.head_yaw - m.previous_head_yaw) * alpha;
+    let body = body_rot(m, vehicle, alpha, old);
+    let head = old.head_yaw + wrap(m.head_yaw - old.head_yaw) * alpha;
     let mut swing = m.anim.attack_anim - m.anim.attack_anim_o;
     if swing < 0.0 {
         swing += 1.0;
@@ -700,7 +703,7 @@ pub fn state(
         },
         age: base.tick_count as f32 + alpha,
         y_rot: wrap(head - body),
-        x_rot: m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * alpha,
+        x_rot: old.pitch + (base.pitch - old.pitch) * alpha,
         swing,
         baby: m.is_baby(),
         partial: alpha,
@@ -708,6 +711,7 @@ pub fn state(
         data: None,
         vehicle,
         ridden,
+        old,
     }
 }
 fn head(p: &mut Poses, s: &State) {
@@ -1611,6 +1615,16 @@ mod flight_pose_tests {
     use std::sync::Arc;
     use sunrise_core::geometry::Vec3;
 
+    fn at_rest() -> OldLiving {
+        OldLiving {
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            head_yaw: 0.0,
+            body_yaw: 0.0,
+        }
+    }
+
     #[test]
     fn spectators_show_only_the_head_and_its_hat() {
         let mut p = Poses {
@@ -1729,6 +1743,7 @@ mod flight_pose_tests {
             data: None,
             vehicle: None,
             ridden: false,
+            old: at_rest(),
         };
         let mut poses = Poses {
             map: [
@@ -1788,6 +1803,7 @@ mod flight_pose_tests {
             data: None,
             vehicle: None,
             ridden: false,
+            old: at_rest(),
         };
         let make = || Poses {
             map: [
@@ -1838,6 +1854,7 @@ mod flight_pose_tests {
             data: None,
             vehicle: None,
             ridden: false,
+            old: at_rest(),
         };
         let make = || Poses {
             map: ["head", "right_arm", "left_arm", "right_leg", "left_leg"]
@@ -1946,6 +1963,7 @@ mod flight_pose_tests {
             data: None,
             vehicle: None,
             ridden: false,
+            old: at_rest(),
         };
         let mut p = Poses {
             map: ["head", "right_arm", "left_arm"]
@@ -2015,6 +2033,7 @@ mod flight_pose_tests {
             data: None,
             vehicle: None,
             ridden: false,
+            old: at_rest(),
         };
         let make = || Poses {
             map: ["head", "right_arm", "left_arm"]
@@ -2104,6 +2123,7 @@ mod flight_pose_tests {
             data: None,
             vehicle: None,
             ridden: false,
+            old: at_rest(),
         };
         let make = || Poses {
             map: ["head", "right_arm", "left_arm", "right_leg", "left_leg"]
@@ -2174,6 +2194,7 @@ mod flight_pose_tests {
             data: None,
             vehicle: None,
             ridden: false,
+            old: at_rest(),
         };
         for (anim, pose, expected) in [
             (Anim::Zombie, ArmPose::ThrowTrident, -PI),
@@ -2274,7 +2295,15 @@ mod flight_pose_tests {
                     mob.synced.set_left_handed(left);
                     mob.extra.using_item = i32::from(using);
                     mob.synced.set_crouching(crouching);
-                    let state = state(&mob, &mob.base, mob.synced.read(), None, false, 0.5);
+                    let state = state(
+                        &mob,
+                        &mob.base,
+                        mob.synced.read(),
+                        None,
+                        false,
+                        0.5,
+                        mob.server_old(),
+                    );
                     let observed =
                         state.observed(&mob.mob, &mob.base, mob.synced.read(), Some(&observer));
                     for _ in 0..2 {
@@ -2328,12 +2357,16 @@ mod flight_pose_tests {
         ] {
             let mut mob = player();
             Arc::make_mut(&mut mob.kind).anim = animation;
-            let state = state(&mob, &mob.base, mob.synced.read(), None, false, 0.5).observed(
-                &mob.mob,
+            let state = state(
+                &mob,
                 &mob.base,
                 mob.synced.read(),
-                Some(&observer),
-            );
+                None,
+                false,
+                0.5,
+                mob.server_old(),
+            )
+            .observed(&mob.mob, &mob.base, mob.synced.read(), Some(&observer));
             let before = observer.0.get();
             setup(
                 &mob.mob,
@@ -2369,12 +2402,16 @@ mod flight_pose_tests {
         mob.extra.swim.old = 1.0;
         mob.extra.swim.amount = 1.0;
         mob.extra.swim.visually = true;
-        let state = state(&mob, &mob.base, mob.synced.read(), None, false, 0.5).observed(
-            &mob.mob,
+        let state = state(
+            &mob,
             &mob.base,
             mob.synced.read(),
-            Some(&listener),
-        );
+            None,
+            false,
+            0.5,
+            mob.server_old(),
+        )
+        .observed(&mob.mob, &mob.base, mob.synced.read(), Some(&listener));
         let mut poses = Poses::default();
         poses.map.insert(
             key("head"),
@@ -2432,6 +2469,7 @@ mod flight_pose_tests {
                 data: None,
                 vehicle: None,
                 ridden: false,
+                old: at_rest(),
             };
             setup(
                 &m.mob,

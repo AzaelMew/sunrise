@@ -2859,10 +2859,15 @@ fn a_general_entitys_base_state_round_trips_through_its_handle_and_record() {
 #[test]
 #[ignore = "daily"]
 fn a_general_rows_silent_and_no_gravity_are_tracked_to_clients() {
+    use sunrise_gameplay::game::server_side::lan_particles::tests::test_hub;
     use sunrise_protocol::entity_data::{Value, serializer};
+    use sunrise_sim::lan::entity::TrackSource as _;
+    use sunrise_sim::lan::track::{TrackKey, TrackTag};
     with_types(|game| {
         game.with_turn(|game, lp| {
             fixture_resident_column(&mut lp.common.lv.world, (0, 0));
+            let (hub, _, _) = test_hub("GeneralSync", Vec::new(), None);
+            game.install_test_hub(lp, hub);
             let mut tag = record_tag("mymod:robot", [1, 2, 3, 4], b"", Vec::new());
             if let Tag::Compound(map) = &mut tag {
                 map.insert("Silent".into(), Tag::Byte(1));
@@ -2870,20 +2875,28 @@ fn a_general_rows_silent_and_no_gravity_are_tracked_to_clients() {
             }
             game.load_listed(lp, "mymod:robot", None, None, tag)
                 .unwrap();
-            let mut states = sunrise_sim::lan::entity::States::default();
-            game.lan_general_states(lp, &mut states, 0);
-            let [state] = states.as_slice() else {
+            let id = lp
+                .common
+                .lv
+                .store
+                .iter_live_bases()
+                .map(|(_, base)| base.id.get())
+                .collect::<Vec<_>>();
+            let [id] = id.as_slice() else {
                 panic!("one row tracked");
             };
+            let row = TrackKey::Entity(TrackTag { id: *id });
+            let dirty_meta = game
+                .with_lan_live(lp, |live, _| live.drain_dirty(row).data)
+                .expect("a hub at rest");
             for index in [4, 5] {
                 assert!(
-                    state
-                        .dirty_meta
+                    dirty_meta
                         .iter()
                         .any(|entry| entry.to_wire()
                             == (index, serializer::BOOLEAN, Value::Bool(true))),
                     "{index}: {:?}",
-                    state.dirty_meta
+                    dirty_meta
                 );
             }
         })

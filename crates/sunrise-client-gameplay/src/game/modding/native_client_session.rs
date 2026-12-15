@@ -150,8 +150,8 @@ impl crate::game::ClientGame<'_> {
         self.client.rope_rot_old.1 += turned_pitch;
         lp.common.pl.yaw = yaw;
         lp.common.pl.pitch = pitch;
-        if let Some(model) = self.client.player_model.as_mut() {
-            model.previous_head_pitch += turned_pitch;
+        if let Some(old) = self.client.player_model_old.as_mut() {
+            old.pitch += turned_pitch;
         }
         if let Some((local, _)) = self.client.replicas.local() {
             let mut edit = self.client.replica_store.edit();

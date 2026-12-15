@@ -1465,6 +1465,14 @@ mod tests {
         fn mob_tables(&self) -> crate::mobs_render::ClientMobRender<'_> {
             self.render
         }
+        fn render_offset(
+            &self,
+            m: &super::super::Mob,
+            base: &sunrise_sim::store::base::EntityBase,
+            alpha: f32,
+        ) -> glam::DVec3 {
+            super::super::render::RenderDataSource::render_offset(&self.render, m, base, alpha)
+        }
         fn equipment_layers(
             &self,
             mob: &super::super::Mob,
@@ -1512,6 +1520,7 @@ mod tests {
         super::super::render::render(
             mob,
             &base,
+            mob.server_old(),
             synced.read(),
             0.0,
             glam::DVec3::ZERO,

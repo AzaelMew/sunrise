@@ -322,7 +322,7 @@ fn joined_server_and_client_sync_dropped_item_fire_ignition_and_extinguish() {
         entity_data::{Value, serializer},
         packets::play::Clientbound,
     };
-    use sunrise_sim::lan::entity::{Entities, Riding, States, Tracker, Viewer};
+    use sunrise_sim::lan::entity::{Entities, Tracker, Viewer};
 
     let root = crate::prepared_test_root::prepared_root(&[
         sunrise_core::prepared_test_support::STREAMING_INPUTS,
@@ -379,17 +379,14 @@ fn joined_server_and_client_sync_dropped_item_fire_ignition_and_extinguish() {
                 let mut level = Entities::default();
                 let mut tracker = Tracker::default();
                 let chunks = [(0, 0)].into_iter().collect();
-                let riding = Riding::default();
                 let sync_once = |server: &mut ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
                                  client: &mut ClientGame<'_>,
                                  lp2: &mut sunrise_client_gameplay::game::ClientTurn,
                                  level: &mut Entities,
                                  tracker: &mut Tracker|
                  -> Vec<Clientbound> {
-                    let mut rows = States::default();
-                    server.lan_entities(lp, &mut rows, false, 0);
                     let mut raw = Vec::new();
-                    let sync = server.server.lan.as_ref().unwrap().hub.sync_data();
+                    let sync = server.server.lan.as_ref().unwrap().hub.sync().clone();
                     let mut viewers = [Viewer {
                         entity_id: 12,
                         spectator: false,
@@ -406,12 +403,17 @@ fn joined_server_and_client_sync_dropped_item_fire_ignition_and_extinguish() {
                         tracker,
                         out: &mut raw,
                     }];
-                    level.tick(rows.as_slice(), &riding, &mut viewers, None, |kind, custom| {
-                        let name = custom.or_else(|| {
-                            sunrise_sim::store::classes_generated::kind_spec(kind).map(|s| s.id)
-                        })?;
-                        sync.id("minecraft:entity_type", name)
-                    });
+                    server
+                        .with_lan_live(lp, |live, keys| {
+                            level.tick(keys, live, &mut viewers, None, |kind, custom| {
+                                let name = custom.or_else(|| {
+                                    sunrise_sim::store::classes_generated::kind_spec(kind)
+                                        .map(|s| s.id)
+                                })?;
+                                sync.id("minecraft:entity_type", name)
+                            });
+                        })
+                        .unwrap();
                     let mut packets = Vec::with_capacity(raw.len());
                     for body in raw {
                         let mut reader = Reader::new(&body);

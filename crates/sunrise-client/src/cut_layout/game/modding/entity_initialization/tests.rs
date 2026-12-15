@@ -562,7 +562,7 @@ fn server_players_initialize_on_join_and_new_respawn_but_not_rebind() {
                     .hub
                     .guests
                     .update_all(|guest| guest.placed = false);
-                game.lan_guest_joined(lp, 12, &[], [0.5, 64.0, 0.5], None);
+                game.lan_guest_joined(lp, 12, [0.5, 64.0, 0.5], None);
                 assert_eq!(
                     value_key.get(
                         &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
@@ -843,7 +843,7 @@ fn player_construction_precedes_disk_load_and_clone() {
                         .unwrap()
                         .hub
                         .update_guest(12, |guest| guest.placed = false);
-                    game.lan_guest_joined(lp, 12, &[], [0.5, 64.0, 0.5], None);
+                    game.lan_guest_joined(lp, 12, [0.5, 64.0, 0.5], None);
                     assert_eq!(
                         notices.lock().unwrap().as_slice(),
                         &[Notice::Constructed, Notice::Loaded]

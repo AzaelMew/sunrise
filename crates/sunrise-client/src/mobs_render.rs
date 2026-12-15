@@ -26,7 +26,7 @@ fn culls_back_faces(key: &str) -> bool {
 /// Client-only visuals removed from `mobs::MobType`, keyed by `MobType.id` inside `ClientMobModels`.
 #[derive(Clone, Debug)]
 pub struct ClientMobVisuals {
-    /// Resolved content renderer shadow; `None` uses the built-in shadow table (`shadows::shadow_params`).
+    /// Resolved content renderer shadow; `None` uses the built-in renderer table (`shadows::renderer_shadow`).
     pub shadow: Option<(f32, f32)>,
     pub model: Arc<Part>,
     /// Every baked layer of this entity's models keyed by `model#layer`
@@ -227,6 +227,10 @@ impl render::RenderDataSource for ClientMobRender<'_> {
     fn mob_tables(&self) -> ClientMobRender<'_> {
         *self
     }
+    /// A draw outside the world frame (GUI, spawner) samples its own offset; it has no frame to share it with.
+    fn render_offset(&self, m: &Mob, base: &EntityBase, alpha: f32) -> glam::DVec3 {
+        render::sample_render_offset(m, base, alpha)
+    }
 }
 
 /// Model geometry for a mob, posed for its animation state, as camera-relative
@@ -234,17 +238,19 @@ impl render::RenderDataSource for ClientMobRender<'_> {
 pub fn render_single_mob(
     mob: &Mob,
     base: &EntityBase,
+    old: sunrise_sim::mobs::OldLiving,
     synced: MobSyncedRef<'_>,
     riding: render::Riding,
     models: &ClientMobModels,
     alpha: f32,
     camera: glam::DVec3,
+    offset: glam::DVec3,
     uv: [f32; 4],
     light: u32,
     out: &mut Vec<Vertex>,
 ) {
     render::render_single(
-        mob, base, synced, riding, models, alpha, camera, uv, light, out,
+        mob, base, old, synced, riding, models, alpha, camera, offset, uv, light, out,
     );
 }
 

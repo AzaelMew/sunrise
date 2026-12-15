@@ -192,8 +192,22 @@ fn a_zombie_out_of_powder_snow_since_last_tick_does_not_burn_yet() {
                         let mut was = m.clone();
                         was.in_powder_snow = true;
                         let mut level = crate::health::TestLevel::new(0);
-                        tick(&mut m.turn(), &day, &mut level.level(), &mut Vec::new());
-                        tick(&mut was.turn(), &day, &mut level.level(), &mut Vec::new());
+                        let old_pos = m.server_old().pos;
+                        tick(
+                            &mut m.turn(),
+                            old_pos,
+                            &day,
+                            &mut level.level(),
+                            &mut Vec::new(),
+                        );
+                        let old_pos = was.server_old().pos;
+                        tick(
+                            &mut was.turn(),
+                            old_pos,
+                            &day,
+                            &mut level.level(),
+                            &mut Vec::new(),
+                        );
                         assert!(
                             was.base.fire_ticks <= 0,
                             "no_ai {no_ai}, seed {seed}: was in powder snow"

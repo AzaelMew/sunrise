@@ -1229,12 +1229,14 @@ impl crate::game::ServerGame<'_> {
         sunrise_sim::mobs::living::teleports::snap_to(child, child_base, live_base.position());
         child_base.yaw = 0.0;
         child_base.pitch = 0.0;
-        child.previous_yaw = 0.0;
         child.body_yaw = 0.0;
-        child.previous_body_yaw = 0.0;
         child.head_yaw = 0.0;
-        child.previous_head_yaw = 0.0;
-        child.previous_head_pitch = 0.0;
+        let mut old = child.server_old();
+        old.yaw = 0.0;
+        old.body_yaw = 0.0;
+        old.head_yaw = 0.0;
+        old.pitch = 0.0;
+        child.set_server_old(old);
         if !fox {
             self.finalize_breeding(
                 lp,
@@ -1523,7 +1525,7 @@ impl crate::game::ServerGame<'_> {
             at,
             sunrise_sim::store::base::DEFAULT_MAX_AIR,
         );
-        base.yaw = mob.previous_yaw;
+        base.yaw = mob.server_old().yaw;
         let synced = MobSyncedWork::for_mob(&mob, None);
         Some(NewMob {
             base,
@@ -7665,8 +7667,10 @@ impl crate::game::ServerGame<'_> {
                 }
                 let lv = &mut lp.common.lv;
                 if let (Some(m), Some(base)) = (lv.bodies.mobs.get_mut(key), lv.store.base(key)) {
-                    m.previous_yaw = base.yaw;
-                    m.previous_head_pitch = base.pitch;
+                    let mut old = m.server_old();
+                    old.yaw = base.yaw;
+                    old.pitch = base.pitch;
+                    m.set_server_old(old);
                 }
             }
             game.server_play_sound("minecraft:entity.player.teleport", target, 1.0, 1.0);
@@ -7761,7 +7765,9 @@ impl crate::game::ServerGame<'_> {
         let mut mob = self.create_mob_reason(lp, kind, at, false, site, rotation.map(|r| r[0]))?;
         mob.base.velocity = velocity;
         if let Some([_, pitch]) = rotation {
-            mob.mob.previous_head_pitch = pitch;
+            let mut old = mob.mob.server_old();
+            old.pitch = pitch;
+            mob.mob.set_server_old(old);
             mob.base.pitch = pitch;
         }
         self.insert_spawned_mob(lp, mob)

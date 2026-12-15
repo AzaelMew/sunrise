@@ -39,12 +39,14 @@ fn flight_effects_reset_accumulated_fall_distance_even_without_ai() {
                             mob.add_effect(&mut mob_synced, effect, 100, 0);
                         }
                         let mut test_level = crate::health::TestLevel::new(0);
+                        let old_pos = mob.server_old().pos;
                         assert!(tick(
                             &mut MobTurn {
                                 mob: &mut mob,
                                 base: &mut mob_base,
                                 synced: &mut mob_synced,
                             },
+                            old_pos,
                             world,
                             &mut test_level.level(),
                             &mut Vec::new()

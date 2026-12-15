@@ -173,7 +173,7 @@ fn fox_pick_up(level: &mut impl MobLevel, fox: EntityKey, item_key: EntityKey) {
         .map(|m| {
             (
                 finalize::item_stack(m, Slot::MainHand.index()),
-                m.view_vector(),
+                m.view_vector(m.server_old()),
             )
         })
         .unwrap_or_default();

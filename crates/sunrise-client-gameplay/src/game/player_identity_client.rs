@@ -6,6 +6,7 @@ impl ClientGame<'_> {
         self.side_remove_local_player_body(lp);
         self.client.player_model = None;
         self.client.player_model_synced = None;
+        self.client.player_model_old = None;
     }
 }
 

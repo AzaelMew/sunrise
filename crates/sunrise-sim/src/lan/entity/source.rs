@@ -1,17 +1,51 @@
-use super::{EntityState, RidingLookup};
+use super::RidingLookup;
 use crate::lan::player_record::PlayerBody;
 use crate::lan::track::{DataEntry, General, PairingInputs, TrackKey};
-use crate::store::entity_store::SyncBits;
+use crate::store::{entity_store::SyncBits, key::EntityKey};
 use mod_api::EntityTypeKey;
-use smallvec::SmallVec;
+use sunrise_protocol::packets::play::{AttributeSnapshot, MinecartStep};
 
 pub type RowKey = TrackKey<PlayerBody>;
 
+/// What one scheduled K9 pass may do with a level's tracked rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackPhase {
+    /// The level's one scheduled `ChunkMap.tick`: pairing, unpairing and exactly one `sendChanges` per eligible row.
+    Scheduled,
+    /// The scheduled pass already ran this tick: only pairing, unpairing and retirement from live state.
+    AlreadySent,
+    /// A paused or view-only refresh: only pairing, unpairing and retirement from live state.
+    VisibilityOnly,
+}
+
+impl TrackPhase {
+    pub const fn sends_changes(self) -> bool {
+        matches!(self, Self::Scheduled)
+    }
+}
+
+/// `PersistentEntitySectionManager`'s accessibility of the section at `Entity.position`: its column is loaded in `chunks`.
+pub fn entity_section_accessible(
+    chunks: &sunrise_level::chunk_map::ChunkMap,
+    [x, _, z]: [f64; 3],
+) -> bool {
+    x.is_finite()
+        && z.is_finite()
+        && chunks.contains_key(&(
+            sunrise_core::mth::floor(x) >> 4,
+            sunrise_core::mth::floor(z) >> 4,
+        ))
+}
+
+/// One tracked row's live facts as `ServerEntity.sendChanges` reads them, re-read after every `before_sync`.
 #[derive(Clone, Copy, Debug)]
 pub struct TrackFacts {
     pub id: i32,
     pub kind: EntityTypeKey,
+    /// `Entity.trackingPosition`: the delta codec's base and every sent position.
     pub position: [f64; 3],
+    /// `Entity.position`: the section, chunk and range a row is tracked by, and a new-behaviour cart's codec base.
+    pub entity_position: [f64; 3],
     pub velocity: [f64; 3],
     pub yaw: f32,
     pub pitch: f32,
@@ -41,83 +75,353 @@ pub struct TrackIdentity<'a> {
     pub general: Option<General>,
 }
 
+/// What one `sendDirtyEntityData` consumed: packed dirty slots in slot order and the pending attribute set.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DirtyBatch {
+    pub data: Vec<DataEntry>,
+    pub attributes: Vec<AttributeSnapshot>,
+}
+
+/// The live world a K9 pass reads and drains, by validated row key; a missing row is a lifecycle violation, never zeroed facts.
 pub trait TrackSource {
+    /// The live store entity `k` resolves to now (directory occupant); None for players and non-store rows.
+    fn admitted_key(&self, k: RowKey) -> Option<EntityKey>;
     fn identity(&self, k: RowKey) -> TrackIdentity<'_>;
     fn facts(&self, k: RowKey) -> TrackFacts;
+    /// `LivingEntity.updateDirtyEffects` before pairing and before each eligible `sendChanges`.
+    fn before_sync(&mut self, k: RowKey);
+    /// `SynchedEntityData.isDirty`: attribute dirt alone does not count.
+    fn meta_dirty(&self, k: RowKey) -> bool;
+    /// Replaces `out` with the non-default synched values now (`getNonDefaultValues`).
     fn non_default(&self, k: RowKey, out: &mut Vec<DataEntry>);
+    /// Fills the live pairing inputs (`add.data`, attributes, equipment, passengers, vehicle, leash holder) into `out`.
     fn pairing_live(&self, k: RowKey, out: &mut PairingInputs);
+    /// `packDirty` clearing only the consumed slot latches, then the pending attributes it consumed.
+    fn drain_dirty(&mut self, k: RowKey) -> DirtyBatch;
+    /// Moves `NewMinecartBehavior.lerpSteps` into `out` and clears them.
+    fn take_cart_steps(&mut self, k: RowKey, out: &mut Vec<MinecartStep>);
+    /// Clears exactly `bits` of the row's sync requests.
+    fn ack_sync(&mut self, k: RowKey, bits: SyncBits);
+    fn riding(&self) -> &dyn RidingLookup;
 }
 
-pub(in crate::lan) struct StateSource<'a> {
-    pub state: &'a EntityState,
-    pub riding: &'a dyn RidingLookup,
-}
+#[cfg(any(test, feature = "test-support"))]
+pub use fixture::{FixtureRow, TrackFixture};
 
-impl TrackSource for StateSource<'_> {
-    fn identity(&self, k: RowKey) -> TrackIdentity<'_> {
-        debug_assert_eq!(k.id(), self.state.id as u32);
-        TrackIdentity {
-            uuid: self.state.uuid,
-            custom_kind: self.state.custom_kind.as_deref(),
-            general: self.state.general,
+#[cfg(any(test, feature = "test-support"))]
+mod fixture {
+    use super::*;
+    use crate::lan::entity::Riding;
+    use crate::lan::track::TrackTag;
+    use smallvec::SmallVec;
+    use sunrise_protocol::item::Stack;
+
+    /// One fixture entity: live facts, pending dirt and the live pairing payload a test controls.
+    #[derive(Clone, Debug)]
+    pub struct FixtureRow {
+        pub id: i32,
+        pub uuid: u128,
+        pub kind: EntityTypeKey,
+        pub entity_key: Option<EntityKey>,
+        pub custom_kind: Option<String>,
+        pub general: Option<General>,
+        pub position: [f64; 3],
+        /// `Entity.position` where it differs from the tracking `position` (a painting's anchor).
+        pub physical: Option<[f64; 3]>,
+        pub velocity: [f64; 3],
+        pub yaw: f32,
+        pub pitch: f32,
+        pub head_yaw: f32,
+        pub data: i32,
+        pub on_ground: bool,
+        pub vertical_collision: bool,
+        pub horizontal_collision: bool,
+        pub precise: bool,
+        pub sync_when_precise: bool,
+        pub stepped: bool,
+        pub fall_flying: bool,
+        pub acceleration: Option<f64>,
+        pub leash: Option<i32>,
+        pub sync: SyncBits,
+        pub in_ticking_range: bool,
+        pub spectator: bool,
+        pub watching: bool,
+        pub hidden: Option<u8>,
+        pub cart_steps: Option<Vec<MinecartStep>>,
+        pub dirty_data: Vec<DataEntry>,
+        pub dirty_attributes: Vec<AttributeSnapshot>,
+        pub non_default: Vec<DataEntry>,
+        pub effects_on_sync: Vec<DataEntry>,
+        pub equipment: Vec<(u8, Option<Stack>)>,
+        pub attributes: Vec<AttributeSnapshot>,
+        /// How many times the tracker read this row's facts.
+        pub facts_reads: std::cell::Cell<u32>,
+        pub before_sync_calls: u32,
+        pub drains: u32,
+        pub cart_takes: u32,
+        pub acked: SyncBits,
+    }
+
+    impl FixtureRow {
+        pub fn new(id: i32, uuid: u128, kind: EntityTypeKey) -> Self {
+            Self {
+                id,
+                uuid,
+                kind,
+                entity_key: None,
+                custom_kind: None,
+                general: None,
+                position: [0.0; 3],
+                physical: None,
+                velocity: [0.0; 3],
+                yaw: 0.0,
+                pitch: 0.0,
+                head_yaw: 0.0,
+                data: 0,
+                on_ground: false,
+                vertical_collision: false,
+                horizontal_collision: false,
+                precise: false,
+                sync_when_precise: false,
+                stepped: false,
+                fall_flying: false,
+                acceleration: None,
+                leash: None,
+                sync: SyncBits::EMPTY,
+                in_ticking_range: true,
+                spectator: false,
+                watching: false,
+                hidden: None,
+                cart_steps: None,
+                dirty_data: Vec::new(),
+                dirty_attributes: Vec::new(),
+                non_default: Vec::new(),
+                effects_on_sync: Vec::new(),
+                equipment: Vec::new(),
+                attributes: Vec::new(),
+                facts_reads: std::cell::Cell::new(0),
+                before_sync_calls: 0,
+                drains: 0,
+                cart_takes: 0,
+                acked: SyncBits::EMPTY,
+            }
+        }
+
+        pub fn at(mut self, position: [f64; 3]) -> Self {
+            self.position = position;
+            self
+        }
+
+        pub fn moving(mut self, velocity: [f64; 3]) -> Self {
+            self.velocity = velocity;
+            self
+        }
+
+        pub fn custom(mut self, custom_kind: &str, general: Option<General>) -> Self {
+            self.custom_kind = Some(custom_kind.to_owned());
+            self.general = general;
+            self
+        }
+
+        pub fn admitted(mut self, key: EntityKey) -> Self {
+            self.entity_key = Some(key);
+            self
+        }
+
+        pub fn idle(mut self) -> Self {
+            self.in_ticking_range = false;
+            self
+        }
+
+        pub fn key(&self) -> RowKey {
+            TrackKey::Entity(TrackTag { id: self.id as u32 })
         }
     }
 
-    fn facts(&self, k: RowKey) -> TrackFacts {
-        debug_assert_eq!(k.id(), self.state.id as u32);
-        let s = self.state;
-        TrackFacts {
-            id: s.id,
-            kind: s.kind,
-            position: s.position,
-            velocity: s.velocity,
-            yaw: s.yaw,
-            pitch: s.pitch,
-            head_yaw: s.head_yaw,
-            data: s.data,
-            on_ground: s.on_ground,
-            vertical_collision: s.vertical_collision,
-            horizontal_collision: s.horizontal_collision,
-            precise: s.precise,
-            sync_when_precise: s.sync_when_precise,
-            stepped: s.stepped,
-            improved_cart: s.minecart_steps.is_some(),
-            fall_flying: s.fall_flying,
-            acceleration: s.acceleration,
-            leash: s.leash,
-            sync: s.sync,
-            in_ticking_range: !s.idle,
-            spectator: s.spectator,
-            watching: s.watching,
-            hidden: s.hidden,
+    /// A test-only [`TrackSource`] over owned rows and a riding table, run through the production K9 algorithm.
+    #[derive(Default)]
+    pub struct TrackFixture {
+        pub rows: Vec<FixtureRow>,
+        pub riding: Riding,
+    }
+
+    impl TrackFixture {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Adds `row`, replacing a row with the same id in place.
+        pub fn push(&mut self, row: FixtureRow) -> &mut FixtureRow {
+            let at = match self.rows.iter().position(|r| r.id == row.id) {
+                Some(at) => {
+                    self.rows[at] = row;
+                    at
+                }
+                None => {
+                    self.rows.push(row);
+                    self.rows.len() - 1
+                }
+            };
+            &mut self.rows[at]
+        }
+
+        pub fn with(mut self, row: FixtureRow) -> Self {
+            self.push(row);
+            self
+        }
+
+        pub fn remove(&mut self, id: i32) -> Option<FixtureRow> {
+            let at = self.rows.iter().position(|r| r.id == id)?;
+            Some(self.rows.remove(at))
+        }
+
+        /// The row with wire id `id`, found at once when rows sit in id order from 1.
+        pub fn get(&self, id: i32) -> Option<&FixtureRow> {
+            match self.dense_index(id) {
+                Some(at) => Some(&self.rows[at]),
+                None => self.rows.iter().find(|r| r.id == id),
+            }
+        }
+
+        pub fn get_mut(&mut self, id: i32) -> Option<&mut FixtureRow> {
+            match self.dense_index(id) {
+                Some(at) => Some(&mut self.rows[at]),
+                None => self.rows.iter_mut().find(|r| r.id == id),
+            }
+        }
+
+        fn dense_index(&self, id: i32) -> Option<usize> {
+            let at = usize::try_from(id).ok()?.checked_sub(1)?;
+            (self.rows.get(at)?.id == id).then_some(at)
+        }
+
+        /// The rows' keys in fixture order, for the standalone presence and admission lists.
+        pub fn keys(&self) -> Vec<RowKey> {
+            self.rows.iter().map(FixtureRow::key).collect()
+        }
+
+        fn row(&self, k: RowKey) -> &FixtureRow {
+            self.get(k.id() as i32)
+                .unwrap_or_else(|| panic!("fixture has no row {}", k.id()))
+        }
+
+        fn row_mut(&mut self, k: RowKey) -> &mut FixtureRow {
+            self.get_mut(k.id() as i32)
+                .unwrap_or_else(|| panic!("fixture has no row {}", k.id()))
         }
     }
 
-    fn non_default(&self, k: RowKey, out: &mut Vec<DataEntry>) {
-        debug_assert_eq!(k.id(), self.state.id as u32);
-        out.clear();
-        if let Some(snapshot) = &self.state.pairing_meta {
-            out.extend_from_slice(snapshot.as_slice());
+    impl TrackSource for TrackFixture {
+        fn admitted_key(&self, k: RowKey) -> Option<EntityKey> {
+            self.get(k.id() as i32).and_then(|r| r.entity_key)
         }
-    }
 
-    fn pairing_live(&self, k: RowKey, out: &mut PairingInputs) {
-        debug_assert_eq!(k.id(), self.state.id as u32);
-        let s = self.state;
-        out.add.data = if s.general.is_some() { 0 } else { s.data };
-        out.attributes.clear();
-        out.attributes.extend(s.attributes.iter().cloned());
-        out.equipment.clear();
-        if !s.equipment.is_empty() {
-            out.equipment.extend(s.equipment.iter().cloned());
+        fn identity(&self, k: RowKey) -> TrackIdentity<'_> {
+            let r = self.row(k);
+            TrackIdentity {
+                uuid: r.uuid,
+                custom_kind: r.custom_kind.as_deref(),
+                general: r.general,
+            }
+        }
+
+        fn facts(&self, k: RowKey) -> TrackFacts {
+            let r = self.row(k);
+            r.facts_reads.set(r.facts_reads.get() + 1);
+            TrackFacts {
+                id: r.id,
+                kind: r.kind,
+                position: r.position,
+                entity_position: r.physical.unwrap_or(r.position),
+                velocity: r.velocity,
+                yaw: r.yaw,
+                pitch: r.pitch,
+                head_yaw: r.head_yaw,
+                data: r.data,
+                on_ground: r.on_ground,
+                vertical_collision: r.vertical_collision,
+                horizontal_collision: r.horizontal_collision,
+                precise: r.precise,
+                sync_when_precise: r.sync_when_precise,
+                stepped: r.stepped,
+                improved_cart: r.cart_steps.is_some(),
+                fall_flying: r.fall_flying,
+                acceleration: r.acceleration,
+                leash: r.leash,
+                sync: r.sync,
+                in_ticking_range: r.in_ticking_range,
+                spectator: r.spectator,
+                watching: r.watching,
+                hidden: r.hidden,
+            }
+        }
+
+        fn before_sync(&mut self, k: RowKey) {
+            let r = self.row_mut(k);
+            r.before_sync_calls += 1;
+            let effects = std::mem::take(&mut r.effects_on_sync);
+            for entry in effects {
+                match r.non_default.iter_mut().find(|e| e.index == entry.index) {
+                    Some(kept) => *kept = entry.clone(),
+                    None => r.non_default.push(entry.clone()),
+                }
+                r.dirty_data.retain(|e| e.index != entry.index);
+                r.dirty_data.push(entry);
+            }
+            r.dirty_data.sort_by_key(|e| e.index);
+        }
+
+        fn meta_dirty(&self, k: RowKey) -> bool {
+            !self.row(k).dirty_data.is_empty()
+        }
+
+        fn non_default(&self, k: RowKey, out: &mut Vec<DataEntry>) {
+            out.clear();
+            out.extend_from_slice(&self.row(k).non_default);
+        }
+
+        fn pairing_live(&self, k: RowKey, out: &mut PairingInputs) {
+            let r = self.row(k);
+            out.add.data = if r.general.is_some() { 0 } else { r.data };
+            out.attributes.clear();
+            out.attributes.extend(r.attributes.iter().cloned());
+            out.equipment.clear();
+            out.equipment.extend(r.equipment.iter().cloned());
             out.equipment.sort_by_key(|&(slot, _)| slot);
+            RidingLookup::passengers(&self.riding, r.id, &mut out.passengers);
+            out.vehicle = self.riding.vehicle_of(r.id).map(|v| {
+                let mut seats = SmallVec::new();
+                RidingLookup::passengers(&self.riding, v, &mut seats);
+                (v, seats)
+            });
+            out.leash_holder = r.leash;
         }
-        self.riding.passengers(s.id, &mut out.passengers);
-        out.vehicle = self.riding.vehicle_of(s.id).map(|v| {
-            let mut seats = SmallVec::new();
-            self.riding.passengers(v, &mut seats);
-            (v, seats)
-        });
-        out.leash_holder = s.leash;
+
+        fn drain_dirty(&mut self, k: RowKey) -> DirtyBatch {
+            let r = self.row_mut(k);
+            r.drains += 1;
+            DirtyBatch {
+                data: std::mem::take(&mut r.dirty_data),
+                attributes: std::mem::take(&mut r.dirty_attributes),
+            }
+        }
+
+        fn take_cart_steps(&mut self, k: RowKey, out: &mut Vec<MinecartStep>) {
+            let r = self.row_mut(k);
+            r.cart_takes += 1;
+            if let Some(steps) = &mut r.cart_steps {
+                out.append(steps);
+            }
+        }
+
+        fn ack_sync(&mut self, k: RowKey, bits: SyncBits) {
+            let r = self.row_mut(k);
+            r.sync.remove(bits);
+            r.acked |= bits;
+        }
+
+        fn riding(&self) -> &dyn RidingLookup {
+            &self.riding
+        }
     }
 }

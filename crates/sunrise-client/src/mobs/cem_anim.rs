@@ -663,11 +663,9 @@ fn params(
             PosZ => base.position().z as f32,
             // EMF's getEntityRX/RY: radians, lerped within the tick (`Mth.rotLerp`) from the
             // pitch and the body yaw. A pack's turn-in-place counter-rotation reads it.
-            RotX => (m.previous_head_pitch
-                + super::living::wrap(base.pitch - m.previous_head_pitch) * s.partial)
+            RotX => (s.old.pitch + super::living::wrap(base.pitch - s.old.pitch) * s.partial)
                 .to_radians(),
-            RotY => (m.previous_body_yaw
-                + super::living::wrap(m.body_yaw - m.previous_body_yaw) * s.partial)
+            RotY => (s.old.body_yaw + super::living::wrap(m.body_yaw - s.old.body_yaw) * s.partial)
                 .to_radians(),
             Id => base.id.get() as f32,
             // OptiFine's `time` loops at 27720 ticks to keep float precision.
@@ -1015,6 +1013,7 @@ mod tests {
             data: None,
             vehicle: None,
             ridden: false,
+            old: m.server_old(),
         };
         let model = bone("root", vec![]);
         let animation = animate(
@@ -1171,6 +1170,7 @@ mod tests {
             data: None,
             vehicle: None,
             ridden: false,
+            old: mob().server_old(),
         }
     }
 
@@ -1231,12 +1231,14 @@ mod tests {
     fn rot_y_and_rot_x_are_lerped_radians() {
         let mut m = mob();
         let mut base = base_of(&m);
-        (m.previous_body_yaw, m.body_yaw) = (170.0, -170.0);
-        (m.previous_head_pitch, base.pitch) = (10.0, 30.0);
+        m.body_yaw = -170.0;
+        base.pitch = 30.0;
         let model = bone("root", vec![]);
         let animation = animate(&model, &[("root.tx", "rot_y"), ("root.ty", "rot_x")]);
         let mut s = still();
         s.partial = 0.5;
+        s.old.body_yaw = 170.0;
+        s.old.pitch = 10.0;
         let mut poses = Poses::new(&model);
         animation.run_in(
             &Frame::default(),

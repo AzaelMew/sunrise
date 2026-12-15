@@ -1176,12 +1176,13 @@ impl ClientGame<'_> {
         let Some(key) = self.client.replicas.key_by_wire_i32(id) else {
             return;
         };
-        if lp.common.lv.bodies.dragons.contains(key) {
-            self.client_discard_dragon(lp, key);
-            return;
-        }
-        if !lp.common.lv.bodies.crystals.contains(key) {
-            return;
+        match self.client.replicas.column_of(key) {
+            Some(ReplicaColumn::Body(Family::Dragon)) => {
+                self.client_discard_dragon(lp, key);
+                return;
+            }
+            Some(ReplicaColumn::Body(Family::Crystal)) => {}
+            _ => return,
         }
         for (_, d) in lp.common.lv.bodies.dragons.iter_mut() {
             if d.nearest_crystal == Some(key) {

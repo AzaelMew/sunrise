@@ -981,8 +981,13 @@ mod tests {
                 );
 
                 // MOMENTUM_DEFLECT normalizes the known speed (the last move), not the velocity.
-                lp.common.lv.bodies.mobs.get_mut(mob_key).unwrap().previous =
-                    Vec3::new(0.0, 0.0, -3.0);
+                lp.common
+                    .lv
+                    .bodies
+                    .mobs
+                    .get_mut(mob_key)
+                    .unwrap()
+                    .set_server_old_pos(Vec3::new(0.0, 0.0, -3.0));
                 assert!(arrow_ref.deflect(
                     &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
                     Deflection::MomentumDeflect,

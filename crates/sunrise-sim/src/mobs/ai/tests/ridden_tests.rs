@@ -20,12 +20,14 @@ fn ridden(client: bool) -> Option<(Mob, EntityBase, MobSyncedWork)> {
         let (mut test_level, mut events) = (crate::health::TestLevel::new(0), Vec::new());
         let level = &mut test_level.level();
         for _ in 0..5 {
+            let old_pos = m.server_old().pos;
             tick(
                 &mut MobTurn {
                     mob: &mut m,
                     base: &mut base,
                     synced: &mut synced,
                 },
+                old_pos,
                 w,
                 level,
                 &mut events,

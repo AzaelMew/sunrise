@@ -1603,7 +1603,7 @@ impl B {
                     return false;
                 }
                 let pos = if fly {
-                    let view = m.view_vector();
+                    let view = m.view_vector(m.server_old());
                     m.air_and_water_random_pos(cx.base, cx.w, 10, 7, -2, view[0], view[2])
                 } else {
                     m.land_random_pos(cx.base, cx.w, range.0, range.1)
@@ -2156,7 +2156,7 @@ fn compute_path(
 /// is not reproduced: no fire reaches these scenarios).
 fn panic_pos(m: &mut Mob, base: &EntityBase, w: &MobWorld, fly: bool) -> Option<[f64; 3]> {
     if fly {
-        let view = m.view_vector();
+        let view = m.view_vector(m.server_old());
         m.air_and_water_random_pos(base, w, 5, 4, 0, view[0], view[2])
     } else {
         m.land_random_pos(base, w, 5, 4)

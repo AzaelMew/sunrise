@@ -33,12 +33,14 @@ fn natural_happy_ghast_ambient_uses_entity_position() {
                 // Natural scheduling: no ambient counter is forced or reset here.
                 for _ in 0..1200 {
                     let mut events = Vec::new();
+                    let old_pos = mob.server_old().pos;
                     assert!(tick(
                         &mut MobTurn {
                             mob: &mut mob,
                             base: &mut mob_base,
                             synced: &mut mob_synced
                         },
+                        old_pos,
                         w,
                         level,
                         &mut events
@@ -72,12 +74,14 @@ fn natural_happy_ghast_ambient_uses_entity_position() {
             let level = &mut test_level.level();
             for _ in 0..1200 {
                 let mut events = Vec::new();
+                let old_pos = mob.server_old().pos;
                 assert!(tick(
                     &mut MobTurn {
                         mob: &mut mob,
                         base: &mut mob_base,
                         synced: &mut mob_synced
                     },
+                    old_pos,
                     w,
                     level,
                     &mut events

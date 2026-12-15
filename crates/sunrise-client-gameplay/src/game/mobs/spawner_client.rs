@@ -263,6 +263,25 @@ impl ClientGame<'_> {
                 * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.2, 0.0))
                 * glam::Mat4::from_rotation_x(-30.0 * sunrise_core::mth::DEG_TO_RAD)
                 * glam::Mat4::from_scale(glam::Vec3::splat(scale));
+            let tables = sunrise_client::mobs_render::ClientMobRender {
+                models: self.client_res().client_mob_models(),
+                data: self.client_res().client_mob_data(),
+            };
+            // EntityRenderDispatcher.submit translates the display entity by its renderer offset.
+            let offset = sunrise_client::mobs::render::RenderDataSource::render_offset(
+                &tables,
+                mob,
+                base,
+                alpha as f32,
+            );
+            let origin = origin * glam::Mat4::from_translation(offset.as_vec3());
+            let old = sunrise_sim::mobs::OldLiving {
+                pos: base.position(),
+                yaw: base.yaw,
+                pitch: base.pitch,
+                head_yaw: mob.head_yaw,
+                body_yaw: mob.body_yaw,
+            };
             let light = lp.common.lv.world.light(key.0, key.1, key.2);
             let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
             self.mark_entity(out.len(), &mob.kind.id);
@@ -274,6 +293,7 @@ impl ClientGame<'_> {
                     sunrise_client::mobs::render::base_transform_at(
                         mob,
                         base,
+                        old,
                         synced.read(),
                         sunrise_client::mobs::render::Riding::default(),
                         alpha as f32,
@@ -286,6 +306,7 @@ impl ClientGame<'_> {
             sunrise_client::mobs::render::render_posed(
                 mob,
                 base,
+                old,
                 synced.read(),
                 alpha as f32,
                 origin,

@@ -530,11 +530,13 @@ impl crate::game::ServerGame<'_> {
             // Shulker.finalizeSpawn faces it south.
             if mob.species() == sunrise_sim::mobs::Species::Shulker {
                 base.yaw = 0.0;
-                mob.previous_yaw = 0.0;
                 mob.body_yaw = 0.0;
-                mob.previous_body_yaw = 0.0;
                 mob.head_yaw = 0.0;
-                mob.previous_head_yaw = 0.0;
+                let mut old = mob.server_old();
+                old.yaw = 0.0;
+                old.body_yaw = 0.0;
+                old.head_yaw = 0.0;
+                mob.set_server_old(old);
             }
         }
         // TrialSpawner.spawnMob sets persistence after finalization, before equipment.

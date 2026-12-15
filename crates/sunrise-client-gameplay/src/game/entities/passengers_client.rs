@@ -240,7 +240,7 @@ impl ClientGame<'_> {
             m.seated(wire, offset, boat_box);
             m.fluids.boat = Some((wire, ridden));
             m.extra.passenger = true;
-            self.place_mob_replica(m, key, at, previous);
+            self.place_replica(key, at, previous);
             self.unground_replica(key);
             m.ai.nav.stop();
             let Some((body, previous_body)) = facing else {
@@ -248,9 +248,8 @@ impl ClientGame<'_> {
             };
             m.head_yaw += delta;
             m.body_yaw = body;
-            m.previous_body_yaw = previous_body;
-            m.previous_yaw = previous_body;
             self.turn_replica(key, body, previous_body);
+            self.set_old_body_yaw(key, previous_body);
             let limit = m.kind.max_head_y_rot;
             let d = wrap_degrees(body - m.head_yaw);
             m.head_yaw += d - d.clamp(-limit, limit);
@@ -280,8 +279,7 @@ impl ClientGame<'_> {
             let offset = cart_seat_offset(m.species(), attachment);
             m.seated(base.id.get(), attachment, cart_box);
             m.extra.passenger = true;
-            self.place_mob_replica(
-                m,
+            self.place_replica(
                 key,
                 cart_seat(base.position(), offset),
                 cart_seat(old, offset),
@@ -310,8 +308,7 @@ impl ClientGame<'_> {
             let offset = riders::vehicle_attachment(m, width);
             m.seated(base.id.get(), offset, tnt_box);
             m.extra.passenger = true;
-            self.place_mob_replica(
-                m,
+            self.place_replica(
                 key,
                 seat_position_on_tnt(base.position(), offset),
                 seat_position_on_tnt(old, offset),
@@ -334,7 +331,7 @@ impl ClientGame<'_> {
             };
             let at = seat_position_on_cushion(cushion, riders::vehicle_attachment(m, width));
             m.extra.passenger = true;
-            self.place_mob_replica(m, key, at, at);
+            self.place_replica(key, at, at);
             self.unground_replica(key);
             m.ai.nav.stop();
         }
@@ -378,7 +375,7 @@ impl ClientGame<'_> {
                     None => seat.passenger_position(riders::vehicle_attachment(mob, seat.width)),
                 };
                 mob.extra.passenger = true;
-                self.place_mob_replica(mob, key, at, at);
+                self.place_replica(key, at, at);
                 self.unground_replica(key);
                 mob.ai.nav.stop();
             }
@@ -712,8 +709,7 @@ impl ClientGame<'_> {
             let seat = Vec3::new(at.x, at.y, at.z);
             m.seated(v, offset, Aabb::new(seat, seat));
             m.extra.passenger = true;
-            self.place_mob_replica(
-                m,
+            self.place_replica(
                 key,
                 Vec3::new(at.x, at.y - offset, at.z),
                 Vec3::new(before.x, before.y - offset, before.z),
@@ -752,9 +748,10 @@ impl ClientGame<'_> {
         let Some(vehicle_pose) = self.client.replicas.live_pose(j) else {
             return;
         };
-        let (pos, prev) = (vehicle_base.position(), vehicle_pose.old_pos);
-        let (yaw, prev_yaw) = (vehicle_base.yaw, vehicle_pose.old_yaw);
-        let (body, prev_body) = (vehicle.body_yaw, vehicle.previous_body_yaw);
+        let old = vehicle_pose.old_living();
+        let (pos, prev) = (vehicle_base.position(), old.pos);
+        let (yaw, prev_yaw) = (vehicle_base.yaw, old.yaw);
+        let (body, prev_body) = (vehicle.body_yaw, old.body_yaw);
         let Some(rider_base) = self.client_replica_base(key) else {
             return;
         };
@@ -781,8 +778,7 @@ impl ClientGame<'_> {
         };
         m.seated(v, offset, vehicle_box);
         m.extra.passenger = true;
-        self.place_mob_replica(
-            m,
+        self.place_replica(
             key,
             riders::seat(attach, offset, pos, yaw),
             riders::seat(attach, offset, prev, prev_yaw),
@@ -790,7 +786,7 @@ impl ClientGame<'_> {
         self.unground_replica(key);
         if takes_body {
             m.body_yaw = body;
-            m.previous_body_yaw = prev_body;
+            self.set_old_body_yaw(key, prev_body);
         }
         m.extra.vehicle_body = Some((v, prev_body, body));
         m.ai.nav.stop();
@@ -1151,18 +1147,6 @@ impl ClientGame<'_> {
         edit.commit();
     }
 
-    /// Places a mob's replica as `place_replica` does and keeps its previous position at `old`.
-    fn place_mob_replica(
-        &mut self,
-        m: &mut sunrise_sim::mobs::Mob,
-        key: EntityKey,
-        at: Vec3,
-        old: Vec3,
-    ) {
-        m.previous = old;
-        self.place_replica(key, at, old);
-    }
-
     /// Turns a replica to `yaw`, its old pose at `old_yaw`, keeping its pitch.
     fn turn_replica(&mut self, key: EntityKey, yaw: f32, old_yaw: f32) {
         if let Some(pose) = self.client.replicas.live_pose_mut(key) {
@@ -1174,6 +1158,13 @@ impl ClientGame<'_> {
             live.set_rotation(yaw, pitch);
         }
         edit.commit();
+    }
+
+    /// Sets a seated mob replica's old body yaw to the value its seat supplied.
+    fn set_old_body_yaw(&mut self, key: EntityKey, old_body: f32) {
+        if let Some(pose) = self.client.replicas.live_pose_mut(key) {
+            pose.old_body_yaw = old_body;
+        }
     }
 
     /// Clears a seated mob's fall distance and grounding in the replica store.

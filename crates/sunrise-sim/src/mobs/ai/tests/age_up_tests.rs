@@ -18,12 +18,14 @@ fn sleep_answer_is_applied_with_or_without_ai() {
                 let ext = super::super::villager::ext_mut(&mut m);
                 ext.sleeping_pos = Some([4, 220, 4]);
                 ext.may_continue_sleeping = Some(may_continue);
+                let old_pos = m.server_old().pos;
                 tick(
                     &mut MobTurn {
                         mob: &mut m,
                         base: &mut base,
                         synced: &mut synced,
                     },
+                    old_pos,
                     w,
                     &mut crate::health::TestLevel::new(0).level(),
                     &mut Vec::new(),
@@ -80,12 +82,14 @@ fn age_clocks_tick_with_no_ai_and_respect_baby_age_lock() {
                         for (elapsed, expected_age) in expected.into_iter().enumerate() {
                             let previous_age = m.extra.age;
                             let previous_position = base.position();
+                            let old_pos = m.server_old().pos;
                             tick(
                                 &mut MobTurn {
                                     mob: &mut m,
                                     base: &mut base,
                                     synced: &mut synced,
                                 },
+                                old_pos,
                                 w,
                                 level,
                                 &mut events,
@@ -181,12 +185,14 @@ fn a_goat_that_grows_up_on_its_tick_gets_the_adult_attack_damage() {
         super::super::finalize::set_age(&mut m, &mut base, &mut synced, -1, None);
         let (mut test_level, mut events) = (crate::health::TestLevel::new(0), Vec::new());
         let level = &mut test_level.level();
+        let old_pos = m.server_old().pos;
         tick(
             &mut MobTurn {
                 mob: &mut m,
                 base: &mut base,
                 synced: &mut synced,
             },
+            old_pos,
             w,
             level,
             &mut events,

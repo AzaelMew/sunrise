@@ -6,7 +6,7 @@ use sunrise_client::mobs::render;
 use sunrise_client_gameplay::game::ClientGame;
 use sunrise_core::geometry::Vec3;
 use sunrise_items::{equipment::CHEST, items::ItemStack};
-use sunrise_sim::mobs::{Mob, MobSyncedWork, anim::Poses};
+use sunrise_sim::mobs::{Mob, MobSyncedWork, OldLiving, anim::Poses};
 use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
 
 #[derive(Clone, Copy)]
@@ -90,6 +90,13 @@ fn right_arm_drawn(
     render::render_with_frame(
         mob,
         &base,
+        OldLiving {
+            pos: base.position(),
+            yaw: base.yaw,
+            pitch: base.pitch,
+            head_yaw: mob.head_yaw,
+            body_yaw: mob.body_yaw,
+        },
         synced.read(),
         0.5,
         glam::DVec3::ZERO,

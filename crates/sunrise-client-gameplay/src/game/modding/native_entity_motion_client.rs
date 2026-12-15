@@ -149,11 +149,16 @@ impl crate::game::ClientGame<'_> {
                     .base(key)
                     .copied()
                     .ok_or(MoveWriteError::Stale)?;
-                sunrise_sim::mobs::shulker::client_set_pos(mob, &mut base, pos[0], pos[1], pos[2]);
+                let slid = sunrise_sim::mobs::shulker::client_set_pos(
+                    mob, &mut base, pos[0], pos[1], pos[2],
+                );
                 self.client
                     .replica_store
                     .edit()
                     .set_position(ClientOccupant(key), base.position());
+                if slid && let Some(pose) = self.client.replicas.live_pose_mut(key) {
+                    pose.old_pos = base.position();
+                }
             }
             if let Some(c) = lp.common.lv.bodies.cushions.get_mut(key) {
                 c.pos = [v.x.floor() as i32, v.y.floor() as i32, v.z.floor() as i32];

@@ -16,9 +16,9 @@
 //! - run its client side animation in `client_tick`, sharing the function
 //!   with the server's `ai_step` where the server computes the same.
 use super::{
-    Mob, MobEvent, MobSyncedRef, Species, allay, armadillo, axolotl, breeze, camel, copper_golem,
-    creaking, equine, frog, goat, golem, guardian, piglin, ravager, shulker, sniffer, tame, undead,
-    villager, warden,
+    Mob, MobEvent, MobSyncedRef, OldLiving, Species, allay, armadillo, axolotl, breeze, camel,
+    copper_golem, creaking, equine, frog, goat, golem, guardian, piglin, ravager, shulker, sniffer,
+    tame, undead, villager, warden,
 };
 use crate::store::base::EntityBase;
 
@@ -77,13 +77,12 @@ pub fn set_pose(m: &mut Mob, base: &EntityBase, id: u8) {
     }
 }
 
-/// The per tick animation steps of a client's mobs (after `base.tick_count` moved on),
-/// for the species whose server runs them in `ai_step`. `game_time` is the
-/// client level's.
+/// The per tick animation steps of a client's mobs (after `base.tick_count` moved on, `old` its previous tick's pose), for the species whose server runs them in `ai_step`. `game_time` is the client level's.
 pub fn client_tick(
     m: &mut Mob,
     base: &EntityBase,
     synced: MobSyncedRef<'_>,
+    old: OldLiving,
     game_time: i64,
     events: &mut Vec<MobEvent>,
 ) {
@@ -108,7 +107,7 @@ pub fn client_tick(
             m.anim.vo = m.anim.v;
             allay::animate(m);
         }
-        Species::Axolotl => axolotl::tick_animation(m, base),
+        Species::Axolotl => axolotl::tick_animation(m, base, old),
         Species::Guardian | Species::ElderGuardian => {
             m.anim.vo = m.anim.v;
             guardian::tail_and_spikes(m, base);

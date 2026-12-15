@@ -7,7 +7,6 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         hub: &mut Hub,
-        entities: &[sunrise_sim::lan::entity::EntityState],
         spawn: [f64; 3],
     ) -> Vec<HostEvent> {
         // Raw transactions finished above. Reborrow current world state only
@@ -22,7 +21,6 @@ impl crate::game::ServerGame<'_> {
                 .locator()
                 .map_or(63, |terrain| terrain.sea_level()),
             world: &mut lp.common.lv.world,
-            entities,
             next_entity: &mut self.server.next_entity,
             game_time: self.common.level_data.game_time,
             spawn,
@@ -55,19 +53,17 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         host: LanHost,
         events: Vec<HostEvent>,
-        entities: &[sunrise_sim::lan::entity::EntityState],
         spawn: [f64; 3],
     ) -> Option<LanHost> {
         let source = lp.common.lv.dim();
-        let (mut back, mut moved) =
-            self.raw_turns_in_level(lp, host, Some(events), entities, spawn, source);
+        let (mut back, mut moved) = self.raw_turns_in_level(lp, host, Some(events), spawn, source);
         loop {
             let host = back?;
             let Some(next) = moved else {
                 return Some(host);
             };
             if next == source {
-                (back, moved) = self.raw_turns_in_level(lp, host, None, entities, spawn, source);
+                (back, moved) = self.raw_turns_in_level(lp, host, None, spawn, source);
                 continue;
             }
             // The teleport has already opened its destination.
@@ -79,22 +75,15 @@ impl crate::game::ServerGame<'_> {
             // The hub waits in `server.lan` so a refused entry keeps it.
             self.server.lan = Some(host);
             let scoped = self.run_in_level(lp, id, |g, lp| {
-                let mut hub = g.server.lan.take();
+                let host = g
+                    .server
+                    .lan
+                    .take()
+                    .expect("the hub was placed for the scope");
                 let other_spawn = g.world_spawn_position();
-                let ran = g.with_lan_states(lp, |g, lp, other| {
-                    let host = hub.take().expect("the hub was placed for the scope");
-                    g.raw_turns_in_level(lp, host, None, other.as_slice(), other_spawn, source)
-                });
-                match ran {
-                    Some((host, moved)) => {
-                        g.server.lan = host;
-                        moved
-                    }
-                    None => {
-                        g.server.lan = hub;
-                        None
-                    }
-                }
+                let (host, moved) = g.raw_turns_in_level(lp, host, None, other_spawn, source);
+                g.server.lan = host;
+                moved
             });
             match scoped {
                 Ok(next_move) => {
@@ -115,7 +104,6 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         mut host: LanHost,
         mut events: Option<Vec<HostEvent>>,
-        entities: &[sunrise_sim::lan::entity::EntityState],
         spawn: [f64; 3],
         source: Dim,
     ) -> (Option<LanHost>, Option<Dim>) {
@@ -132,12 +120,12 @@ impl crate::game::ServerGame<'_> {
                         return (Some(host), None);
                     }
                     sunrise_level::spans::time("lan_drain", || {
-                        self.resume_raw_inbox(lp, &mut host.hub, entities, spawn)
+                        self.resume_raw_inbox(lp, &mut host.hub, spawn)
                     })
                 }
             };
             let back = sunrise_level::spans::time("lan_events", || {
-                self.lan_process_events(lp, host, events, entities, spawn)
+                self.lan_process_events(lp, host, events, spawn)
             });
             let Some(back) = back else {
                 return (None, None);

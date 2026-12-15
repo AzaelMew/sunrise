@@ -1,6 +1,8 @@
 use super::piston_push::Lid;
 use super::{Dim, entity_culling::EntityCullDecision, native_mob_draw::PlayerRender};
+use crate::game::client_side::replica_effects::{VisualState, display_fire_animation};
 use crate::game::client_side::replicas::OwnedPose;
+use mod_api::EntityTypeKey;
 use sunrise_assets::item_model::DisplayContext;
 use sunrise_client::{graphics::EntityCullingMode, mesher::Vertex};
 use sunrise_client_render::render_geometry::EntitySpan;
@@ -30,6 +32,9 @@ use sunrise_sim::{
 #[path = "living_draw_client.rs"]
 pub(in crate::game) mod living_draw;
 
+/// Height-to-width ratio past which a box is degenerate; every vanilla entity stays far below it.
+const MAX_FLAME_STACK: f32 = 64.0;
+
 /// `FlameFeatureRenderer`: fire quads stacked up a burning entity's box,
 /// turned to the camera around Y, at full block light. `at` is the entity's
 /// feet relative to the camera.
@@ -50,6 +55,10 @@ pub(in crate::game) fn flame_geometry(
     };
     let s = width * 1.4;
     let mut h = height / s;
+    // A mod-answered degenerate box draws no flames instead of an unbounded quad stack.
+    if !(s > 0.0 && h.is_finite() && h <= MAX_FLAME_STACK) {
+        return;
+    }
     // Mth.rotationAroundAxis(Y, camera.orientation): the camera's turn about Y.
     let turn = glam::Mat3::from_rotation_y(std::f32::consts::PI - camera_yaw * DEG_TO_RAD);
     let lift = 0.3 - (h as i32) as f32 * 0.02;
@@ -175,7 +184,7 @@ impl crate::game::ClientGame<'_> {
             Who::Mob(id) => {
                 let key = self.client.replicas.key_by_wire_i32(id as i32)?;
                 let m = lp.common.lv.bodies.mobs.get(key)?;
-                let old = self.client.replicas.live_pose(key)?.old_pos;
+                let old = self.client.replicas.old_living(key)?.pos;
                 let p = self.client.replica_store.base(key)?.position();
                 Some(glam::DVec3::new(
                     old.x + (p.x - old.x) * alpha,
@@ -404,11 +413,14 @@ impl crate::game::ClientGame<'_> {
             {
                 continue;
             }
+            let Some(old) = self.client.replicas.old_living(key) else {
+                continue;
+            };
             let p = base.position();
             let at = [p.x, p.y, p.z];
             if m.extra.flag2 && base.flags.contains(BaseFlags::IN_WATER) {
                 let (width, height, _) = m.dims();
-                swimming.push((at, width, height, m.view_vector()));
+                swimming.push((at, width, height, m.view_vector(old)));
             }
             if let Some((_, scale)) = guardian::beam(m, 0.0)
                 && let Some(t) = self.beam_target(lp, m.ai.target, 1.0)
@@ -606,6 +618,15 @@ impl crate::game::ClientGame<'_> {
             let pose = &p.pose;
             let key = mod_api::EntityId::new(p.wire)
                 .and_then(|wire| self.client.replicas.key_by_wire(wire));
+            self.projectile_flames(
+                lp,
+                camera,
+                alpha,
+                (key, p.wire),
+                a,
+                (pose.pos, pose.old_pos, super::pickups::position(p, alpha)),
+                out,
+            );
             self.arrow_geometry(
                 lp,
                 camera,
@@ -650,6 +671,64 @@ impl crate::game::ClientGame<'_> {
         }
         (light, packed)
     }
+    /// The projectile type's dimensions, or the size a mod answered for its replica.
+    fn projectile_dimensions(&self, key: Option<EntityKey>, a: &Projectile) -> [f32; 3] {
+        key.and_then(|key| self.client.replicas.live_pose(key))
+            .and_then(|p| p.size_answer)
+            .filter(|s| s.vanilla == a.kind.dimensions())
+            .and_then(|s| s.size)
+            .unwrap_or_else(|| a.kind.dimensions())
+    }
+    /// A projectile replica's observation: the fire timer its body keeps and the renderer offset of this frame.
+    fn projectile_visual(
+        &self,
+        key: EntityKey,
+        wire: u32,
+        a: &Projectile,
+        alpha: f64,
+    ) -> Option<(EntityTypeKey, VisualState)> {
+        let base = self.client.replica_store.base(key)?;
+        let old = self.client.replicas.old_living(key)?;
+        let state = VisualState {
+            fire_ticks: a.arrow.as_ref().map_or(a.fire_ticks, |s| s.fire_ticks),
+            render_offset: self.renderer_offset(key, alpha),
+            ..VisualState::object(base, old, self.tracked_entity_on_fire(wire))
+        };
+        Some((base.kind, state))
+    }
+    /// `Entity.displayFireAnimation` of a projectile, submitted once before any renderer-specific drawing; a pickup arrow whose replica left reads its own fire at `at`.
+    fn projectile_flames(
+        &self,
+        lp: &crate::game::ClientTurn,
+        camera: glam::DVec3,
+        alpha: f64,
+        (key, wire): (Option<EntityKey>, u32),
+        a: &Projectile,
+        (pos, old_pos, at): (Vec3, Vec3, [f64; 3]),
+        out: &mut Vec<Vertex>,
+    ) {
+        let flame = match key.and_then(|key| self.projectile_visual(key, wire, a, alpha)) {
+            Some((kind, state)) => {
+                display_fire_animation(kind, &state).then(|| state.flame_at(alpha))
+            }
+            None => a.on_fire().then(|| Vec3::new(at[0], at[1], at[2])),
+        };
+        let Some(flame) = flame else {
+            return;
+        };
+        let [width, height, _] = self.projectile_dimensions(key, a);
+        let (light, _) = Self::projectile_light(lp, a, pos, old_pos, at, alpha);
+        let c = (glam::DVec3::new(flame.x, flame.y, flame.z) - camera).as_vec3();
+        flame_geometry(
+            &self.client.gui.atlas,
+            c,
+            width,
+            height,
+            lp.common.pl.yaw,
+            light,
+            out,
+        );
+    }
     /// ArrowRenderer for one arrow drawn at `at`, its light probed at `pos`, turned from its old and current rotation.
     fn arrow_geometry(
         &self,
@@ -671,15 +750,10 @@ impl crate::game::ClientGame<'_> {
         let atlas = &self.client.gui.atlas;
         let p = glam::DVec3::from_array(at) - camera;
         let c = p.as_vec3();
-        let (light, packed) = Self::projectile_light(lp, a, pos, old_pos, at, alpha);
+        let (_, packed) = Self::projectile_light(lp, a, pos, old_pos, at, alpha);
         self.run_stock_render_state_modifiers(lp, a.kind.id(), wire, || {
             let partial = alpha as f32;
-            let [width, height, eye_height] = key
-                .and_then(|key| self.client.replicas.live_pose(key))
-                .and_then(|p| p.size_answer)
-                .filter(|s| s.vanilla == a.kind.dimensions())
-                .and_then(|s| s.size)
-                .unwrap_or_else(|| a.kind.dimensions());
+            let [width, height, eye_height] = self.projectile_dimensions(key, a);
             crate::game::client_side::native_render_state_modifiers::basic_entity_render_state(
                 wire,
                 partial,
@@ -739,9 +813,6 @@ impl crate::game::ClientGame<'_> {
             0,
             out,
         );
-        if a.arrow.as_ref().is_some_and(|s| s.on_fire()) {
-            flame_geometry(atlas, c, 0.5, 0.5, lp.common.pl.yaw, light, out);
-        }
     }
     pub(in crate::game) fn projectile_geometry<'a>(
         &self,
@@ -763,10 +834,10 @@ impl crate::game::ClientGame<'_> {
             if let Some((start, rgb)) = glowing.take() {
                 self.mark_outline(&out[start..], rgb);
             }
-            let (Some(wire), Some(base), Some(live)) = (
+            let (Some(wire), Some(base), Some(old)) = (
                 self.client.replicas.wire_of_key(key).map(|id| id.get()),
                 self.client.replica_store.base(key),
-                self.client.replicas.live_pose(key),
+                self.client.replicas.old_living(key),
             ) else {
                 continue;
             };
@@ -774,6 +845,15 @@ impl crate::game::ClientGame<'_> {
             if let Some(rgb) = self.thing_outline(lp, wire, a.kind.id()) {
                 glowing = Some((out.len(), rgb));
             }
+            self.projectile_flames(
+                lp,
+                camera,
+                alpha,
+                (Some(key), wire),
+                a,
+                (base.position(), old.pos, at),
+                out,
+            );
             if a.is_arrow() {
                 self.arrow_geometry(
                     lp,
@@ -782,11 +862,11 @@ impl crate::game::ClientGame<'_> {
                     Some(key),
                     wire,
                     base.position(),
-                    live.old_pos,
+                    old.pos,
                     base.yaw,
-                    live.old_yaw,
+                    old.yaw,
                     base.pitch,
-                    live.old_pitch,
+                    old.pitch,
                     a,
                     at,
                     out,
@@ -795,8 +875,7 @@ impl crate::game::ClientGame<'_> {
             }
             let p = glam::DVec3::from_array(at) - camera;
             let c = p.as_vec3();
-            let (light, packed) =
-                Self::projectile_light(lp, a, base.position(), live.old_pos, at, alpha);
+            let (_, packed) = Self::projectile_light(lp, a, base.position(), old.pos, at, alpha);
             // WindChargeRenderer.
             if matches!(
                 a.kind,
@@ -883,11 +962,6 @@ impl crate::game::ClientGame<'_> {
                     );
                 }
                 continue;
-            }
-            // `Entity.displayFireAnimation`: draw flames before item geometry so burning custom throwables keep them.
-            if a.on_fire() {
-                let size = a.kind.size() as f32;
-                flame_geometry(atlas, c, size, size, lp.common.pl.yaw, light, out);
             }
             if self.thrown_item_geometry(lp, key, a, alpha, at, camera, c, packed, out) {
                 continue;
@@ -984,7 +1058,7 @@ impl crate::game::ClientGame<'_> {
                     return None;
                 }
                 let base = self.client.replica_store.base(key)?;
-                let old = self.client.replicas.live_pose(key)?.old_pos;
+                let old = self.client.replicas.old_living(key)?.pos;
                 let p = base.position();
                 let at = [
                     old.x + (p.x - old.x) * alpha,

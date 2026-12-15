@@ -261,7 +261,7 @@ impl crate::game::ClientGame<'_> {
                 let feet = lerp(pose.old_pos, base.position());
                 let body = mod_api::client::camera::lerp(
                     alpha as f32,
-                    owner.previous_body_yaw,
+                    pose.old_living().body_yaw,
                     owner.body_yaw,
                 );
                 let angle = f64::from(body * (std::f64::consts::PI / 180.0) as f32);
@@ -385,11 +385,9 @@ impl crate::game::ClientGame<'_> {
             Some(eye + near_plane_hand(self.near_plane(), fov, invert, swing))
         } else {
             let model = self.client.player_model.as_ref()?;
-            let body = mod_api::client::camera::lerp(
-                alpha as f32,
-                model.previous_body_yaw,
-                model.body_yaw,
-            );
+            let (key, _) = self.client.replicas.local()?;
+            let old = self.client.replicas.old_living(key)?;
+            let body = mod_api::client::camera::lerp(alpha as f32, old.body_yaw, model.body_yaw);
             let angle = f64::from(body * (std::f64::consts::PI / 180.0) as f32);
             let (sin, cos) = (f64::from(trig::sin(angle)), f64::from(trig::cos(angle)));
             let right = f64::from(invert) * 0.35;

@@ -1953,7 +1953,7 @@ impl ServerGame<'_> {
                 let position = base.position();
                 TickBody {
                     position,
-                    movement: position.subtract(mob.previous),
+                    movement: position.subtract(mob.server_old().pos),
                     width: mob.kind.width,
                     tick: base.tick_count.wrapping_add(1),
                     grounded: mob.ground.on_ground,

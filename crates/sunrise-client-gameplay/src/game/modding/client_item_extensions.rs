@@ -1403,9 +1403,17 @@ mod tests {
                         };
                         let synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&mob, None);
                         let mut vertices = Vec::new();
+                        let old = sunrise_sim::mobs::OldLiving {
+                            pos: base.position(),
+                            yaw: base.yaw,
+                            pitch: base.pitch,
+                            head_yaw: mob.head_yaw,
+                            body_yaw: mob.body_yaw,
+                        };
                         render::render(
                             &mob,
                             &base,
+                            old,
                             synced.read(),
                             0.0,
                             glam::DVec3::ZERO,

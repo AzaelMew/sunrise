@@ -8,7 +8,6 @@ mod flower_contact;
 mod freezing;
 mod social;
 use crate::store::base::{BaseFlags, EntityBase, RemovalReason};
-use crate::store::entity_store::SyncBits;
 use crate::store::key::EntityKey;
 pub use base_tick::tick_swing;
 use base_tick::{BaseTick, base_tick, continue_base_tick, finish_air, freeze_tick};
@@ -53,8 +52,8 @@ pub use super::combat::do_hurt_target;
 pub use feeding::takes_food;
 
 use super::{
-    Damage, DamageKind, Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobTurn, MobWorld, Species,
-    Who, aquatic,
+    Damage, DamageKind, Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobTurn, MobWorld, OldLiving,
+    Species, Who, aquatic,
     control::{BodyRotation, LookControl, MoveControl},
     farm,
     goals::{Cx, GoalSelector},
@@ -960,12 +959,13 @@ impl AirPause {
 /// Run a whole mob tick when no owning-host pause is needed by the caller: the mods are not asked about its air, and a fox consumes without a host. Stabs are left in `events` for the caller, after the tick.
 pub fn tick(
     t: &mut MobTurn<'_>,
+    old_pos: Vec3,
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
 ) -> bool {
     let (m, base, synced) = (&mut *t.mob, &mut *t.base, &mut *t.synced);
-    let mut progress = tick_until_pause(m, base, synced, w, level, events, None);
+    let mut progress = tick_until_pause(m, base, synced, old_pos, w, level, events, None);
     loop {
         progress = match progress {
             TickProgress::Complete(kept) => return kept,
@@ -988,12 +988,13 @@ pub enum UntilStab {
 /// [`tick`], stopping at [`Pause::Stab`] so the caller settles the stabs in `events` before the mob moves.
 pub fn tick_until_stab(
     t: &mut MobTurn<'_>,
+    old_pos: Vec3,
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
 ) -> UntilStab {
     let (m, base, synced) = (&mut *t.mob, &mut *t.base, &mut *t.synced);
-    let mut progress = tick_until_pause(m, base, synced, w, level, events, None);
+    let mut progress = tick_until_pause(m, base, synced, old_pos, w, level, events, None);
     loop {
         progress = match progress {
             TickProgress::Complete(kept) => return UntilStab::Complete(kept),
@@ -1084,18 +1085,34 @@ fn settle_hostless(
 /// Stop when the living tick needs the owning game. A suspended travel or goal leaves its continuation in the caller's movement slot.
 pub fn tick_until_consumption(
     t: &mut MobTurn<'_>,
+    old_pos: Vec3,
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
     movement: &mut Option<MobMovement>,
 ) -> TickProgress {
-    tick_until_pause(t.mob, t.base, t.synced, w, level, events, Some(movement))
+    tick_until_pause(
+        t.mob,
+        t.base,
+        t.synced,
+        old_pos,
+        w,
+        level,
+        events,
+        Some(movement),
+    )
+}
+
+/// `Entity.computeSpeed`: what the body moved since `old_pos`, its previous tick's position.
+pub fn known_speed(base: &EntityBase, old_pos: Vec3) -> Vec3 {
+    base.position().subtract(old_pos)
 }
 
 fn tick_until_pause(
     m: &mut Mob,
     base: &mut EntityBase,
     synced: &mut MobSyncedWork,
+    old_pos: Vec3,
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
@@ -1113,8 +1130,7 @@ fn tick_until_pause(
     if m.invulnerable_time > 0 {
         m.invulnerable_time -= 1;
     }
-    // `Entity.computeSpeed`: what it moved in the last tick.
-    let known_speed = base.position().subtract(m.previous);
+    let known_speed = known_speed(base, old_pos);
     m.previous = base.position();
     m.previous_yaw = base.yaw;
     face_body_to_yaw(m, base);
@@ -2038,47 +2054,49 @@ pub fn face_body_to_yaw(m: &mut Mob, base: &EntityBase) {
         m.body_yaw = base.yaw;
     }
 }
-/// `Mob.tickHeadTurn` as a client replica runs it, `face_body_to_yaw` first; false for a `Mannequin`, whose `LivingEntity.tickHeadTurn` the caller applies.
+/// `Mob.tickHeadTurn` as a client replica runs it, `face_body_to_yaw` first; see [`body_control`] for the result.
 pub fn client_body_control(
     m: &mut Mob,
     base: &EntityBase,
     synced: MobSyncedRef<'_>,
     rides: &dyn super::MobRides,
-) -> bool {
+    old: OldLiving,
+) -> Option<bool> {
     face_body_to_yaw(m, base);
-    body_control(m, base, synced, rides)
+    body_control(m, base, synced, rides, old)
 }
-/// The species' `BodyRotationControl.clientTick`; false for a `Mannequin`.
+/// The species' `BodyRotationControl.clientTick` from `old`: `None` for a `Mannequin`, else whether the owner must set its old body yaw to 0.
 fn body_control(
     m: &mut Mob,
     base: &EntityBase,
     synced: MobSyncedRef<'_>,
     rides: &dyn super::MobRides,
-) -> bool {
+    old: OldLiving,
+) -> Option<bool> {
     if m.species() == Species::Mannequin {
-        return false;
+        return None;
     }
     if !synced.alive() {
-        return true;
+        return Some(false);
     }
-    match m.species() {
+    Some(match m.species() {
         Species::Phantom => {
             m.head_yaw = m.body_yaw;
             m.body_yaw = base.yaw;
+            false
         }
         Species::HappyGhast => {
             if super::equine::is_vehicle(m, base.id.get(), rides) {
                 m.head_yaw = base.yaw;
                 m.body_yaw = m.head_yaw;
             }
-            m.body_rotation_tick(base);
+            m.body_rotation_tick(base, old)
         }
-        Species::Creaking if !super::creaking::can_move(m) => {}
-        Species::Armadillo if super::armadillo::scared(m) => {}
-        Species::Camel | Species::CamelHusk if super::camel::refuse_to_move(m, base) => {}
-        _ => m.body_rotation_tick(base),
-    }
-    true
+        Species::Creaking if !super::creaking::can_move(m) => false,
+        Species::Armadillo if super::armadillo::scared(m) => false,
+        Species::Camel | Species::CamelHusk if super::camel::refuse_to_move(m, base) => false,
+        _ => m.body_rotation_tick(base, old),
+    })
 }
 
 /// Resume the living tick after species AI (and the block walk and freezing in `LivingEntity.aiStep`), before animation. Kept as one continuation so an inline action can regain its owning host and then run the same remaining work, in the original order.
@@ -2099,13 +2117,15 @@ pub fn finish_tick(
     if m.species() == Species::Rabbit {
         super::rabbit::post_tick(m);
     }
+    let old = m.server_old();
     // A mannequin keeps the generic turn here until its server tick routes `LivingEntity.tickHeadTurn`.
-    if !body_control(m, base, synced.read(), w.rides) && synced.alive() {
-        m.body_rotation_tick(base);
+    if body_control(m, base, synced.read(), w.rides, old).is_none() && synced.alive() {
+        m.body_rotation_tick(base, old);
     }
     events.append(&mut m.outbox);
-    m.update_walk_animation(base, synced.read());
-    super::axolotl::tick_animation(m, base);
+    let old = m.server_old();
+    m.update_walk_animation(base, synced.read(), old);
+    super::axolotl::tick_animation(m, base, old);
     m.anim.end_tick(m.ai.swinging);
     tick_swing(m);
     flower_contact_effects(m, base, synced, w);

@@ -5,7 +5,6 @@
 pub(in crate::game) mod event_timings;
 #[cfg(test)]
 use sunrise_gameplay::lan::level_event_targets;
-pub(in crate::game) mod mob_states;
 pub(in crate::game) mod raw_inbox;
 pub(in crate::game) mod residency;
 pub(in crate::game) mod viewed_areas;
@@ -15,10 +14,14 @@ use crate::game::server_side::players::{Players, ServerPlayers, ServerPlayersRef
 use crate::game::server_side::{
     admission::{LevelChoice, SavedDim, SavedLevelField, SavedUse},
     lan_configuration_tasks::{TicketSettlement, spawn_level_key},
-    level_loan::{LevelLoanParts, LevelLoanScope, LoanError},
-    levels::{LevelId, NotEntered, level_parts::LevelPartsMut},
+    levels::{LevelId, NotEntered},
 };
 use event_timings::{EventTimings, UseDetail, describe_burst, event_kind, note_event};
+use sunrise_level::fast_hash::FxHashMap;
+use sunrise_sim::store::level_lifetime::LevelInstance;
+
+/// A level's arrivals parked in inaccessible sections, each with its wire id.
+type ParkedArrivals = Vec<(sunrise_sim::store::key::EntityKey, u32)>;
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 use sunrise_core::game_mode::GameMode;
 use sunrise_game_data::{Result, text::Text};
@@ -27,7 +30,6 @@ use sunrise_gameplay_common::game::{
     api_values::TryIntoApi,
     cauldron_prediction::publish_registrations,
     commands_common::CommandsCommonGameExt2 as _,
-    native_entity_refs_common::NativeEntityRefsCommonGameExt5 as _,
     native_hooks::block_entity_on_load::BlockEntityOnLoadGameExt1 as _,
     native_living_body::{active_effect, mob_effect},
     payload_transport::PayloadTransportGameExt1 as _,
@@ -48,31 +50,15 @@ use sunrise_sim::{
         chunks::ChunkEncoder,
         configuration_tasks::{Configured, PreparedSpawn},
         data::{BIOME_REGISTRY, SyncData},
-        entity::{EntityState, States},
+        entity::TrackPhase,
         hub::{HostEvent, Hub, HubConfig, TickCtx},
         playerdata,
         track::ConnIncarnation,
     },
-    mobs::{Mob, Species, leash::Holder},
-    store::{entity_store::SyncBits, occupant::ServerOccupant},
+    mobs::{Mob, Species},
+    store::occupant::ServerOccupant,
 };
 use sunrise_world::block_collision::BlockCollisionRegistry;
-
-impl LevelLoanParts for States {
-    const FIELD: &'static str = "lan_states";
-
-    fn lend(parts: &mut LevelPartsMut<'_>) -> std::result::Result<Self, LoanError> {
-        Ok(std::mem::take(&mut parts.server.lan_states))
-    }
-
-    fn restore(self, parts: &mut LevelPartsMut<'_>) -> std::result::Result<(), (LoanError, Self)> {
-        if !parts.server.lan_states.as_slice().is_empty() {
-            return Err((LoanError::Occupied, self));
-        }
-        parts.server.lan_states = self;
-        Ok(())
-    }
-}
 
 fn collect_vehicle_tree_nodes(
     store: &sunrise_sim::store::entity_store::EntityStore<ServerOccupant>,
@@ -139,16 +125,12 @@ pub struct LanHost {
     /// The players a native mod leaves out of the sleep count when they
     /// aren't in bed (`native_sleep_ignored`).
     pub sleep_ignored: sunrise_level::fast_hash::FxHashSet<u128>, // LOOKUP
-    /// The entity id counter when this tick's states were taken for guests
-    /// (`lan_note_joined`), None when no guest tracked them.
-    pub(in crate::game) states_next_entity: Option<u32>,
-    /// The level whose `ChunkMap.tick` entity pass ran this tick and whether its K9 pass ran, taken by its `tick_lan`.
-    pub(in crate::game) chunk_map_tracked:
-        Option<(sunrise_sim::lan::hub::levels::HubLevelId, bool)>,
-    /// Per-snapshot movement-speed lookup scratch, reused across ticks.
+    /// The level lifetimes whose live entities were all admitted to their tracker once, each with its arrivals parked in inaccessible sections; later arrivals come from their store's `Joined` notices.
+    pub(in crate::game) tracked_levels: FxHashMap<LevelInstance, ParkedArrivals>, // LOOKUP
+    /// The level whose `ChunkMap.tick` entity entry was attempted this tick (sent, idle or blocked mid-edit), taken by its `tick_lan`, which then never sends changes.
+    pub(in crate::game) chunk_map_entry: Option<sunrise_sim::lan::hub::levels::HubLevelId>,
+    /// The live K9 pass's movement-speed lookup scratch, reused across ticks.
     pub(in crate::game) speeds: super::lan_attributes::SpeedByType,
-    /// The idle mobs and items the last tracking passes noted, which stay bare while no client could pair with them.
-    pub(in crate::game) idle_states: sunrise_gameplay_common::lan::idle::IdleStates,
 }
 
 impl crate::game::ServerGame<'_> {
@@ -267,20 +249,6 @@ fn mob_effects(m: &Mob) -> impl Iterator<Item = ShownEffect> + '_ {
         visible: !m.extra.hidden_effects.contains(&e.id),
         ambient: m.extra.ambient_effects.contains(&e.id),
     })
-}
-
-/// The equipment a mob shows (ClientboundSetEquipmentPacket slots: main hand,
-/// off hand, feet, legs, chest, head, body, saddle).
-pub(in crate::game::server_side) fn mob_equipment(
-    m: &Mob,
-    hub: &mut Hub,
-    out: &mut Vec<(u8, Option<sunrise_protocol::item::Stack>)>,
-) {
-    for (slot, stack) in m.equipment_stacks().into_iter().enumerate() {
-        if stack.is_some() {
-            out.push((slot as u8, hub.stack(&stack)));
-        }
-    }
 }
 
 fn apply_modified_effect_particles(
@@ -551,7 +519,6 @@ impl crate::game::ServerGame<'_> {
         self.common.passages.record_on(&mut hub);
         hub.rule_registry = self.common.level.rule_registry.clone();
         hub.sync_attachments = !mod_api::__private::mods().is_empty();
-        lp.lv.lan_states = Default::default();
         hub.flat_world = lp.common.lv.world_flat;
         hub.debug_world = self.server.world_debug;
         // Every row publishes with its clock snapshot ready before the hub is installed; a refusal aborts the start.
@@ -601,57 +568,13 @@ impl crate::game::ServerGame<'_> {
             quiet: std::collections::VecDeque::new(),
             native_commands_sent: None,
             sleep_ignored: Default::default(),
-            states_next_entity: None,
-            chunk_map_tracked: None,
+            tracked_levels: Default::default(),
+            chunk_map_entry: None,
             speeds: Default::default(),
-            idle_states: Default::default(),
         });
         self.refresh_attachment_codec_context(lp);
         self.start_audio_capture();
         Ok(())
-    }
-
-    /// Lends the turn level's tracked states to `f` and restores them into that exact level on every exit; `None` when `f` never ran.
-    pub(in crate::game::server_side) fn with_lan_states<R>(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-        f: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn, &mut States) -> R,
-    ) -> Option<R> {
-        let level = lp.common.lv.dim();
-        let Some(id) = LevelId::loaded(lp, self, level) else {
-            log::error!(
-                "the tracked states of {} cannot be lent: not loaded",
-                level.id()
-            );
-            return None;
-        };
-        let mut scope = match LevelLoanScope::<States>::open(self, lp, id) {
-            Ok(scope) => scope,
-            Err(error) => {
-                log::error!(
-                    "the tracked states of {} cannot be lent: {error:?}",
-                    level.id()
-                );
-                return None;
-            }
-        };
-        let out = scope.run(f);
-        if let Err(fault) = scope.finish() {
-            log::error!(
-                "the tracked states of {} were not restored: {fault:?}",
-                level.id()
-            );
-        }
-        match out {
-            Ok(out) => Some(out),
-            Err(fault) => {
-                log::error!(
-                    "the tracked states of {} are not lent: {fault:?}",
-                    level.id()
-                );
-                None
-            }
-        }
     }
 
     /// `ServerConnectionListener.stop`: stop accepting new connections and
@@ -1657,221 +1580,6 @@ impl crate::game::ServerGame<'_> {
         self.resend_commands_filtered(lp);
     }
 
-    /// The entities guests track whose id is above `after` (0: all), with the store's dirty synced data packed.
-    pub fn lan_entities(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-        out: &mut States,
-        drain_minecart_steps: bool,
-        after: u32,
-    ) {
-        self.lan_entities_kept(lp, out, drain_minecart_steps, after, None);
-    }
-
-    /// [`Self::lan_entities`], where with `kept` the idle mobs and items no client could pair with are described bare.
-    pub(in crate::game) fn lan_entities_kept(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-        out: &mut States,
-        drain_minecart_steps: bool,
-        after: u32,
-        mut kept: Option<&mut sunrise_gameplay_common::lan::idle::IdlePass<'_>>,
-    ) {
-        use sunrise_gameplay_common::lan::idle::Place;
-        let mut laps = sunrise_level::spans::laps();
-        out.clear();
-        let mut speeds = self
-            .server
-            .lan
-            .as_mut()
-            .map(|host| std::mem::take(&mut host.speeds))
-            .unwrap_or_default();
-        speeds.clear();
-        if mod_api::__private::listened(mod_api::HookId::EffectParticleModification) {
-            self.lan_effect_particles(lp);
-        }
-        let levels = lp.lv.chunk_ticking.tickets.levels();
-        // ChunkMap.tick sends an entity outside the ticking range only when it changed section or needs sync.
-        let idle_at = |p: sunrise_core::geometry::Vec3| {
-            !levels.in_entity_ticking_range((p.x.floor() as i32) >> 4, (p.z.floor() as i32) >> 4)
-        };
-        let store = &lp.common.lv.store;
-        let mut dirty_mobs = Vec::new();
-        for (key, m) in lp.common.lv.bodies.mobs.iter() {
-            let Some(base) = store
-                .base(key)
-                .filter(|base| !base.is_removed() && base.id.get() > after)
-            else {
-                continue;
-            };
-            let Some(synced) = sunrise_sim::mobs::mob_synced_ref(store, key) else {
-                continue;
-            };
-            let Some(host) = self.server.lan.as_ref() else {
-                return;
-            };
-            let id = base.id.get();
-            let hub = &host.hub;
-            let player_entity = || {
-                lp.common
-                    .lv
-                    .bodies
-                    .living(key)
-                    .and_then(|cold| cold.selected)
-                    .and_then(|inc| hub.guests.by_incarnation(inc))
-                    .map(|g| g.entity_id)
-            };
-            let leash = m.extra.leash.and_then(|h| match h {
-                Holder::Player => match m.extra.leash_player {
-                    Some(u) => hub
-                        .guests
-                        .iter()
-                        .find(|g| playerdata::uuid_ints(g.uuid) == u)
-                        .map(|g| g.entity_id),
-                    None => player_entity(),
-                },
-                Holder::Mob(id) | Holder::Boat(id) => Some(id as i32),
-                Holder::Knot(p) => lp
-                    .common
-                    .lv
-                    .bodies
-                    .knots
-                    .iter()
-                    .find(|(_, knot)| knot.fence == p)
-                    .and_then(|(knot, _)| store.base(knot))
-                    .map(|knot| knot.id.get() as i32),
-            });
-            let at = base.position();
-            let velocity = base.velocity;
-            let idle = idle_at(at);
-            let place = Place {
-                position: [at.x, at.y, at.z],
-                rotation: (base.yaw, base.pitch, m.head_yaw),
-                on_ground: m.ground.on_ground,
-                velocity: [velocity.x, velocity.y, velocity.z],
-            };
-            let sync = store.sync(key).expect("live mob has runtime bits");
-            let bare = idle
-                && kept
-                    .as_deref_mut()
-                    .is_some_and(|k| k.bare(hub, key, id as i32, base.kind, &place))
-                && store
-                    .riding()
-                    .passengers_of(ServerOccupant::Entity(key))
-                    .is_empty()
-                && !sync.intersects(SyncBits::NEEDS | SyncBits::VELOCITY)
-                && !lan::track::entity_has_dirty_data(store, key)
-                && m.extra.live.built().is_none_or(|l| l.sync().is_empty());
-            let index = out.as_slice().len();
-            let e = out.add(id as i32, base.uuid_u128(), base.kind);
-            e.key = Some(key);
-            e.position = place.position;
-            (e.yaw, e.pitch, e.head_yaw) = place.rotation;
-            e.on_ground = place.on_ground;
-            e.velocity = place.velocity;
-            e.sync = sync;
-            e.fall_flying = synced.fall_flying();
-            e.stepped = true;
-            (e.idle, e.bare) = (idle, bare);
-            e.leash = leash;
-            if bare {
-                continue;
-            }
-            let tracked = store.tracker().contains(id);
-            super::lan_entities::pack_synced(store, key, tracked, e);
-            self.fill_mob_state(m, synced, tracked, &mut speeds, e);
-            if m.extra.live.built().is_some_and(|l| !l.sync().is_empty()) {
-                dirty_mobs.push((key, index));
-            }
-            if tracked {
-                // The walk's `broadcast_living_equipment_changes` and the dirty attributes keep a tracked row current.
-                (e.equipment_managed, e.attributes_managed) = (true, true);
-                continue;
-            }
-            let Some(host) = self.server.lan.as_mut() else {
-                return;
-            };
-            mob_equipment(m, &mut host.hub, &mut e.equipment);
-        }
-        speeds.clear();
-        if let Some(host) = self.server.lan.as_mut() {
-            host.speeds = speeds;
-        }
-        mob_states::snapshot_mob_dirty_attributes(lp, &dirty_mobs, out);
-        laps.lap("lan_states_mobs");
-        let store = &lp.common.lv.store;
-        let hub = self.server.lan.as_ref().map(|host| &host.hub);
-        for (key, d) in lp.common.lv.bodies.items.iter() {
-            let Some(base) = store
-                .base(key)
-                .filter(|base| !base.is_removed() && base.id.get() > after)
-            else {
-                continue;
-            };
-            let at = base.position();
-            let velocity = base.velocity;
-            let id = base.id.get();
-            let idle = idle_at(at);
-            let place = Place {
-                position: [at.x, at.y, at.z],
-                rotation: (0.0, 0.0, 0.0),
-                on_ground: d.ground.on_ground,
-                velocity: [velocity.x, velocity.y, velocity.z],
-            };
-            let sync = store.sync(key).expect("live item has runtime bits");
-            let unchanged = idle
-                && hub
-                    .zip(kept.as_deref_mut())
-                    .is_some_and(|(hub, k)| k.bare(hub, key, id as i32, base.kind, &place));
-            let bare = unchanged
-                && store
-                    .riding()
-                    .passengers_of(ServerOccupant::Entity(key))
-                    .is_empty()
-                && !sync.intersects(SyncBits::NEEDS | SyncBits::VELOCITY)
-                && !lan::track::entity_has_dirty_data(store, key);
-            let e = out.add(id as i32, base.uuid_u128(), base.kind);
-            e.key = Some(key);
-            e.position = place.position;
-            e.on_ground = place.on_ground;
-            e.velocity = place.velocity;
-            e.sync = sync;
-            (e.idle, e.bare) = (idle, bare);
-            if bare {
-                continue;
-            }
-            // `ServerEntity.getRequiresPrecisePosition` is false for an item, whose collision case the tracker owns.
-            e.precise = false;
-            e.vertical_collision = d.vertical_collision;
-            e.horizontal_collision = d.ground.horizontal_collision;
-            let tracked = store.tracker().contains(id);
-            super::lan_entities::pack_synced(store, key, tracked, e);
-        }
-        for (key, o) in lp.common.lv.bodies.orbs.iter() {
-            let Some(base) = store
-                .base(key)
-                .filter(|base| !base.is_removed() && base.id.get() > after)
-            else {
-                continue;
-            };
-            let at = base.position();
-            let velocity = base.velocity;
-            let id = base.id.get();
-            let e = out.add(id as i32, base.uuid_u128(), base.kind);
-            e.position = [at.x, at.y, at.z];
-            e.idle = idle_at(at);
-            e.on_ground = o.ground.on_ground;
-            e.velocity = [velocity.x, velocity.y, velocity.z];
-            let tracked = store.tracker().contains(id);
-            super::lan_entities::pack_synced(store, key, tracked, e);
-        }
-        laps.lap("lan_states_items");
-        self.lan_object_states(lp, out, drain_minecart_steps, after);
-        // PersistentEntitySectionManager only tracks accessible sections.
-        out.retain(|entity| self.entity_position_accessible(lp, entity.position));
-        laps.lap("lan_states_objects");
-    }
-
     /// `LivingEntity.updateSynchronizedMobEffectParticles` while a native mod
     /// listens to `effect_particle_modification`: the mobs and players whose
     /// effects changed since the mods were last asked (vanilla's
@@ -2023,7 +1731,6 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         host: LanHost,
         events: impl IntoIterator<Item = HostEvent>,
-        entities: &[EntityState],
         spawn: [f64; 3],
     ) -> Option<LanHost> {
         let mut events: VecDeque<HostEvent> = events.into_iter().collect();
@@ -2039,7 +1746,7 @@ impl crate::game::ServerGame<'_> {
             self.server.players.depart(*key);
         }
         let processed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.process_host_events(lp, host, &mut events, entities, spawn)
+            self.process_host_events(lp, host, &mut events, spawn)
         }));
         // A leaver the batch did not reach has no row, so its file is saved here before its record goes.
         let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2094,7 +1801,6 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         host: LanHost,
         events: &mut VecDeque<HostEvent>,
-        entities: &[EntityState],
         spawn: [f64; 3],
     ) -> Option<LanHost> {
         // A slow tick's line says which event took it, and whose (`spans::note`): each event's
@@ -2390,7 +2096,7 @@ impl crate::game::ServerGame<'_> {
                         }
                         host.hub.former_names.insert(uuid, old.name);
                     }
-                    self.lan_guest_joined_with(lp, conn, incarnation, entities, spawn, prepared);
+                    self.lan_guest_joined_with(lp, conn, incarnation, spawn, prepared);
                     let host = self.server.lan.as_ref()?;
                     let guest = host.hub.guest(conn);
                     publish_registrations(&super::cauldron_interactions::snapshot(), guest);
@@ -2626,15 +2332,14 @@ impl crate::game::ServerGame<'_> {
         let handoffs = host.hub.lan.take_handoffs();
         let login_profiles = host.hub.lan.login_profile_requests().collect::<Vec<_>>();
         let spawn = self.world_spawn_position();
-        // Last tick's tracked entities: enough for place collision and joins before this tick moves anyone.
-        let back = self.with_lan_states(lp, |this, lp, entities| {
+        let back = {
             let mut solids = std::mem::take(&mut host.hub.move_solids);
             sunrise_level::spans::time("lan_move_solids", || {
-                this.fill_move_solids(lp, &mut solids, !host.hub.guests.is_empty());
+                self.fill_move_solids(lp, &mut solids, !host.hub.guests.is_empty());
             });
             host.hub.move_solids = solids;
             let events = {
-                let clock_rate = this.network_clock_rate();
+                let clock_rate = self.network_clock_rate();
                 let mut ctx = TickCtx {
                     level: lp.lv.hub_level(),
                     sea_level: lp
@@ -2644,39 +2349,38 @@ impl crate::game::ServerGame<'_> {
                         .locator()
                         .map_or(63, |terrain| terrain.sea_level()),
                     world: &mut lp.common.lv.world,
-                    entities: entities.as_slice(),
-                    next_entity: &mut this.server.next_entity,
-                    game_time: this.common.level_data.game_time,
+                    next_entity: &mut self.server.next_entity,
+                    game_time: self.common.level_data.game_time,
                     spawn,
-                    spawn_angle: this.common.level.world_spawn_angle,
+                    spawn_angle: self.common.level.world_spawn_angle,
                     spawn_dimension: sunrise_gameplay_common::game::Dim::of_world_spawn(
-                        &this.common.level,
+                        &self.common.level,
                     )
                     .id(),
-                    difficulty: i32::from(this.common.ui.difficulty),
-                    difficulty_locked: this.common.level.difficulty_locked,
+                    difficulty: i32::from(self.common.ui.difficulty),
+                    difficulty_locked: self.common.level.difficulty_locked,
                     clock_rate,
-                    tick_rate: this.common.clock.rate(),
-                    tick_frozen: this.common.clock.frozen(),
-                    tick_steps: this.common.clock.step_state(),
-                    collision: Some(this.common.collision),
+                    tick_rate: self.common.clock.rate(),
+                    tick_frozen: self.common.clock.frozen(),
+                    tick_steps: self.common.clock.step_state(),
+                    collision: Some(self.common.collision),
                     border: &lp.common.lv.border,
                     streaming: Some(&lp.lv.streaming),
                     ticking: Some(lp.lv.chunk_ticking.tickets.levels()),
                 };
                 host.hub.movement_checks = (
-                    this.common
+                    self.common
                         .ui
                         .rules
                         .bool_at(sunrise_game_data::gamerules::vanilla::PLAYER_MOVEMENT_CHECK),
-                    this.common
+                    self.common
                         .ui
                         .rules
                         .bool_at(sunrise_game_data::gamerules::vanilla::ELYTRA_MOVEMENT_CHECK),
                 );
                 Self::sync_hub_mod_flags(&mut host.hub);
                 let mut events = sunrise_level::spans::time("lan_poll", || {
-                    host.hub.poll(&mut ctx, &mut this.server.players)
+                    host.hub.poll(&mut ctx, &mut self.server.players)
                 });
                 events.extend(
                     host.spawn_joins
@@ -2687,13 +2391,12 @@ impl crate::game::ServerGame<'_> {
                 let riding = lp.common.lv.store.riding();
                 events.extend(sunrise_level::spans::time("lan_drain", || {
                     host.hub
-                        .drain_packets(&mut ctx, &mut this.server.players, riding)
+                        .drain_packets(&mut ctx, &mut self.server.players, riding)
                 }));
                 events
             };
-            this.drain_raw_turns(lp, host, events, entities.as_slice(), spawn)
-        });
-        let back = back.flatten();
+            self.drain_raw_turns(lp, host, events, spawn)
+        };
         let Some(mut host) = back else {
             return;
         };
@@ -2845,9 +2548,6 @@ impl crate::game::ServerGame<'_> {
 
     /// `ChunkMap.tick`: update views, prune retired K9 aux state, then the entity pass before the entities tick.
     pub(crate) fn tick_chunk_map(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
-        if let Some(host) = self.server.lan.as_mut() {
-            host.chunk_map_tracked = None;
-        }
         let Some(host) = self.server.lan.as_mut() else {
             lp.common.lv.store.drain_tracker_stream().for_each(drop);
             lp.common
@@ -2859,6 +2559,7 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         let level = lp.lv.hub_level();
+        host.chunk_map_entry = Some(level);
         let ticking = lp.lv.chunk_ticking.tickets.levels();
         host.hub.update_views(
             level,
@@ -2868,50 +2569,54 @@ impl crate::game::ServerGame<'_> {
             &mut ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl),
         );
         if lp.common.lv.store.level_at_rest().is_none() {
+            log::error!(
+                "the scheduled entity pass of {} found its store mid-edit: its changes wait for the next pass",
+                lp.common.lv.dim().id()
+            );
             return;
         }
-        lp.common
-            .lv
-            .store
-            .notices_mut()
-            .drain_released()
-            .for_each(drop);
         self.lan_chunk_map_entities(lp);
     }
 
     /// `ChunkMap.tick`'s entity pass, its packets in the viewers' outboxes before `Step::Entities`; `tick_lan` then skips it.
     fn lan_chunk_map_entities(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
-        let level = lp.lv.hub_level();
-        let ran = self.with_lan_states(lp, |this, lp, states| {
-            let has_guests = this.lan_take_tracked_states(lp, states, true);
-            this.lan_flush_gone_entity_events(lp);
-            let tracked = has_guests && this.lan_track_entities(lp, states);
-            this.lan_finish_track_pass(lp);
-            tracked
-        });
-        if let (Some(tracked), Some(host)) = (ran, self.server.lan.as_mut()) {
-            host.chunk_map_tracked = Some((level, tracked));
+        self.lan_admit_entities(lp);
+        if self.lan_prepare_track_pass(lp) {
+            self.lan_track_entities(lp, TrackPhase::Scheduled);
         }
+        self.lan_finish_track_pass(lp);
     }
 
-    /// The level's tracked states while guests or admitted tracker rows exist (true); otherwise drains the idle stream without dropping cart steps.
-    fn lan_take_tracked_states(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-        states: &mut States,
-        drain_minecart_steps: bool,
-    ) -> bool {
+    /// Readies the level's K9 pass while guests or tracked rows exist (true): transient attributes, riders, the vehicle players' own passengers, the integrated range scale and the mods' effect particles; otherwise drains the idle stream.
+    fn lan_prepare_track_pass(&mut self, lp: &mut crate::game::server_side::ServerTurn) -> bool {
         let Some(host) = self.server.lan.as_mut() else {
             return false;
         };
-        if !host.hub.guests.is_empty() || !lp.common.lv.store.tracker().is_empty() {
-            self.lan_tracked_states(lp, states, drain_minecart_steps);
-            return true;
+        if host.hub.guests.is_empty() && lp.common.lv.store.tracker().is_empty() {
+            lp.common.lv.store.drain_tracker_stream().for_each(drop);
+            return false;
         }
-        lp.common.lv.store.drain_tracker_stream().for_each(drop);
-        host.states_next_entity = None;
-        states.clear();
-        false
+        self.sync_level_mob_transient_attributes(lp);
+        let console_rider = self.console_rider_body(lp);
+        if let Some(host) = self.server.lan.as_mut() {
+            host.hub.console_rider = console_rider;
+        }
+        self.tell_vehicle_players_wire(lp);
+        let Some(host) = self.server.lan.as_mut() else {
+            return false;
+        };
+        // IntegratedServer.getScaledTrackingDistance scales an integrated host's range; a dedicated one keeps its percentage.
+        if host.hub.config.integrated {
+            let scale = self.server.serving.as_ref().map_or(
+                self.server.settings.entity_distance,
+                super::integrated::Serving::entity_distance,
+            );
+            host.hub.entity_range_percent = sunrise_core::jmath::round_f64(scale * 100.0) as i32;
+        }
+        if mod_api::__private::listened(mod_api::HookId::EffectParticleModification) {
+            self.lan_effect_particles(lp);
+        }
+        true
     }
 
     /// An entity that left the level since the last pass (a snowball that hit) is dropped by the tracker: its event goes out first, as `Level.broadcastEntityEvent` precedes the discard.
@@ -2934,9 +2639,8 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    /// After a K9 pass: its sync marks cleared, the mods told of its starts and stops of tracking at each one's packet (#4522), then what it still kept sent.
+    /// After a K9 pass: the mods told of its starts and stops of tracking at each one's packet (#4522), then what it still kept sent.
     fn lan_finish_track_pass(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
-        self.lan_syncs_looked(lp);
         self.run_native_tracking(lp);
         let level = lp.lv.hub_level();
         if let Some(host) = self.server.lan.as_mut() {
@@ -2947,85 +2651,104 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    /// Take the states of the level's entities as the tracker reads them: who rides what, the range scale and the idle rows left bare.
-    fn lan_tracked_states(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-        states: &mut States,
-        drain_minecart_steps: bool,
-    ) {
-        let level = lp.lv.hub_level();
-        self.sync_level_mob_transient_attributes(lp);
-        let console_rider = self.console_rider_body(lp);
-        if let Some(host) = self.server.lan.as_mut() {
-            host.hub.console_rider = console_rider;
-        }
-        self.tell_vehicle_players_wire(lp);
-        let Some(host) = self.server.lan.as_mut() else {
-            return;
-        };
-        // IntegratedServer.getScaledTrackingDistance scales an integrated host's range; a dedicated one keeps its percentage.
-        if host.hub.config.integrated {
-            let scale = self.server.serving.as_ref().map_or(
-                self.server.settings.entity_distance,
-                super::integrated::Serving::entity_distance,
-            );
-            host.hub.entity_range_percent = sunrise_core::jmath::round_f64(scale * 100.0) as i32;
-        }
-        let mut idle_states = std::mem::take(&mut host.idle_states);
-        let mut kept = idle_states.pass(
-            &host.hub,
-            level,
-            host.hub.entity_range_percent,
-            &ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl),
-        );
-        sunrise_level::spans::time("lan_entity_states", || {
-            self.lan_entities_kept(lp, states, drain_minecart_steps, 0, kept.as_mut());
-            if let Some(kept) = kept {
-                kept.finish();
-            }
-        });
-        let Some(host) = self.server.lan.as_mut() else {
-            return;
-        };
-        host.idle_states = idle_states;
-        host.states_next_entity = Some(self.server.next_entity);
-    }
-
-    /// `ChunkMap.tick`'s K9 entity pass over `states` in the level's store, the guests' live metadata refreshed first; false when the level is not at rest.
+    /// `ChunkMap.tick`'s K9 entity pass with `phase` over the live world (the hub refreshes the guests' live metadata in it); a store mid-edit leaves its sync requests, dirt and cart steps for the next pass.
     fn lan_track_entities(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
-        states: &States,
-    ) -> bool {
+        phase: TrackPhase,
+    ) {
         let level = lp.lv.hub_level();
         let Some(rest) = lp.common.lv.store.level_at_rest() else {
+            log::error!(
+                "the entity pass of {} found its store mid-edit: its changes wait for the next pass",
+                lp.common.lv.dim().id()
+            );
+            return;
+        };
+        let Some(inputs) = self.lan_live_inputs(lp) else {
+            return;
+        };
+        let Some(host) = self.server.lan.as_mut() else {
+            return;
+        };
+        let mut players =
+            ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
+        let (order, stream, io) = lp.common.lv.store.split_for_k9_pass(&rest);
+        let mut live = super::lan_entities::LiveWorld::new(io, &mut lp.common.lv.bodies, inputs);
+        host.hub.track_store_level(
+            level,
+            lan::hub::StorePass {
+                order,
+                stream,
+                rest: &rest,
+                world: &mut live,
+            },
+            phase,
+            &lp.common.lv.world.chunks,
+            Some(&*self.common.entity_attachments),
+            &mut players,
+        );
+        self.lan_finish_live(live);
+    }
+
+    /// `ChunkMap.addEntity` for the turn level's arrivals since the last call (every live entity when its tracker starts, and parked ones whose section became accessible), paired from the live world after the tick's events of entities already gone; false when its store is mid-edit and they wait.
+    pub(in crate::game::server_side) fn lan_admit_entities(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> bool {
+        if self.server.lan.is_none() {
+            return false;
+        }
+        // A removal admission sends must follow its entity's hit event (`broadcastEntityEvent` precedes the discard).
+        self.lan_flush_gone_entity_events(lp);
+        let Some(rest) = lp.common.lv.store.level_at_rest() else {
+            log::error!(
+                "the arrivals in {} wait: its store is mid-edit",
+                lp.common.lv.dim().id()
+            );
             return false;
         };
         let Some(host) = self.server.lan.as_mut() else {
             return false;
         };
-        host.hub.sync_level_guest_live_metadata(
+        let instance = lp.common.lv.store.instance();
+        let initial = !host.tracked_levels.contains_key(&instance);
+        let parked = host.tracked_levels.entry(instance).or_default();
+        host.hub
+            .take_inaccessible_entities(lp.lv.hub_level(), parked);
+        let mut keys = Vec::new();
+        super::lan_entities::lan_admission_keys(lp, initial, parked, &mut keys);
+        if keys.is_empty() {
+            return true;
+        }
+        let console_rider = self.console_rider_body(lp);
+        let Some(inputs) = self.lan_live_inputs(lp) else {
+            return false;
+        };
+        let level = lp.lv.hub_level();
+        let Some(host) = self.server.lan.as_mut() else {
+            return false;
+        };
+        host.hub.console_rider = console_rider;
+        let (order, stream, io) = lp.common.lv.store.split_for_k9_pass(&rest);
+        let mut live = super::lan_entities::LiveWorld::new(io, &mut lp.common.lv.bodies, inputs);
+        host.hub.note_joined_in_store(
             level,
-            &mut ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl),
-        );
-        host.hub.track_store_level(
-            level,
-            &mut lp.common.lv.store,
-            &rest,
-            states.as_slice(),
+            lan::hub::StorePass {
+                order,
+                stream,
+                rest: &rest,
+                world: &mut live,
+            },
+            &keys,
             Some(&*self.common.entity_attachments),
             &mut ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl),
         );
+        self.lan_finish_live(live);
         true
     }
 
-    /// The end of the level's tick: the entities added since its states were
-    /// taken for the guests (a falling block's drop, a spawner's mob, the
-    /// host's snowball) are paired without another tracking tick
-    /// (`Hub::note_joined`). Only they are
-    /// described (their ids are above the counter the states were taken at),
-    /// and nothing when the counter has not moved or no guest is in the level.
+    /// The end of the level's tick: the entities that joined since the last admission (a falling block's drop, a spawner's mob, the host's snowball) are paired without another tracking tick.
     pub(in crate::game::server_side) fn lan_note_joined(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -3034,9 +2757,6 @@ impl crate::game::ServerGame<'_> {
             return;
         }
         self.lan_flush_tracking(lp);
-        if let Some(host) = self.server.lan.as_mut() {
-            host.states_next_entity = None;
-        }
         self.flush_attachment_sync(lp);
     }
 
@@ -3060,48 +2780,12 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    /// Pair late arrivals before a sound flush as well as at the end of the
-    /// tick. The counter prevents taking or draining an entity's state twice.
+    /// Pair late arrivals before a sound flush as well as at the end of the tick; each arrival's notice is taken once, and no row's clock advances.
     pub(in crate::game::server_side) fn lan_pair_joined(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
     ) {
-        let Some((level, next)) = self.server.lan.as_ref().and_then(|host| {
-            let level = lp.lv.hub_level();
-            host.hub
-                .guests
-                .iter()
-                .any(|g| host.hub.watches(level, g))
-                .then_some(host.states_next_entity?)
-                .map(|next| (level, next))
-        }) else {
-            return;
-        };
-        if self.server.next_entity != next {
-            let mut states = States::default();
-            self.lan_entities(lp, &mut states, false, next);
-            let console_rider = self.console_rider_body(lp);
-            if let Some(host) = self.server.lan.as_mut()
-                && let Some(rest) = lp.common.lv.store.level_at_rest()
-            {
-                host.hub.console_rider = console_rider;
-                host.hub.note_joined_in_store(
-                    level,
-                    &mut lp.common.lv.store,
-                    &rest,
-                    states.as_slice(),
-                    Some(&*self.common.entity_attachments),
-                    &mut ServerPlayers::new(
-                        &mut self.server.players,
-                        &mut lp.common.pl,
-                        &mut lp.pl,
-                    ),
-                );
-            }
-        }
-        if let Some(host) = self.server.lan.as_mut() {
-            host.states_next_entity = Some(self.server.next_entity);
-        }
+        self.lan_admit_entities(lp);
     }
 
     /// Run the level's hub pass while holding post-broadcast block changes for the next tick.
@@ -3201,178 +2885,175 @@ impl crate::game::ServerGame<'_> {
             self.trigger_started_riding(lp, vehicle);
         }
         {
-            if self.server.lan.is_none() {
+            let level = lp.lv.hub_level();
+            // The step command reaches clients before its tick's events, as ServerTickRateManager.updateStepTicks does.
+            let Some(host) = self.server.lan.as_mut() else {
                 return;
+            };
+            host.hub.sync_ticking(
+                self.common.clock.rate(),
+                self.common.clock.frozen(),
+                self.common.clock.step_state(),
+            );
+            // `runBlockEvents`' broadcast follows `lan_broadcast_changes` and precedes what the events change, so guests replay pistons on pre-move blocks.
+            let players = ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl);
+            for (pos, b0, b1, state) in std::mem::take(&mut lp.lv.lan_queues.block_events) {
+                host.hub.block_event(level, pos, b0, b1, state, &players);
             }
-            let lent = self.with_lan_states(lp, |this, lp, states| {
-                let level = lp.lv.hub_level();
-                // The step command reaches clients before the events its tick
-                // generated, as ServerTickRateManager.updateStepTicks does.
-                let Some(host) = this.server.lan.as_mut() else {
-                    return false;
-                };
-                host.hub.sync_ticking(
-                    this.common.clock.rate(),
-                    this.common.clock.frozen(),
-                    this.common.clock.step_state(),
-                );
-                // `runBlockEvents`' broadcast precedes what the events change (held
-                // for the next tick, `tick_world`), and follows the blocks changed
-                // before them (`lan_broadcast_changes`): the guest re-runs a
-                // piston's `triggerEvent` on the blocks as they were before the
-                // move, a base the last tick restored included.
-                let players = ServerPlayersRef::new(&this.server.players, &lp.common.pl, &lp.pl);
-                for (pos, b0, b1, state) in std::mem::take(&mut lp.lv.lan_queues.block_events) {
-                    host.hub.block_event(level, pos, b0, b1, state, &players);
-                }
-                // `tick_chunk_map` ran the level's entity pass unless a standalone call bypassed it.
-                let chunk_map = host.chunk_map_tracked.take().filter(|&(at, _)| at == level);
-                let has_guests =
-                    chunk_map.is_none() && this.lan_take_tracked_states(lp, states, !paused);
-                this.lan_prepare_captured_sounds(lp);
-                this.lan_flush_gone_entity_events(lp);
-                let tracked = match chunk_map {
-                    Some((_, tracked)) => tracked,
-                    None => has_guests && this.lan_track_entities(lp, states),
-                };
-                let entities = states.as_slice();
-                let spawn = this.world_spawn_position();
-                let mut solids = this
-                    .server
-                    .lan
-                    .as_mut()
-                    .map(|host| std::mem::take(&mut host.hub.move_solids))
-                    .unwrap_or_default();
-                let guests = this
-                    .server
-                    .lan
-                    .as_ref()
-                    .is_some_and(|host| !host.hub.guests.is_empty());
-                this.fill_move_solids(lp, &mut solids, guests);
-                let (events, last) = {
-                    let clock_rate = this.network_clock_rate();
-                    let rest = (!tracked)
-                        .then(|| lp.common.lv.store.level_at_rest())
-                        .flatten();
-                    let Some(host) = this.server.lan.as_mut() else {
-                        return false;
-                    };
-                    host.hub.move_solids = solids;
-                    let mut ctx = TickCtx {
-                        level: lp.lv.hub_level(),
-                        sea_level: lp
-                            .common
-                            .lv
-                            .end
-                            .locator()
-                            .map_or(63, |terrain| terrain.sea_level()),
-                        world: &mut lp.common.lv.world,
-                        entities: if tracked { &[] } else { entities },
-                        next_entity: &mut this.server.next_entity,
-                        game_time: this.common.level_data.game_time,
-                        spawn,
-                        spawn_angle: this.common.level.world_spawn_angle,
-                        spawn_dimension: sunrise_gameplay_common::game::Dim::of_world_spawn(
-                            &this.common.level,
-                        )
-                        .id(),
-                        difficulty: i32::from(this.common.ui.difficulty),
-                        difficulty_locked: this.common.level.difficulty_locked,
-                        clock_rate,
-                        tick_rate: this.common.clock.rate(),
-                        tick_frozen: this.common.clock.frozen(),
-                        tick_steps: this.common.clock.step_state(),
-                        collision: Some(this.common.collision),
-                        border: &lp.common.lv.border,
-                        streaming: Some(&lp.lv.streaming),
-                        ticking: Some(lp.lv.chunk_ticking.tickets.levels()),
-                    };
-                    host.hub.movement_checks =
-                        (
-                            this.common.ui.rules.bool_at(
-                                sunrise_game_data::gamerules::vanilla::PLAYER_MOVEMENT_CHECK,
-                            ),
-                            this.common.ui.rules.bool_at(
-                                sunrise_game_data::gamerules::vanilla::ELYTRA_MOVEMENT_CHECK,
-                            ),
-                        );
-                    host.hub.set_immediate_respawn(
-                        this.common
-                            .ui
-                            .rules
-                            .bool_at(sunrise_game_data::gamerules::vanilla::IMMEDIATE_RESPAWN),
+            // `tick_chunk_map` attempted the level's scheduled entity entry (even one blocked mid-edit) unless a standalone call bypassed it.
+            let chunk_map = host.chunk_map_entry.take().filter(|&at| at == level);
+            let phase = match chunk_map {
+                Some(_) => TrackPhase::AlreadySent,
+                None if paused => TrackPhase::VisibilityOnly,
+                None => TrackPhase::Scheduled,
+            };
+            // Captured sounds first, so the removals admission sends wait for the sounds that still need them.
+            self.lan_prepare_captured_sounds(lp);
+            if chunk_map.is_none() {
+                self.lan_admit_entities(lp);
+                self.lan_prepare_track_pass(lp);
+            }
+            self.lan_flush_gone_entity_events(lp);
+            let spawn = self.world_spawn_position();
+            let mut solids = self
+                .server
+                .lan
+                .as_mut()
+                .map(|host| std::mem::take(&mut host.hub.move_solids))
+                .unwrap_or_default();
+            let guests = self
+                .server
+                .lan
+                .as_ref()
+                .is_some_and(|host| !host.hub.guests.is_empty());
+            self.fill_move_solids(lp, &mut solids, guests);
+            let rest = lp.common.lv.store.level_at_rest();
+            let inputs = match rest {
+                Some(_) => self.lan_live_inputs(lp),
+                None => {
+                    log::error!(
+                        "the hub pass of {} found its store mid-edit: its entity changes wait for the next pass",
+                        lp.common.lv.dim().id()
                     );
-                    host.hub.set_limited_crafting(
-                        this.common
-                            .ui
-                            .rules
-                            .bool_at(sunrise_game_data::gamerules::vanilla::LIMITED_CRAFTING),
-                    );
-                    // The network and every player's packets were handled once, before any level (`tick_lan_ingress`).
-                    Self::sync_hub_mod_flags(&mut host.hub);
-                    let pass = this.server.level_pass;
-                    // Even paused worlds completed their ordered input segments at
-                    // entry, before world sync/physics or any scheduled work.
-                    let mut events = Vec::new();
-                    events.extend(sunrise_level::spans::time("lan_tick_level", || {
-                        let mut players = ServerPlayers::new(
-                            &mut this.server.players,
-                            &mut lp.common.pl,
-                            &mut lp.pl,
-                        );
-                        match (defer_connections, rest.as_ref()) {
-                            (true, Some(rest)) => host.hub.tick_level_before_connections_in_store(
-                                &mut ctx,
-                                &mut lp.common.lv.store,
-                                rest,
-                                Some(&*this.common.entity_attachments),
-                                &mut players,
-                            ),
-                            (false, Some(rest)) => host.hub.tick_level_in_store(
-                                &mut ctx,
-                                &mut lp.common.lv.store,
-                                rest,
-                                Some(&*this.common.entity_attachments),
-                                &mut players,
-                            ),
-                            (true, None) => host.hub.tick_level_before_connections(
-                                &mut ctx,
-                                Some(&*this.common.entity_attachments),
-                                &mut players,
-                            ),
-                            (false, None) => host.hub.tick_level(
-                                &mut ctx,
-                                Some(&*this.common.entity_attachments),
-                                &mut players,
-                            ),
-                        }
-                    }));
-                    (events, pass.last && !defer_connections)
-                };
-                if chunk_map.is_none() {
-                    this.lan_finish_track_pass(lp);
+                    None
                 }
-                if last && let Some(host) = this.server.lan.as_mut() {
-                    sunrise_level::spans::time("lan_end_tick", || host.hub.end_tick());
-                }
-                this.wake_woken_guests(lp);
-                let Some(host) = this.server.lan.take() else {
-                    return false;
-                };
-                let processed = sunrise_level::spans::time("lan_process_events", || {
-                    crate::rng_count::in_consumer(crate::rng_count::Consumer::LanEvents, || {
-                        this.lan_process_events(lp, host, events, entities, spawn)
+            };
+            let clock_rate = self.network_clock_rate();
+            let Some(host) = self.server.lan.as_mut() else {
+                return;
+            };
+            host.hub.move_solids = solids;
+            let mut ctx = TickCtx {
+                level,
+                sea_level: lp
+                    .common
+                    .lv
+                    .end
+                    .locator()
+                    .map_or(63, |terrain| terrain.sea_level()),
+                world: &mut lp.common.lv.world,
+                next_entity: &mut self.server.next_entity,
+                game_time: self.common.level_data.game_time,
+                spawn,
+                spawn_angle: self.common.level.world_spawn_angle,
+                spawn_dimension: sunrise_gameplay_common::game::Dim::of_world_spawn(
+                    &self.common.level,
+                )
+                .id(),
+                difficulty: i32::from(self.common.ui.difficulty),
+                difficulty_locked: self.common.level.difficulty_locked,
+                clock_rate,
+                tick_rate: self.common.clock.rate(),
+                tick_frozen: self.common.clock.frozen(),
+                tick_steps: self.common.clock.step_state(),
+                collision: Some(self.common.collision),
+                border: &lp.common.lv.border,
+                streaming: Some(&lp.lv.streaming),
+                ticking: Some(lp.lv.chunk_ticking.tickets.levels()),
+            };
+            host.hub.movement_checks = (
+                self.common
+                    .ui
+                    .rules
+                    .bool_at(sunrise_game_data::gamerules::vanilla::PLAYER_MOVEMENT_CHECK),
+                self.common
+                    .ui
+                    .rules
+                    .bool_at(sunrise_game_data::gamerules::vanilla::ELYTRA_MOVEMENT_CHECK),
+            );
+            host.hub.set_immediate_respawn(
+                self.common
+                    .ui
+                    .rules
+                    .bool_at(sunrise_game_data::gamerules::vanilla::IMMEDIATE_RESPAWN),
+            );
+            host.hub.set_limited_crafting(
+                self.common
+                    .ui
+                    .rules
+                    .bool_at(sunrise_game_data::gamerules::vanilla::LIMITED_CRAFTING),
+            );
+            // The network and every player's packets were handled once, before any level (`tick_lan_ingress`).
+            Self::sync_hub_mod_flags(&mut host.hub);
+            let last = self.server.level_pass.last && !defer_connections;
+            let attachments = Some(&*self.common.entity_attachments);
+            let mut players =
+                ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
+            // Even paused worlds completed their ordered input segments at entry, before world sync/physics or scheduled work.
+            let span = sunrise_level::spans::guard("lan_tick_level");
+            let mut live = None;
+            let store = match (rest.as_ref(), inputs) {
+                (Some(rest), Some(inputs)) => {
+                    let (order, stream, io) = lp.common.lv.store.split_for_k9_pass(rest);
+                    let world = live.insert(super::lan_entities::LiveWorld::new(
+                        io,
+                        &mut lp.common.lv.bodies,
+                        inputs,
+                    ));
+                    Some(lan::hub::StorePass {
+                        order,
+                        stream,
+                        rest,
+                        world,
                     })
-                });
-                let Some(back) = processed else {
-                    return false;
-                };
-                this.server.lan = Some(back);
-                true
-            });
-            if !lent.unwrap_or(false) {
-                return;
+                }
+                _ => None,
+            };
+            let events = if defer_connections {
+                host.hub.tick_level_before_connections_in_store(
+                    &mut ctx,
+                    store,
+                    phase,
+                    attachments,
+                    &mut players,
+                )
+            } else {
+                host.hub
+                    .tick_level_in_store(&mut ctx, store, phase, attachments, &mut players)
+            };
+            drop(span);
+            if let Some(live) = live {
+                self.lan_finish_live(live);
             }
+            if chunk_map.is_none() {
+                self.lan_finish_track_pass(lp);
+            }
+            if last && let Some(host) = self.server.lan.as_mut() {
+                sunrise_level::spans::time("lan_end_tick", || host.hub.end_tick());
+            }
+            self.wake_woken_guests(lp);
+            let Some(host) = self.server.lan.take() else {
+                return;
+            };
+            let processed = sunrise_level::spans::time("lan_process_events", || {
+                crate::rng_count::in_consumer(crate::rng_count::Consumer::LanEvents, || {
+                    self.lan_process_events(lp, host, events, spawn)
+                })
+            });
+            let Some(back) = processed else {
+                return;
+            };
+            self.server.lan = Some(back);
         }
         if self
             .server
@@ -3461,11 +3142,10 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
-        entities: &[EntityState],
         spawn: [f64; 3],
         prepared: Option<PreparedSpawn>,
     ) {
-        self.lan_guest_joined_with(lp, conn, None, entities, spawn, prepared);
+        self.lan_guest_joined_with(lp, conn, None, spawn, prepared);
     }
 
     /// Places the joined guest; `incarnation` names the prepared join whose ticket this placement settles.
@@ -3474,7 +3154,6 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         incarnation: Option<ConnIncarnation>,
-        entities: &[EntityState],
         spawn: [f64; 3],
         prepared: Option<PreparedSpawn>,
     ) {
@@ -3530,17 +3209,8 @@ impl crate::game::ServerGame<'_> {
             }
             hold = continuation;
         }
-        let placed = self.place_joined_guest(
-            lp,
-            conn,
-            uuid,
-            &root,
-            &loaded,
-            spawn_level,
-            entities,
-            spawn,
-            prepared,
-        );
+        let placed =
+            self.place_joined_guest(lp, conn, uuid, &root, &loaded, spawn_level, spawn, prepared);
         // The hold becomes the row's regular timeout only once the body is installed and placed.
         if let Some(held) = hold {
             let settlement = if placed {
@@ -3561,7 +3231,6 @@ impl crate::game::ServerGame<'_> {
         root: &sunrise_sim::save::root::RootHandle,
         loaded: &[super::Dim],
         spawn_level: super::Dim,
-        entities: &[EntityState],
         spawn: [f64; 3],
         prepared: Option<PreparedSpawn>,
     ) -> bool {
@@ -3816,79 +3485,69 @@ impl crate::game::ServerGame<'_> {
                 }
             }
         };
-        let body =
-            |game: &mut Self, lp: &mut crate::game::server_side::ServerTurn, elsewhere: bool| {
-                let mut theirs = States::default();
-                let entities = if elsewhere {
-                    // A dedicated server has no host player.
-                    game.lan_entities(lp, &mut theirs, false, 0);
-                    theirs.as_slice()
-                } else {
-                    entities
-                };
-                macro_rules! join_ctx {
-                    () => {{
-                        let clock_rate = game.network_clock_rate();
-                        TickCtx {
-                            level: lp.lv.hub_level(),
-                            sea_level: lp
-                                .common
-                                .lv
-                                .end
-                                .locator()
-                                .map_or(63, |terrain| terrain.sea_level()),
-                            world: &mut lp.common.lv.world,
-                            entities,
-                            next_entity: &mut game.server.next_entity,
-                            game_time: game.common.level_data.game_time,
-                            spawn,
-                            spawn_angle: game.common.level.world_spawn_angle,
-                            spawn_dimension: sunrise_gameplay_common::game::Dim::of_world_spawn(
-                                &game.common.level,
-                            )
-                            .id(),
-                            difficulty: i32::from(game.common.ui.difficulty),
-                            difficulty_locked: game.common.level.difficulty_locked,
-                            clock_rate,
-                            tick_rate: game.common.clock.rate(),
-                            tick_frozen: game.common.clock.frozen(),
-                            tick_steps: game.common.clock.step_state(),
-                            collision: Some(game.common.collision),
-                            border: &lp.common.lv.border,
-                            streaming: Some(&lp.lv.streaming),
-                            ticking: Some(lp.lv.chunk_ticking.tickets.levels()),
-                        }
-                    }};
-                }
-                let joining = {
-                    let ctx = join_ctx!();
-                    let mut players =
-                        ServerPlayers::new(&mut game.server.players, &mut lp.common.pl, &mut lp.pl);
-                    game.server
-                        .lan
-                        .as_mut()
-                        .and_then(|host| host.hub.begin_player_join(conn, &ctx, &mut players))
-                        .is_some()
-                };
-                if joining {
-                    game.send_player_command_tree(lp, conn);
-                    let ctx = join_ctx!();
-                    let mut players =
-                        ServerPlayers::new(&mut game.server.players, &mut lp.common.pl, &mut lp.pl);
-                    if let Some(host) = game.server.lan.as_mut()
-                        && let Some(i) = host.hub.guests.connection_index(conn)
-                    {
-                        host.hub.finish_player_join(i, &ctx, &mut players);
+        let body = |game: &mut Self, lp: &mut crate::game::server_side::ServerTurn| {
+            macro_rules! join_ctx {
+                () => {{
+                    let clock_rate = game.network_clock_rate();
+                    TickCtx {
+                        level: lp.lv.hub_level(),
+                        sea_level: lp
+                            .common
+                            .lv
+                            .end
+                            .locator()
+                            .map_or(63, |terrain| terrain.sea_level()),
+                        world: &mut lp.common.lv.world,
+                        next_entity: &mut game.server.next_entity,
+                        game_time: game.common.level_data.game_time,
+                        spawn,
+                        spawn_angle: game.common.level.world_spawn_angle,
+                        spawn_dimension: sunrise_gameplay_common::game::Dim::of_world_spawn(
+                            &game.common.level,
+                        )
+                        .id(),
+                        difficulty: i32::from(game.common.ui.difficulty),
+                        difficulty_locked: game.common.level.difficulty_locked,
+                        clock_rate,
+                        tick_rate: game.common.clock.rate(),
+                        tick_frozen: game.common.clock.frozen(),
+                        tick_steps: game.common.clock.step_state(),
+                        collision: Some(game.common.collision),
+                        border: &lp.common.lv.border,
+                        streaming: Some(&lp.lv.streaming),
+                        ticking: Some(lp.lv.chunk_ticking.tickets.levels()),
                     }
-                }
-                game.bind_player_attachments(lp, conn, false);
-                game.lan_register_player_waypoint(lp, conn);
-                game.lan_update_waypoints(lp);
+                }};
+            }
+            let joining = {
+                let ctx = join_ctx!();
+                let mut players =
+                    ServerPlayers::new(&mut game.server.players, &mut lp.common.pl, &mut lp.pl);
+                game.server
+                    .lan
+                    .as_mut()
+                    .and_then(|host| host.hub.begin_player_join(conn, &ctx, &mut players))
+                    .is_some()
             };
+            if joining {
+                game.send_player_command_tree(lp, conn);
+                let ctx = join_ctx!();
+                let mut players =
+                    ServerPlayers::new(&mut game.server.players, &mut lp.common.pl, &mut lp.pl);
+                if let Some(host) = game.server.lan.as_mut()
+                    && let Some(i) = host.hub.guests.connection_index(conn)
+                {
+                    host.hub.finish_player_join(i, &ctx, &mut players);
+                }
+            }
+            game.bind_player_attachments(lp, conn, false);
+            game.lan_register_player_waypoint(lp, conn);
+            game.lan_update_waypoints(lp);
+        };
         match place {
-            Some(Place::Here) => body(self, lp, false),
+            Some(Place::Here) => body(self, lp),
             Some(Place::In(id)) => {
-                let _ = self.run_in_level(lp, id, |g, lp| body(g, lp, true));
+                let _ = self.run_in_level(lp, id, |g, lp| body(g, lp));
             }
             None => {}
         }
@@ -4595,10 +4254,9 @@ impl LanHost {
             quiet: Default::default(),
             native_commands_sent: None,
             sleep_ignored: Default::default(),
-            states_next_entity: None,
-            chunk_map_tracked: None,
+            tracked_levels: Default::default(),
+            chunk_map_entry: None,
             speeds: Default::default(),
-            idle_states: Default::default(),
         }
     }
 }
@@ -6171,7 +5829,7 @@ pub(in crate::game) mod tests {
                         };
                         let host = game.server.lan.take().unwrap();
                         game.server.lan =
-                            game.lan_process_events(lp, host, [event], &[], [0.5, 64.0, 0.5]);
+                            game.lan_process_events(lp, host, [event], [0.5, 64.0, 0.5]);
                     };
 
                     say(game, lp, "secret");
@@ -6209,7 +5867,7 @@ pub(in crate::game) mod tests {
                 let key = guest.player;
                 let event = HostEvent::Left(Box::new(guest));
                 let host = game.server.lan.take().unwrap();
-                game.server.lan = game.lan_process_events(lp, host, [event], &[], [0.5, 64.0, 0.5]);
+                game.server.lan = game.lan_process_events(lp, host, [event], [0.5, 64.0, 0.5]);
                 assert!(game.guest_menus(lp, 12).is_none());
                 assert_eq!(
                     game.server.players.home(key),
@@ -6269,7 +5927,7 @@ pub(in crate::game) mod tests {
                 let host = game.server.lan.take().unwrap();
                 failpoint::arm(At::Leave, "leave fault");
                 let fault = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    game.lan_process_events(lp, host, events, &[], [0.5, 64.0, 0.5])
+                    game.lan_process_events(lp, host, events, [0.5, 64.0, 0.5])
                 }))
                 .err()
                 .expect("the leave fault propagates");
@@ -6725,11 +6383,10 @@ pub(in crate::game) mod merchant_packet_tests {
                     quiet: Default::default(),
                     native_commands_sent: None,
                     sleep_ignored: Default::default(),
-                    states_next_entity: None,
-                    chunk_map_tracked: None,
+                    tracked_levels: Default::default(),
+                    chunk_map_entry: None,
                     speeds: Default::default(),
-                    idle_states: Default::default(),
-                });
+                        });
 
                 use sunrise_gameplay_common::game::trading_common::MerchantState;
                 use sunrise_items::items::ItemStack;
@@ -6974,15 +6631,8 @@ pub(in crate::game) mod merchant_packet_tests {
                 assert_eq!(gm.slots[0].as_ref().unwrap().count, 4);
                 gm.merchant.session.offers[0].price_multiplier = 0.2;
                 let merchant_window = gm.window;
-                let mut states = super::States::default();
-                game.lan_entities(lp, &mut states, false, 0);
+                game.lan_admit_entities(lp);
                 let hub = &mut game.server.lan.as_mut().unwrap().hub;
-                hub.note_joined(
-                    lp.lv.hub_level(),
-                    states.as_slice(),
-                    None,
-                    &mut game.server.players,
-                );
                 assert!(hub.guests[0].tracker.is_tracking(77));
                 rx.try_iter().for_each(drop);
 

@@ -785,9 +785,9 @@ pub mod tests {
     use crate::game::client_side::remote_client::packets_entity::assign_replica_entry;
     use crate::game::client_side::replicas::{Client, run_on_assign};
     use sunrise_protocol::entity_data::serializer as s;
-    use sunrise_sim::lan::entity::EntityState;
-    use sunrise_sim::lan::track::{DataEntry, PairingSnapshot};
-    use sunrise_sim::mobs::mob_synced_ref;
+    use sunrise_sim::lan::entity::{FixtureRow, TrackFixture};
+    use sunrise_sim::lan::track::DataEntry;
+    use sunrise_sim::mobs::{OldLiving, mob_synced_ref};
     use sunrise_sim::store::classes_generated::{EffectId, EntityC, RaiderC, WitchC};
     use sunrise_sim::store::cold::ColdBase;
     use sunrise_sim::store::entity_store::{FamilyBody, SyncBits};
@@ -812,6 +812,8 @@ pub mod tests {
         pub mob: Mob,
         pub store: EntityStore<ClientOccupant>,
         pub key: EntityKey,
+        /// The detached replica's own prior transform, snapped at spawn.
+        pub old: OldLiving,
     }
 
     impl Replica {
@@ -829,7 +831,19 @@ pub mod tests {
                 .spawn_with_body(base, cold, bounds, body, true)
                 .expect("a fresh store has no clash");
             edit.commit();
-            Self { mob, store, key }
+            let old = OldLiving {
+                pos: base.position(),
+                yaw: base.yaw,
+                pitch: base.pitch,
+                head_yaw: mob.head_yaw,
+                body_yaw: mob.body_yaw,
+            };
+            Self {
+                mob,
+                store,
+                key,
+                old,
+            }
         }
 
         /// `mob` admitted at the fixture base.
@@ -903,14 +917,14 @@ pub mod tests {
         )
     }
 
-    /// Sets `state`'s dirty entries (those that differ from `last`) and its pairing snapshot (those off their defaults); entries are (index, serializer, value, default).
+    /// Sets `state`'s dirty entries (those that differ from `last`) and its non-default entries; entries are (index, serializer, value, default).
     fn set_meta(
-        state: &mut EntityState,
+        state: &mut FixtureRow,
         last: &mut Vec<Value>,
         entries: &[(u8, i32, Value, Value)],
     ) {
         let mut pairing = Vec::new();
-        state.dirty_meta.clear();
+        state.dirty_data.clear();
         for (at, (index, serializer, value, default)) in entries.iter().enumerate() {
             let entry = DataEntry {
                 index: *index,
@@ -918,14 +932,14 @@ pub mod tests {
                 value: value.clone(),
             };
             if last.get(at).unwrap_or(default) != value {
-                state.dirty_meta.push(entry.clone());
+                state.dirty_data.push(entry.clone());
             }
             if value != default {
                 pairing.push(entry);
             }
         }
         *last = entries.iter().map(|entry| entry.2.clone()).collect();
-        state.pairing_meta = Some(PairingSnapshot::new(pairing));
+        state.non_default = pairing;
     }
 
     #[test]
@@ -1018,7 +1032,7 @@ pub mod tests {
 
     fn air_trace(kind: &str, sequence: &[(i32, i32)]) -> Vec<String> {
         use sunrise_protocol::{buf::Reader, packets::play::Clientbound};
-        use sunrise_sim::lan::entity::{Entities, Riding, Tracker, Viewer};
+        use sunrise_sim::lan::entity::{Entities, Tracker, Viewer};
         let name = format!("minecraft:{kind}");
         let server = fixture_mob(&name);
         let mut client = fixture_mob(&name);
@@ -1027,18 +1041,15 @@ pub mod tests {
         let mut level = Entities::default();
         let mut tracker = Tracker::default();
         let chunks = [(0, 0)].into_iter().collect();
-        let mut state = EntityState {
-            id: 1,
-            uuid: 1,
-            kind: server.kind.type_key,
-            sync: SyncBits::NEEDS,
-            ..Default::default()
-        };
+        let mut fx = TrackFixture::new().with(FixtureRow::new(1, 1, server.kind.type_key));
+        let keys = fx.keys();
         let mut last = Vec::new();
         let mut trace = Vec::new();
         for &(air, frozen) in sequence {
+            let state = fx.get_mut(1).expect("the fixture row");
+            state.sync = SyncBits::NEEDS;
             set_meta(
-                &mut state,
+                state,
                 &mut last,
                 &[
                     (
@@ -1057,8 +1068,8 @@ pub mod tests {
             );
             let mut packets = Vec::new();
             level.tick(
-                std::slice::from_ref(&state),
-                &Riding::default(),
+                &keys,
+                &mut fx,
                 &mut [Viewer {
                     entity_id: 99,
                     spectator: false,
@@ -1229,7 +1240,7 @@ pub mod tests {
         sequence: &[bool],
     ) -> Vec<(Vec<bool>, bool)> {
         use sunrise_protocol::{buf::Reader, packets::play::Clientbound};
-        use sunrise_sim::lan::entity::{Entities, Riding, Tracker, Viewer};
+        use sunrise_sim::lan::entity::{Entities, Tracker, Viewer};
         let name = format!("minecraft:{kind}");
         let mut server = fixture_mob(&name);
         let mut client = fixture_mob(&name);
@@ -1237,13 +1248,8 @@ pub mod tests {
         let mut level = Entities::default();
         let mut tracker = Tracker::default();
         let chunks = [(0, 0)].into_iter().collect();
-        let mut state = EntityState {
-            id: 1,
-            uuid: 1,
-            kind: server.kind.type_key,
-            sync: SyncBits::NEEDS,
-            ..Default::default()
-        };
+        let mut fx = TrackFixture::new().with(FixtureRow::new(1, 1, server.kind.type_key));
+        let keys = fx.keys();
         let mut last = Vec::new();
         let mut trace = Vec::new();
         for &on in sequence {
@@ -1265,11 +1271,13 @@ pub mod tests {
                     Value::Bool(false),
                 ));
             }
-            set_meta(&mut state, &mut last, &entries);
+            let state = fx.get_mut(1).expect("the fixture row");
+            state.sync = SyncBits::NEEDS;
+            set_meta(state, &mut last, &entries);
             let mut packets = Vec::new();
             level.tick(
-                std::slice::from_ref(&state),
-                &Riding::default(),
+                &keys,
+                &mut fx,
                 &mut [Viewer {
                     entity_id: 99,
                     spectator: false,
@@ -1689,7 +1697,7 @@ pub mod tests {
                 m,
                 &base,
                 synced,
-                &anim::state(m, &base, synced, None, false, partial),
+                &anim::state(m, &base, synced, None, false, partial, r.old),
                 &mut poses,
                 &animations,
             );
@@ -1744,7 +1752,7 @@ pub mod tests {
         let tick = |r: &mut Replica| {
             let base = r.base();
             let synced = mob_synced_ref(&r.store, r.key).expect("the replica's slots");
-            client_tick(&mut r.mob, &base, synced, 0, &mut Vec::new());
+            client_tick(&mut r.mob, &base, synced, r.old, 0, &mut Vec::new());
         };
         receive(&mut r, &[(20, s::BOOLEAN, Value::Bool(true))]);
         tick(&mut r);

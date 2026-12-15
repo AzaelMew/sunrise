@@ -1,4 +1,5 @@
 use super::order::{TrackerMap, TrackerMapUndo};
+use crate::lan::entity::DirtyBatch;
 use crate::lan::player_record::PlayerBody;
 use smallvec::SmallVec;
 use std::num::NonZeroU64;
@@ -418,62 +419,51 @@ impl<P> TrackedRow<P> {
         &mut self,
         _rest: &LevelAtRest,
         self_caps: Option<ViewerCaps>,
-        dirty_data: Vec<DataEntry>,
+        batch: DirtyBatch,
         fill_non_default: impl FnOnce(&mut Vec<DataEntry>),
-        dirty_attributes: Vec<AttributeSnapshot>,
         out: &mut Vec<TrackOutput>,
-    ) -> (bool, bool) {
-        self.send_dirty_into(
-            self_caps,
-            dirty_data,
-            fill_non_default,
-            dirty_attributes,
-            |output| out.push(output),
-        )
+    ) -> bool {
+        self.send_dirty_into(self_caps, batch, fill_non_default, |output| {
+            out.push(output)
+        })
     }
 
+    // `ServerEntity.sendDirtyEntityData`: the pairing snapshot refreshes only after a nonempty data pack.
     fn send_dirty_into(
         &mut self,
         self_caps: Option<ViewerCaps>,
-        dirty_data: Vec<DataEntry>,
+        batch: DirtyBatch,
         fill_non_default: impl FnOnce(&mut Vec<DataEntry>),
-        dirty_attributes: Vec<AttributeSnapshot>,
         mut emit: impl FnMut(TrackOutput),
-    ) -> (bool, bool) {
+    ) -> bool {
+        let DirtyBatch { data, attributes } = batch;
         let id = self.key.id();
-        let to = self.seen_by.to_audience_with(self.delivery, self_caps);
-        let has_data = !dirty_data.is_empty();
-        let has_attrs = !dirty_attributes.is_empty();
+        let has_data = !data.is_empty();
         if has_data {
             self.pairing.refresh(fill_non_default);
         }
-        if !to.is_empty() {
-            if has_data && has_attrs {
-                emit(TrackOutput::DirtyData {
-                    id,
-                    to: to.clone(),
-                    entries: dirty_data,
-                });
-                emit(TrackOutput::DirtyAttributes {
-                    id,
-                    to,
-                    attributes: dirty_attributes,
-                });
-            } else if has_data {
-                emit(TrackOutput::DirtyData {
-                    id,
-                    to,
-                    entries: dirty_data,
-                });
-            } else if has_attrs {
-                emit(TrackOutput::DirtyAttributes {
-                    id,
-                    to,
-                    attributes: dirty_attributes,
-                });
+        if has_data || !attributes.is_empty() {
+            let to = self.seen_by.to_audience_with(self.delivery, self_caps);
+            if !to.is_empty() {
+                if has_data && !attributes.is_empty() {
+                    emit(TrackOutput::DirtyData {
+                        id,
+                        to: to.clone(),
+                        entries: data,
+                    });
+                    emit(TrackOutput::DirtyAttributes { id, to, attributes });
+                } else if has_data {
+                    emit(TrackOutput::DirtyData {
+                        id,
+                        to,
+                        entries: data,
+                    });
+                } else {
+                    emit(TrackOutput::DirtyAttributes { id, to, attributes });
+                }
             }
         }
-        (has_data, has_attrs)
+        has_data
     }
 }
 
@@ -518,7 +508,15 @@ pub enum TrackOutput {
         dest: i32,
         to: Audience,
     },
+    /// `ServerEntity.sendChanges` ticking an item frame's map for every level player; it sends no tracker packet.
+    FrameMapTick {
+        id: u32,
+    },
 }
+
+static NO_AUDIENCE: Audience = Audience {
+    conns: SmallVec::new_const(),
+};
 
 impl TrackOutput {
     pub fn audience(&self) -> &Audience {
@@ -531,6 +529,7 @@ impl TrackOutput {
             | Self::Equipment { to, .. }
             | Self::Passengers { to, .. }
             | Self::Link { to, .. } => to,
+            Self::FrameMapTick { .. } => &NO_AUDIENCE,
         }
     }
 
@@ -1046,15 +1045,14 @@ impl<'s, P> TrackingView<'s, P> {
         &mut self,
         id: u32,
         self_caps: Option<ViewerCaps>,
-        dirty_data: Vec<DataEntry>,
+        batch: DirtyBatch,
         fill_non_default: impl FnOnce(&mut Vec<DataEntry>),
-        dirty_attributes: Vec<AttributeSnapshot>,
     ) -> bool {
         let scoped = self.is_scoped();
         let Some(row) = self.order.map.get_mut(id) else {
             return false;
         };
-        let pairing_undo = (scoped && !dirty_data.is_empty()).then(|| row.pairing.clone());
+        let pairing_undo = (scoped && !batch.data.is_empty()).then(|| row.pairing.clone());
         let target = &mut self.target;
         if let Some(was) = pairing_undo {
             match target {
@@ -1072,13 +1070,7 @@ impl<'s, P> TrackingView<'s, P> {
             OutputTarget::ScopedBuffers { scope, .. } => scope.push(output),
             OutputTarget::ScopedSink(sink) => sink.push_track_output(output),
         };
-        row.send_dirty_into(
-            self_caps,
-            dirty_data,
-            fill_non_default,
-            dirty_attributes,
-            emit,
-        );
+        row.send_dirty_into(self_caps, batch, fill_non_default, emit);
         true
     }
 
@@ -1142,9 +1134,11 @@ mod tests {
             assert!(view.send_dirty_entity_data(
                 1,
                 None,
-                vec![byte_entry(0, value)],
+                DirtyBatch {
+                    data: vec![byte_entry(0, value)],
+                    attributes: Vec::new(),
+                },
                 |entries| entries.push(byte_entry(0, value)),
-                Vec::new(),
             ));
             let pairing = &order.get(1).unwrap().pairing;
             assert_eq!(Arc::strong_count(&pairing.0), 1);

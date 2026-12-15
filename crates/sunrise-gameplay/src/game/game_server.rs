@@ -3730,9 +3730,10 @@ mod tests {
                 assert!(game.server.lan.as_ref().unwrap().hub.guests.len() >= 2);
                 assert!(game.level_players_iter(lp).count() >= 2);
 
-                // Warm lazy tables and reusable buffers before measuring steady-state mob walk scaling.
+                // Warm lazy tables and reusable buffers, with the chunk map consuming each tick's store notices as the level tick does.
                 for _ in 0..3 {
                     game.tick_mobs(lp).unwrap();
+                    game.tick_chunk_map(lp);
                     receivers.iter().for_each(|rx| rx.try_iter().for_each(drop));
                 }
                 assert!(lp.common.lv.bodies.mobs.len() >= MOBS as usize);
@@ -3763,6 +3764,7 @@ mod tests {
                 spawn_cows(game, lp, MOBS..(MOBS * 2));
                 for _ in 0..3 {
                     game.tick_mobs(lp).unwrap();
+                    game.tick_chunk_map(lp);
                     receivers.iter().for_each(|rx| rx.try_iter().for_each(drop));
                 }
                 assert!(lp.common.lv.bodies.mobs.len() >= (MOBS * 2) as usize);

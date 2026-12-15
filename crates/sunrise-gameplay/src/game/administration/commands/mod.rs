@@ -661,8 +661,10 @@ impl crate::game::ServerGame<'_> {
                         if !pitch.is_nan() {
                             base.pitch = entity_pitch(pitch);
                         }
-                        m.previous_yaw = base.yaw;
-                        m.previous_head_pitch = base.pitch;
+                        let mut old = m.server_old();
+                        old.yaw = base.yaw;
+                        old.pitch = base.pitch;
+                        m.set_server_old(old);
                     }
                     self.commit_base(lp, key, &base);
                     self.edit_server(lp).request_sync(key, SyncBits::NEEDS);

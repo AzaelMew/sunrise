@@ -40,7 +40,7 @@ fn owner_launch_sets_owner_before_insertion_and_uses_projectile_random() {
                 .unwrap()
                 .clone();
             let mut mob = Mob::new(kind, 0.0);
-            mob.previous = Vec3::new(-0.2, 63.7, 0.4);
+            mob.set_server_old_pos(Vec3::new(-0.2, 63.7, 0.4));
             mob.ground.on_ground = false;
             let base = EntityBase::new(
                 EntityId::new(21).unwrap(),

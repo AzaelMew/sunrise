@@ -33,12 +33,14 @@ fn check(water: bool, no_ai: bool, initial: i32, expected: [i32; 2]) {
         assert_eq!(mob_synced.health(), 10.0);
         assert_eq!(mob.max_air_supply(), 4800);
         for (index, expected) in expected.into_iter().enumerate() {
+            let old_pos = mob.server_old().pos;
             assert!(tick(
                 &mut MobTurn {
                     mob: &mut mob,
                     base: &mut mob_base,
                     synced: &mut mob_synced,
                 },
+                old_pos,
                 w,
                 &mut test_level.level(),
                 &mut events

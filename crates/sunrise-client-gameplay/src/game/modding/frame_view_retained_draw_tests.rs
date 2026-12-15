@@ -300,6 +300,7 @@ fn block_entity_entity_renderer_scene_and_two_view_isolation() {
                 let synced =
                     sunrise_sim::mobs::mob_synced_ref(&game.client.replica_store, key).unwrap();
                 let base = game.client.replica_store.base(key).unwrap();
+                let old = game.client.replicas.old_living(key).unwrap();
                 let renderer = RegisteredEntityRenderer::new(
                     Arc::new(MobObserver {
                         log: entity_observations.clone(),
@@ -311,6 +312,7 @@ fn block_entity_entity_renderer_scene_and_two_view_isolation() {
                     let state = entity_render_state(
                         mob,
                         base,
+                        old,
                         synced,
                         77,
                         riding.vehicle,
@@ -441,6 +443,7 @@ fn entity_layer_and_scene_entity_receive_their_view_and_placement() {
                     let mob = super::native_render_pair_tests::mob_body(game, lp, 88).unwrap();
                     let pose = game.replica_owned_pose(key, mob).unwrap();
                     let base = game.client.replica_store.base(key).unwrap();
+                    let old = game.client.replicas.old_living(key).unwrap();
                     let synced =
                         sunrise_sim::mobs::mob_synced_ref(&game.client.replica_store, key).unwrap();
                     let layers = game.mod_layers(mob).expect("zombie layer resolved");
@@ -465,6 +468,7 @@ fn entity_layer_and_scene_entity_receive_their_view_and_placement() {
                         super::native_entity_layers::RegisteredLayerDraw {
                             mob,
                             base,
+                            old,
                             synced,
                             id: 88,
                             pose: &pose,

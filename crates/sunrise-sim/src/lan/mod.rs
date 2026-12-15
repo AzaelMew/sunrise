@@ -31,7 +31,6 @@ pub mod data;
 pub mod discovery;
 mod effect_meta;
 pub mod entity;
-pub mod equipment_cache;
 pub mod guest;
 pub mod guest_list;
 pub mod handoff;

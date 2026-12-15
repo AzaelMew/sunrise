@@ -645,7 +645,7 @@ pub fn main() -> sunrise_client::Result<()> {
             };
             let mut base = placed(&base, pos);
             let mut cold = ColdBase::default();
-            mob.previous = pos;
+            mob.set_server_old_pos(pos);
             let mut cx = Ctx {
                 level: &mut level,
                 random: &mut random,

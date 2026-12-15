@@ -1,4 +1,5 @@
 use super::*;
+use crate::lan::entity::{TrackFixture, TrackPhase};
 use sunrise_protocol::{
     entity_data::{Value, serializer},
     packets::configuration::ClientInformation,
@@ -32,7 +33,6 @@ fn the_player_receives_its_own_skin_layers_and_changes() {
         game_time: 0,
         sea_level: 63,
         world: &mut world,
-        entities: &[],
         next_entity: &mut next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],
@@ -125,7 +125,6 @@ fn turning_off_all_skin_layers_resets_them_for_other_players() {
         game_time: 0,
         sea_level: 63,
         world: &mut world,
-        entities: &[],
         next_entity: &mut next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],
@@ -141,15 +140,16 @@ fn turning_off_all_skin_layers_resets_them_for_other_players() {
         streaming: None,
         ticking: None,
     };
-    let rest = crate::lan::track::LevelAtRest::assert_at_rest(0).unwrap();
+    let mut fx = TrackFixture::new();
 
-    hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
-    if hub.take_drained_dirty(level).contains(&2) {
-        slab.body_parts(hub.guests[1].player)
-            .unwrap()
-            .body
-            .clear_synced_dirty_at_rest(&rest);
-    }
+    hub.track_level_entities(
+        ctx.level,
+        TrackPhase::Scheduled,
+        &fx.keys(),
+        &mut fx,
+        None,
+        &mut slab,
+    );
     assert_eq!(
         skin_layers(&viewer, 2),
         [(16, serializer::BYTE, Value::Byte(0x7F))]
@@ -173,7 +173,14 @@ fn turning_off_all_skin_layers_resets_them_for_other_players() {
         &mut None,
         &mut slab,
     );
-    hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
+    hub.track_level_entities(
+        ctx.level,
+        TrackPhase::Scheduled,
+        &fx.keys(),
+        &mut fx,
+        None,
+        &mut slab,
+    );
     assert_eq!(
         skin_layers(&viewer, 2),
         [(16, serializer::BYTE, Value::Byte(0))],
@@ -194,7 +201,6 @@ fn respawn_resends_own_skin_layers() {
         game_time: 0,
         sea_level: 63,
         world: &mut world,
-        entities: &[],
         next_entity: &mut next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],

@@ -13,9 +13,11 @@
 //! area was withdrawn keeps its passes, with no ticket, until its chunks were forgotten and it was
 //! closed on the clients.
 use super::Dim;
+use crate::game::server_side::lan_entities::LiveWorld;
 use crate::game::server_side::players::ServerPlayers;
 use sunrise_game_data::Result;
-use sunrise_sim::lan::hub::TickCtx;
+use sunrise_sim::lan::entity::TrackPhase;
+use sunrise_sim::lan::hub::{StorePass, TickCtx};
 
 impl crate::game::ServerGame<'_> {
     /// What the players' viewed areas ask of level `dim`: None for nothing, else whether one of
@@ -85,9 +87,11 @@ impl crate::game::ServerGame<'_> {
         Ok(())
     }
 
-    /// The hub's viewed-level sending for the level in place, without its tick.
+    /// The hub's viewed-level sending for the level in place, without its tick: its arrivals admitted (`ChunkMap.addEntity`), then a visibility-only pass, as no `ChunkMap.tick` sends its entities' changes.
     fn view_pass_send(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
-        let (states, viewed) = self.view_pass_states(lp);
+        self.lan_flush_tracking(lp);
+        let viewed = self.view_pass_viewed(lp);
+        let phase = TrackPhase::VisibilityOnly;
         let spawn = self.world_spawn_position();
         let clock_rate = self.network_clock_rate();
         let sea_level = lp
@@ -99,6 +103,11 @@ impl crate::game::ServerGame<'_> {
         let Some(rest) = lp.common.lv.store.level_at_rest() else {
             return;
         };
+        let inputs = if viewed {
+            self.lan_live_inputs(lp)
+        } else {
+            None
+        };
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
@@ -106,7 +115,6 @@ impl crate::game::ServerGame<'_> {
             level: lp.lv.hub_level(),
             sea_level,
             world: &mut lp.common.lv.world,
-            entities: states.as_slice(),
             next_entity: &mut self.server.next_entity,
             game_time: self.common.level_data.game_time,
             spawn,
@@ -124,38 +132,49 @@ impl crate::game::ServerGame<'_> {
             streaming: Some(&lp.lv.streaming),
             ticking: Some(lp.lv.chunk_ticking.tickets.levels()),
         };
-        host.hub.viewed_pass_in_store(
-            &mut ctx,
-            &mut lp.common.lv.store,
-            &rest,
-            &mut ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl),
-        );
-        if viewed {
-            self.lan_syncs_looked(lp);
+        let mut players =
+            ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
+        let live = match inputs {
+            Some(inputs) => {
+                let (order, stream, io) = lp.common.lv.store.split_for_k9_pass(&rest);
+                let mut live = LiveWorld::new(io, &mut lp.common.lv.bodies, inputs);
+                let pass = StorePass {
+                    order,
+                    stream,
+                    rest: &rest,
+                    world: &mut live,
+                };
+                host.hub
+                    .viewed_pass_in_store(&mut ctx, Some(pass), phase, &mut players);
+                Some(live)
+            }
+            None => {
+                host.hub
+                    .viewed_pass_in_store(&mut ctx, None, phase, &mut players);
+                None
+            }
+        };
+        if let Some(live) = live {
+            self.lan_finish_live(live);
         }
     }
 
-    /// The level's entities as `tick_lan` describes them for the tracking pass (nobody rides one).
-    fn view_pass_states(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-    ) -> (sunrise_sim::lan::entity::States, bool) {
-        let mut states = sunrise_sim::lan::entity::States::default();
+    /// Whether some client views the level in place, with the host's own rider noted for the pass.
+    fn view_pass_viewed(&mut self, lp: &mut crate::game::server_side::ServerTurn) -> bool {
         if !self
             .server
             .lan
             .as_ref()
             .is_some_and(|h| h.hub.viewed_here(lp.lv.hub_level()))
         {
-            return (states, false);
+            return false;
         }
         let console_rider = self.console_rider_body(lp);
         let Some(host) = self.server.lan.as_mut() else {
-            return (states, false);
+            return false;
         };
         host.hub.console_rider = console_rider;
-        self.lan_entities(lp, &mut states, true, 0);
-        (states, true)
+        true
     }
 }
 

@@ -165,10 +165,7 @@ mod tests {
                         },
                         Some(0.0)
                     );
-                    assert_eq!(
-                        game.client.player_model.as_ref().unwrap().previous_body_yaw,
-                        0.0
-                    );
+                    assert_eq!(game.client.player_model_old.unwrap().body_yaw, 0.0);
                     game.previous_position = lp.common.pl.player.as_ref().unwrap().position;
                     game.tick_player_model(lp);
                     game.native_client_tick_post(lp);
@@ -184,7 +181,7 @@ mod tests {
                             lp.common.pl.yaw,
                             model_yaw,
                             model.head_yaw,
-                            model.previous_body_yaw
+                            game.client.player_model_old.unwrap().body_yaw
                         ),
                         (15.0, 15.0, 15.0, 0.0)
                     );
@@ -207,8 +204,12 @@ mod tests {
                     game.spawn_entity(lp, 43, "minecraft:pig", [0.5, 64.0, 0.5], [55.0, 0.0, 55.0]);
                     let key = entity_key(lp, 43).unwrap();
                     let mount = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
-                    mount.previous_body_yaw = 35.0;
                     mount.body_yaw = 55.0;
+                    game.client
+                        .replicas
+                        .live_pose_mut(key)
+                        .unwrap()
+                        .old_body_yaw = 35.0;
                     set_passengers(game, lp, 43, vec![42]);
                     // The packet changed the vehicle, but the player hasn't ticked.
                     game.prepare_entity_culling(lp);

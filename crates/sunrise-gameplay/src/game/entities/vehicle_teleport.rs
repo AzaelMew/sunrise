@@ -548,8 +548,10 @@ impl ServerGame<'_> {
             if let Some([yaw, pitch]) = transition.rotation_for([t.base.yaw, t.base.pitch]) {
                 t.mob.body_yaw = yaw;
                 t.mob.head_yaw = yaw;
-                t.mob.previous_yaw = yaw;
-                t.mob.previous_head_pitch = pitch;
+                let mut old = t.mob.server_old();
+                old.yaw = yaw;
+                old.pitch = pitch;
+                t.mob.set_server_old(old);
                 t.base.yaw = yaw;
                 t.base.pitch = pitch;
             }
@@ -889,8 +891,10 @@ impl ServerGame<'_> {
                         base_yaw
                     };
                     let new_pitch = pitch.unwrap_or(base_pitch);
-                    m.previous_yaw = new_yaw;
-                    m.previous_head_pitch = new_pitch;
+                    let mut old = m.server_old();
+                    old.yaw = new_yaw;
+                    old.pitch = new_pitch;
+                    m.set_server_old(old);
                     self.write_base_rotation(lp, key, new_yaw, new_pitch);
                 }
             }

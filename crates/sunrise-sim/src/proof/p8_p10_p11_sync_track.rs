@@ -1,6 +1,7 @@
 //! P8 receive order, P10 tracker order and handoff, P11 identity slots through the real entity store.
 #[cfg(test)]
 mod tests {
+    use crate::lan::entity::DirtyBatch;
     use crate::lan::player_record::PlayerBody;
     use crate::lan::track::{
         Audience, ConnIncarnation, DataEntry, Delivery, PairingInputs, PairingSnapshot,
@@ -743,6 +744,7 @@ mod tests {
             tracked: Arc::new(crate::lan::entity::Tracked {
                 uuid: id as u128,
                 kind: Arc::from("minecraft:zombie"),
+                holder: sunrise_mod_runtime::attachments::Holder::Entity(id as u32),
             }),
             general: None,
         })
@@ -1210,9 +1212,11 @@ mod tests {
             .send_dirty_entity_data(
                 1,
                 None,
-                Vec::new(),
+                DirtyBatch {
+                    data: Vec::new(),
+                    attributes: vec![snapshot.clone()],
+                },
                 |_entries| unreachable!("no entity data is dirty"),
-                vec![snapshot.clone()],
             );
         assert!(sent);
         let out: Vec<TrackOutput> = h.store.drain_tracker_stream().collect();
@@ -1228,7 +1232,15 @@ mod tests {
             !h.store
                 .at_rest_tracking()
                 .expect("at rest")
-                .send_dirty_entity_data(99, None, Vec::new(), |_| {}, vec![snapshot.clone()])
+                .send_dirty_entity_data(
+                    99,
+                    None,
+                    DirtyBatch {
+                        data: Vec::new(),
+                        attributes: vec![snapshot.clone()],
+                    },
+                    |_| {},
+                )
         );
         assert!(h.store.tracker_stream().is_empty());
 
@@ -1239,9 +1251,11 @@ mod tests {
                 .send_dirty_entity_data(
                     1,
                     None,
-                    vec![byte_entry(0, 2)],
+                    DirtyBatch {
+                        data: vec![byte_entry(0, 2)],
+                        attributes: vec![snapshot.clone()],
+                    },
                     |entries| entries.push(byte_entry(0, 2)),
-                    vec![snapshot.clone()],
                 )
         );
         let out: Vec<TrackOutput> = h.store.drain_tracker_stream().collect();
@@ -1268,9 +1282,11 @@ mod tests {
             assert!(edit.tracking().send_dirty_entity_data(
                 1,
                 None,
-                Vec::new(),
+                DirtyBatch {
+                    data: Vec::new(),
+                    attributes: vec![snapshot.clone()],
+                },
                 |_entries| unreachable!("no entity data is dirty"),
-                vec![snapshot.clone()],
             ));
         }
         assert!(h.store.tracker_stream().is_empty());
@@ -1281,9 +1297,11 @@ mod tests {
             assert!(edit.tracking().send_dirty_entity_data(
                 1,
                 None,
-                Vec::new(),
+                DirtyBatch {
+                    data: Vec::new(),
+                    attributes: vec![snapshot.clone()],
+                },
                 |_entries| unreachable!("no entity data is dirty"),
-                vec![snapshot.clone()],
             ));
             assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
         }

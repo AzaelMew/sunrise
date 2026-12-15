@@ -5,7 +5,7 @@ use sunrise_client::{
     Result,
     lan::{
         Body,
-        entity::{Entities, EntityState, Riding, Tracker, Viewer},
+        entity::{Entities, FixtureRow, TrackFixture, Tracker, Viewer},
         track::DataEntry,
     },
 };
@@ -65,49 +65,37 @@ pub fn main() -> Result<()> {
                     tracker: &mut tracker,
                     out: &mut packets,
                 }];
-                let riding = Riding::default();
-                level.tick(&[], &riding, &mut viewers, None, |_, _| Some(kind));
-                let mut e = EntityState {
-                    id: 37,
-                    uuid: 37,
-                    kind: entity_types::TRIDENT,
-                    position,
-                    velocity,
-                    ..EntityState::default()
-                };
+                level.tick(&[], &mut TrackFixture::new(), &mut viewers, None, |_, _| {
+                    Some(kind)
+                });
+                let mut world = TrackFixture::new().with(
+                    FixtureRow::new(37, 37, entity_types::TRIDENT)
+                        .at(position)
+                        .moving(velocity),
+                );
+                let present = world.keys();
                 level.pair_after_tick(
-                    std::slice::from_ref(&e),
-                    &riding,
+                    &present,
+                    &mut world,
                     &sunrise_mod_runtime::attachments::SharedCodecContext::empty(),
                     &mut viewers,
                     None,
                     |_, _| Some(kind),
                 );
                 dump(&mut out, index, "pair", viewers[0].out)?;
+                let e = world.get_mut(37).unwrap();
                 e.position[0] += 0.25;
                 e.velocity = [0.0; 3];
                 if landed {
-                    e.dirty_meta.push(DataEntry {
+                    e.dirty_data.push(DataEntry {
                         index: 10,
                         serializer: serializer::BOOLEAN,
                         value: Value::Bool(true),
                     });
                 }
-                level.tick(
-                    std::slice::from_ref(&e),
-                    &riding,
-                    &mut viewers,
-                    None,
-                    |_, _| Some(kind),
-                );
+                level.tick(&present, &mut world, &mut viewers, None, |_, _| Some(kind));
                 dump(&mut out, index, "change", viewers[0].out)?;
-                level.tick(
-                    std::slice::from_ref(&e),
-                    &riding,
-                    &mut viewers,
-                    None,
-                    |_, _| Some(kind),
-                );
+                level.tick(&present, &mut world, &mut viewers, None, |_, _| Some(kind));
                 dump(&mut out, index, "again", viewers[0].out)?;
                 index += 1;
             }

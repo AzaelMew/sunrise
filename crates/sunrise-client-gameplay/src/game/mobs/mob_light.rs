@@ -14,10 +14,12 @@ impl ClientGame<'_> {
     ) -> Option<u32> {
         let id = self.client.replicas.wire_of_key(key)?;
         let base = self.client.replica_store.base(key)?;
+        let old = self.client.replicas.old_living(key)?;
         Some(sunrise_client_gameplay::mob_light::packed_light(
             &lp.common.lv.world,
             mob,
             base,
+            old,
             alpha,
             self.tracked_entity_on_fire(id.get()),
         ))

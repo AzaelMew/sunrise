@@ -7,7 +7,7 @@ use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
 use sunrise_items::equipment::MAINHAND;
 use sunrise_items::items::ItemStack;
 use sunrise_sim::mobs::{
-    Mob, MobSyncedRef, MobSyncedWork,
+    Mob, MobSyncedRef, MobSyncedWork, OldLiving,
     anim::{self, Poses},
     mob_synced_ref,
 };
@@ -48,6 +48,7 @@ impl Hooks for Skillet {
 fn arms(
     mob: &Mob,
     base: &EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'_>,
     models: &sunrise_client::mobs_render::ClientMobModels,
 ) -> [[f32; 9]; 2] {
@@ -56,7 +57,7 @@ fn arms(
         mob,
         base,
         synced,
-        &anim::state(mob, base, synced, None, false, 0.0),
+        &anim::state(mob, base, synced, None, false, 0.0, old),
         &mut poses,
         &HashMap::new(),
     );
@@ -100,6 +101,7 @@ fn arms_of(game: &ClientGame<'_>, lp: &ClientTurn, key: EntityKey) -> [[f32; 9];
     arms(
         lp.common.lv.bodies.mobs.get(key).unwrap(),
         &base_of(game, key),
+        game.client.replicas.old_living(key).unwrap(),
         mob_synced_ref(&game.client.replica_store, key).unwrap(),
         game.client_res().client_mob_models(),
     )
@@ -155,21 +157,28 @@ fn registered_angles_reach_local_remote_and_humanoid_before_species_animation() 
                     let models = game.client_res().client_mob_models();
                     let model = game.client.player_model.as_ref().unwrap();
                     let model_synced = game.client.player_model_synced.as_ref().unwrap().read();
-                    for (mob, base, synced) in [
-                        (model, model_base(model), model_synced),
+                    for (mob, base, old, synced) in [
+                        (
+                            model,
+                            model_base(model),
+                            game.client.player_model_old.unwrap(),
+                            model_synced,
+                        ),
                         (
                             lp.common.lv.bodies.mobs.get(keys[0]).unwrap(),
                             base_of(game, keys[0]),
+                            game.client.replicas.old_living(keys[0]).unwrap(),
                             mob_synced_ref(&game.client.replica_store, keys[0]).unwrap(),
                         ),
                         (
                             lp.common.lv.bodies.mobs.get(keys[1]).unwrap(),
                             base_of(game, keys[1]),
+                            game.client.replicas.old_living(keys[1]).unwrap(),
                             mob_synced_ref(&game.client.replica_store, keys[1]).unwrap(),
                         ),
                     ] {
-                        let posed = arms(mob, &base, synced, models);
-                        let age = anim::state(mob, &base, synced, None, false, 0.0).age;
+                        let posed = arms(mob, &base, old, synced, models);
+                        let age = anim::state(mob, &base, synced, None, false, 0.0, old).age;
                         // Vanilla's arm bobbing follows the custom pose at the model's age.
                         // Mth's 65536-entry trig table differs from sin/cos by at most
                         // one sample; after the 0.05 scale that is below 0.000005.

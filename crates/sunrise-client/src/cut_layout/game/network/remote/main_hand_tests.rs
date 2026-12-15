@@ -6,8 +6,8 @@ use sunrise_protocol::{
     packets::play::Clientbound,
 };
 use sunrise_sim::lan::{
-    entity::{Entities, EntityState, Riding, Viewer},
-    track::{DataEntry, PairingSnapshot},
+    entity::{Entities, FixtureRow, TrackFixture, Viewer},
+    track::DataEntry,
 };
 use {
     crate::game::remote::tests::spawn_menu_test,
@@ -39,6 +39,7 @@ fn a_client_receives_a_mannequins_main_hand() {
                         .unwrap();
                     let mut tracker = Default::default();
                     let mut entities = Entities::default();
+                    let mut fixture = TrackFixture::new();
                     let chunks = [(0, 0)].into_iter().collect();
                     for left in [true, false] {
                         let arm = DataEntry {
@@ -47,20 +48,15 @@ fn a_client_receives_a_mannequins_main_hand() {
                             value: Value::Id(i32::from(!left)),
                         };
                         let position = [0.5, 64.0, 0.5];
-                        let state = EntityState {
-                            id: 30,
-                            uuid: 30,
-                            kind: vt::MANNEQUIN,
-                            position,
-                            dirty_meta: vec![arm.clone()],
-                            pairing_meta: Some(PairingSnapshot::new(vec![arm])),
-                            ..Default::default()
-                        };
+                        let mut row = FixtureRow::new(30, 30, vt::MANNEQUIN).at(position);
+                        row.dirty_data = vec![arm.clone()];
+                        row.non_default = vec![arm];
+                        let present = fixture.push(row).key();
 
                         let mut out = Vec::new();
                         entities.tick(
-                            &[state],
-                            &Riding::default(),
+                            &[present],
+                            &mut fixture,
                             &mut [Viewer {
                                 entity_id: 1,
                                 spectator: false,

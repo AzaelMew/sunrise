@@ -43,7 +43,10 @@ fn frame_model_lends_the_drawn_pose_without_changing_geometry() {
     base.tick_count = 37;
     let synced = crate::mobs::MobSyncedWork::for_mob(&cow, None);
     base.pitch = 90.0;
-    cow.previous_head_pitch = 90.0;
+    cow.set_server_old(sunrise_sim::mobs::OldLiving {
+        pitch: 90.0,
+        ..cow.server_old()
+    });
     let mut models = ClientMobModels::default();
     models.insert(cow.kind.id.clone(), cow_visuals);
     let data = ClientMobData {
@@ -115,6 +118,7 @@ fn frame_model_lends_the_drawn_pose_without_changing_geometry() {
             render_layers(
                 &cow,
                 &base,
+                cow.server_old(),
                 synced.read(),
                 0.5,
                 glam::DVec3::ZERO,
@@ -129,6 +133,7 @@ fn frame_model_lends_the_drawn_pose_without_changing_geometry() {
             render_with_frame(
                 &cow,
                 &base,
+                cow.server_old(),
                 synced.read(),
                 0.5,
                 glam::DVec3::ZERO,
@@ -164,6 +169,7 @@ fn frame_model_lends_the_drawn_pose_without_changing_geometry() {
         render_skinned(
             &cow,
             &base,
+            cow.server_old(),
             synced.read(),
             0.5,
             glam::DVec3::ZERO,
@@ -220,7 +226,10 @@ fn pre_lends_the_bind_pose_and_edits_more_than_eight_parts_for_one_draw() {
         &serde_json::json!({"children": children}),
     ));
     base.pitch = 90.0;
-    cow.previous_head_pitch = 90.0;
+    cow.set_server_old(sunrise_sim::mobs::OldLiving {
+        pitch: 90.0,
+        ..cow.server_old()
+    });
     let mut models = ClientMobModels::default();
     models.insert(cow.kind.id.clone(), cow_visuals);
     let data = ClientMobData {
@@ -237,6 +246,7 @@ fn pre_lends_the_bind_pose_and_edits_more_than_eight_parts_for_one_draw() {
         render_with_frame(
             &cow,
             &base,
+            cow.server_old(),
             synced.read(),
             0.5,
             glam::DVec3::ZERO,
@@ -380,6 +390,7 @@ fn named_hidden_parts_leave_the_body_and_its_overlays_but_not_armour() {
         render_visible(
             mob,
             base,
+            mob.server_old(),
             synced.read(),
             0.5,
             None,
@@ -516,6 +527,14 @@ fn equipment_model_override_draws_with_body_poses_and_inventory_does_not_dispatc
                 data: &self.data,
             }
         }
+        fn render_offset(
+            &self,
+            m: &Mob,
+            base: &sunrise_sim::store::base::EntityBase,
+            alpha: f32,
+        ) -> glam::DVec3 {
+            self.mob_tables().render_offset(m, base, alpha)
+        }
         fn equipment_layers(&self, _: &Mob, _: MobSyncedRef<'_>) -> Vec<Layer> {
             self.calls.set(self.calls.get() + 1);
             let mut layer = Layer::equipment(
@@ -567,6 +586,7 @@ fn equipment_model_override_draws_with_body_poses_and_inventory_does_not_dispatc
     render_with(
         &mob,
         &base,
+        mob.server_old(),
         synced.read(),
         0.5,
         glam::DVec3::ZERO,
@@ -581,6 +601,7 @@ fn equipment_model_override_draws_with_body_poses_and_inventory_does_not_dispatc
     render_with(
         &mob,
         &base,
+        mob.server_old(),
         synced.read(),
         0.5,
         glam::DVec3::ZERO,

@@ -387,8 +387,8 @@ fn an_invisible_illusioner_draws_four_mirrors_for_an_ordinary_player() {
             f64::from(target.y),
             f64::from(target.z),
         );
-        let mut ref_mob = mob.clone();
-        ref_mob.previous = target;
+        let ref_mob = mob.clone();
+        game.client.replicas.live_pose_mut(mob_key).unwrap().old_pos = target;
         {
             let mut edit = game.client.replica_store.edit();
             let _ = edit.set_position(ClientOccupant(mob_key), target);

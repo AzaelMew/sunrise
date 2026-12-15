@@ -1631,7 +1631,10 @@ mod tests {
         let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
         // Halfway, the vehicle's body is at 40: the head is 60 off, so the
         // body is 85-clamped to 40 and turned a fifth of 60 toward the head.
-        assert!(close(super::super::anim::body_rot(&m, Some(7), 0.5), 52.0));
+        assert!(close(
+            super::super::anim::body_rot(&m, Some(7), 0.5, m.server_old()),
+            52.0
+        ));
         let base = base_of(&m, 1, Vec3::ZERO);
         assert!(close(
             super::super::anim::state(
@@ -1640,14 +1643,21 @@ mod tests {
                 MobSyncedWork::for_mob(&m, None).read(),
                 Some(7),
                 false,
-                0.5
+                0.5,
+                m.server_old()
             )
             .y_rot,
             48.0
         ));
         // Off that vehicle (or onto a boat), its own body again.
-        assert!(close(super::super::anim::body_rot(&m, Some(8), 0.5), 0.0));
-        assert!(close(super::super::anim::body_rot(&m, None, 0.5), 0.0));
+        assert!(close(
+            super::super::anim::body_rot(&m, Some(8), 0.5, m.server_old()),
+            0.0
+        ));
+        assert!(close(
+            super::super::anim::body_rot(&m, None, 0.5, m.server_old()),
+            0.0
+        ));
     }
     fn npc(scale: f32) -> Mob {
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();

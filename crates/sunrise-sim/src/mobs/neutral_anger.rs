@@ -108,7 +108,8 @@ pub(super) fn tick_until_consumption(
     movement: &mut Option<super::ai::MobMovement>,
 ) -> super::ai::TickProgress {
     before_tick(t.mob, t.base, w.game_time);
-    let progress = super::ai::tick_until_consumption(t, w, level, events, movement);
+    let old_pos = t.mob.server_old().pos;
+    let progress = super::ai::tick_until_consumption(t, old_pos, w, level, events, movement);
     if matches!(progress, super::ai::TickProgress::Complete(_)) {
         after_tick(t.mob, t.base, t.synced.read(), w.game_time);
     }

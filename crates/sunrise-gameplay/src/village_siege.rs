@@ -137,8 +137,10 @@ impl VillageSiege {
             .and_then(|o| o.entity_key())
             && let Some(m) = parts.mobs.get_mut(key)
         {
-            (m.previous_yaw, m.body_yaw, m.previous_body_yaw) = (yaw, yaw, yaw);
-            (m.head_yaw, m.previous_head_yaw) = (yaw, yaw);
+            (m.body_yaw, m.head_yaw) = (yaw, yaw);
+            let mut old = m.server_old();
+            (old.yaw, old.body_yaw, old.head_yaw) = (yaw, yaw, yaw);
+            m.set_server_old(old);
         }
         l.set_event_mob_yaw(id, yaw);
     }

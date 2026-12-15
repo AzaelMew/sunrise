@@ -1,4 +1,8 @@
 use crate::game::client_side::key_codes::{glfw_button, glfw_modifiers};
+use crate::game::client_side::replica_effects::{
+    VisualState, avatar_offset, display_fire_animation, sampled_once, shadow_offset, shadow_style,
+};
+use crate::game::client_side::replicas::ReplicaColumn;
 use crate::game::client_side::{FrameScratch, context_menu, input_trace};
 use crate::game::event_loop::EventLoopCtl;
 use crate::game::loading_window::{build_renderer, loading_frame};
@@ -28,6 +32,10 @@ use sunrise_game_data::Result;
 use sunrise_items::blocks::Fluid;
 use sunrise_level::spans::startup;
 use sunrise_level::{containers::BlockEntity, spans};
+use sunrise_sim::store::classes_generated::kind_spec;
+use sunrise_sim::store::family::Family;
+use sunrise_sim::store::key::EntityKey;
+use sunrise_sim::store::occupant::ClientOccupant;
 use sunrise_world::{level::LevelEvent, registry::BlockStateId};
 use winit::{
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
@@ -720,6 +728,97 @@ impl crate::game::ClientGame<'_> {
         }
         true
     }
+    /// The local player's own body as one render observation; its previous rotation stays with its model, so the turn's is used.
+    pub(in crate::game::client_side) fn own_visual_state(
+        &self,
+        lp: &crate::game::ClientTurn,
+        p: &sunrise_sim::motion::PlayerMotion,
+        alpha: f64,
+    ) -> VisualState {
+        let (yaw, pitch) = (lp.common.pl.yaw, lp.common.pl.pitch);
+        let old = sunrise_sim::mobs::OldLiving {
+            pos: self.common.previous_position,
+            yaw,
+            pitch,
+            head_yaw: yaw,
+            body_yaw: yaw,
+        };
+        let crouching = p.pose == sunrise_sim::pose::Pose::Crouching;
+        let passenger = self
+            .client
+            .replicas
+            .local()
+            .map_or(Vec3::ZERO, |(key, _)| self.renderer_offset(key, alpha));
+        VisualState {
+            scale: p.scale,
+            spectator: p.spectator,
+            invisible: self.own_invisible(lp),
+            fire_immune: p.mod_fire_immune,
+            fire_ticks: p.fire_ticks,
+            shared_on_fire: self.client.remote.as_ref().is_some_and(|r| r.own_on_fire),
+            render_offset: avatar_offset(
+                mod_api::__private::entity_types::PLAYER,
+                p.scale,
+                crouching,
+            )
+            .add_vector(passenger),
+            ..VisualState::detached(p.position, old)
+        }
+    }
+    /// `AbstractMinecartRenderer.getRenderOffset`: a new-render cart's sampled lerp position minus its interpolated one.
+    pub(in crate::game::client_side) fn cart_render_offset(
+        &self,
+        key: EntityKey,
+        alpha: f64,
+    ) -> Option<Vec3> {
+        let base = self.client.replica_store.base(key)?;
+        if kind_spec(base.kind)?.family != Family::Cart {
+            return None;
+        }
+        let old = self.client.replicas.old_living(key)?;
+        let (p, _, _) = self.remote_minecart_lerp(base.id.get(), alpha as f32)?;
+        let at = old.pos.lerp(base.position(), alpha);
+        Some(Vec3::new(p[0] - at.x, p[1] - at.y, p[2] - at.z))
+    }
+    /// `EntityRenderer.getRenderOffset` of a mob this frame: sampled on first use, then shared by its model, shadow and flames.
+    pub(in crate::game) fn mob_render_offset(
+        &self,
+        m: &sunrise_sim::mobs::Mob,
+        base: &sunrise_sim::store::base::EntityBase,
+        alpha: f32,
+    ) -> glam::DVec3 {
+        sampled_once(
+            &mut self.client.mob_offsets.borrow_mut(),
+            base.key(),
+            || sunrise_client::mobs::render::sample_render_offset(m, base, alpha),
+        )
+    }
+    /// A mob's renderer offset beyond the avatar crouch: its frame's sampled offset plus the cart offsets of [`Self::renderer_offset`].
+    fn mob_offset(
+        &self,
+        key: EntityKey,
+        m: &sunrise_sim::mobs::Mob,
+        base: &sunrise_sim::store::base::EntityBase,
+        alpha: f64,
+    ) -> Vec3 {
+        let own = self.mob_render_offset(m, base, alpha as f32);
+        Vec3::new(own.x, own.y, own.z).add_vector(self.renderer_offset(key, alpha))
+    }
+    /// `EntityRenderer.getRenderOffset` shared by every kind: a cart's own lerp offset plus the vehicle cart's for a passenger.
+    pub(in crate::game::client_side) fn renderer_offset(&self, key: EntityKey, alpha: f64) -> Vec3 {
+        let own = self.cart_render_offset(key, alpha);
+        let vehicle = self
+            .client
+            .replica_store
+            .view()
+            .riding()
+            .vehicle_of(ClientOccupant(key))
+            .and_then(|vehicle| self.cart_render_offset(vehicle.key(), alpha));
+        [own, vehicle]
+            .into_iter()
+            .flatten()
+            .fold(Vec3::ZERO, Vec3::add_vector)
+    }
     /// ItemEntityRenderer: items bob and spin; blocks render as small cubes.
     pub fn entity_geometry(
         &mut self,
@@ -735,6 +834,7 @@ impl crate::game::ClientGame<'_> {
         Vec<[i32; 3]>,
         StaticCacheFrameStats,
     ) {
+        self.client.mob_offsets.get_mut().clear();
         self.entity_geometry_into(
             lp,
             camera,
@@ -761,7 +861,6 @@ impl crate::game::ClientGame<'_> {
         Vec<[i32; 3]>,
         StaticCacheFrameStats,
     ) {
-        scratch.shadow_casters.clear();
         scratch.block_entity_camera.clear();
         scratch.block_entity_cache.clear();
         // Its steps as spans (SUNRISE_SPIKES): each lap names the step that just ended.
@@ -801,18 +900,32 @@ impl crate::game::ClientGame<'_> {
         let item_now = std::time::Instant::now();
         let item_range_sq = self.dropped_item_range_sq();
         for (key, item) in lp.common.lv.bodies.items.iter() {
-            let (Some(base), Some(pose)) = (
+            let (Some(base), Some(old)) = (
                 self.client.replica_store.base(key),
-                self.client.replicas.live_pose(key),
+                self.client.replicas.old_living(key),
             ) else {
                 continue;
             };
-            if self.hides_as_camera(lp, base.id.get()) {
+            let id = base.id.get();
+            if self.hides_as_camera(lp, id) {
                 continue;
             }
-            if self.dropped_item_is_on_fire(key, item) {
+            let state = VisualState::object(base, old, self.tracked_entity_on_fire(id));
+            // Resolve the stack's fire resistance only for an item that would burn.
+            if display_fire_animation(base.kind, &state)
+                && display_fire_animation(
+                    base.kind,
+                    &VisualState {
+                        stack_burns: sunrise_gameplay_common::game::entity_common::item_can_burn(
+                            &*self, item,
+                        ),
+                        ..state
+                    },
+                )
+            {
                 let position = base.position();
-                let at = pose.old_pos.lerp(position, alpha);
+                let at = state.at(alpha);
+                let flame = at.add_vector(self.renderer_offset(key, alpha));
                 if !self.dropped_item_visible(
                     lp,
                     position,
@@ -820,12 +933,12 @@ impl crate::game::ClientGame<'_> {
                     camera,
                     item_range_sq,
                     item_now,
-                ) || !fire_visible([at.x, at.y, at.z], 0.25, 0.25)
+                ) || !fire_visible([flame.x, flame.y, flame.z], 0.25, 0.25)
                 {
                     continue;
                 }
                 sunrise_client::fire_render::flames(
-                    [at.x, at.y, at.z],
+                    [flame.x, flame.y, flame.z],
                     0.25,
                     0.25,
                     camera,
@@ -838,23 +951,30 @@ impl crate::game::ClientGame<'_> {
         }
         laps.lap("eg_fire_items");
         for (key, stand) in lp.common.lv.bodies.armor_stands.iter() {
-            let Some(base) = self.client.replica_store.base(key) else {
+            let (Some(base), Some(old)) = (
+                self.client.replica_store.base(key),
+                self.client.replicas.old_living(key),
+            ) else {
                 continue;
             };
             let id = base.id.get();
             if self.hides_as_camera(lp, id) {
                 continue;
             }
-            if stand.is_on_fire_with_synced(base.fire_ticks, self.tracked_entity_on_fire(id))
-                && !stand.marker
-            {
+            let state = VisualState {
+                fire_immune: stand.mod_fire_immune,
+                ..VisualState::object(base, old, self.tracked_entity_on_fire(id))
+            };
+            // A marker stand's box is empty, so its flames have no size.
+            if display_fire_animation(base.kind, &state) && !stand.marker {
                 let scale = if stand.small { 0.5 } else { 1.0 };
                 let at = stand.render_position(base.position(), alpha);
-                if !fire_visible([at.x, at.y, at.z], 0.5 * scale, 1.975 * scale) {
+                let flame = at.add_vector(self.renderer_offset(key, alpha));
+                if !fire_visible([flame.x, flame.y, flame.z], 0.5 * scale, 1.975 * scale) {
                     continue;
                 }
                 sunrise_client::fire_render::flames(
-                    [at.x, at.y, at.z],
+                    [flame.x, flame.y, flame.z],
                     0.5 * scale,
                     1.975 * scale,
                     camera,
@@ -1022,25 +1142,31 @@ impl crate::game::ClientGame<'_> {
         laps.lap("eg_other_creatures");
         // These billboards stay in their later pass, outside the ordered body runs.
         for (key, m) in lp.common.lv.bodies.mobs.iter() {
-            let Some(base) = self.client.replica_store.base(key) else {
+            let store = &self.client.replica_store;
+            let (Some(base), Some(old), Some(synced)) = (
+                store.base(key),
+                self.client.replicas.old_living(key),
+                sunrise_sim::mobs::mob_synced_ref(store, key),
+            ) else {
                 continue;
             };
             let id = base.id.get();
-            if self.hides_as_camera(lp, id) {
+            if self.hides_as_camera(lp, id) || self.client.replicas.is_local_key(key) {
                 continue;
             }
-            // Blaze.isOnFire: a charged blaze burns.
-            let blazing = m.species() == sunrise_sim::mobs::Species::Blaze && m.extra.flag;
-            if (m.is_on_fire_with_synced(base, self.tracked_entity_on_fire(id)) || blazing)
-                && !base.is_removed()
-            {
-                let at = m.previous.lerp(base.position(), alpha);
-                if !fire_visible([at.x, at.y, at.z], m.width(), m.height()) {
+            let state =
+                VisualState::mob(base, old, m, synced, None, self.tracked_entity_on_fire(id));
+            if display_fire_animation(base.kind, &state) && !base.is_removed() {
+                let at = state.at(alpha);
+                let flame = at
+                    .add_vector(state.render_offset)
+                    .add_vector(self.mob_offset(key, m, base, alpha));
+                if !fire_visible([flame.x, flame.y, flame.z], m.width(), m.height()) {
                     continue;
                 }
                 self.mark_entity(out.len(), &m.kind.id);
                 sunrise_client::fire_render::flames(
-                    [at.x, at.y, at.z],
+                    [flame.x, flame.y, flame.z],
                     m.width(),
                     m.height(),
                     camera,
@@ -1055,24 +1181,30 @@ impl crate::game::ClientGame<'_> {
                 );
             }
         }
-        if self.own_body_in_view(lp)
-            && let Some(p) = lp.common.pl.player.as_ref()
-            && p.is_on_fire()
-            && !p.spectator
+        let own = lp
+            .common
+            .pl
+            .player
+            .as_ref()
+            .filter(|_| self.own_body_in_view(lp))
+            .map(|p| (p, self.own_visual_state(lp, p, alpha)));
+        if let Some((p, state)) = own
+            && display_fire_animation(mod_api::__private::entity_types::PLAYER, &state)
         {
             let feet = self
                 .common
                 .previous_position
                 .lerp(p.position, self.common.clock.camera_fraction());
+            let flame = feet.add_vector(state.render_offset);
             if fire_visible(
-                [feet.x, feet.y, feet.z],
+                [flame.x, flame.y, flame.z],
                 p.dimensions.width,
                 p.dimensions.height,
             ) {
                 self.mark_player(out.len(), false);
                 self.mark_motion(out.len(), Self::MOTION_OWN_PLAYER_FIRE);
                 sunrise_client::fire_render::flames(
-                    [feet.x, feet.y, feet.z],
+                    [flame.x, flame.y, flame.z],
                     p.dimensions.width,
                     p.dimensions.height,
                     camera,
@@ -1087,6 +1219,67 @@ impl crate::game::ClientGame<'_> {
                 );
                 self.mark_motion(out.len(), 0);
             }
+        }
+        // Bodies whose own geometry draws no flames, in the replica tick order.
+        for occupant in self.client.replica_store.view().tick_list().iter_live() {
+            let key = occupant.0;
+            let Some(ReplicaColumn::Body(family)) = self.client.replicas.column_of(key) else {
+                continue;
+            };
+            // EntityType sizes: the flames cover the entity's bounding box.
+            let (width, height) = match family {
+                Family::Boat => (1.375, 0.5625),
+                Family::Cart => (0.98, 0.7),
+                Family::Orb => (0.5, 0.5),
+                Family::Fangs => (0.5, 0.8),
+                Family::Rocket | Family::EyeOfEnder | Family::Hook | Family::OminousSpawner => {
+                    (0.25, 0.25)
+                }
+                _ => continue,
+            };
+            let (Some(base), Some(old)) = (
+                self.client.replica_store.base(key),
+                self.client.replicas.old_living(key),
+            ) else {
+                continue;
+            };
+            let id = base.id.get();
+            if self.hides_as_camera(lp, id) {
+                continue;
+            }
+            let state = VisualState {
+                cart_fire_ticks: lp
+                    .common
+                    .lv
+                    .bodies
+                    .carts
+                    .get(key)
+                    .map_or(0, |c| c.fire_ticks),
+                ..VisualState::object(base, old, self.tracked_entity_on_fire(id))
+            };
+            if !display_fire_animation(base.kind, &state) {
+                continue;
+            }
+            let at = state.at(alpha);
+            let flame = at.add_vector(self.renderer_offset(key, alpha));
+            if !fire_visible([flame.x, flame.y, flame.z], width, height) {
+                continue;
+            }
+            self.mark_entity(out.len(), "minecraft:entity_flame");
+            sunrise_client::fire_render::flames(
+                [flame.x, flame.y, flame.z],
+                width,
+                height,
+                camera,
+                fire_yaw,
+                &self.client.gui.atlas.sprites,
+                lp.common.lv.world.light(
+                    at.x.floor() as i32,
+                    at.y.floor() as i32,
+                    at.z.floor() as i32,
+                ),
+                &mut out,
+            );
         }
         laps.lap("eg_fire_living");
         self.mark_entity(out.len(), "minecraft:evoker_fangs");
@@ -1121,61 +1314,129 @@ impl crate::game::ClientGame<'_> {
         if let Some(sprite) = shadow_sprite {
             let ambient = self.dimension_type(lp).ambient_light;
             let darken = self.sky_darken(lp);
-            let a = alpha;
-            let lerp = |p: Vec3, q: Vec3| {
-                glam::DVec3::new(
-                    p.x + (q.x - p.x) * a,
-                    p.y + (q.y - p.y) * a,
-                    p.z + (q.z - p.z) * a,
-                )
+            // Packs may move vertices or draw from another view.
+            let shadow_view = self.client.view_frustum.as_ref().filter(|_| {
+                self.client.pack_ids.is_none() && self.client.native_shaders.picked.is_empty()
+            });
+            let collision = |state: BlockStateId| {
+                self.common
+                    .res
+                    .collision()
+                    .cached_shapes()
+                    .cached_shape(state)
+                    .ok()
+                    .flatten()
+                    .and_then(|shape| shape.bounds())
             };
-            // Each caster carries (interpolated placement pos, current distance pos, radius, strength).
-            let casters = &mut scratch.shadow_casters;
-            casters.extend(
-                sunrise_client::shadows::mob_casters(
-                    lp.common.lv.bodies.mobs.iter().filter_map(|(key, m)| {
-                        let base = self.client.replica_store.base(key)?;
-                        let synced =
-                            sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key)?;
-                        (!self.hides_as_camera(lp, base.id.get()))
-                            .then(|| (m, synced, base.position()))
-                    }),
-                    self.client_res().client_mob_models(),
-                    a,
-                )
-                .map(|(pos, r, s)| (pos, pos, r, s)),
-            );
-            let item = sunrise_client::shadows::shadow_params("minecraft:item");
-            casters.extend(lp.common.lv.bodies.items.iter().filter_map(|(key, _)| {
-                let base = self.client.replica_store.base(key)?;
-                let pose = self.client.replicas.live_pose(key)?;
-                if self.hides_as_camera(lp, base.id.get()) {
-                    return None;
+            // Coverage under the unoffset frame position, quads moved by the shadow offset, fade from the ticked position.
+            let mut cast = |pos: glam::DVec3,
+                            dist_pos: glam::DVec3,
+                            offset: Vec3,
+                            (radius, strength): (f32, f32)| {
+                let offset = glam::DVec3::new(offset.x, offset.y, offset.z);
+                if let Some(view) = shadow_view
+                    && !sunrise_client::shadows::in_view_from(
+                        view,
+                        camera,
+                        pos + offset,
+                        dist_pos,
+                        radius,
+                        strength,
+                    )
+                {
+                    return;
                 }
-                let p = lerp(pose.old_pos, base.position());
-                Some((p, p, item.0, item.1))
-            }));
-            let orb = sunrise_client::shadows::shadow_params("minecraft:experience_orb");
-            casters.extend(lp.common.lv.bodies.orbs.iter().filter_map(|(key, _)| {
-                let base = self.client.replica_store.base(key)?;
-                if self.hides_as_camera(lp, base.id.get()) {
-                    return None;
+                sunrise_client::shadows::shadow_from(
+                    &lp.common.lv.world,
+                    self.common.res.facts(),
+                    &collision,
+                    sprite,
+                    camera,
+                    pos,
+                    dist_pos,
+                    offset,
+                    radius,
+                    strength,
+                    ambient,
+                    darken,
+                    &mut out,
+                );
+            };
+            let dvec = |v: Vec3| glam::DVec3::new(v.x, v.y, v.z);
+            let models = self.client_res().client_mob_models();
+            for (key, m) in lp.common.lv.bodies.mobs.iter() {
+                let store = &self.client.replica_store;
+                let (Some(base), Some(old), Some(synced)) = (
+                    store.base(key),
+                    self.client.replicas.old_living(key),
+                    sunrise_sim::mobs::mob_synced_ref(store, key),
+                ) else {
+                    continue;
+                };
+                if self.hides_as_camera(lp, base.id.get()) || self.client.replicas.is_local_key(key)
+                {
+                    continue;
                 }
-                let q = base.position();
-                let old_pos = self
-                    .client
-                    .replicas
-                    .live_pose(key)
-                    .map_or(q, |pose| pose.old_pos);
-                let p = lerp(old_pos, q);
-                Some((p, p, orb.0, orb.1))
-            }));
-            // Text, block and item displays: same visibility gate, per-entity partial tick,
-            // and current-position distance fade as `EntityRenderer.extractShadow`.
+                // A mob with no loaded visuals draws no model and so no shadow.
+                let Some(visual) = models.get(&m.kind.id) else {
+                    continue;
+                };
+                let state = VisualState::mob(base, old, m, synced, visual.shadow, false);
+                if let Some(style) = shadow_style(base.kind, &state) {
+                    let state = VisualState {
+                        render_offset: state
+                            .render_offset
+                            .add_vector(self.mob_offset(key, m, base, alpha)),
+                        ..state
+                    };
+                    let offset = shadow_offset(base.kind, &state);
+                    cast(dvec(state.at(alpha)), dvec(state.position), offset, style);
+                }
+            }
+            for occupant in self.client.replica_store.view().tick_list().iter_live() {
+                let key = occupant.0;
+                match self.client.replicas.column_of(key) {
+                    Some(ReplicaColumn::Body(family)) if family != Family::Mob => {}
+                    _ => continue,
+                }
+                let (Some(base), Some(old)) = (
+                    self.client.replica_store.base(key),
+                    self.client.replicas.old_living(key),
+                ) else {
+                    continue;
+                };
+                if self.hides_as_camera(lp, base.id.get()) {
+                    continue;
+                }
+                let state = VisualState::object(base, old, false);
+                if let Some(style) = shadow_style(base.kind, &state) {
+                    let state = VisualState {
+                        render_offset: self.renderer_offset(key, alpha),
+                        ..state
+                    };
+                    let offset = shadow_offset(base.kind, &state);
+                    cast(dvec(state.at(alpha)), dvec(state.position), offset, style);
+                }
+            }
+            if self.own_body_in_view(lp)
+                && let Some(p) = lp.common.pl.player.as_ref()
+            {
+                let player = mod_api::__private::entity_types::PLAYER;
+                let state = self.own_visual_state(lp, p, alpha);
+                if let Some(style) = shadow_style(player, &state) {
+                    let feet = self
+                        .common
+                        .previous_position
+                        .lerp(p.position, self.common.clock.camera_fraction());
+                    let offset = shadow_offset(player, &state);
+                    cast(dvec(feet), dvec(state.position), offset, style);
+                }
+            }
+            // Displays: their own visibility gate and partial tick, faded from the current position.
             let display_scale = self.view_scale();
             let display_now = std::time::Instant::now();
-            casters.extend(self.displays().filter_map(|d| {
-                let entity_partial = self.display_partial(lp, d.wire, a);
+            for d in self.displays() {
+                let entity_partial = self.display_partial(lp, d.wire, alpha);
                 if !self.display_visible(
                     lp,
                     d,
@@ -1184,46 +1445,20 @@ impl crate::game::ClientGame<'_> {
                     display_scale,
                     display_now,
                 ) {
-                    return None;
-                }
-                let (pos, r, s) = d.shadow(entity_partial)?;
-                Some((pos, d.position(), r, s))
-            }));
-            // Packs may move vertices or draw from another view.
-            let shadow_view = self.client.view_frustum.as_ref().filter(|_| {
-                self.client.pack_ids.is_none() && self.client.native_shaders.picked.is_empty()
-            });
-            for &(pos, dist_pos, radius, strength) in casters.iter() {
-                if let Some(view) = shadow_view
-                    && !sunrise_client::shadows::in_view_from(
-                        view, camera, pos, dist_pos, radius, strength,
-                    )
-                {
                     continue;
                 }
-                sunrise_client::shadows::shadow_from(
-                    &lp.common.lv.world,
-                    self.common.res.facts(),
-                    &|state| {
-                        self.common
-                            .res
-                            .collision()
-                            .cached_shapes()
-                            .cached_shape(state)
-                            .ok()
-                            .flatten()
-                            .and_then(|shape| shape.bounds())
-                    },
-                    sprite,
-                    camera,
-                    pos,
-                    dist_pos,
-                    radius,
-                    strength,
-                    ambient,
-                    darken,
-                    &mut out,
-                );
+                let Some((pos, radius, strength)) = d.shadow(entity_partial) else {
+                    continue;
+                };
+                let state = VisualState {
+                    display_shadow: Some((radius, strength)),
+                    render_offset: self.renderer_offset(d.key, alpha),
+                    ..VisualState::object(d.base, d.pose.old_living(), false)
+                };
+                if let Some(style) = shadow_style(d.base.kind, &state) {
+                    let offset = shadow_offset(d.base.kind, &state);
+                    cast(pos, d.position(), offset, style);
+                }
             }
         }
         laps.lap("eg_shadows");
@@ -4920,6 +5155,7 @@ impl crate::game::ClientGame<'_> {
         let mut outline_after_terrain = false;
         // Taken after the last early return; the frame's end gives it back with the other storage.
         let mut scratch = std::mem::take(&mut self.client.frame_scratch);
+        self.client.mob_offsets.get_mut().clear();
         let mut outline = std::mem::take(&mut scratch.outline);
         outline.clear();
         // GameRenderer.shouldRenderBlockOutline: not with the HUD hidden (F1), and only for a

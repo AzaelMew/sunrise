@@ -98,12 +98,14 @@ fn a_mob_loaded_in_lava_burns_on_its_first_tick() {
                 let (mut lr, mut events) = (crate::health::TestLevel::new(0), Vec::new());
                 for _ in 0..row.ticks {
                     events.clear();
+                    let old_pos = m.server_old().pos;
                     assert!(tick(
                         &mut MobTurn {
                             mob: &mut m,
                             base: &mut base,
                             synced: &mut synced
                         },
+                        old_pos,
                         w,
                         &mut lr.level(),
                         &mut events
@@ -167,12 +169,14 @@ fn a_mob_in_a_lava_cauldron_burns() {
                 synced.set_no_gravity(true);
                 let start = synced.health();
                 let (mut lr, mut events) = (crate::health::TestLevel::new(0), Vec::new());
+                let old_pos = m.server_old().pos;
                 assert!(tick(
                     &mut MobTurn {
                         mob: &mut m,
                         base: &mut base,
                         synced: &mut synced
                     },
+                    old_pos,
                     w,
                     &mut lr.level(),
                     &mut events
@@ -354,12 +358,14 @@ fn a_burning_zombie_in_powder_snow_breaks_the_block_and_is_put_out() {
             m.ignite_for_ticks(&mut base, &mut synced, 100);
             assert!(m.is_on_fire(&base));
             let (mut lr, mut events) = (crate::health::TestLevel::new(7), Vec::new());
+            let old_pos = m.server_old().pos;
             assert!(tick(
                 &mut MobTurn {
                     mob: &mut m,
                     base: &mut base,
                     synced: &mut synced
                 },
+                old_pos,
                 &day,
                 &mut lr.level(),
                 &mut events
@@ -375,12 +381,14 @@ fn a_burning_zombie_in_powder_snow_breaks_the_block_and_is_put_out() {
             assert_eq!(base.fire_ticks, 0, "and puts the zombie out");
             events.clear();
             for _ in 0..200 {
+                let old_pos = m.server_old().pos;
                 tick(
                     &mut MobTurn {
                         mob: &mut m,
                         base: &mut base,
                         synced: &mut synced,
                     },
+                    old_pos,
                     &day,
                     &mut lr.level(),
                     &mut events,
@@ -467,12 +475,14 @@ fn lava_ignites_to_the_full_time_and_hits_after_the_timers_count_down() {
             synced.set_no_gravity(true);
             let mut events = Vec::new();
             let start = synced.health();
+            let old_pos = m.server_old().pos;
             assert!(tick(
                 &mut MobTurn {
                     mob: &mut m,
                     base: &mut base,
                     synced: &mut synced
                 },
+                old_pos,
                 w,
                 level,
                 &mut events
@@ -481,12 +491,14 @@ fn lava_ignites_to_the_full_time_and_hits_after_the_timers_count_down() {
             assert_eq!(base.fire_ticks, 300, "fire after the first tick");
             assert_eq!(m.invulnerable, 20, "the hit's own invulnerable time");
             for _ in 0..10 {
+                let old_pos = m.server_old().pos;
                 assert!(tick(
                     &mut MobTurn {
                         mob: &mut m,
                         base: &mut base,
                         synced: &mut synced
                     },
+                    old_pos,
                     w,
                     level,
                     &mut events

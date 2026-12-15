@@ -114,125 +114,6 @@ fn villager_data_slot(m: &Mob) -> sunrise_sim::store::synced::types::SlotVillage
     }
 }
 
-type EffectParticles = SmallVec<[sunrise_protocol::entity_data::Particle; 4]>;
-
-fn same_effect_particles(
-    cur: &sunrise_sim::store::synced::types::SlotParticles,
-    next: &[sunrise_protocol::entity_data::Particle],
-) -> bool {
-    cur.0.len() == next.len() && cur.0.iter().zip(next).all(|(a, b)| a.value().0 == *b)
-}
-
-fn assign_effect_particles(
-    view: &mut sunrise_sim::store::synced::write::ViewMut<
-        '_,
-        ServerOccupant,
-        sunrise_sim::store::classes_generated::LivingEntityC,
-    >,
-    next: &[sunrise_protocol::entity_data::Particle],
-) {
-    use sunrise_sim::store::classes_generated::LivingEntityC;
-    use sunrise_sim::store::synced::identity::IdentityAssign;
-    use sunrise_sim::store::synced::types::{Identified, SlotParticle, SlotParticles};
-    if same_effect_particles(
-        view.get_identified(LivingEntityC::DATA_EFFECT_PARTICLES)
-            .value(),
-        next,
-    ) {
-        return;
-    }
-    let assign = if next.is_empty() {
-        IdentityAssign::CanonicalDefault
-    } else {
-        IdentityAssign::Distinct(SlotParticles(
-            next.iter()
-                .map(|p| Identified::fresh(SlotParticle(p.clone())))
-                .collect(),
-        ))
-    };
-    let _ = view.assign(LivingEntityC::DATA_EFFECT_PARTICLES, assign);
-}
-
-/// `m`'s effect-ambience flag and effect particles as its living slots publish them.
-fn effect_particles_of(m: &Mob) -> (bool, EffectParticles) {
-    use sunrise_protocol::entity_data::{Particle, ParticleData, Value};
-    use sunrise_sim::store::synced::types::ENTITY_EFFECT_PARTICLE_ID;
-    let mut next = EffectParticles::new();
-    if let Some(modified) = &m.extra.modified_effect_particles {
-        let mut ambient = false;
-        for (index, _, value) in &modified.meta {
-            match (*index, value) {
-                (10, Value::Particles(list)) => {
-                    next.extend(list.iter().map(std::borrow::Cow::into_owned));
-                }
-                (11, Value::Bool(flag)) => ambient = *flag,
-                _ => {}
-            }
-        }
-        return (ambient, next);
-    }
-    let mut all_ambient = true;
-    for effect in &m.extra.effects {
-        if m.extra.hidden_effects.contains(&effect.id) {
-            continue;
-        }
-        let ambient = m.extra.ambient_effects.contains(&effect.id);
-        let name = effect.id.trim_start_matches("minecraft:");
-        let particle = match name {
-            "trial_omen" => Particle {
-                id: 124,
-                data: None,
-            },
-            "raid_omen" => Particle {
-                id: 123,
-                data: None,
-            },
-            "wind_charged" => Particle { id: 32, data: None },
-            "weaving" => Particle { id: 63, data: None },
-            "oozing" => Particle { id: 62, data: None },
-            "infested" => Particle { id: 40, data: None },
-            _ => {
-                let Some(def) = sunrise_game_data::potions::effect(name) else {
-                    continue;
-                };
-                let alpha = if ambient { 38 } else { 255 };
-                let argb = (alpha << 24) | def.shown_color() as i32;
-                Particle {
-                    id: ENTITY_EFFECT_PARTICLE_ID,
-                    data: Some(ParticleData::Color(argb)),
-                }
-            }
-        };
-        next.push(particle);
-        all_ambient &= ambient;
-    }
-    (!next.is_empty() && all_ambient, next)
-}
-
-fn sync_living_effect_particles(
-    view: &mut sunrise_sim::store::synced::write::ViewMut<
-        '_,
-        ServerOccupant,
-        sunrise_sim::store::classes_generated::LivingEntityC,
-    >,
-    m: &Mob,
-) {
-    use sunrise_sim::store::classes_generated::LivingEntityC;
-    let (ambient, next) = effect_particles_of(m);
-    let _ = view.set(LivingEntityC::DATA_EFFECT_AMBIENCE_ID, ambient);
-    assign_effect_particles(view, &next);
-}
-
-/// Whether [`sync_living_effect_particles`] would change `living`'s ambience flag or particles.
-fn effect_particles_need_sync(
-    living: &sunrise_sim::store::classes_generated::LivingSlots,
-    m: &Mob,
-) -> bool {
-    let (ambient, next) = effect_particles_of(m);
-    living.data_effect_ambience_id != ambient
-        || !same_effect_particles(living.data_effect_particles.value(), &next)
-}
-
 /// A read-only synced host over the store that records whether any write would have changed a slot.
 struct MuxProbe<'s> {
     store: &'s EntityStore<ServerOccupant>,
@@ -289,20 +170,11 @@ impl SyncedHost<ServerOccupant> for MuxProbe<'_> {
     fn run_on_set(&mut self, _occupant: ServerOccupant, _index: u8) {}
 }
 
-/// Whether [`sync_mob_species_mux`] would change any of mob `key`'s stored slots.
+/// Whether [`sync_species_slots`] would change any of mob `key`'s stored slots.
 fn species_mux_needs_sync(store: &EntityStore<ServerOccupant>, key: EntityKey, m: &Mob) -> bool {
-    let Some(body) = store.body(key) else {
-        return false;
-    };
     let Some(base) = store.base(key) else {
         return false;
     };
-    if body
-        .living()
-        .is_some_and(|living| effect_particles_need_sync(living, m))
-    {
-        return true;
-    }
     let mut probe = MuxProbe {
         store,
         changed: false,
@@ -336,16 +208,7 @@ fn sync_tamable(synced: &mut SyncedMut<'_, ServerOccupant>, m: &Mob) {
     }
 }
 
-/// Publishes `m`'s S-mux and derived species slots and its effect particles; S-pure slots are `MobSyncedWork::write_back`'s.
-fn sync_mob_species_mux(synced: &mut SyncedMut<'_, ServerOccupant>, m: &Mob, base: &EntityBase) {
-    use sunrise_sim::store::classes_generated::LivingEntityC;
-    if let Some(mut v) = synced.view::<LivingEntityC>() {
-        sync_living_effect_particles(&mut v, m);
-    }
-    sync_species_slots(synced, m, base);
-}
-
-/// The species arms of [`sync_mob_species_mux`]: plain slots only, so [`MuxProbe`] can run them read-only.
+/// Publishes `m`'s S-mux and derived species slots (S-pure slots are `MobSyncedWork::write_back`'s); plain slots only, so [`MuxProbe`] can run them read-only.
 fn sync_species_slots(synced: &mut SyncedMut<'_, ServerOccupant>, m: &Mob, base: &EntityBase) {
     use sunrise_sim::store::classes_generated::{
         AbstractCubeMobC, AbstractNautilusC, AbstractPiglinC, AbstractVillagerC, AllayC,
@@ -942,7 +805,7 @@ fn sync_mob_turn(
         }
     }
     if plan.mux {
-        sync_mob_species_mux(&mut synced, m, &base);
+        sync_species_slots(&mut synced, m, &base);
     }
 }
 
@@ -1465,6 +1328,29 @@ struct TurnState {
     pending_effects: Vec<MobEvent>,
     binding: Option<Option<u32>>,
     outcome: Option<Outcome>,
+    grid: sunrise_gameplay::lan::player_grid::PlayerGrid,
+    /// The guests were projected again since `grid` last took them.
+    grid_stale: bool,
+}
+
+/// Whether `grid`'s host row differs from `host` in any bit the grid indexes.
+fn grid_host_differs(
+    grid: &sunrise_gameplay::lan::player_grid::PlayerGrid,
+    host: Option<&PlayerView>,
+) -> bool {
+    use sunrise_gameplay::lan::player_grid::PlayerFacts;
+    let row = grid.rows().first().filter(|row| row.conn.is_none());
+    let bits = |at: Vec3| at.components().map(f64::to_bits);
+    match (row, host) {
+        (None, None) => false,
+        (Some(row), Some(view)) => {
+            row.facts != PlayerFacts::of(view)
+                || bits(row.position) != bits(view.position)
+                || bits(row.bounds.min_position()) != bits(view.bounds.min_position())
+                || bits(row.bounds.max_position()) != bits(view.bounds.max_position())
+        }
+        _ => true,
+    }
 }
 
 /// What a finished tick leaves for its tail, read while its rows were still lent.
@@ -1814,7 +1700,9 @@ impl crate::game::ServerGame<'_> {
         let mut guest_ids = std::mem::take(&mut self.server.ordered.guest_ids);
         let mut guest_slots = std::mem::take(&mut self.server.ordered.guest_slots);
         let mut spare = self.server.ordered.spare.take();
-        if first_loan || force_refresh || self.server.ordered.guests_dirty {
+        let grid = std::mem::take(&mut self.server.ordered.grid);
+        let refill = first_loan || force_refresh || self.server.ordered.guests_dirty;
+        if refill {
             let mut conns_buf = std::mem::take(&mut self.server.ordered.guest_conns_scratch);
             if first_loan || force_refresh {
                 self.fill_lan_guest_views(lp, &mut conns_buf, &mut guests);
@@ -1871,6 +1759,8 @@ impl crate::game::ServerGame<'_> {
             pending_effects,
             binding: None,
             outcome: None,
+            grid,
+            grid_stale: refill,
         };
         sunrise_sim::mobs::living::section_writes::begin(capture);
         let driven = self.drive_mob_turn(lp, key, &mut st);
@@ -1891,7 +1781,15 @@ impl crate::game::ServerGame<'_> {
         st.moves.clear();
         st.restocks.clear();
         st.pending_effects.clear();
+        if st.grid_stale {
+            let host = self.server.ordered.world_inputs.as_ref();
+            st.grid.refresh(
+                host.and_then(|inputs| inputs.host_player.as_ref()),
+                &st.guests,
+            );
+        }
         let ordered = &mut self.server.ordered;
+        ordered.grid = st.grid;
         ordered.guests = st.guests;
         ordered.guest_ids = st.guest_ids;
         ordered.guest_slots = st.guest_slots;
@@ -2237,14 +2135,15 @@ impl crate::game::ServerGame<'_> {
                     .find(|g| g.incarnation() == inc)
                     .map(|g| g.conn)
             });
+            if st.grid_stale
+                || st.grid.revision() == 0
+                || grid_host_differs(&st.grid, host_player.as_ref())
+            {
+                st.grid.refresh(host_player.as_ref(), &st.guests);
+                st.grid_stale = false;
+            }
             let conn = rows.row(key).and_then(|r| {
-                super::super::lan_mobs::player_for(
-                    r.mob,
-                    r.base,
-                    host_player.as_ref(),
-                    &st.guests,
-                    bound,
-                )
+                super::super::lan_mobs::player_for_in(r.mob, r.base, &st.grid, bound)
             });
             st.binding = Some(conn);
             conn
@@ -2603,12 +2502,12 @@ impl crate::game::ServerGame<'_> {
         {
             let (m, base) = (r.mob, r.base);
             let captured = sunrise_sim::mobs::living::section_writes::drain_for(id, &mut st.moves);
-            if kept && !r.is_removed() && captured == 0 && m.previous != base.position() {
+            if kept && !r.is_removed() && captured == 0 && m.server_old().pos != base.position() {
                 st.moves.push(
                     sunrise_sim::mobs::living::section_writes::PositionWrite::captured(
                         id,
                         key,
-                        m.previous,
+                        m.server_old().pos,
                         base.position(),
                     ),
                 );
@@ -2787,6 +2686,7 @@ impl crate::game::ServerGame<'_> {
         let mut conns_buf = std::mem::take(&mut self.server.ordered.guest_conns_scratch);
         self.fill_resume_guest_views(lp, &mut conns_buf, &mut st.guests);
         self.server.ordered.guest_conns_scratch = conns_buf;
+        st.grid_stale = true;
         st.guest_slots.clear();
         st.guest_slots.extend(
             st.guests

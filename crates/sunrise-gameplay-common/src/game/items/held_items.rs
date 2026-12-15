@@ -471,7 +471,12 @@ pub fn hook_position_with_old(old_pos: Vec3, pos: Vec3, alpha: f64) -> glam::DVe
 
 pub trait HeldItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// `Entity.getKnownSpeed` of the mob under `key`, per second: its root vehicle's.
-    fn mob_speed(&self, lp: &crate::game::Turn<Self::TurnSide>, key: EntityKey) -> Option<Vec3> {
+    fn mob_speed(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        key: EntityKey,
+        old_of: impl Fn(EntityKey) -> Option<sunrise_sim::mobs::OldLiving>,
+    ) -> Option<Vec3> {
         let mobs = &lp.common.lv.bodies.mobs;
         let mut root = key;
         while mobs.contains(root)
@@ -483,11 +488,12 @@ pub trait HeldItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         {
             root = vehicle;
         }
-        let mob = mobs.get(root)?;
+        mobs.get(root)?;
+        let old = old_of(root)?;
         Some(
             self.side_entity_base(lp, root)?
                 .position()
-                .subtract(mob.previous)
+                .subtract(old.pos)
                 .scale(20.0),
         )
     }

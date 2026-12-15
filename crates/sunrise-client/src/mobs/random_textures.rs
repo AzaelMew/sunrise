@@ -380,6 +380,14 @@ mod tests {
             fn mob_tables(&self) -> ClientMobRender<'_> {
                 self.0.render()
             }
+            fn render_offset(
+                &self,
+                m: &Mob,
+                base: &sunrise_sim::store::base::EntityBase,
+                alpha: f32,
+            ) -> glam::DVec3 {
+                self.0.render().render_offset(m, base, alpha)
+            }
             fn equipment_layers(&self, mob: &Mob, _: MobSyncedRef<'_>) -> Vec<render::Layer> {
                 if mob
                     .extra

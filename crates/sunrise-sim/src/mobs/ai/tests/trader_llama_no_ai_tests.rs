@@ -107,12 +107,14 @@ fn eligible_trader_llama_delay_advances_in_actual_no_ai_tick() {
                     expected_random.next_int_bound(1000).unwrap(); // Existing Mob.baseTick ambient draw only.
                     let mut test_level = crate::health::TestLevel::new(0);
                     let mut events = Vec::new();
+                    let old_pos = mob.server_old().pos;
                     tick(
                         &mut MobTurn {
                             mob: &mut mob,
                             base: &mut mob_base,
                             synced: &mut mob_synced,
                         },
+                        old_pos,
                         w,
                         &mut test_level.level(),
                         &mut events,
@@ -140,12 +142,14 @@ fn eligible_trader_llama_delay_advances_in_actual_no_ai_tick() {
             normal_synced.set_no_ai(false);
             normal_synced.set_health(normal.attrs.max_health);
             let mut events = Vec::new();
+            let old_pos = normal.server_old().pos;
             tick(
                 &mut MobTurn {
                     mob: &mut normal,
                     base: &mut normal_base,
                     synced: &mut normal_synced,
                 },
+                old_pos,
                 w,
                 &mut crate::health::TestLevel::new(0).level(),
                 &mut events,

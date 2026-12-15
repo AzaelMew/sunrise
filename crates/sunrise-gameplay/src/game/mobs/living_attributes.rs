@@ -364,11 +364,6 @@ impl EquipmentChanges {
             && stacks_match(off.as_ref(), previous_main.as_ref())
         {
             hub.entity_event_to_trackers(level, id, 55);
-            let swapped = [
-                (EquipmentSlot::MainHand as u8, hub.stack(main)),
-                (EquipmentSlot::OffHand as u8, hub.stack(off)),
-            ];
-            hub.note_sent_equipment(level, id, &swapped);
             self.0[MAIN] = None;
             self.0[OFF] = None;
         }

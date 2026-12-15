@@ -9,7 +9,8 @@ use sunrise_gameplay::game::server_side::ServerAt;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use sunrise_items::items::ItemStack;
 use sunrise_protocol::entity_data::{Value, serializer};
-use sunrise_sim::lan::entity::States;
+use sunrise_sim::lan::entity::TrackSource as _;
+use sunrise_sim::lan::track::{TrackKey, TrackTag};
 use sunrise_sim::mobs::{Mob, MobSyncedWork, mob_synced_ref};
 use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
 use sunrise_sim::store::cold::ColdBase;
@@ -20,24 +21,24 @@ fn no_gravity_entry(
     lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     id: u32,
 ) -> (Option<Value>, bool) {
-    let mut states = States::default();
-    game.lan_entities(lp, &mut states, false, 0);
-    let e = states
-        .as_slice()
-        .iter()
-        .find(|e| e.id == id as i32)
-        .expect("the entity is tracked");
-    let sent = e
-        .dirty_meta
+    let row = TrackKey::Entity(TrackTag { id });
+    let (batch, pairing) = game
+        .with_lan_live(lp, |live, keys| {
+            assert!(keys.contains(&row), "the entity is tracked");
+            let mut pairing = Vec::new();
+            live.non_default(row, &mut pairing);
+            (live.drain_dirty(row), pairing)
+        })
+        .expect("a hub at rest");
+    let sent = batch
+        .data
         .iter()
         .find(|entry| entry.index == 5)
         .map(|entry| entry.value.clone());
-    let paired = e.pairing_meta.as_ref().is_some_and(|snapshot| {
-        snapshot.as_slice().iter().any(|entry| {
-            entry.index == 5
-                && entry.serializer == serializer::BOOLEAN
-                && entry.value == Value::Bool(true)
-        })
+    let paired = pairing.iter().any(|entry| {
+        entry.index == 5
+            && entry.serializer == serializer::BOOLEAN
+            && entry.value == Value::Bool(true)
     });
     (sent, paired)
 }

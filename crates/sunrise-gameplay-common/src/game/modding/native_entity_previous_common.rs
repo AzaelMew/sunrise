@@ -51,9 +51,10 @@ pub trait NativeEntityPreviousCommonGameExt<'__sg>: crate::game::SideGame<'__sg>
                 let key = key?;
                 let mob = lp.common.lv.bodies.mobs.get(key)?;
                 lp.common.lv.store.base(key)?;
+                let old = mob.server_old();
                 Some(Old {
-                    position: mob.previous.components(),
-                    rotation: [mob.previous_yaw, mob.previous_head_pitch],
+                    position: old.pos.components(),
+                    rotation: [old.yaw, old.pitch],
                 })
             }
             Target::Item(_) => column_old(&lp.common.lv.bodies.items, &lp.common.lv.store, key),

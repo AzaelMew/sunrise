@@ -14,7 +14,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 use sunrise_client::mesher::Vertex;
-use sunrise_sim::mobs::{Mob, MobSyncedWork};
+use sunrise_sim::mobs::{Mob, MobSyncedWork, OldLiving};
 use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
 
 /// What the scene's mod heard, in order, and the entities whose `render_living_pre` it cancels.
@@ -321,6 +321,13 @@ fn a_screens_entity_keeps_the_layers_beside_a_registered_renderer() {
                     lp,
                     &zombie,
                     &base,
+                    OldLiving {
+                        pos: at,
+                        yaw: base.yaw,
+                        pitch: base.pitch,
+                        head_yaw: zombie.head_yaw,
+                        body_yaw: zombie.body_yaw,
+                    },
                     synced.read(),
                     93,
                     &pose_of(&zombie, at),
@@ -416,6 +423,13 @@ fn a_sleeping_or_baby_frame_reads_as_the_model_lays_it() {
         let state = sunrise_client_gameplay::game::native_mob_draw::entity_render_state(
             &villager,
             &base,
+            OldLiving {
+                pos: base.position(),
+                yaw: base.yaw,
+                pitch: base.pitch,
+                head_yaw: villager.head_yaw,
+                body_yaw: villager.body_yaw,
+            },
             synced.read(),
             94,
             None,
@@ -443,16 +457,21 @@ fn own_yaw_is_independent_of_body_rotation_across_a_wrap() {
             .unwrap()
             .clone();
         let mut mob = Mob::new(kind, 10.0);
-        mob.previous_yaw = 350.0;
-        mob.previous_body_yaw = 30.0;
         mob.body_yaw = 50.0;
-        mob.previous_head_yaw = 70.0;
         mob.head_yaw = 90.0;
         let synced = MobSyncedWork::for_mob(&mob, None);
         let base = bare_base(&mob, 95);
+        let old = OldLiving {
+            pos: base.position(),
+            yaw: 350.0,
+            pitch: 0.0,
+            head_yaw: 70.0,
+            body_yaw: 30.0,
+        };
         let state = sunrise_client_gameplay::game::native_mob_draw::entity_render_state(
             &mob,
             &base,
+            old,
             synced.read(),
             95,
             None,
@@ -479,19 +498,24 @@ fn extracted_living_signs_death_time_and_hurt_overlay_are_literal() {
             .clone();
         let mut mob = Mob::new(kind, 0.0);
         mob.body_yaw = 20.0;
-        mob.previous_body_yaw = 20.0;
         mob.head_yaw = 50.0;
-        mob.previous_head_yaw = 50.0;
-        mob.previous_head_pitch = 15.0;
         let mut synced = MobSyncedWork::for_mob(&mob, None);
         synced.set_custom_name(Some(sunrise_sim::store::synced::types::SlotComponent(
             sunrise_protocol::text::literal("Dinnerbone"),
         )));
         let base = bare_base(&mob, 96);
+        let old = OldLiving {
+            pos: base.position(),
+            yaw: base.yaw,
+            pitch: 15.0,
+            head_yaw: 50.0,
+            body_yaw: 20.0,
+        };
         let frame = |mob: &Mob| {
             sunrise_client_gameplay::game::native_mob_draw::entity_render_state(
                 mob,
                 &base,
+                old,
                 synced.read(),
                 96,
                 None,

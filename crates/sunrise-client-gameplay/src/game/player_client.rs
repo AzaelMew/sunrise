@@ -5,16 +5,21 @@ use mod_api::{
 use sunrise_command::args::GameMode;
 use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_items::items::ItemStack;
-use sunrise_sim::store::{key::EntityKey, occupant::ClientOccupant};
+use sunrise_sim::store::{
+    base::EntityBase, column::SlotColumn, family::Family, key::EntityKey, occupant::ClientOccupant,
+};
 use sunrise_world::stepped_interpolation::PosRot;
 use {
     crate::game::client_side::interactions,
+    crate::game::client_side::replicas::ReplicaColumn,
+    crate::game::native_hooks::client_pick::PickPose,
     crate::game::pick_entity::CrosshairDecision,
     crate::game::pick_entity::aabb_extents,
     crate::game::text_displays::Shows,
     crate::game::tutorial,
     sunrise_gameplay_common::game::Hit,
     sunrise_gameplay_common::game::commands_common::Target,
+    sunrise_gameplay_common::game::commands_common::entity_key_of,
     sunrise_gameplay_common::game::dragon_common::SPECIAL,
     sunrise_gameplay_common::game::dragon_common::dragon_part_index,
     sunrise_gameplay_common::game::entity::{DragonPartRef, EntityProjection, ProjectedBody},
@@ -94,7 +99,7 @@ impl crate::game::ClientGame<'_> {
     ) -> Vec3 {
         if let Some(speed) = self
             .local_vehicle_key()
-            .and_then(|key| self.mob_speed(lp, key))
+            .and_then(|key| self.mob_speed(lp, key, |k| self.client.replicas.old_living(k)))
         {
             return speed.scale(1.0 / 20.0);
         }
@@ -901,22 +906,128 @@ impl crate::game::ClientGame<'_> {
                     .get(&(id as i32))?;
                 Some(visit(&RemoteGeneralProjection(row)))
             }
-            Target::DragonPart(id) => {
-                let (key, dragon) = bodies.dragons.iter().next()?;
-                if self
-                    .client
-                    .replica_store
-                    .view()
-                    .body(key)
-                    .is_some_and(sunrise_sim::store::entity_store::FamilyBody::is_dead_or_dying)
-                {
-                    return None;
-                }
-                let dragon_id = self.client.replicas.wire_of_key(key)?.get();
-                let part = dragon_part_index(dragon_id, id)?;
-                Some(visit(&DragonPartRef::new(id, dragon, part)))
-            }
+            Target::DragonPart(id) => self.client_dragon_part_projection(lp, id, visit),
             Target::Guest(_) | Target::Other(_) => None,
+        }
+    }
+
+    /// Part `id` of the first live dragon replica, by its exact part wire id.
+    fn client_dragon_part_projection<R>(
+        &self,
+        lp: &crate::game::ClientTurn,
+        id: u32,
+        visit: impl FnOnce(&dyn EntityProjection) -> R,
+    ) -> Option<R> {
+        let (key, dragon) = lp.common.lv.bodies.dragons.iter().next()?;
+        if self
+            .client
+            .replica_store
+            .view()
+            .body(key)
+            .is_some_and(sunrise_sim::store::entity_store::FamilyBody::is_dead_or_dying)
+        {
+            return None;
+        }
+        let dragon_id = self.client.replicas.wire_of_key(key)?.get();
+        let part = dragon_part_index(dragon_id, id)?;
+        Some(visit(&DragonPartRef::new(id, dragon, part)))
+    }
+
+    /// The pick pose of a typed replica `target` at the last tick; untyped targets (players, guests, knots, others, general rows) are `None`.
+    pub(in crate::game) fn client_typed_pick_pose(
+        &self,
+        lp: &crate::game::ClientTurn,
+        target: Target,
+    ) -> Option<PickPose> {
+        let bodies = &lp.common.lv.bodies;
+        Some(match target {
+            Target::Mob(id) => self.client_pick_row(lp, &bodies.mobs, Family::Mob, id),
+            Target::Item(id) => self.client_pick_row(lp, &bodies.items, Family::Item, id),
+            Target::Orb(id) => self.client_pick_row(lp, &bodies.orbs, Family::Orb, id),
+            Target::Projectile(id) => {
+                self.client_pick_row(lp, &bodies.projectiles, Family::Projectile, id)
+            }
+            Target::Stand(id) => {
+                self.client_pick_row(lp, &bodies.armor_stands, Family::ArmorStand, id)
+            }
+            Target::Frame(id) => {
+                self.client_pick_row(lp, &bodies.item_frames, Family::ItemFrame, id)
+            }
+            Target::Painting(id) => {
+                self.client_pick_row(lp, &bodies.paintings, Family::Painting, id)
+            }
+            Target::Boat(id) => self.client_pick_row(lp, &bodies.boats, Family::Boat, id),
+            Target::Cart(id) => self.client_pick_row(lp, &bodies.carts, Family::Cart, id),
+            Target::Crystal(id) => self.client_pick_row(lp, &bodies.crystals, Family::Crystal, id),
+            Target::Dragon(id) => self.client_pick_row(lp, &bodies.dragons, Family::Dragon, id),
+            Target::Cushion(id) => self.client_pick_row(lp, &bodies.cushions, Family::Cushion, id),
+            Target::Tnt(id) => self.client_pick_row(lp, &bodies.tnts, Family::Tnt, id),
+            Target::Falling(id) => self.client_pick_row(lp, &bodies.falling, Family::Falling, id),
+            Target::Rocket(id) => self.client_pick_row(lp, &bodies.rockets, Family::Rocket, id),
+            Target::Cloud(id) => self.client_pick_row(lp, &bodies.clouds, Family::Cloud, id),
+            Target::Bolt(id) => self.client_pick_row(lp, &bodies.bolts, Family::Bolt, id),
+            Target::Hook(id) => self.client_pick_row(lp, &bodies.hooks, Family::Hook, id),
+            Target::Trident(id) => self.client_pick_row(lp, &bodies.tridents, Family::Trident, id),
+            Target::Fangs(id) => self.client_pick_row(lp, &bodies.fangs, Family::Fangs, id),
+            Target::Spawner(id) => {
+                self.client_pick_row(lp, &bodies.ominous_spawners, Family::OminousSpawner, id)
+            }
+            Target::Eye(id) => self.client_pick_row(lp, &bodies.eyes, Family::EyeOfEnder, id),
+            Target::DragonPart(id) => PickPose {
+                position: self.client_dragon_part_projection(lp, id, |e| {
+                    let p = e.projected_position();
+                    [p.x, p.y, p.z]
+                }),
+                rotation: [0.0; 2],
+            },
+            Target::Player
+            | Target::Guest(_)
+            | Target::Knot(_)
+            | Target::Other(_)
+            | Target::General(_) => return None,
+        })
+    }
+
+    /// `id`'s pose read from its replica tagged `family` (a client cloud has no body row), that tag's body row, its ticked base and its saved level rotation, each as its rule needs.
+    fn client_pick_row<T: ClientPickRule>(
+        &self,
+        lp: &crate::game::ClientTurn,
+        column: &SlotColumn<T>,
+        family: Family,
+        id: u32,
+    ) -> PickPose {
+        let key = EntityId::new(id)
+            .and_then(|wire| self.client.replicas.key_by_wire(wire))
+            .filter(|&key| {
+                self.client.replicas.column_of(key) == Some(ReplicaColumn::Body(family))
+            });
+        let body = key.and_then(|key| column.get(key));
+        let base = key.and_then(|key| self.client.replica_store.base(key));
+        let position = if T::CENTRED {
+            key.and_then(|key| self.client.replica_store.bounds(key))
+                .map(|bounds| {
+                    let (lo, hi) = (bounds.min_position(), bounds.max_position());
+                    [
+                        (lo.x + hi.x) / 2.0,
+                        (lo.y + hi.y) / 2.0,
+                        (lo.z + hi.z) / 2.0,
+                    ]
+                })
+        } else {
+            base.map(|base| {
+                let p = base.position();
+                [p.x, p.y, p.z]
+            })
+        };
+        let saved = || {
+            let store = &lp.common.lv.store;
+            entity_key_of(store, id)
+                .and_then(|key| store.raw(key))
+                .map_or([0.0; 2], sunrise_sim::entity_nbt::loaded_rotation)
+        };
+        PickPose {
+            position,
+            rotation: T::pick_rotation(body, base, saved).unwrap_or([0.0; 2]),
         }
     }
 
@@ -1091,6 +1202,139 @@ impl EntityProjection for ClientDragonProjection<'_> {
             Vec3::new(p.x - 8.0, p.y, p.z - 8.0),
             Vec3::new(p.x + 8.0, p.y + 8.0, p.z + 8.0),
         ))
+    }
+}
+
+/// How a pick reads one body's rotation from its placed row, ticked replica base and saved level rotation; each rule needs only its own inputs.
+trait ClientPickRule {
+    /// The position is the centre of the replica's current bounds rather than its base.
+    const CENTRED: bool = false;
+    fn pick_rotation(
+        body: Option<&Self>,
+        base: Option<&EntityBase>,
+        saved: impl FnOnce() -> [f32; 2],
+    ) -> Option<[f32; 2]>;
+}
+
+macro_rules! base_turned_pick {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl ClientPickRule for $ty {
+            fn pick_rotation(
+                body: Option<&Self>,
+                base: Option<&EntityBase>,
+                _saved: impl FnOnce() -> [f32; 2],
+            ) -> Option<[f32; 2]> {
+                body.and(base).map(|base| [base.yaw, base.pitch])
+            }
+        }
+    )+};
+}
+
+base_turned_pick!(
+    sunrise_sim::mobs::Mob,
+    sunrise_sim::entities::ItemEntity,
+    sunrise_sim::entities::ExperienceOrb,
+    sunrise_sim::projectiles::Projectile,
+    sunrise_sim::entities::ArmorStand,
+    sunrise_gameplay_common::game::boats_common::Boat,
+    sunrise_gameplay_common::game::minecarts::Minecart,
+    sunrise_gameplay_common::game::dragon_common::Crystal,
+    sunrise_gameplay_common::game::dragon_common::Dragon,
+    sunrise_gameplay_common::game::lightning_common::Bolt,
+    sunrise_sim::thrown_trident::ThrownTrident,
+    sunrise_gameplay_common::game::end_state::EyeOfEnder,
+);
+
+macro_rules! own_turned_pick {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl ClientPickRule for $ty {
+            fn pick_rotation(
+                body: Option<&Self>,
+                _base: Option<&EntityBase>,
+                _saved: impl FnOnce() -> [f32; 2],
+            ) -> Option<[f32; 2]> {
+                body.map(|body| body.rotation)
+            }
+        }
+    )+};
+}
+
+own_turned_pick!(
+    sunrise_gameplay_common::game::tnt_common::PrimedTnt,
+    sunrise_gameplay_common::game::FallingBlock,
+    sunrise_gameplay_common::game::fireworks::Rocket,
+);
+
+impl ClientPickRule for sunrise_sim::entities::ItemFrame {
+    const CENTRED: bool = true;
+    fn pick_rotation(
+        body: Option<&Self>,
+        _base: Option<&EntityBase>,
+        _saved: impl FnOnce() -> [f32; 2],
+    ) -> Option<[f32; 2]> {
+        body.map(Self::entity_rotation)
+    }
+}
+
+impl ClientPickRule for sunrise_sim::entities::Painting {
+    const CENTRED: bool = true;
+    fn pick_rotation(
+        body: Option<&Self>,
+        _base: Option<&EntityBase>,
+        saved: impl FnOnce() -> [f32; 2],
+    ) -> Option<[f32; 2]> {
+        body.map(|body| [f32::from(body.facing) * 90.0, saved()[1]])
+    }
+}
+
+macro_rules! base_yaw_saved_pitch_pick {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl ClientPickRule for $ty {
+            fn pick_rotation(
+                body: Option<&Self>,
+                base: Option<&EntityBase>,
+                saved: impl FnOnce() -> [f32; 2],
+            ) -> Option<[f32; 2]> {
+                body.and(base).map(|base| [base.yaw, saved()[1]])
+            }
+        }
+    )+};
+}
+
+base_yaw_saved_pitch_pick!(
+    sunrise_gameplay_common::game::fangs_common::Fangs,
+    sunrise_sim::entities::Cushion,
+);
+
+impl ClientPickRule for sunrise_gameplay_common::game::dragon_common::Breath {
+    fn pick_rotation(
+        _body: Option<&Self>,
+        _base: Option<&EntityBase>,
+        saved: impl FnOnce() -> [f32; 2],
+    ) -> Option<[f32; 2]> {
+        Some(saved())
+    }
+}
+
+impl ClientPickRule
+    for sunrise_gameplay_common::game::ominous_item_spawner_common::OminousItemSpawner
+{
+    fn pick_rotation(
+        body: Option<&Self>,
+        _base: Option<&EntityBase>,
+        _saved: impl FnOnce() -> [f32; 2],
+    ) -> Option<[f32; 2]> {
+        body?.raw.as_deref().map(sunrise_sim::entity_nbt::rotation)
+    }
+}
+
+impl ClientPickRule for sunrise_gameplay_common::game::fishing_common::Hook {
+    fn pick_rotation(
+        _body: Option<&Self>,
+        _base: Option<&EntityBase>,
+        _saved: impl FnOnce() -> [f32; 2],
+    ) -> Option<[f32; 2]> {
+        None
     }
 }
 

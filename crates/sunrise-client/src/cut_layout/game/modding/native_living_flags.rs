@@ -499,7 +499,6 @@ pub(crate) mod tests {
         let mut ctx = TickCtx {
             level: lp.lv.hub_level(),
             world: &mut lp.common.lv.world,
-            entities: &[],
             next_entity: &mut game.server.next_entity,
             game_time: game.common.level_data.game_time,
             spawn: [0.0, 64.0, 0.0],
@@ -517,12 +516,12 @@ pub(crate) mod tests {
             streaming: None,
             ticking: None,
         };
-        game.server
-            .lan
-            .as_mut()
-            .unwrap()
-            .hub
-            .tick_level(&mut ctx, None, &mut game.server.players);
+        game.server.lan.as_mut().unwrap().hub.tick_level(
+            &mut ctx,
+            sunrise_sim::lan::entity::TrackPhase::Scheduled,
+            None,
+            &mut game.server.players,
+        );
     }
 
     #[cfg(test)]

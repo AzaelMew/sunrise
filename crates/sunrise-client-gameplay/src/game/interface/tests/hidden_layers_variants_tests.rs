@@ -37,6 +37,7 @@ fn the_world_draw_paints_a_cat_with_its_variant_coat() {
                 game,
                 hidden_layers: StockLayerMask::EMPTY,
                 lp,
+                offset: sunrise_client::mobs::render::sample_render_offset(&cat, &base, 1.0),
             };
             assert_eq!(
                 render::drawn_textures(&cat, &base, synced.read(), &data)

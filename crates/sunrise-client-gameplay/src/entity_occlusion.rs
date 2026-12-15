@@ -317,6 +317,7 @@ pub fn grown_box(
 pub fn cull_box(
     mob: &sunrise_client::mobs::Mob,
     base: &EntityBase,
+    old: sunrise_client::mobs::OldLiving,
     alpha: f64,
 ) -> (glam::DVec3, glam::DVec3) {
     let (width, height, _) = mob.dims();
@@ -327,9 +328,9 @@ pub fn cull_box(
     );
     let at = base.position();
     let pos = glam::DVec3::new(
-        mob.previous.x + (at.x - mob.previous.x) * alpha,
-        mob.previous.y + (at.y - mob.previous.y) * alpha,
-        mob.previous.z + (at.z - mob.previous.z) * alpha,
+        old.pos.x + (at.x - old.pos.x) * alpha,
+        old.pos.y + (at.y - old.pos.y) * alpha,
+        old.pos.z + (at.z - old.pos.z) * alpha,
     );
     grown_box(pos, width, height, grow)
 }

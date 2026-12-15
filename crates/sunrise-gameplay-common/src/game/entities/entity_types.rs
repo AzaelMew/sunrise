@@ -434,10 +434,11 @@ impl Entity for MobEntityMut<'_> {
     }
 
     fn previous_position(&self) -> Vec3 {
-        self.mob.previous
+        self.mob.server_old().pos
     }
     fn previous_rotation(&self, _base: &EntityBase) -> [f32; 2] {
-        [self.mob.previous_yaw, self.mob.previous_head_pitch]
+        let old = self.mob.server_old();
+        [old.yaw, old.pitch]
     }
 
     fn reset_fall_distance(&mut self) {}

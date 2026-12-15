@@ -313,7 +313,10 @@ fn cart_failure_metadata_keeps_timestamp_and_literal_fragments() {
         ids::play::clientbound::SET_ENTITY_DATA,
         packets::play::SetEntityData,
     };
-    use sunrise_sim::lan::entity::States;
+    use sunrise_sim::lan::{
+        entity::TrackSource as _,
+        track::{TrackKey, TrackTag},
+    };
 
     in_own_process(
         "cut_layout::game::native_server::command_failure_tests::cart_failure_metadata_keeps_timestamp_and_literal_fragments",
@@ -336,20 +339,16 @@ fn cart_failure_metadata_keeps_timestamp_and_literal_fragments() {
                             .unwrap();
                         game.level_data.game_time += 1;
                         assert!(game.perform_cart_command(lp, 99));
-                        let mut states = States::default();
-                        game.lan_object_states(lp, &mut states, false, 0);
-                        let cart = states
-                            .as_slice()
-                            .iter()
-                            .find(|state| state.id == 99)
-                            .unwrap();
+                        let row = TrackKey::Entity(TrackTag { id: 99 });
+                        let dirty = game
+                            .with_lan_live(lp, |live, keys| {
+                                assert!(keys.contains(&row), "the cart is tracked");
+                                live.drain_dirty(row).data
+                            })
+                            .expect("a hub at rest");
                         let body = Clientbound::SetEntityData(SetEntityData {
-                            id: cart.id,
-                            values: cart
-                                .dirty_meta
-                                .iter()
-                                .map(|entry| entry.to_wire())
-                                .collect(),
+                            id: 99,
+                            values: dirty.iter().map(|entry| entry.to_wire()).collect(),
                         })
                         .encode();
                         let mut reader = Reader::new(&body);

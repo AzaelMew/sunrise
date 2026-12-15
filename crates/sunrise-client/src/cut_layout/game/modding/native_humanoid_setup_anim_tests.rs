@@ -4,7 +4,7 @@ use crate::game::server_side::native_entity_refs::tests::with_client_game;
 use mod_api::{Hooks, HumanoidPart, HumanoidSetupAnimEvent};
 use std::sync::{Arc, Mutex};
 use sunrise_client::mobs::{render, skin};
-use sunrise_sim::mobs::{Mob, MobSyncedWork};
+use sunrise_sim::mobs::{Mob, MobSyncedWork, OldLiving};
 use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
 
 struct PoseMod(Arc<Mutex<Vec<(u32, String)>>>);
@@ -59,6 +59,13 @@ fn client_humanoid_setup_reaches_body_skinned_and_layer_routes() {
                         sunrise_core::geometry::Vec3::ZERO,
                         DEFAULT_MAX_AIR,
                     );
+                    let old = OldLiving {
+                        pos: base.position(),
+                        yaw: base.yaw,
+                        pitch: base.pitch,
+                        head_yaw: mob.head_yaw,
+                        body_yaw: mob.body_yaw,
+                    };
                     let synced = MobSyncedWork::for_mob(&mob, None);
                     let mut models = skin::SkinModels::default();
                     let mut frame = sunrise_client::gfx::entity_skin::SkinFrame::default();
@@ -71,6 +78,7 @@ fn client_humanoid_setup_reaches_body_skinned_and_layer_routes() {
                             0 => render::render_with_frame(
                                 &mob,
                                 &base,
+                                old,
                                 synced.read(),
                                 0.5,
                                 glam::DVec3::ZERO,
@@ -87,6 +95,7 @@ fn client_humanoid_setup_reaches_body_skinned_and_layer_routes() {
                             1 => render::render_skinned(
                                 &mob,
                                 &base,
+                                old,
                                 synced.read(),
                                 0.5,
                                 glam::DVec3::ZERO,
@@ -103,6 +112,7 @@ fn client_humanoid_setup_reaches_body_skinned_and_layer_routes() {
                             _ => render::render_layers(
                                 &mob,
                                 &base,
+                                old,
                                 synced.read(),
                                 0.5,
                                 glam::DVec3::ZERO,
@@ -129,6 +139,7 @@ fn client_humanoid_setup_reaches_body_skinned_and_layer_routes() {
                             render::render_with_frame(
                                 &mob,
                                 &base,
+                                old,
                                 synced.read(),
                                 0.5,
                                 glam::DVec3::ZERO,

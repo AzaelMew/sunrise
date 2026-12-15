@@ -680,7 +680,8 @@ mod tests {
             m.base.velocity.x *= drag;
             m.base.velocity.z *= drag;
             // LivingEntity.updateWalkAnimation.
-            m.mob.update_walk_animation(&m.base, m.synced.read());
+            let old = m.server_old();
+            m.mob.update_walk_animation(&m.base, m.synced.read(), old);
             distance = sunrise_core::geometry::length(p.x - m.previous.x, p.z - m.previous.z);
             last = p;
         }

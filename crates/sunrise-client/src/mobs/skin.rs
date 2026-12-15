@@ -748,6 +748,7 @@ mod tests {
     use crate::gfx::entity_skin::expand;
     use crate::mobs::{Mob, MobSyncedWork, MobTypes, render};
     use crate::mobs_render::{ClientMobData, ClientMobModels, ClientMobRender};
+    use sunrise_sim::mobs::OldLiving;
     use sunrise_sim::store::base::EntityBase;
 
     #[test]
@@ -978,7 +979,13 @@ mod tests {
                         sunrise_sim::store::base::DEFAULT_MAX_AIR,
                     );
                     base.yaw = yaw;
-                    m.previous = sunrise_core::geometry::Vec3::new(at.x - 0.1, at.y, at.z + 0.05);
+                    let old = OldLiving {
+                        pos: sunrise_core::geometry::Vec3::new(at.x - 0.1, at.y, at.z + 0.05),
+                        yaw,
+                        pitch: 0.0,
+                        head_yaw: yaw,
+                        body_yaw: yaw,
+                    };
                     base.tick_count = age;
                     m.limb_speed = 0.6;
                     m.limb_position = age as f32 * 0.37;
@@ -1000,6 +1007,7 @@ mod tests {
                     render::render_with(
                         &m,
                         &base,
+                        old,
                         synced.read(),
                         0.4,
                         camera,
@@ -1016,6 +1024,7 @@ mod tests {
                     render::render_skinned(
                         &m,
                         &base,
+                        old,
                         synced.read(),
                         0.4,
                         camera,

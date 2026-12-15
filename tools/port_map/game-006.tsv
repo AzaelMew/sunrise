@@ -90,8 +90,8 @@ LivingEntity.rememberStabbedEntity	inline	crates/sunrise-gameplay/src/game/items
 LivingEntity.stabbedEntities	port	crates/sunrise-gameplay/src/game/items/spear_server.rs::Game::spear_tick	the living entities stabbed in one use feed the minecraft:spear_mobs trigger
 LivingEntity.stabAttack	port	crates/sunrise-gameplay/src/game/items/spear_server.rs::Game::stab_mob	the player's spear; a mob's is spear_use.rs stab_attack, settled by Game::mob_weapon_attack at Pause::Stab before its aiStep
 LivingEntity.handleHandSwap	skip:other		the LAN server sends both changed slots in one SetEquipment instead of entity event 55; clients end in the same state
-LivingEntity.handleEquipmentChanges	port	crates/sunrise-sim/src/lan/entity.rs::emit_k9_equipment	changed slots as one SetEquipment
-LivingEntity.updatePlayersWithNewEquipment	inline	crates/sunrise-sim/src/lan/entity.rs::emit_k9_equipment	the packet is built there
+LivingEntity.handleEquipmentChanges	port	crates/sunrise-sim/src/lan/containers.rs::Hub::broadcast_equipment	changed slots as one SetEquipment
+LivingEntity.updatePlayersWithNewEquipment	inline	crates/sunrise-sim/src/lan/containers.rs::Hub::broadcast_equipment	the packet is built there
 LivingEntity.tickHeadTurn	port	crates/sunrise-gameplay-common/src/game/network/remote/mod.rs::remote_player_head_turn	another player's body turn; mobs use Mob::body_rotation_tick in control.rs
 LivingEntity.canGlide	inline	crates/sunrise-sim/src/motion/integrate.rs::MotionWorld::player_movement_tick_with_fluids	gap: minor: the player only (airborne, not flying, a worn glider, no Levitation); mobs never glide
 LivingEntity.onItemPickup	port	crates/sunrise-gameplay/src/game/mobs/sulfur_cubes.rs::Game::sulfur_cube_pickups	gap: player: only a sulfur cube's pickup fires thrown_item_picked_up_by_entity; a piglin picking up gold you threw does not, so Oh Shiny never unlocks

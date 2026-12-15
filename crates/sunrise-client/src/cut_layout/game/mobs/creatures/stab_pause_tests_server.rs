@@ -92,7 +92,7 @@ fn charging_zombie(game: &ServerGame<'_>, speed: f64) -> (EntityBase, Mob, MobSy
         .expect("an iron spear")
         .delay_ticks
         + 1;
-    attacker.previous = Vec3::new(0.5, 80.0, 0.5 - speed);
+    attacker.set_server_old_pos(Vec3::new(0.5, 80.0, 0.5 - speed));
     base.velocity = Vec3::new(0.0, 0.0, speed);
     attacker.ai.goals = Default::default();
     attacker.ai.targets = Default::default();
@@ -248,7 +248,7 @@ fn discard_on_dismount_case(
     let seated_key = entity_key(lp, 72).unwrap();
     let seated_at = lp.common.lv.store.base(seated_key).unwrap().position();
     let seated = lp.common.lv.bodies.mobs.get_mut(seated_key).unwrap();
-    seated.previous = seated_at;
+    seated.set_server_old_pos(seated_at);
     game.tick_mobs(lp).unwrap();
     assert!(
         live_mob(lp, 72).synced.health() < 20.0,

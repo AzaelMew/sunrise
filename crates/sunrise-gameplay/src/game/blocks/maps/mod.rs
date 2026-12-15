@@ -593,21 +593,13 @@ impl ServerGame<'_> {
             self.update_map(lp, id);
         }
     }
-    /// `ServerPlayer.synchronizeSpecialItemUpdates` for each map the guest
-    /// carries, and every 10 ticks (`ServerEntity.sendChanges`) for each map
-    /// framed in the level: a `ClientboundMapItemDataPacket` when something
-    /// changed since the guest's last one.
-    pub(in crate::game::server_side) fn lan_map_updates(
+    /// The maps the guest `conn` carries (inventory and offhand) and whether it wears map invisibility gear.
+    fn guest_carried_maps(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
-    ) {
-        let Some(host) = self.server.lan.as_ref() else {
-            return;
-        };
-        let Some(g) = host.hub.guest(conn) else {
-            return;
-        };
+    ) -> Option<(Vec<ItemStack>, bool)> {
+        let g = self.server.lan.as_ref()?.hub.guest(conn)?;
         let (carried_maps, armor) = {
             let players = crate::game::server_side::players::ServerPlayers::new(
                 &mut self.server.players,
@@ -627,42 +619,11 @@ impl ServerGame<'_> {
                 .collect();
             (carried_maps, items.armor.clone())
         };
-        let mut ids: Vec<i32> = carried_maps.iter().filter_map(map_id).collect();
-        let now = self.level_data.game_time;
-        if now % 10 == 0 && host.hub.here(lp.lv.hub_level(), g) {
-            let framed: Vec<(i32, Framed, bool)> = lp
-                .common
-                .lv
-                .bodies
-                .item_frames
-                .iter()
-                // ServerEntity.sendChanges: only a framed MapItem (a filled
-                // map), not any stack that carries a map id.
-                .filter_map(|(key, f)| {
-                    let item = f.item.as_ref()?;
-                    if &*item.item != "minecraft:filled_map" {
-                        return None;
-                    }
-                    let frame = Framed {
-                        pos: f.pos,
-                        facing: f.facing,
-                        id: lp.common.lv.store.base(key)?.id.get() as i32,
-                    };
-                    let id = map_id(item)?;
-                    let carries = carried_maps
-                        .iter()
-                        .any(|s| s.item == item.item && map_id(s) == Some(id));
-                    Some((id, frame, carries))
-                })
-                .collect();
-            let invisible = self.map_invisibility_worn(&armor);
-            for (id, frame, carries) in framed {
-                if let Some(m) = self.map(id) {
-                    m.tick_framed(conn, now, carries, invisible, frame);
-                    ids.push(id);
-                }
-            }
-        }
+        let invisible = self.map_invisibility_worn(&armor);
+        Some((carried_maps, invisible))
+    }
+    /// A `ClientboundMapItemDataPacket` for each map in `ids` that changed since the guest `conn`'s last one.
+    fn send_map_updates(&mut self, conn: u32, mut ids: Vec<i32>) {
         ids.sort_unstable();
         ids.dedup();
         let Some(host) = self.server.lan.as_ref() else {
@@ -689,6 +650,63 @@ impl ServerGame<'_> {
                     p,
                 ));
             }
+        }
+    }
+    /// `ServerPlayer.synchronizeSpecialItemUpdates` for each map the guest carries: a `ClientboundMapItemDataPacket` when something changed since the guest's last one.
+    pub(in crate::game::server_side) fn lan_map_updates(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+    ) {
+        let Some((carried_maps, _)) = self.guest_carried_maps(lp, conn) else {
+            return;
+        };
+        let ids = carried_maps.iter().filter_map(map_id).collect();
+        self.send_map_updates(conn, ids);
+    }
+    /// `ServerEntity.sendChanges` for an `ItemFrame` holding a filled map, on the tracker row's every-10-ticks pass: `MapItemSavedData.tickCarriedBy` then the update packet for the viewer `conn` of the frame `frame_id`.
+    pub(in crate::game) fn lan_frame_map_tick(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        frame_id: u32,
+        conn: u32,
+    ) {
+        let Some(key) = mod_api::EntityId::new(frame_id)
+            .and_then(|id| lp.common.lv.store.by_id(id))
+            .and_then(|e| e.entity_key())
+        else {
+            return;
+        };
+        let Some(f) = lp.common.lv.bodies.item_frames.get(key) else {
+            return;
+        };
+        // Only a framed MapItem (a filled map), not any stack that carries a map id.
+        let Some(item) = f
+            .item
+            .as_ref()
+            .filter(|i| &*i.item == "minecraft:filled_map")
+        else {
+            return;
+        };
+        let Some(id) = map_id(item) else {
+            return;
+        };
+        let framed = Framed {
+            pos: f.pos,
+            facing: f.facing,
+            id: frame_id as i32,
+        };
+        let item = item.clone();
+        let Some((carried_maps, invisible)) = self.guest_carried_maps(lp, conn) else {
+            return;
+        };
+        let carries = carried_maps
+            .iter()
+            .any(|s| s.item == item.item && map_id(s) == Some(id));
+        let now = self.level_data.game_time;
+        if let Some(m) = self.map(id) {
+            m.tick_framed(conn, now, carries, invisible, framed);
+            self.send_map_updates(conn, vec![id]);
         }
     }
     /// `MapItemSavedData.checkBanners` on map `id` for the column `x`, `z`

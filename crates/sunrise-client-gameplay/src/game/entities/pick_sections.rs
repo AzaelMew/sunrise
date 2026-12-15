@@ -10,8 +10,11 @@ use sunrise_gameplay_common::game::general::general_type_catalog;
 use sunrise_gameplay_common::game::pick_entity_common::knot_bounds;
 use sunrise_level::fast_hash::FxHashMap;
 use sunrise_sim::store::column::SlotColumn;
+use sunrise_sim::store::family::Family;
 use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::store::occupant::ClientOccupant;
+
+use crate::game::client_side::replicas::ReplicaColumn;
 
 pub(in crate::game) use sunrise_gameplay_common::game::pick_entity_common::PickKind;
 
@@ -19,6 +22,44 @@ pub(in crate::game) use sunrise_gameplay_common::game::pick_entity_common::PickK
 pub(in crate::game) struct PickMember {
     pub kind: PickKind,
     pub id: u32,
+}
+
+/// The pick kind a placed replica column files under; every other column keeps its direct path.
+fn pick_kind_of_column(column: ReplicaColumn) -> Option<PickKind> {
+    match column {
+        ReplicaColumn::Body(family) => match family {
+            Family::Mob => Some(PickKind::Mob),
+            Family::Item => Some(PickKind::Item),
+            Family::Orb => Some(PickKind::Orb),
+            Family::Projectile => Some(PickKind::Projectile),
+            Family::Trident => Some(PickKind::Trident),
+            Family::Rocket => Some(PickKind::Rocket),
+            Family::Tnt => Some(PickKind::Tnt),
+            Family::Falling => Some(PickKind::Falling),
+            Family::Boat => Some(PickKind::Boat),
+            Family::Cart => Some(PickKind::Cart),
+            Family::ArmorStand => Some(PickKind::ArmorStand),
+            Family::ItemFrame => Some(PickKind::ItemFrame),
+            Family::Painting => Some(PickKind::Painting),
+            Family::Cushion => Some(PickKind::Cushion),
+            Family::Knot => Some(PickKind::LocalKnot),
+            Family::Crystal => Some(PickKind::Crystal),
+            Family::Dragon => Some(PickKind::Dragon),
+            Family::General => Some(PickKind::General),
+            Family::EyeOfEnder
+            | Family::Hook
+            | Family::Bolt
+            | Family::Fangs
+            | Family::OminousSpawner
+            | Family::Cloud
+            | Family::Other => None,
+        },
+        ReplicaColumn::LocalPlayer
+        | ReplicaColumn::Display
+        | ReplicaColumn::Interaction
+        | ReplicaColumn::General
+        | ReplicaColumn::BaseOnly => None,
+    }
 }
 
 fn box_center(b: Aabb) -> [f64; 3] {
@@ -517,64 +558,16 @@ impl crate::game::ClientGame<'_> {
         self.client.replica_store.view().bounds(key)
     }
 
-    /// The replica behind wire id `id`, when its family column is `kind`.
-    fn pick_family_key(
-        &self,
-        lp: &crate::game::ClientTurn,
-        kind: PickKind,
-        id: u32,
-    ) -> Option<EntityKey> {
+    /// The replica behind wire id `id`, when its placed column files as `kind`.
+    fn pick_family_key(&self, kind: PickKind, id: u32) -> Option<EntityKey> {
         let key = self.client.replicas.key_by_wire_i32(id as i32)?;
-        let b = &lp.common.lv.bodies;
-        let present = match kind {
-            PickKind::Mob => b.mobs.contains(key),
-            PickKind::Boat => b.boats.contains(key),
-            PickKind::Cart => b.carts.contains(key),
-            PickKind::ArmorStand => b.armor_stands.contains(key),
-            PickKind::Tnt => b.tnts.contains(key),
-            PickKind::Falling => b.falling.contains(key),
-            PickKind::Projectile => b.projectiles.contains(key),
-            PickKind::Trident => b.tridents.contains(key),
-            PickKind::Rocket => b.rockets.contains(key),
-            PickKind::General => b.general.contains(key),
-            PickKind::Painting => b.paintings.contains(key),
-            PickKind::ItemFrame => b.item_frames.contains(key),
-            PickKind::Cushion => b.cushions.contains(key),
-            PickKind::Crystal => b.crystals.contains(key),
-            PickKind::Dragon => b.dragons.contains(key),
-            PickKind::Orb => b.orbs.contains(key),
-            PickKind::Item => b.items.contains(key),
-            PickKind::LocalKnot | PickKind::RemoteKnot => b.knots.contains(key),
-            _ => false,
-        };
-        present.then_some(key)
+        let filed = self.pick_kind_of_key(key)?;
+        (filed == kind || (filed == PickKind::LocalKnot && kind == PickKind::RemoteKnot))
+            .then_some(key)
     }
 
-    fn pick_kind_of_key(&self, lp: &crate::game::ClientTurn, key: EntityKey) -> Option<PickKind> {
-        let b = &lp.common.lv.bodies;
-        [
-            (b.mobs.contains(key), PickKind::Mob),
-            (b.boats.contains(key), PickKind::Boat),
-            (b.carts.contains(key), PickKind::Cart),
-            (b.armor_stands.contains(key), PickKind::ArmorStand),
-            (b.tnts.contains(key), PickKind::Tnt),
-            (b.falling.contains(key), PickKind::Falling),
-            (b.projectiles.contains(key), PickKind::Projectile),
-            (b.tridents.contains(key), PickKind::Trident),
-            (b.rockets.contains(key), PickKind::Rocket),
-            (b.general.contains(key), PickKind::General),
-            (b.paintings.contains(key), PickKind::Painting),
-            (b.item_frames.contains(key), PickKind::ItemFrame),
-            (b.cushions.contains(key), PickKind::Cushion),
-            (b.knots.contains(key), PickKind::LocalKnot),
-            (b.crystals.contains(key), PickKind::Crystal),
-            (b.dragons.contains(key), PickKind::Dragon),
-            (b.orbs.contains(key), PickKind::Orb),
-            (b.items.contains(key), PickKind::Item),
-        ]
-        .into_iter()
-        .find(|(hit, _)| *hit)
-        .map(|(_, kind)| kind)
+    fn pick_kind_of_key(&self, key: EntityKey) -> Option<PickKind> {
+        pick_kind_of_column(self.client.replicas.column_of(key)?)
     }
 
     /// Files or replaces entity `id` at its current section in entry order.
@@ -699,7 +692,7 @@ impl crate::game::ClientGame<'_> {
             .client
             .replicas
             .key_by_wire_i32(id as i32)
-            .and_then(|key| self.pick_kind_of_key(lp, key))
+            .and_then(|key| self.pick_kind_of_key(key))
         {
             return Some((kind, self.pick_member_position_of_kind(lp, kind, id)?));
         }
@@ -729,18 +722,18 @@ impl crate::game::ClientGame<'_> {
         match kind {
             PickKind::RemoteDisplay => self.display(id as i32).map(|d| d.position().to_array()),
             PickKind::Item => self
-                .pick_family_key(lp, kind, id)
+                .pick_family_key(kind, id)
                 .and_then(|key| self.pick_base_pos(key)),
             PickKind::LocalPlayer => self
                 .client_section_player(lp)
                 .filter(|p| p.entity_id as u32 == id)
                 .map(|p| p.position.components()),
             PickKind::LocalKnot | PickKind::RemoteKnot => self
-                .pick_family_key(lp, kind, id)
+                .pick_family_key(kind, id)
                 .and_then(|key| lp.common.lv.bodies.knots.get(key))
                 .map(|k| knot_position(k.fence)),
             PickKind::Painting | PickKind::ItemFrame => self
-                .pick_family_key(lp, kind, id)
+                .pick_family_key(kind, id)
                 .and_then(|key| self.pick_bounds(key))
                 .map(box_center),
             PickKind::Mob
@@ -757,7 +750,7 @@ impl crate::game::ClientGame<'_> {
             | PickKind::Crystal
             | PickKind::Dragon
             | PickKind::Orb => self
-                .pick_family_key(lp, kind, id)
+                .pick_family_key(kind, id)
                 .and_then(|key| self.pick_base_pos(key)),
             PickKind::Interaction => self
                 .client
@@ -792,7 +785,7 @@ impl crate::game::ClientGame<'_> {
             | PickKind::LocalPlayer
             | PickKind::Dragon => None,
             PickKind::Mob => {
-                let key = self.pick_family_key(lp, kind, id)?;
+                let key = self.pick_family_key(kind, id)?;
                 let m = b.mobs.get(key)?;
                 let bounds = self.pick_bounds(key)?;
                 let base = self.client.replica_store.view().base(key)?;
@@ -805,7 +798,7 @@ impl crate::game::ClientGame<'_> {
             | PickKind::Tnt
             | PickKind::Falling
             | PickKind::Crystal => {
-                let key = self.pick_family_key(lp, kind, id)?;
+                let key = self.pick_family_key(kind, id)?;
                 let pos = self.pick_base_vec(key)?;
                 if kind == PickKind::ArmorStand && !b.armor_stands.get(key)?.is_pickable() {
                     return None;
@@ -814,7 +807,7 @@ impl crate::game::ClientGame<'_> {
                 Some((id, bounds, 0.0))
             }
             PickKind::Projectile => {
-                let key = self.pick_family_key(lp, kind, id)?;
+                let key = self.pick_family_key(kind, id)?;
                 let p = b.projectiles.get(key)?;
                 if !self.projectile_is_pickable(p) {
                     return None;
@@ -824,7 +817,7 @@ impl crate::game::ClientGame<'_> {
                 Some((id, bounds, self.projectile_pick_radius(p)))
             }
             PickKind::Trident => {
-                let key = self.pick_family_key(lp, kind, id)?;
+                let key = self.pick_family_key(kind, id)?;
                 let t = b.tridents.get(key)?;
                 if !self.trident_is_pickable(t) {
                     return None;
@@ -834,7 +827,7 @@ impl crate::game::ClientGame<'_> {
                 Some((id, bounds, 1.0))
             }
             PickKind::Rocket => {
-                let key = self.pick_family_key(lp, kind, id)?;
+                let key = self.pick_family_key(kind, id)?;
                 if !self.rocket_is_pickable() {
                     return None;
                 }
@@ -843,14 +836,14 @@ impl crate::game::ClientGame<'_> {
                 Some((id, bounds, 1.0))
             }
             PickKind::General => {
-                let key = self.pick_family_key(lp, kind, id)?;
+                let key = self.pick_family_key(kind, id)?;
                 let r = b.general.get(key)?;
                 r.is_pickable()
                     .then(|| self.pick_bounds(key).map(|bounds| (id, bounds, 0.0)))
                     .flatten()
             }
             PickKind::Painting | PickKind::ItemFrame | PickKind::Cushion => {
-                let key = self.pick_family_key(lp, kind, id)?;
+                let key = self.pick_family_key(kind, id)?;
                 Some((id, self.pick_bounds(key)?, 0.0))
             }
             PickKind::Interaction => self.client.interactions.get(&(id as i32)).map(|i| {
@@ -870,7 +863,7 @@ impl crate::game::ClientGame<'_> {
                 .filter(|row| general_type_catalog().pickable(row.type_slot))
                 .map(|row| (id, row.bounds(), 0.0)),
             PickKind::LocalKnot | PickKind::RemoteKnot => {
-                let key = self.pick_family_key(lp, kind, id)?;
+                let key = self.pick_family_key(kind, id)?;
                 let k = b.knots.get(key)?;
                 Some((id, knot_bounds(k.fence), 0.0))
             }
@@ -882,7 +875,7 @@ impl crate::game::ClientGame<'_> {
             if let Some(k) = lp.common.lv.bodies.knots.get(key) {
                 return Some(knot_bounds(k.fence));
             }
-            if lp.common.lv.bodies.dragons.contains(key)
+            if self.client.replicas.column_of(key) == Some(ReplicaColumn::Body(Family::Dragon))
                 && (self.client.remote.is_some() || id != 0)
             {
                 let p = self.pick_base_vec(key)?;

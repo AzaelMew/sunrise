@@ -1,6 +1,6 @@
 use super::{stock_layer_mask::StockLayerMask, *};
 use sunrise_client::mobs::render;
-use sunrise_sim::mobs::{MobRides as _, MobSyncedRef, anim};
+use sunrise_sim::mobs::{MobRides as _, MobSyncedRef, OldLiving, anim};
 use sunrise_sim::store::base::EntityBase;
 
 impl render::RenderDataSource for crate::game::client_side::ClientAtRef<'_, '_> {
@@ -13,6 +13,10 @@ impl render::RenderDataSource for crate::game::client_side::ClientAtRef<'_, '_> 
 
     fn riding(&self, id: u32) -> render::Riding {
         self.g.mob_riding(id)
+    }
+
+    fn render_offset(&self, m: &Mob, base: &EntityBase, alpha: f32) -> glam::DVec3 {
+        self.g.mob_render_offset(m, base, alpha)
     }
 
     fn synced_flags(&self, id: u32) -> sunrise_client::mobs::cem_anim::SyncedFlags {
@@ -93,6 +97,8 @@ pub(in crate::game) struct HiddenLayersData<'a, 'game> {
     pub(in crate::game) game: &'a crate::game::ClientGame<'game>,
     pub(in crate::game) hidden_layers: StockLayerMask,
     pub lp: &'a crate::game::ClientTurn,
+    /// The draw's render offset, sampled once by its owner (the frame column, or a detached copy's own sample).
+    pub(in crate::game) offset: glam::DVec3,
 }
 
 impl render::RenderDataSource for HiddenLayersData<'_, '_> {
@@ -105,6 +111,10 @@ impl render::RenderDataSource for HiddenLayersData<'_, '_> {
 
     fn riding(&self, id: u32) -> render::Riding {
         render::RenderDataSource::riding(&self.at(), id)
+    }
+
+    fn render_offset(&self, _m: &Mob, _base: &EntityBase, _alpha: f32) -> glam::DVec3 {
+        self.offset
     }
 
     fn synced_flags(&self, id: u32) -> sunrise_client::mobs::cem_anim::SyncedFlags {
@@ -175,13 +185,24 @@ impl render::ModelPosed for HiddenLayersData<'_, '_> {
         &self,
         mob: &Mob,
         base: &EntityBase,
+        old: OldLiving,
         synced: MobSyncedRef<'_>,
         partial: f32,
         camera: Option<glam::DVec3>,
         layer: &str,
         model: &mut dyn mod_api::FrameModelPoseEdit,
     ) {
-        render::ModelPosed::posed(&self.at(), mob, base, synced, partial, camera, layer, model);
+        render::ModelPosed::posed(
+            &self.at(),
+            mob,
+            base,
+            old,
+            synced,
+            partial,
+            camera,
+            layer,
+            model,
+        );
     }
 }
 

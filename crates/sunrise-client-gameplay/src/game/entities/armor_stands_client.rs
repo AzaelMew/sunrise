@@ -1158,6 +1158,13 @@ impl ClientGame<'_> {
             data: None,
             vehicle: rides.vehicle(wire),
             ridden: rides.passenger_count(wire) > 0,
+            old: sunrise_sim::mobs::OldLiving {
+                pos: pose.old_pos,
+                yaw: pose.old_yaw,
+                pitch: pose.old_pitch,
+                head_yaw: pose.old_head_yaw,
+                body_yaw: pose.old_yaw,
+            },
         };
         let mut humanoid = anim::Hum::new(ArmPose::Empty, ArmPose::Empty);
         humanoid.passenger = rides.vehicle(wire).is_some();

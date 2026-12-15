@@ -48,12 +48,14 @@ fn peaceful_drops_an_iron_golems_existing_player_target() {
         golem.extra.anger = 300;
         golem.ai.last_hurt_by = Some(Who::Player);
         let mut events = Vec::new();
+        let old_pos = golem.server_old().pos;
         tick(
             &mut MobTurn {
                 mob: &mut golem,
                 base: &mut golem_base,
                 synced: &mut golem_synced,
             },
+            old_pos,
             &world,
             &mut crate::health::TestLevel::new(0).level(),
             &mut events,

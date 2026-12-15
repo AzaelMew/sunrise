@@ -22,6 +22,8 @@ pub struct SeenGrid {
     /// The entries a query counts when it decides to scan them all instead (at least the grid's
     /// own): a grid of part of a list answers as the whole list's would.
     entries: usize,
+    /// Moves whenever a column's members, the reach or the entry count change, never wrapping.
+    epoch: u64,
 }
 
 fn column(x: f64, z: f64) -> (i32, i32) {
@@ -102,6 +104,13 @@ impl SeenGrid {
         );
     }
 
+    /// The membership epoch: equal values answer every [`Self::candidates`] query alike.
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    fn bump(&mut self) {
+        self.epoch = self.epoch.checked_add(1).expect("seen grid epoch overflow");
+    }
     /// The boxes of the snapshot's entries, in order.
     pub fn new(boxes: impl Iterator<Item = Aabb>) -> Self {
         let mut grid = Self::default();
@@ -129,6 +138,7 @@ impl SeenGrid {
                 .push(i as u32);
             self.cell_of.push(at);
         }
+        self.bump();
     }
     /// The widest box and the entries it has, for a grid of part of its entries that must meet
     /// the same entries in the same order (the server's parallel mob tick).
@@ -144,16 +154,23 @@ impl SeenGrid {
     pub fn answering_as(mut self, (reach, entries): (f64, usize)) -> Self {
         self.reach = self.reach.max(reach);
         self.entries = entries;
+        self.bump();
         self
     }
     /// Entry `i`'s box is now `b` (the mob moved or resized).
     pub fn update(&mut self, i: usize, b: Aabb) {
-        self.reach = self.reach.max(width(b));
+        let reach = self.reach.max(width(b));
+        let widened = reach.to_bits() != self.reach.to_bits();
+        self.reach = reach;
         let at = corner(b);
         let old = std::mem::replace(&mut self.cell_of[i], at);
         if old == at {
+            if widened {
+                self.bump();
+            }
             return;
         }
+        self.bump();
         self.drop_slot(old, i as u32);
         let free = &mut self.free_lists;
         let list = self
@@ -192,6 +209,7 @@ impl SeenGrid {
             .push(i);
         self.cell_of.push(at);
         self.entries += 1;
+        self.bump();
     }
     /// Removes entry `i` and shifts every later entry down by one, as `Vec::remove` does to the snapshot.
     pub fn remove_and_shift(&mut self, i: usize) {
@@ -205,6 +223,7 @@ impl SeenGrid {
             self.cell_of.remove(i)
         };
         let target = i as u32;
+        self.bump();
         self.drop_slot(old, target);
         if last {
             self.entries = self.entries.saturating_sub(1);
@@ -221,10 +240,14 @@ impl SeenGrid {
     }
     /// Reset cell search reach to the widest bound in the current projection.
     pub fn reset_reach(&mut self, widths: &SnapshotWidths) {
-        self.reach = widths
+        let reach = widths
             .0
             .last_key_value()
             .map_or(0.0, |(&key, _)| f64::from_bits(key));
+        if reach.to_bits() != self.reach.to_bits() {
+            self.reach = reach;
+            self.bump();
+        }
     }
     /// The indices, ascending, of every entry whose box can meet `area`
     /// (a superset: callers still test it). False when the area spans more
@@ -383,6 +406,24 @@ mod tests {
         let mut grid = SeenGrid::new([old].into_iter());
         grid.update(0, moved);
         grid.assert_same_projection(&SeenGrid::new([moved].into_iter()));
+    }
+
+    #[test]
+    fn epoch_moves_with_membership_and_reach_only() {
+        let mut grid = SeenGrid::default();
+        grid.rebuild(std::iter::empty());
+        let empty = grid.epoch();
+        assert!(empty > 0, "an empty rebuild still moves the epoch");
+        grid.push(boxed(0.5, 64.0, 0.5, 0.6));
+        let pushed = grid.epoch();
+        assert!(pushed > empty);
+        grid.update(0, boxed(0.9, 70.0, 0.9, 0.6));
+        assert_eq!(grid.epoch(), pushed, "same column, same reach");
+        grid.update(0, boxed(0.9, 64.0, 0.9, 1.5));
+        let widened = grid.epoch();
+        assert!(widened > pushed);
+        grid.update(0, boxed(8.5, 64.0, 0.5, 0.6));
+        assert!(grid.epoch() > widened);
     }
 
     #[test]

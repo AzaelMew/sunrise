@@ -251,9 +251,6 @@ impl crate::game::ClientGame<'_> {
             {
                 mob.extra.spectator = r.remote_player_info_game_mode(id) == Some(SPECTATOR);
             }
-            mob.previous = at;
-            mob.previous_yaw = yaw;
-            mob.previous_head_pitch = pitch;
             mob
         });
         let bounds = mob
@@ -317,6 +314,7 @@ impl crate::game::ClientGame<'_> {
                     edit.commit();
                     if let Some(pose) = self.client.replicas.live_pose_mut(key) {
                         pose.old_pos = snapped;
+                        pose.old_body_yaw = 0.0;
                     }
                 }
                 lp.common.lv.bodies.mobs.insert(key, mob);
@@ -451,6 +449,7 @@ impl crate::game::ClientGame<'_> {
         let mut pose = LivePose::new(at, yaw, pitch);
         pose.head_yaw = head;
         pose.old_head_yaw = head;
+        pose.old_body_yaw = head;
         self.client.replicas.set_live_pose(key, pose);
         let traits = kind_spec(kind_key).map(|spec| spec.traits);
         self.client.endpoint_facts.insert(

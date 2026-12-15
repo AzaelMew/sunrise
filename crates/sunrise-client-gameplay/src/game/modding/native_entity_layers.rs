@@ -34,7 +34,7 @@ use std::{
 };
 use sunrise_client::{mesher::Vertex, mobs::render};
 use sunrise_level::fast_hash::FxHashMap;
-use sunrise_sim::mobs::{Mob, MobSyncedRef, MobSyncedWork, MobType, Species};
+use sunrise_sim::mobs::{Mob, MobSyncedRef, MobSyncedWork, MobType, OldLiving, Species};
 use sunrise_sim::store::base::EntityBase;
 
 /// The player's entity type: its renderers are the player models', so its layers go to those.
@@ -571,6 +571,7 @@ struct StockDraw<'a, 'g> {
     game: &'a ClientGame<'g>,
     mob: &'a Mob,
     base: &'a EntityBase,
+    old: OldLiving,
     synced: MobSyncedRef<'a>,
     pose: &'a OwnedPose,
     entity_id: u32,
@@ -618,6 +619,7 @@ impl StockLayerDraw for StockDraw<'_, '_> {
                         render::render_extra_layers(
                             self.mob,
                             self.base,
+                            self.old,
                             self.synced,
                             partial,
                             self.ctx.camera,
@@ -643,6 +645,7 @@ impl StockLayerDraw for StockDraw<'_, '_> {
                         render::render_equipment_layers(
                             self.mob,
                             self.base,
+                            self.old,
                             self.synced,
                             render::LayerFrame {
                                 alpha: partial,
@@ -697,8 +700,11 @@ impl StockLayerDraw for StockDraw<'_, '_> {
                     self.pose,
                     self.mob,
                     self.base,
+                    self.old,
                     self.synced,
                     self.ctx.camera,
+                    self.game
+                        .mob_render_offset(self.mob, self.base, self.ctx.alpha as f32),
                     self.ctx.alpha,
                     self.ctx.light,
                     self.ctx.in_world,
@@ -716,12 +722,15 @@ impl StockLayerDraw for StockDraw<'_, '_> {
                     self.pose,
                     self.mob,
                     self.base,
+                    self.old,
                     self.synced,
                     MobView {
                         camera: self.ctx.camera,
                         alpha: self.ctx.alpha,
                         light: self.ctx.light,
                     },
+                    self.game
+                        .mob_render_offset(self.mob, self.base, self.ctx.alpha as f32),
                     self.ctx.in_world,
                     hide_other,
                     None,
@@ -734,6 +743,7 @@ impl StockLayerDraw for StockDraw<'_, '_> {
                         self.lp,
                         self.mob,
                         self.base,
+                        self.old,
                         self.synced,
                         self.chest(self.lp),
                         self.ctx.camera,
@@ -751,6 +761,7 @@ impl StockLayerDraw for StockDraw<'_, '_> {
                         self.lp,
                         self.mob,
                         self.base,
+                        self.old,
                         self.synced,
                         name,
                         self.ctx.camera,
@@ -765,6 +776,7 @@ impl StockLayerDraw for StockDraw<'_, '_> {
                 self.game.player_elytra_geometry(
                     self.mob,
                     self.base,
+                    self.old,
                     self.synced,
                     self.chest(self.lp),
                     self.ctx.camera,
@@ -780,6 +792,7 @@ impl StockLayerDraw for StockDraw<'_, '_> {
                 self.game.shoulder_parrots_geometry(
                     self.mob,
                     self.base,
+                    self.old,
                     self.synced,
                     self.ctx.camera,
                     partial,
@@ -792,6 +805,7 @@ impl StockLayerDraw for StockDraw<'_, '_> {
                     self.game.spin_attack_geometry(
                         self.mob,
                         self.base,
+                        self.old,
                         self.synced,
                         self.ctx.camera,
                         partial,
@@ -806,6 +820,7 @@ impl StockLayerDraw for StockDraw<'_, '_> {
                         self.lp,
                         self.mob,
                         self.base,
+                        self.old,
                         self.synced,
                         self.entity_id as i32,
                         MobView {
@@ -824,6 +839,7 @@ impl StockLayerDraw for StockDraw<'_, '_> {
                         self.lp,
                         self.mob,
                         self.base,
+                        self.old,
                         self.synced,
                         self.entity_id as i32,
                         MobView {
@@ -1040,6 +1056,7 @@ impl ClientGame<'_> {
 pub(in crate::game) struct RegisteredLayerDraw<'a> {
     pub mob: &'a Mob,
     pub base: &'a EntityBase,
+    pub old: OldLiving,
     pub synced: MobSyncedRef<'a>,
     pub id: u32,
     pub pose: &'a OwnedPose,
@@ -1081,6 +1098,7 @@ impl ClientGame<'_> {
         let RegisteredLayerDraw {
             mob,
             base,
+            old,
             synced,
             id,
             pose: replica_pose,
@@ -1102,6 +1120,7 @@ impl ClientGame<'_> {
                     lp,
                     mob,
                     base,
+                    old,
                     synced,
                     id,
                     replica_pose,
@@ -1142,6 +1161,7 @@ impl ClientGame<'_> {
                         game: self,
                         mob,
                         base,
+                        old,
                         synced,
                         pose: replica_pose,
                         entity_id: id,

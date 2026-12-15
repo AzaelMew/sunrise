@@ -27,6 +27,8 @@ use sunrise_level::{
     collisions::{CursorSceneCollisions, no_collision_empty},
     world::loan::RandomLoan,
 };
+#[cfg(debug_assertions)]
+use sunrise_sim::mobs::spawn_cap::{CapIndex, CapRecord};
 use sunrise_sim::mobs::{
     Mob, MobSyncedWork, MobType, MobWorld, Species,
     data::{self, MobData},
@@ -259,6 +261,40 @@ pub(in crate::game::server_side) fn can_spawn_entities_in_chunk(
     world.chunks.contains_key(&(cx, cz))
 }
 
+/// A committed live mob's `NaturalSpawner.createState` contribution, `rank` being its place in `iter_live_bases`.
+#[cfg(debug_assertions)]
+pub(in crate::game) fn cap_record(
+    entity_types: &mut FxHashSet<Arc<str>>, // LOOKUP
+    rank: u64,
+    base: &EntityBase,
+    m: &Mob,
+    synced: sunrise_sim::mobs::MobSyncedRef<'_>,
+    rides: &dyn sunrise_sim::mobs::MobRides,
+) -> CapRecord {
+    let entity = match entity_types.get(m.kind.id.as_str()) {
+        Some(id) => Arc::clone(id),
+        None => {
+            let id: Arc<str> = Arc::from(m.kind.id.as_str());
+            entity_types.insert(Arc::clone(&id));
+            id
+        }
+    };
+    let at = base.position();
+    CapRecord {
+        entity,
+        category: Category::from_name(&m.kind.category),
+        is_mob: true,
+        persistent: m.persistent
+            || sunrise_sim::mobs::ai::requires_custom_persistence(base.id.get(), m, synced, rides),
+        block: [
+            at.x.floor() as i32,
+            at.y.floor() as i32,
+            at.z.floor() as i32,
+        ],
+        rank,
+    }
+}
+
 /// One pass's `ChunkMap.collectSpawningChunks` list, which spawning shuffles and drains, and its reused allocations.
 #[derive(Default)]
 pub struct SpawnScratch {
@@ -267,6 +303,15 @@ pub struct SpawnScratch {
     near: FxHashMap<(i64, i64), Vec<usize>>, // LOOKUP
     /// The spawn state's allocations, reused across passes.
     spawn_buffers: SpawnBuffers,
+    /// The cap index each pass rebuilds until the level keeps its own current.
+    #[cfg(debug_assertions)]
+    cap_index_fallback: CapIndex,
+    /// Each entity type's id, shared by every [`CapRecord`] of that type.
+    #[cfg(debug_assertions)]
+    entity_types: FxHashSet<Arc<str>>, // LOOKUP
+    /// The chunks holding counted records in the last rebuild.
+    #[cfg(debug_assertions)]
+    occupied: Vec<(i32, i32)>,
     pass: NaturalPassScratch,
 }
 
@@ -2107,6 +2152,82 @@ impl<'a> crate::game::ServerGame<'a> {
         })
         .with_limits(self.spawn_policy(lp.common.lv.dim().key()).limits)
     }
+    /// [`Self::natural_spawn_state`] from the level's spawn-cap index instead of a census.
+    #[cfg(debug_assertions)]
+    pub fn natural_spawn_state_indexed(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        level: &GameLevel<'_, '_>,
+        spawnable: i32,
+        players: Vec<SpawnPlayer>,
+        buffers: SpawnBuffers,
+        index: &CapIndex,
+    ) -> SpawnState {
+        SpawnState::from_cap_index_in(level, spawnable, players, buffers, index)
+            .with_limits(self.spawn_policy(lp.common.lv.dim().key()).limits)
+    }
+    /// Replaces `index`'s records with the level's live mobs in `iter_live_bases` order, then loads or unloads their chunks.
+    #[cfg(debug_assertions)]
+    pub(in crate::game) fn rebuild_cap_index(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        index: &mut CapIndex,
+        entity_types: &mut FxHashSet<Arc<str>>, // LOOKUP
+        occupied: &mut Vec<(i32, i32)>,
+    ) {
+        let lv = &lp.common.lv;
+        let rides = self.mob_rides(lp);
+        occupied.clear();
+        // ORDER: ServerLevel.getAllEntities, the store's live order.
+        index.rebuild(
+            lv.store
+                .iter_live_bases()
+                .enumerate()
+                .filter_map(|(rank, (key, base))| {
+                    let m = lv.bodies.mobs.get(key)?;
+                    let synced = mob_synced_ref(&lv.store, key)?;
+                    let record = cap_record(entity_types, rank as u64, base, m, synced, &rides);
+                    if record.counted() {
+                        occupied.push(record.chunk());
+                    }
+                    Some((key, record))
+                }),
+        );
+        for &(cx, cz) in occupied.iter() {
+            index.set_visible(cx, cz, can_spawn_entities_in_chunk(&lv.world, cx, cz));
+        }
+    }
+    /// `createState`'s census of the level's live mobs, in `iter_live_bases` order.
+    fn natural_census<'l>(&self, lp: &'l crate::game::server_side::ServerTurn) -> Vec<Counted<'l>> {
+        let lv = &lp.common.lv;
+        let rides = self.mob_rides(lp);
+        // ORDER: ServerLevel.getAllEntities, the store's live order.
+        lv.store
+            .iter_live_bases()
+            .filter_map(|(key, base)| {
+                let m = lv.bodies.mobs.get(key)?;
+                let synced = mob_synced_ref(&lv.store, key)?;
+                let at = base.position();
+                Some(Counted {
+                    entity: &m.kind.id,
+                    category: Category::from_name(&m.kind.category),
+                    block: [
+                        at.x.floor() as i32,
+                        at.y.floor() as i32,
+                        at.z.floor() as i32,
+                    ],
+                    is_mob: true,
+                    persistent: m.persistent
+                        || sunrise_sim::mobs::ai::requires_custom_persistence(
+                            base.id.get(),
+                            m,
+                            synced,
+                            &rides,
+                        ),
+                })
+            })
+            .collect()
+    }
     /// The categories a pass over the level in place tries: none with the
     /// `spawn_mobs` rule off, else `getFilteredSpawningCategories` with the
     /// `spawn_monsters` rule, the persistent ones every 400 ticks, and the
@@ -2211,35 +2332,8 @@ impl<'a> crate::game::ServerGame<'a> {
             let level =
                 view.natural_search_level(&scratch.pass.players, Some(&scratch.pass.costed));
             laps.lap("sn_level");
-            let lv = &lp.common.lv;
-            let rides = self.mob_rides(lp);
-            // ORDER: ServerLevel.getAllEntities, the store's live order.
-            let counted: Vec<Counted> = lv
-                .store
-                .iter_live_bases()
-                .filter_map(|(key, base)| {
-                    let m = lv.bodies.mobs.get(key)?;
-                    let synced = mob_synced_ref(&lv.store, key)?;
-                    let at = base.position();
-                    Some(Counted {
-                        entity: &m.kind.id,
-                        category: Category::from_name(&m.kind.category),
-                        block: [
-                            at.x.floor() as i32,
-                            at.y.floor() as i32,
-                            at.z.floor() as i32,
-                        ],
-                        is_mob: true,
-                        persistent: m.persistent
-                            || sunrise_sim::mobs::ai::requires_custom_persistence(
-                                base.id.get(),
-                                m,
-                                synced,
-                                &rides,
-                            ),
-                    })
-                })
-                .collect();
+            // The level keeps no cap index yet: the census stays live and the index is checked against it.
+            let counted = self.natural_census(lp);
             let spawn_players: Vec<SpawnPlayer> = players
                 .iter()
                 .map(|p| SpawnPlayer {
@@ -2249,8 +2343,33 @@ impl<'a> crate::game::ServerGame<'a> {
                 .collect();
             laps.lap("sn_materialize");
             let buffers = std::mem::take(&mut scratch.spawn_buffers);
+            #[cfg(debug_assertions)]
+            let index_players = spawn_players.clone();
             let state =
                 self.natural_spawn_state(lp, &level, spawnable, spawn_players, buffers, &counted);
+            #[cfg(debug_assertions)]
+            {
+                scratch.cap_index_fallback = CapIndex::default();
+                self.rebuild_cap_index(
+                    lp,
+                    &mut scratch.cap_index_fallback,
+                    &mut scratch.entity_types,
+                    &mut scratch.occupied,
+                );
+                let indexed = self.natural_spawn_state_indexed(
+                    lp,
+                    &level,
+                    spawnable,
+                    index_players,
+                    SpawnBuffers::default(),
+                    &scratch.cap_index_fallback,
+                );
+                assert!(
+                    indexed.census_bits_eq(&state),
+                    "the spawn cap index disagrees with the census of {}",
+                    lp.common.lv.dim().id()
+                );
+            }
             laps.lap("sn_state");
             let categories = self.natural_categories(lp, &state);
             laps.lap("sn_categories");

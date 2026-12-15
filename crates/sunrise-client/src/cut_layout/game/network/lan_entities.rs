@@ -79,15 +79,19 @@ pub(crate) mod tests {
                         let id = resident_target_id(game, lp, target).unwrap();
                         // Each new viewer gets the live fields, even when pairing is repeated.
                         for _ in 0..2 {
-                            let mut states = sunrise_sim::lan::entity::States::default();
-                            game.lan_object_states(lp, &mut states, false, 0);
-                            let state = states
-                                .as_slice()
-                                .iter()
-                                .find(|s| s.id as u32 == id)
-                                .unwrap();
+                            let row = sunrise_sim::lan::track::TrackKey::Entity(
+                                sunrise_sim::lan::track::TrackTag { id },
+                            );
+                            let mut meta = Vec::new();
+                            game.with_lan_live(lp, |live, keys| {
+                                assert!(keys.contains(&row));
+                                sunrise_sim::lan::entity::TrackSource::non_default(
+                                    live, row, &mut meta,
+                                );
+                            })
+                            .unwrap();
                             assert!(
-                                state.dirty_meta.iter().any(|e| {
+                                meta.iter().any(|e| {
                                     e.index == *index
                                         && e.serializer == *serializer_id
                                         && e.value == *value

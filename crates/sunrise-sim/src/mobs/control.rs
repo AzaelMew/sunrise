@@ -454,17 +454,17 @@ impl Mob {
         self.ai.jump = false;
     }
     /// BodyRotationControl.clientTick (Mob.tickHeadTurn).
-    pub fn body_rotation_tick(&mut self, base: &EntityBase) {
+    pub fn body_rotation_tick(&mut self, base: &EntityBase, old: super::OldLiving) -> bool {
         // Shulker.ShulkerBodyRotationControl.clientTick is empty: the body
         // stays at 0 (recreateFromPacket), only the head turns.
         if self.species() == super::Species::Shulker {
             self.body_yaw = 0.0;
             self.previous_body_yaw = 0.0;
-            return;
+            return true;
         }
         let position = base.position();
-        let dx = position.x - self.previous.x;
-        let dz = position.z - self.previous.z;
+        let dx = position.x - old.pos.x;
+        let dz = position.z - old.pos.z;
         self.ai.body.tick(
             dx * dx + dz * dz,
             base.yaw,
@@ -472,6 +472,7 @@ impl Mob {
             &mut self.head_yaw,
             self.kind.max_head_y_rot,
         );
+        false
     }
 }
 

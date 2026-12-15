@@ -318,11 +318,12 @@ pub use sunrise_core::mth::wrap_degrees_f32 as wrap_degrees;
 /// `LivingEntity.tick`'s body target and `tickHeadTurn` for another player:
 /// the body turns toward where it walks (backwards when walking back), or to
 /// the look while the arm swings, and stays within 50 degrees of the look.
-pub fn remote_player_head_turn(m: &mut Mob, base: &sunrise_sim::store::base::EntityBase) {
-    let (dx, dz) = (
-        base.position().x - m.previous.x,
-        base.position().z - m.previous.z,
-    );
+pub fn remote_player_head_turn(
+    m: &mut Mob,
+    base: &sunrise_sim::store::base::EntityBase,
+    old: sunrise_sim::mobs::OldLiving,
+) {
+    let (dx, dz) = (base.position().x - old.pos.x, base.position().z - old.pos.z);
     let mut target = m.body_yaw;
     if (dx * dx + dz * dz) as f32 > 0.002_500_000_2 {
         let walk = sunrise_core::mth::atan2(dz, dx) as f32 * sunrise_core::mth::RAD_TO_DEG - 90.0;

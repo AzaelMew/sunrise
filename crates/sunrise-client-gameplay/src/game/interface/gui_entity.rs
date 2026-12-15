@@ -26,7 +26,7 @@ use sunrise_core::{
 use sunrise_gameplay_common::game::commands_common::Target;
 use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
 use sunrise_sim::{
-    mobs::{Mob, MobSyncedRef, MobSyncedWork},
+    mobs::{Mob, MobSyncedRef, MobSyncedWork, OldLiving},
     store::base::{DEFAULT_MAX_AIR, EntityBase},
 };
 
@@ -130,13 +130,21 @@ fn still_pose(at: OwnedPose, (_, head, _, _): (f32, f32, f32, f32)) -> OwnedPose
 /// `mob` and its `base` turned for the screen by the turn `turn` gives it.
 fn turn_mob(mob: &mut Mob, base: &mut EntityBase, (body, head, pitch, _): (f32, f32, f32, f32)) {
     mob.body_yaw = body;
-    mob.previous_body_yaw = body;
     mob.head_yaw = head;
-    mob.previous_head_yaw = head;
     base.pitch = pitch;
-    mob.previous_head_pitch = pitch;
     // `extractEntityInInventory` divides the size by the entity's scale.
     mob.extra.model_scale = 0.0;
+}
+
+/// The screen copy's own previous-tick pose: held still at `base`, already turned by `turn`.
+fn still_old(base: &EntityBase, (body, head, pitch, _): (f32, f32, f32, f32)) -> OldLiving {
+    OldLiving {
+        pos: base.position(),
+        yaw: base.yaw,
+        pitch,
+        head_yaw: head,
+        body_yaw: body,
+    }
 }
 
 /// `EnderDragonRenderer` turns by `-yRot` where a living renderer turns by `180 - yBodyRot`.
@@ -230,10 +238,12 @@ impl ClientGame<'_> {
                 let made = &mut scratch.made[at];
                 turn_mob(&mut made.mob, &mut made.base, turned);
                 let owned = still_pose(drawn_pose(&made.mob), turned);
+                let old = still_old(&made.base, turned);
                 self.gui_entity_geometry(
                     lp,
                     &made.mob,
                     &made.base,
+                    old,
                     made.synced.read(),
                     u32::MAX,
                     &owned,
@@ -267,10 +277,12 @@ impl ClientGame<'_> {
                         self.existing_gui_mob(lp, target)?;
                     turn_mob(&mut existing, &mut base, turned);
                     let owned = still_pose(base_pose, turned);
+                    let old = still_old(&base, turned);
                     self.gui_entity_geometry(
                         lp,
                         &existing,
                         &base,
+                        old,
                         synced.read(),
                         wire,
                         &owned,
@@ -503,6 +515,7 @@ impl ClientGame<'_> {
         lp: &crate::game::ClientTurn,
         mob: &Mob,
         base: &EntityBase,
+        old: OldLiving,
         synced: MobSyncedRef<'_>,
         wire: u32,
         pose: &OwnedPose,
@@ -537,6 +550,7 @@ impl ClientGame<'_> {
             lp,
             mob,
             base,
+            old,
             synced,
             wire,
             pose,
@@ -554,6 +568,7 @@ impl ClientGame<'_> {
         lp: &crate::game::ClientTurn,
         mob: &Mob,
         base: &EntityBase,
+        old: OldLiving,
         synced: MobSyncedRef<'_>,
         wire: u32,
         pose: &OwnedPose,
@@ -563,6 +578,8 @@ impl ClientGame<'_> {
         out: &mut Vec<Vertex>,
     ) {
         let is_player = &*mob.kind.id == "minecraft:player";
+        // A detached copy has no frame column: its own offset, sampled once for the whole draw.
+        let offset = sunrise_client::mobs::render::sample_render_offset(mob, base, partial);
         let resolved = self.entity_layers(mob);
         let added = resolved.layers;
         let view_camera = explicit_view.map_or(camera, |v| DVec3::from(v.camera.position));
@@ -576,6 +593,7 @@ impl ClientGame<'_> {
                 lp,
                 mob,
                 base,
+                old,
                 synced,
                 wire,
                 pose,
@@ -590,6 +608,7 @@ impl ClientGame<'_> {
             lp,
             mob,
             base,
+            old,
             synced,
             wire,
             pose,
@@ -624,10 +643,12 @@ impl ClientGame<'_> {
                 game: self,
                 hidden_layers: hidden,
                 lp: &*lp,
+                offset,
             };
             sunrise_client::mobs::render::render_with_frame(
                 mob,
                 base,
+                old,
                 synced,
                 partial,
                 camera,
@@ -646,7 +667,7 @@ impl ClientGame<'_> {
                     light: FULL_BRIGHT,
                 };
                 self.held_item_geometry(
-                    lp, wire, pose, mob, base, synced, view, false, hidden, None, out,
+                    lp, wire, pose, mob, base, old, synced, view, offset, false, hidden, None, out,
                 );
                 if !hidden.contains(StockLayer::CustomHead) {
                     self.head_item_geometry(
@@ -655,8 +676,10 @@ impl ClientGame<'_> {
                         pose,
                         mob,
                         base,
+                        old,
                         synced,
                         camera,
+                        offset,
                         f64::from(partial),
                         FULL_BRIGHT,
                         false,
@@ -685,6 +708,7 @@ impl ClientGame<'_> {
             lp,
             mob,
             base,
+            old,
             synced,
             wire,
             pose,
@@ -931,7 +955,17 @@ mod tests {
                     OwnedPose,
                 )| {
                     let mut out = Vec::new();
-                    game.gui_entity_geometry(lp, mob, base, synced.read(), *wire, pose, &mut out);
+                    let old = still_old(base, (mob.body_yaw, mob.head_yaw, base.pitch, 0.0));
+                    game.gui_entity_geometry(
+                        lp,
+                        mob,
+                        base,
+                        old,
+                        synced.read(),
+                        *wire,
+                        pose,
+                        &mut out,
+                    );
                     out.len()
                 };
                 let bare = game.existing_gui_mob(lp, Target::Player).unwrap();

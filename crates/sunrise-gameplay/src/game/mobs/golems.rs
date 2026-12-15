@@ -295,9 +295,11 @@ impl ServerGame<'_> {
         let mut mob = sunrise_sim::mobs::Mob::with_random(t, yaw, own);
         mob.head_yaw = yaw;
         mob.body_yaw = yaw;
-        mob.previous_yaw = yaw;
-        mob.previous_body_yaw = yaw;
-        mob.previous_head_yaw = yaw;
+        let mut old = mob.server_old();
+        old.yaw = yaw;
+        old.body_yaw = yaw;
+        old.head_yaw = yaw;
+        mob.set_server_old(old);
         let new_mob = Self::unadmitted_mob(
             id,
             uuid,

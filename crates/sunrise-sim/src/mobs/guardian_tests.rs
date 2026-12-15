@@ -169,7 +169,14 @@ fn displaced_elders(xs: &[f64]) -> Option<Vec<(bool, Option<[i32; 3]>)>> {
             );
             m.set_position(Vec3::new(x, 62.0, 0.5));
             m.previous = m.base.position();
-            crate::mobs::ai::tick(&mut m.turn(), w, &mut test_level.level(), &mut events);
+            let old_pos = m.server_old().pos;
+            crate::mobs::ai::tick(
+                &mut m.turn(),
+                old_pos,
+                w,
+                &mut test_level.level(),
+                &mut events,
+            );
             out.push((
                 m.ai.goals.is_running("MoveTowardsRestriction"),
                 m.ai.nav.target_pos,

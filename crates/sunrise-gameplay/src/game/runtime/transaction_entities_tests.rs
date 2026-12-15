@@ -746,9 +746,10 @@ fn an_aborted_spawn_is_in_no_tracking_pass() {
         game.server.next_entity = 100;
         let _rx = crate::game::server_side::lan::world_spawn_sync_tests::host_for(game, lp);
         let tracked = |game: &mut Game<'_>, lp: &mut ServerTurn, id: u32| {
-            let mut states = sunrise_sim::lan::entity::States::default();
-            game.lan_entities(lp, &mut states, false, 0);
-            states.as_slice().iter().any(|e| e.id == id as i32)
+            let row =
+                sunrise_sim::lan::track::TrackKey::Entity(sunrise_sim::lan::track::TrackTag { id });
+            game.with_lan_live(lp, |_, keys| keys.contains(&row))
+                .expect("a hub at rest")
         };
         let aborted = game.storage_scope(lp, |game, lp, _| {
             let aborted = summon(game, lp, "minecraft:pig", "{}").unwrap();

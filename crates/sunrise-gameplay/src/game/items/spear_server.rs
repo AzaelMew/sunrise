@@ -202,9 +202,12 @@ impl crate::game::ServerGame<'_> {
         {
             let (entity, target_motion) = match target {
                 Target::Mob(key) => {
-                    let (Some(base), Some(motion)) =
-                        (lp.common.lv.store.base(key), self.mob_speed(lp, key))
-                    else {
+                    let (Some(base), Some(motion)) = (
+                        lp.common.lv.store.base(key),
+                        self.mob_speed(lp, key, |k| {
+                            lp.common.lv.bodies.mobs.get(k).map(|m| m.server_old())
+                        }),
+                    ) else {
                         continue;
                     };
                     (base.id.get(), motion)

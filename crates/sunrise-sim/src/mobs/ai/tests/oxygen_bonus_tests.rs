@@ -94,12 +94,14 @@ fn saved_attributes(case: &Case) -> Vec<(String, u64)> {
                 crate::entity_nbt::mob_from_nbt(&input, &kind_map, 1, None).unwrap();
             let (mut level, mut events) = (crate::health::TestLevel::new(0), Vec::new());
             for _ in 0..case.ticks {
+                let old_pos = m.server_old().pos;
                 assert!(tick(
                     &mut MobTurn {
                         mob: &mut m,
                         base: &mut base,
                         synced: &mut synced
                     },
+                    old_pos,
                     w,
                     &mut level.level(),
                     &mut events

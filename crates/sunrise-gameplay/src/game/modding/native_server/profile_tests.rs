@@ -299,7 +299,6 @@ fn failed_join_placement_does_not_populate_user_cache() {
                     lp,
                     host,
                     [HostEvent::Joined(conn, None)],
-                    &[],
                     [0.5, 64.0, 0.5],
                 );
                 assert!(
@@ -347,7 +346,6 @@ fn failed_join_placement_does_not_populate_user_cache() {
                     lp,
                     host,
                     [HostEvent::Joined(conn, None)],
-                    &[],
                     [0.5, 64.0, 0.5],
                 );
                 assert!(

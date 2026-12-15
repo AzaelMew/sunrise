@@ -2,7 +2,7 @@
 use super::{
     PlayerBodies,
     containers::captured_sound_range,
-    entity::EntityState,
+    entity::{RowKey, TrackSource},
     guest::Guest,
     hub::{Hub, levels::HubLevelId},
     player_parts::NO_RECORD,
@@ -30,12 +30,13 @@ impl Hub {
         &self,
         level: HubLevelId,
         sounds: &mut Vec<sunrise_game_data::sound_source::ServerSound>,
-        entities: &[EntityState],
+        entities: &[RowKey],
+        source: &dyn TrackSource,
         players: &impl PlayerBodies,
     ) {
         // LOOKUP
         let present: FxHashSet<i32> = if sounds.iter().any(|sound| sound.entity.is_some()) {
-            entities.iter().map(|e| e.id).collect()
+            entities.iter().map(|&k| source.facts(k).id).collect()
         } else {
             FxHashSet::default()
         };

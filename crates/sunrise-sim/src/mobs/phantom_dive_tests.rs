@@ -32,12 +32,13 @@ fn dive_ages(ticks: i32) -> Option<(i32, Vec<i32>)> {
             let mut events = Vec::new();
             let (mut started, mut swoops, mut was) = (None, Vec::new(), false);
             for _ in 0..ticks {
+                let old_pos = m.server_old().pos;
                 let mut turn = crate::mobs::MobTurn {
                     mob: &mut *m,
                     base: &mut *base,
                     synced: &mut *synced,
                 };
-                crate::mobs::ai::tick(&mut turn, &w, &mut test_level.level(), &mut events);
+                crate::mobs::ai::tick(&mut turn, old_pos, &w, &mut test_level.level(), &mut events);
                 if started.is_none() && m.ai.goals.is_running("AttackStrategy") {
                     started = Some(base.tick_count as i32);
                 }

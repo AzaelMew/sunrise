@@ -2170,7 +2170,7 @@ fn late_container_sync_invalidation_closes_in_its_original_level() {
             game.set_root_dim(lp, Dim::Overworld).unwrap();
             RECORD_CLOSE.set(true);
             let host = game.server.lan.take().unwrap();
-            game.server.lan = game.lan_process_events(lp, host, events, &[], [0.5, 64.0, 0.5]);
+            game.server.lan = game.lan_process_events(lp, host, events, [0.5, 64.0, 0.5]);
             RECORD_CLOSE.set(false);
             let closed = LAST_CONTAINER_CLOSE.with(|event| event.borrow_mut().take().unwrap());
             assert_eq!(closed.2, Some(menu));
@@ -2744,7 +2744,6 @@ fn a_departure_from_an_unenterable_level_still_closes_the_heard_menu() {
                 lp,
                 host,
                 [sunrise_sim::lan::hub::HostEvent::Left(Box::new(gone))],
-                &[],
                 [0.5, 64.0, 0.5],
             );
             RECORD_CLOSE.set(false);

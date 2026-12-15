@@ -961,6 +961,7 @@ mod hub_tests {
         PlayerSender, TestSlab,
         chunks::ChunkEncoder,
         data,
+        entity::TrackPhase,
         guest::Guest,
         hub::{Hub, HubConfig, TickCtx, levels::HubLevelId},
     };
@@ -1263,7 +1264,6 @@ mod hub_tests {
             game_time: 0,
             sea_level: 63,
             world: &mut world,
-            entities: &[],
             next_entity: &mut next,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -1298,7 +1298,6 @@ mod hub_tests {
             game_time: 0,
             sea_level: 63,
             world,
-            entities: &[],
             next_entity: next,
             spawn: [0.5, 64.0, 0.5],
             spawn_angle: [0.0; 2],
@@ -1508,7 +1507,8 @@ mod hub_tests {
         let (mut held_chunks, mut watcher_chunks) = (0, 0);
         let (mut held_adds, mut watcher_adds) = (Vec::new(), Vec::new());
         for _ in 0..30 {
-            hub.hub.tick_level(&mut ctx, None, &mut hub.slab);
+            hub.hub
+                .tick_level(&mut ctx, TrackPhase::Scheduled, None, &mut hub.slab);
             hub.end_tick();
             let mine_now = packets(&mine);
             let seen_now = packets(&seen);

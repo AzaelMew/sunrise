@@ -26,12 +26,14 @@ fn allays_heal_on_tenth_ticks_without_enabling_noai_work() {
                 let mut level = test_level.level();
                 let mut events = Vec::new();
                 for elapsed in 1..=20 {
+                    let old_pos = mob.server_old().pos;
                     assert!(tick(
                         &mut MobTurn {
                             mob: &mut mob,
                             base: &mut mob_base,
                             synced: &mut mob_synced
                         },
+                        old_pos,
                         w,
                         &mut level,
                         &mut events

@@ -434,6 +434,7 @@ pub fn main() -> sunrise_client::Result<()> {
             data: None,
             vehicle: None,
             ridden: false,
+            old: mob.server_old(),
         };
         let mut synced = MobSyncedWork::for_mob(&mob, None);
         let mut poses = Poses::new(&model);
@@ -447,7 +448,15 @@ pub fn main() -> sunrise_client::Result<()> {
             if !case["@alive"].as_bool().unwrap() {
                 synced.set_health(0.0);
             }
-            let extracted = anim::state(&mob, &body, synced.read(), None, false, f("@partial"));
+            let extracted = anim::state(
+                &mob,
+                &body,
+                synced.read(),
+                None,
+                false,
+                f("@partial"),
+                mob.server_old(),
+            );
             state.pos = extracted.pos;
             state.speed = extracted.speed;
         }

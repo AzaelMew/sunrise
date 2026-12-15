@@ -308,7 +308,10 @@ impl Hub {
         players: &impl PlayerBodies,
     ) {
         let was_in = self.guests[i].ticket_chunk(self.body_of(i, players));
-        self.guests.update(i, |g| g.release_tickets());
+        self.guests.update(i, |g| {
+            g.release_tickets();
+            g.moved = true;
+        });
         let g = &self.guests[i];
         if !g.placed || g.is_fake() {
             return;

@@ -1138,8 +1138,8 @@ impl ServerGame<'_> {
                 else {
                     return;
                 };
-                let moved = (base.position(), m.previous);
-                m.previous = from;
+                let moved = (base.position(), m.server_old().pos);
+                m.set_server_old_pos(from);
                 let _ = self
                     .edit_server(lp)
                     .set_position(ServerOccupant::Entity(key), from);
@@ -1165,7 +1165,7 @@ impl ServerGame<'_> {
                     let _ = self.stop_riding_actor(lp, rider, false);
                 }
                 if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
-                    m.previous = moved.1;
+                    m.set_server_old_pos(moved.1);
                     let _ = self
                         .edit_server(lp)
                         .set_position(ServerOccupant::Entity(key), moved.0);

@@ -543,8 +543,7 @@ pub fn armor_refuses(m: &Mob, synced: MobSyncedRef<'_>, direct: &ProjectileKind)
 }
 /// `WitherBossModel.setupAnim`.
 pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
-    let body =
-        m.previous_body_yaw + super::living::wrap(m.body_yaw - m.previous_body_yaw) * s.partial;
+    let body = s.old.body_yaw + super::living::wrap(m.body_yaw - s.old.body_yaw) * s.partial;
     for (i, head) in ["right_head", "left_head"].into_iter().enumerate() {
         let y = m.anim.lerp(i, s.partial);
         let x = m.anim.lerp(2 + i, s.partial);

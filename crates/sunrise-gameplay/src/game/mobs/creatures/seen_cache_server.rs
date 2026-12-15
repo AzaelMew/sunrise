@@ -1,8 +1,10 @@
 use super::borrowed_tick::{mob_read, mob_synced_ref};
 use crate::game::server_side::ServerTurn;
+use std::sync::Arc;
+use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_gameplay_common::game::tables::GameItems as _;
 use sunrise_level::fast_hash::FxHashMap;
-use sunrise_sim::mobs::{Seen, Species, seen_grid::SeenGrid};
+use sunrise_sim::mobs::{Damage, Seen, SeenCold, SeenColumns, Species, seen_grid::SeenGrid};
 use sunrise_sim::store::entity_store::EntityStore;
 use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::store::occupant::ServerOccupant;
@@ -25,11 +27,134 @@ fn seen_rebuild_count() -> usize {
     SEEN_CACHE_REBUILDS.with(std::cell::Cell::get)
 }
 
-/// The others' view one level's mobs read during its walk.
+/// Whether `cold` holds `row`'s cold fields bit for bit; false whenever it cannot tell.
+fn same_cold(cold: &SeenCold, row: &Seen) -> bool {
+    let SeenCold {
+        kind,
+        last_damage,
+        position,
+        eye_y,
+        in_love,
+        bred,
+        owner,
+        target,
+        health,
+        max_health,
+        variant,
+        size,
+        color,
+        job,
+        bed,
+        yaw,
+        velocity,
+        known_speed,
+        leash,
+        caravan,
+        school,
+        section,
+        delay,
+        hurt_by,
+        cover,
+        panicking,
+        active_raid,
+        opened_chest,
+        hitbox,
+        cold_strider,
+        category,
+        potential_job,
+        meeting,
+        profession,
+        custom_profession,
+        secondary_variant,
+        xp,
+        villager,
+        stats,
+        sitting,
+        silent,
+        lying,
+        knockback_resistance,
+        effects,
+        hunted_recently,
+        hurt_recently,
+        huntable,
+    } = cold;
+    let vector_bits = |value: Vec3| value.components().map(f64::to_bits);
+    let box_bits = |value: Aabb| {
+        [
+            vector_bits(value.min_position()),
+            vector_bits(value.max_position()),
+        ]
+    };
+    let damage_bits = |damage: Damage| {
+        (
+            damage.kind,
+            damage.attacker,
+            damage.from.map(|from| from.map(f64::to_bits)),
+            damage.direct,
+            damage.direct_on_fire,
+            damage.attacker_species,
+        )
+    };
+    let same_villager = match (villager, &row.villager) {
+        (Some(held), Some(now)) => Arc::ptr_eq(held, now),
+        (None, None) => true,
+        _ => false,
+    };
+    Arc::ptr_eq(kind, &row.kind)
+        && same_villager
+        && last_damage.map(damage_bits) == row.last_damage.map(damage_bits)
+        && vector_bits(*position) == vector_bits(row.position)
+        && vector_bits(*velocity) == vector_bits(row.velocity)
+        && vector_bits(*known_speed) == vector_bits(row.known_speed)
+        && box_bits(*hitbox) == box_bits(row.hitbox)
+        && eye_y.to_bits() == row.eye_y.to_bits()
+        && health.to_bits() == row.health.to_bits()
+        && max_health.to_bits() == row.max_health.to_bits()
+        && yaw.to_bits() == row.yaw.to_bits()
+        && knockback_resistance.to_bits() == row.knockback_resistance.to_bits()
+        && stats.map(f64::to_bits) == row.stats.map(f64::to_bits)
+        && cover.head == row.cover.head
+        && cover.armor.to_bits() == row.cover.armor.to_bits()
+        && *in_love == row.in_love
+        && *bred == row.bred
+        && *owner == row.owner
+        && *target == row.target
+        && *variant == row.variant
+        && *size == row.size
+        && *color == row.color
+        && *job == row.job
+        && *bed == row.bed
+        && *leash == row.leash
+        && *caravan == row.caravan
+        && *school == row.school
+        && *section == row.section
+        && *delay == row.delay
+        && *hurt_by == row.hurt_by
+        && *panicking == row.panicking
+        && *active_raid == row.active_raid
+        && *opened_chest == row.opened_chest
+        && *cold_strider == row.cold_strider
+        && *category == row.category
+        && *potential_job == row.potential_job
+        && *meeting == row.meeting
+        && *profession == row.profession
+        && *custom_profession == row.custom_profession
+        && *secondary_variant == row.secondary_variant
+        && *xp == row.xp
+        && *sitting == row.sitting
+        && *silent == row.silent
+        && *lying == row.lying
+        && *effects == row.effects
+        && *hunted_recently == row.hunted_recently
+        && *hurt_recently == row.hurt_recently
+        && *huntable == row.huntable
+}
+
+/// The others' view one level's mobs read during its walk: aligned hot and cold columns, and the row mirror `MobWorld` borrows.
 #[derive(Default)]
 pub(in crate::game) struct SeenCache {
+    columns: SeenColumns,
     rows: Vec<Seen>,
-    keys: Vec<EntityKey>,
     index: FxHashMap<u32, u32>, // LOOKUP
     villagers: Vec<u32>,
     solids: Vec<u32>,
@@ -60,22 +185,56 @@ impl SeenCache {
     }
 
     pub(in crate::game) fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.columns.is_empty()
     }
 
-    /// Rewrites row `slot` through `write`, keeping the grid and slot lists in step; false when the row's mob id changed.
+    /// The slot holding mob `key` with id `id`, when the view has it there.
+    fn slot_of(&self, key: EntityKey, id: u32) -> Option<usize> {
+        let slot = *self.index.get(&id)? as usize;
+        (self.columns.keys().get(slot) == Some(&key)).then_some(slot)
+    }
+
+    /// Publishes mirror row `slot` to the columns; each epoch moves only when bits it covers change.
+    fn flush_slot(&mut self, slot: usize) {
+        let (Some(row), Some(at)) = (self.rows.get(slot), self.columns.get(slot)) else {
+            return;
+        };
+        let hot = row.hot();
+        let key = at.key();
+        let in_place = at.id() == hot.id
+            && at.species() == hot.species
+            && at.vehicle() == hot.vehicle
+            && same_cold(at.cold(), row);
+        if in_place {
+            self.columns.set_bounds(slot, hot.bounds);
+            self.columns.set_flags(slot, hot.flags);
+        } else {
+            let row = row.clone();
+            self.columns.replace(slot, key, row);
+        }
+    }
+
+    /// Rewrites row `slot` through `write`, keeping the columns, grid and slot lists in step; false when the row's mob id changed.
     fn write_row(&mut self, slot: usize, write: impl FnOnce(&mut Seen)) -> bool {
+        if self.rows[slot].villager.is_some()
+            && let Some(cold) = self.columns.cold_mut(slot)
+        {
+            // The mirror's villager view stays the sole owner, so `seen_into` rewrites it in place.
+            cold.villager = None;
+        }
         let row = &mut self.rows[slot];
         let (id, bounds) = (row.id, row.bounds);
         write(row);
-        if row.id != id {
-            return false;
-        }
-        let (now_bounds, villager, solid) = (
+        let (now_id, now_bounds, villager, solid) = (
+            row.id,
             row.bounds,
             row.species == Species::Villager,
             row.may_block_mobs(),
         );
+        self.flush_slot(slot);
+        if now_id != id {
+            return false;
+        }
         if now_bounds != bounds {
             self.grid.update(slot, now_bounds);
         }
@@ -89,6 +248,7 @@ impl SeenCache {
         if let Some(row) = self.rows.get_mut(slot) {
             row.alive = false;
             row.removed = true;
+            self.flush_slot(slot);
         }
     }
 
@@ -103,7 +263,7 @@ impl SeenCache {
             self.villagers.push(slot);
         }
         self.grid.push(row.bounds);
-        self.keys.push(key);
+        self.columns.push(key, row.clone());
         self.rows.push(row);
     }
 
@@ -111,7 +271,11 @@ impl SeenCache {
     fn remove_row(&mut self, slot: usize) {
         let last = self.rows.len() - 1;
         self.rows.swap_remove(slot);
-        self.keys.swap_remove(slot);
+        if let Some((key, moved)) = self.columns.remove(last)
+            && slot != last
+        {
+            self.columns.replace(slot, key, moved);
+        }
         swap_remove_slot(&mut self.villagers, slot as u32, last as u32);
         swap_remove_slot(&mut self.solids, slot as u32, last as u32);
         if let Some(moved) = self.rows.get(slot) {
@@ -157,11 +321,13 @@ impl crate::game::ServerGame<'_> {
         #[cfg(test)]
         SEEN_CACHE_REBUILDS.with(|count| count.set(count.get() + 1));
         let mut cache = std::mem::take(&mut lp.lv.seen);
+        let mut keys = Vec::with_capacity(lp.common.lv.bodies.mobs.len());
+        // Dropping the columns' shares lets `seen_into` rewrite each villager view in place.
+        cache.columns.rebuild(std::iter::empty());
         {
             let lv = &lp.common.lv;
             let items = self.items();
             let rides = self.mob_rides(lp);
-            cache.keys.clear();
             let mut count = 0;
             for (key, m) in lv.bodies.mobs.iter() {
                 let (Some(base), Some(synced)) =
@@ -180,11 +346,14 @@ impl crate::game::ServerGame<'_> {
                         cache.rows.push(row);
                     }
                 }
-                cache.keys.push(key);
+                keys.push(key);
                 count += 1;
             }
             cache.rows.truncate(count);
         }
+        cache
+            .columns
+            .rebuild(keys.into_iter().zip(cache.rows.iter().cloned()));
         cache.index.clear();
         cache.villagers.clear();
         cache.solids.clear();
@@ -216,7 +385,7 @@ impl crate::game::ServerGame<'_> {
             let mobs = &lp.common.lv.bodies.mobs;
             let cache = &lp.lv.seen;
             if cache.epoch != Some(mobs.order_epoch())
-                || cache.keys.len() != held
+                || cache.columns.len() != held
                 || held > mobs.len()
             {
                 return false;
@@ -270,13 +439,13 @@ impl crate::game::ServerGame<'_> {
     /// Brings the others' view up to the residents unless it is current and holds mob `id`.
     pub(in crate::game) fn ensure_seen_cache(&mut self, lp: &mut ServerTurn, id: u32) {
         let pass = self.server.ordered.round.pass;
-        let (needs_refresh, epoch_ok, current) = {
+        let needs_refresh = lp.lv.seen.refreshed_pass != Some(pass);
+        let (epoch_ok, current) = {
             let cache = &lp.lv.seen;
             let mobs = &lp.common.lv.bodies.mobs;
-            let needs_refresh = cache.refreshed_pass != Some(pass);
             let epoch_ok = cache.epoch == Some(mobs.order_epoch());
             let current = !needs_refresh && epoch_ok && cache.rows.len() == mobs.len();
-            (needs_refresh, epoch_ok, current)
+            (epoch_ok, current)
         };
         if !(current && lp.lv.seen.index.contains_key(&id))
             && (!epoch_ok
@@ -285,6 +454,7 @@ impl crate::game::ServerGame<'_> {
         {
             self.rebuild_seen_cache(lp);
         }
+        debug_assert_eq!(lp.lv.seen.columns.len(), lp.lv.seen.rows.len());
     }
 
     /// Takes mob `id`'s row out of the others' view after its resident row left the column; `before` is the column's `(order_epoch, len)` from just before.
@@ -307,7 +477,7 @@ impl crate::game::ServerGame<'_> {
             cache.epoch = None;
             return;
         };
-        if slot as usize >= cache.rows.len() || cache.keys.len() != cache.rows.len() {
+        if slot as usize >= cache.rows.len() || cache.columns.len() != cache.rows.len() {
             cache.mark_row_removed(slot as usize);
             cache.epoch = None;
             return;
@@ -340,13 +510,7 @@ impl crate::game::ServerGame<'_> {
         if !live {
             return;
         }
-        let cache = &lp.lv.seen;
-        let Some(slot) = cache
-            .index
-            .get(&id)
-            .map(|&slot| slot as usize)
-            .filter(|&slot| cache.keys.get(slot) == Some(&key))
-        else {
+        let Some(slot) = lp.lv.seen.slot_of(key, id) else {
             return;
         };
         let mut cache = std::mem::take(&mut lp.lv.seen);
@@ -368,7 +532,7 @@ impl crate::game::ServerGame<'_> {
         lp.lv.seen = cache;
     }
 
-    /// Panics unless the level's cache equals what a rebuild from its resident mobs would hold.
+    /// Panics unless the level's cache, its columns and its row mirror equal what a rebuild from its resident mobs would hold.
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::game) fn assert_seen_matches_rebuild(&self, lp: &ServerTurn) {
@@ -405,7 +569,7 @@ impl crate::game::ServerGame<'_> {
         for (row, expected) in cache.rows.iter().zip(&rows) {
             row.assert_same_projection(expected);
         }
-        assert_eq!(cache.keys, keys, "seen keys");
+        cache.columns.assert_same_projection(&keys, &rows);
         assert_eq!(cache.index, index, "seen index");
         assert_eq!(cache.villagers, villagers, "seen villagers");
         assert_eq!(cache.solids, solids, "seen solids");
@@ -476,7 +640,7 @@ mod tests {
                 lp.common.lv.bodies.mobs.insert(key, mob);
                 game.ensure_seen_cache(lp, 1);
                 assert_eq!(seen_rebuild_count() - before, 1);
-                assert_eq!(lp.lv.seen.keys.last(), Some(&key));
+                assert_eq!(lp.lv.seen.columns.keys().last(), Some(&key));
                 game.assert_seen_matches_rebuild(lp);
             });
         });

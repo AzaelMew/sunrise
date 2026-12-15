@@ -1946,7 +1946,6 @@ pub(crate) mod tests {
                             .lan_process_events(
                                 lp, host,
                                 [sunrise_sim::lan::hub::HostEvent::Packet(1, Box::new(click))],
-                                &[],
                                 [0.0; 3],
                             )
                             .unwrap();

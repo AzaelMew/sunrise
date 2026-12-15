@@ -1,24 +1,43 @@
-//! The entities beyond mobs and items that a server tracks to its clients, and who rides what.
+//! The entities beyond mobs and items that a server tracks to its clients, who rides what, and the live K9 world adapter.
 use crate::game::ServerGame;
 use crate::game::server_side::players::ServerPlayersRef;
-use sunrise_gameplay_common::game::minecarts::MinecartRailGameExt as _;
-use sunrise_protocol::packets::play;
+use std::{cell::RefCell, sync::Arc};
+use sunrise_core::equipment_slot::EquipmentSlot;
+use sunrise_gameplay_common::game::{
+    minecarts::MinecartRailGameExt as _, resident_state::LevelBodies,
+};
+use sunrise_protocol::{
+    buf::pack_degrees,
+    packets::play::{self, MinecartStep},
+};
 use sunrise_sim::{
+    items::ItemStack,
     lan::{
         PlayerBodies as _, PlayerKey,
-        entity::{EntityState, Riding, RidingWire, States},
+        entity::{
+            DirtyBatch, Riding, RidingLookup, RidingWire, RowKey, TrackFacts, TrackIdentity,
+            TrackSource, entity_section_accessible,
+        },
+        hub::WorldTrackSource,
         player_record::PlayerBody,
-        track::{entity_has_dirty_data, entity_pairing_snapshot, pack_entity_dirty},
+        track::{ConnIncarnation, DataEntry, PairingInputs, TrackKey, TrackTag},
+    },
+    mobs::{
+        Mob, MobSyncedRef, Species, Who,
+        finalize::{self, EquipmentRead},
+        leash::Holder,
     },
     store::{
         base::{BaseFlags, EntityBase, SHARED_FLAG_FALL_FLYING},
         classes_generated::kind_spec,
-        entity_store::EntityStore,
+        entity_store::{Notice, StoreTrackIo, SyncBits},
         family::Family,
         key::EntityKey,
         occupant::ServerOccupant,
     },
+    ticket_levels::Levels,
 };
+use sunrise_world::attributes::entity::Catalog;
 
 #[inline(always)]
 pub(in crate::game::server_side) fn candidate_entity_id(next: u32) -> u32 {
@@ -64,43 +83,6 @@ impl ServerGame<'_> {
 
 /// The ids kept back below `u32::MAX`: more than one tick hands out (a dragon takes nine).
 pub(in crate::game) const ENTITY_ID_HEADROOM: u32 = 1 << 24;
-
-fn base_state<'a>(
-    out: &'a mut States,
-    base: &EntityBase,
-    custom_kind: Option<&str>,
-) -> &'a mut EntityState {
-    let (id, uuid) = (base.id.get() as i32, base.uuid_u128());
-    let e = match custom_kind {
-        Some(custom) => out.add_custom(id, uuid, base.kind, custom),
-        None => out.add(id, uuid, base.kind),
-    };
-    let p = base.position();
-    e.position = [p.x, p.y, p.z];
-    e.yaw = base.yaw;
-    e.pitch = base.pitch;
-    e.velocity = [base.velocity.x, base.velocity.y, base.velocity.z];
-    e.on_ground = base.flags.contains(BaseFlags::ON_GROUND);
-    e
-}
-
-/// The dirty synced data, and the pairing snapshot when untracked or dirty outside a store pass (whose tracker repacks it from the store).
-pub(in crate::game::server_side) fn pack_synced(
-    store: &EntityStore<ServerOccupant>,
-    key: EntityKey,
-    tracked: bool,
-    e: &mut EntityState,
-) {
-    e.key = Some(key);
-    e.sync = store.sync(key).expect("live entity has runtime bits");
-    let dirty = entity_has_dirty_data(store, key);
-    if dirty {
-        pack_entity_dirty(store, key, &mut e.dirty_meta);
-    }
-    if !tracked || (dirty && store.level_at_rest().is_none()) {
-        e.pairing_meta = Some(entity_pairing_snapshot(store, key));
-    }
-}
 
 impl ServerGame<'_> {
     /// The entities players started and stopped tracking, told to the mods in each player's order.
@@ -302,308 +284,622 @@ impl ServerGame<'_> {
         }
         told_self.retain(|id, _| guests.iter().any(|g| g.entity_id == *id));
     }
+}
 
-    /// The store's tracked entities beyond mobs, items and hooks, as guests track them.
-    pub fn lan_object_states(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-        out: &mut States,
-        drain_minecart_steps: bool,
-        after: u32,
-    ) {
-        let Some(host) = self.server.lan.as_ref() else {
-            return;
+/// One guest as the live adapter resolves leash holders and projectile owners, copied before the send.
+#[derive(Clone, Copy)]
+struct GuestWire {
+    conn: u32,
+    incarnation: ConnIncarnation,
+    uuid: u128,
+    entity_id: i32,
+    here: bool,
+}
+
+/// The level inputs a K9 pass reads beside the store and the bodies, computed before the send so it borrows neither the game nor the hub.
+pub(in crate::game::server_side) struct LiveInputs {
+    ticking: Levels,
+    guests: Vec<GuestWire>,
+    riders: Vec<(PlayerBody, i32)>,
+    attributes: Arc<Catalog>,
+    player_uuid: Option<[i32; 4]>,
+    improved_carts: bool,
+    speeds: RefCell<super::lan_attributes::SpeedByType>,
+}
+
+/// `ServerEntity`'s live view of a store-backed level's entity rows: facts are read on demand from the store and the family bodies, never snapshotted.
+pub struct LiveWorld<'s> {
+    io: StoreTrackIo<'s>,
+    bodies: &'s mut LevelBodies,
+    inputs: LiveInputs,
+}
+
+/// The tracker family of `key`: a mod's general row first, then the kind's own family.
+fn track_family(bodies: &LevelBodies, key: EntityKey, base: &EntityBase) -> Family {
+    if bodies.general.contains(key) {
+        return Family::General;
+    }
+    kind_spec(base.kind).map_or(Family::Other, |spec| spec.family)
+}
+
+/// The block `getAddEntityPacket` names for a frame, painting or knot (`ClientboundAddEntityPacket(entity, data, getPos())`); None for the rest.
+fn add_anchor(bodies: &LevelBodies, family: Family, key: EntityKey) -> Option<[f64; 3]> {
+    let anchor = match family {
+        Family::ItemFrame => bodies.item_frames.get(key).map(|f| f.pos),
+        Family::Painting => bodies.paintings.get(key).map(|p| p.pos),
+        Family::Knot => bodies.knots.get(key).map(|k| k.fence),
+        _ => None,
+    };
+    anchor.map(|pos| pos.map(f64::from))
+}
+
+/// One store entity as `ChunkMap.addEntity` meets it: admitted, parked until its section is accessible, or not the tracker's.
+enum Arrival {
+    Admit(RowKey),
+    Park,
+    Drop,
+}
+
+/// Whether live entity `key` with wire id `id` is a tracked family in an accessible section (`PersistentEntitySectionManager`), by its physical position.
+fn arrival(lp: &crate::game::server_side::ServerTurn, key: EntityKey, id: u32) -> Arrival {
+    let lv = &lp.common.lv;
+    let live = |base: &&EntityBase| !base.is_removed() && base.id.get() == id;
+    let Some(base) = lv.store.base(key).filter(live) else {
+        return Arrival::Drop;
+    };
+    if !tracks_family(&lv.bodies, track_family(&lv.bodies, key, base), key) {
+        return Arrival::Drop;
+    }
+    if entity_section_accessible(&lv.world.chunks, base.position().components()) {
+        Arrival::Admit(TrackKey::Entity(TrackTag { id }))
+    } else {
+        Arrival::Park
+    }
+}
+
+/// Whether the K9 tracker carries `key`'s family: hooks are tracked by their own path, and a mob, item or orb needs its body.
+fn tracks_family(bodies: &LevelBodies, family: Family, key: EntityKey) -> bool {
+    match family {
+        Family::Hook => false,
+        Family::Mob => bodies.mobs.contains(key),
+        Family::Item => bodies.items.contains(key),
+        Family::Orb => bodies.orbs.contains(key),
+        _ => true,
+    }
+}
+
+/// The knot on `fence`'s wire id, the holder a lead tied there names.
+fn knot_wire_id(bodies: &LevelBodies, io: &StoreTrackIo<'_>, fence: [i32; 3]) -> Option<i32> {
+    let (knot, _) = bodies.knots.iter().find(|(_, knot)| knot.fence == fence)?;
+    Some(io.base(knot)?.id.get() as i32)
+}
+
+impl<'s> LiveWorld<'s> {
+    pub(in crate::game::server_side) fn new(
+        io: StoreTrackIo<'s>,
+        bodies: &'s mut LevelBodies,
+        inputs: LiveInputs,
+    ) -> Self {
+        Self { io, bodies, inputs }
+    }
+
+    /// The pass's movement-speed scratch, handed back to the host for the next pass.
+    pub(in crate::game::server_side) fn finish(self) -> super::lan_attributes::SpeedByType {
+        self.inputs.speeds.into_inner()
+    }
+
+    fn resolve(&self, k: RowKey) -> Option<EntityKey> {
+        let TrackKey::Entity(TrackTag { id }) = k else {
+            return None;
         };
-        let level = lp.lv.hub_level();
-        let guests: Vec<(u128, i32)> = host
-            .hub
+        match self.io.by_id(mod_api::EntityId::new(id)?)? {
+            ServerOccupant::Entity(key) => Some(key),
+            ServerOccupant::Player(_) => None,
+        }
+    }
+
+    /// The live entity behind an admitted row; the pass retires stale rows before it reads one, so a miss is a lifecycle violation.
+    fn live(&self, k: RowKey) -> (EntityKey, &EntityBase) {
+        let base = self
+            .resolve(k)
+            .and_then(|key| Some((key, self.io.base(key)?)));
+        base.unwrap_or_else(|| panic!("K9 row {} has no live store entity", k.id()))
+    }
+
+    fn mob_synced(&self, key: EntityKey) -> Option<MobSyncedRef<'_>> {
+        MobSyncedRef::stored(self.io.base(key)?, self.io.cold(key)?, self.io.body(key)?)
+    }
+
+    fn guest_entity(&self, found: impl Fn(&GuestWire) -> bool) -> Option<i32> {
+        self.inputs
             .guests
             .iter()
-            .filter(|g| host.hub.here(level, g))
-            .map(|g| (g.uuid, g.entity_id))
-            .collect();
-        let improvements = self.minecart_improvements();
-        let owner_data = |guest: Option<u32>, who: Option<sunrise_sim::mobs::Who>| match guest
-            .and_then(|conn| {
-                self.server
-                    .lan
-                    .as_ref()
-                    .and_then(|host| host.hub.guest(conn))
-            }) {
-            Some(g) => g.entity_id,
-            None => match who {
-                Some(sunrise_sim::mobs::Who::Mob(id)) => id as i32,
-                Some(sunrise_sim::mobs::Who::Player) | None => 0,
+            .find(|g| found(g))
+            .map(|g| g.entity_id)
+    }
+
+    /// `Leashable.getLeashHolder`'s wire id for a mob: a player by saved uuid or by the connection that tied it.
+    fn mob_leash(&self, key: EntityKey, m: &Mob) -> Option<i32> {
+        match m.extra.leash? {
+            Holder::Player => match m.extra.leash_player {
+                Some(u) => {
+                    self.guest_entity(|g| sunrise_sim::lan::playerdata::uuid_ints(g.uuid) == u)
+                }
+                None => {
+                    let selected = self.bodies.living.get(key).and_then(|cold| cold.selected)?;
+                    self.guest_entity(|g| g.incarnation == selected)
+                }
             },
-        };
-        let mut stands: Vec<(EntityKey, usize, bool)> = Vec::new();
-        let levels = lp.lv.chunk_ticking.tickets.levels();
-        let lv = &lp.common.lv;
-        for (key, base) in lv.store.iter_live_bases() {
-            let id = base.id.get();
-            if id <= after || lv.bodies.general.contains(key) {
-                continue;
-            }
-            let spec = kind_spec(base.kind);
-            let family = spec.map_or(Family::Other, |spec| spec.family);
-            if matches!(
-                family,
-                Family::Mob | Family::Item | Family::Orb | Family::Hook | Family::General
-            ) {
-                continue;
-            }
-            let custom = match family {
-                Family::Other if spec.is_none() => {
-                    lv.bodies.others.get(key).map(|o| o.kind.as_str())
-                }
-                _ => None,
-            };
-            let at = out.as_slice().len();
-            let is_tracked = lv.store.tracker().contains(id);
-            let e = base_state(out, base, custom);
-            let pos = base.position();
-            e.idle = !levels
-                .in_entity_ticking_range((pos.x.floor() as i32) >> 4, (pos.z.floor() as i32) >> 4);
-            pack_synced(&lv.store, key, is_tracked, e);
-            match family {
-                Family::Boat => {
-                    e.leash = lv
-                        .bodies
-                        .boats
-                        .get(key)
-                        .and_then(|b| self.boat_leash_link(lp, b, &guests));
-                }
-                Family::Cart => {
-                    if improvements {
-                        e.minecart_steps = Some(if drain_minecart_steps {
-                            lv.bodies
-                                .carts
-                                .get(key)
-                                .map_or_else(Vec::new, |c| c.lerp_steps.clone())
-                        } else {
-                            Vec::new()
-                        });
-                    }
-                }
-                Family::ArmorStand => {
-                    if let Some(a) = lv.bodies.armor_stands.get(key) {
-                        e.head_yaw = a.head_yaw;
-                        e.fall_flying = (base.synced().shared_flags & SHARED_FLAG_FALL_FLYING) != 0;
-                        e.equipment_managed = is_tracked;
-                        stands.push((key, at, is_tracked));
-                    }
-                }
-                Family::ItemFrame => {
-                    if let Some(f) = lv.bodies.item_frames.get(key) {
-                        e.position = f.pos.map(f64::from);
-                        e.pitch = match f.facing {
-                            0 => 90.0,
-                            1 => -90.0,
-                            _ => 0.0,
-                        };
-                        e.yaw = match f.facing {
-                            2 => 180.0,
-                            4 => 90.0,
-                            5 => 270.0,
-                            _ => 0.0,
-                        };
-                        e.data = i32::from(f.facing);
-                    }
-                }
-                Family::Painting => {
-                    if let Some(p) = lv.bodies.paintings.get(key) {
-                        e.position = p.pos.map(f64::from);
-                        e.yaw = f32::from(p.facing & 3) * 90.0;
-                        e.data = [3, 4, 2, 5][usize::from(p.facing & 3)];
-                    }
-                }
-                Family::Knot => {
-                    if let Some(k) = lv.bodies.knots.get(key) {
-                        e.position = k.fence.map(f64::from);
-                    }
-                }
-                Family::Projectile => {
-                    if let Some(p) = lv.bodies.projectiles.get(key) {
-                        e.acceleration = p.is_hurting().then_some(p.acceleration);
-                        e.data = owner_data(p.guest, p.owner);
-                    }
-                }
-                Family::Trident => {
-                    if let Some(t) = lv.bodies.tridents.get(key) {
-                        e.data = owner_data(t.guest, Some(sunrise_sim::mobs::Who::Player));
-                    }
-                }
-                Family::Falling => {
-                    if let Some(f) = lv.bodies.falling.get(key) {
-                        e.data = f.state.0 as i32;
-                    }
-                }
-                Family::Tnt => e.precise = e.on_ground,
-                Family::Dragon => {
-                    e.pitch = 0.0;
-                    e.head_yaw = base.yaw;
-                    e.fall_flying = (base.synced().shared_flags & SHARED_FLAG_FALL_FLYING) != 0;
-                    e.stepped = true;
-                    e.equipment_managed = is_tracked;
-                }
-                Family::Other => e.head_yaw = base.yaw,
-                _ => {}
-            }
+            Holder::Mob(id) | Holder::Boat(id) => Some(id as i32),
+            Holder::Knot(p) => knot_wire_id(&*self.bodies, &self.io, p),
         }
-        self.collect_lan_general_states(lp, out, after);
-        let lv = &lp.common.lv;
-        for (key, at, is_tracked) in stands {
-            let Some(a) = lv.bodies.armor_stands.get(key) else {
-                continue;
-            };
-            let e = &mut out.as_mut_slice()[at];
-            self.stand_attributes(&a.live, &mut e.attributes);
-            if let Some(live) = a.live.built() {
-                e.dirty_attributes = super::lan_attributes::snapshot_dirty_attributes(live);
+    }
+
+    /// A boat's lead holder: a player here by the boat's saved uuid or the world's own player.
+    fn boat_leash(&self, b: &sunrise_gameplay_common::game::boats_common::Boat) -> Option<i32> {
+        match b.leash? {
+            Holder::Player => {
+                let uuid = b.leash_player.or(self.inputs.player_uuid)?;
+                self.guest_entity(|g| {
+                    g.here && sunrise_sim::lan::playerdata::uuid_ints(g.uuid) == uuid
+                })
             }
-            if is_tracked {
-                continue;
+            Holder::Mob(id) | Holder::Boat(id) => Some(id as i32),
+            Holder::Knot(p) => knot_wire_id(&*self.bodies, &self.io, p),
+        }
+    }
+
+    /// `ClientboundAddEntityPacket`'s owner data: the throwing guest's id, a mob owner's id, else 0.
+    fn owner_data(&self, guest: Option<u32>, who: Option<Who>) -> i32 {
+        if let Some(id) = guest.and_then(|conn| self.guest_entity(|g| g.conn == conn)) {
+            return id;
+        }
+        match who {
+            Some(Who::Mob(id)) => id as i32,
+            Some(Who::Player) | None => 0,
+        }
+    }
+}
+
+impl TrackSource for LiveWorld<'_> {
+    fn admitted_key(&self, k: RowKey) -> Option<EntityKey> {
+        self.resolve(k)
+    }
+
+    fn identity(&self, k: RowKey) -> TrackIdentity<'_> {
+        let (key, base) = self.live(k);
+        let (custom_kind, general) = match track_family(&*self.bodies, key, base) {
+            Family::General => {
+                let catalog = super::general::general_type_catalog();
+                let slot = self.bodies.general.get(key).map(|row| row.type_slot);
+                (
+                    slot.map(|slot| catalog.key(slot)),
+                    slot.map(|slot| catalog.tracking(slot)),
+                )
             }
-            let Some(host) = self.server.lan.as_mut() else {
-                continue;
-            };
-            // Every stored slot, by `EquipmentSlot` ordinal: the wire's slot numbers.
-            for (slot, item) in a.equipment.iter().enumerate() {
-                if item.is_some() {
-                    e.equipment.push((slot as u8, host.hub.stack(item)));
+            Family::Other if kind_spec(base.kind).is_none() => {
+                (self.bodies.others.get(key).map(|o| o.kind.as_str()), None)
+            }
+            _ => (None, None),
+        };
+        TrackIdentity {
+            uuid: base.uuid_u128(),
+            custom_kind,
+            general,
+        }
+    }
+
+    fn facts(&self, k: RowKey) -> TrackFacts {
+        let (key, base) = self.live(k);
+        let family = track_family(&*self.bodies, key, base);
+        let at = base.position();
+        // `Painting.trackingPosition` is its block's lower corner; every other entity tracks where it is.
+        let tracking = match family {
+            Family::Painting => add_anchor(&*self.bodies, family, key),
+            _ => None,
+        };
+        let fall_flying = (base.synced().shared_flags & SHARED_FLAG_FALL_FLYING) != 0;
+        let mut f = TrackFacts {
+            id: base.id.get() as i32,
+            kind: base.kind,
+            position: tracking.unwrap_or(at.components()),
+            entity_position: at.components(),
+            velocity: base.velocity.components(),
+            yaw: base.yaw,
+            pitch: base.pitch,
+            head_yaw: 0.0,
+            data: 0,
+            on_ground: base.flags.contains(BaseFlags::ON_GROUND),
+            vertical_collision: false,
+            horizontal_collision: false,
+            precise: false,
+            sync_when_precise: false,
+            stepped: false,
+            improved_cart: false,
+            fall_flying: false,
+            acceleration: None,
+            leash: None,
+            sync: self.io.sync(key).expect("live entity has runtime bits"),
+            in_ticking_range: self
+                .inputs
+                .ticking
+                .in_entity_ticking_range((at.x.floor() as i32) >> 4, (at.z.floor() as i32) >> 4),
+            spectator: false,
+            watching: false,
+            hidden: None,
+        };
+        let bodies = &*self.bodies;
+        match family {
+            Family::Mob => {
+                if let Some(m) = bodies.mobs.get(key) {
+                    f.head_yaw = m.head_yaw;
+                    f.on_ground = m.ground.on_ground;
+                    f.fall_flying = self.mob_synced(key).is_some_and(|s| s.fall_flying());
+                    f.stepped = true;
+                    // HappyGhast.aiStep: precise while on a still timeout; the tracker syncs its 0 -> >0 edge at once.
+                    let ghast = m.species() == Species::HappyGhast;
+                    f.precise = ghast && sunrise_sim::mobs::happy_ghast::on_still_timeout(m);
+                    f.sync_when_precise = ghast;
+                    f.leash = self.mob_leash(key, m);
                 }
             }
+            Family::Item => {
+                if let Some(d) = bodies.items.get(key) {
+                    (f.yaw, f.pitch) = (0.0, 0.0);
+                    f.on_ground = d.ground.on_ground;
+                    f.vertical_collision = d.vertical_collision;
+                    f.horizontal_collision = d.ground.horizontal_collision;
+                }
+            }
+            Family::Orb => {
+                if let Some(o) = bodies.orbs.get(key) {
+                    (f.yaw, f.pitch) = (0.0, 0.0);
+                    f.on_ground = o.ground.on_ground;
+                }
+            }
+            Family::Boat => f.leash = bodies.boats.get(key).and_then(|b| self.boat_leash(b)),
+            Family::Cart => f.improved_cart = self.inputs.improved_carts,
+            Family::ArmorStand => {
+                if let Some(a) = bodies.armor_stands.get(key) {
+                    f.head_yaw = a.head_yaw;
+                    f.fall_flying = fall_flying;
+                }
+            }
+            Family::ItemFrame => {
+                if let Some(frame) = bodies.item_frames.get(key) {
+                    f.pitch = match frame.facing {
+                        0 => 90.0,
+                        1 => -90.0,
+                        _ => 0.0,
+                    };
+                    f.yaw = match frame.facing {
+                        2 => 180.0,
+                        4 => 90.0,
+                        5 => 270.0,
+                        _ => 0.0,
+                    };
+                    f.data = i32::from(frame.facing);
+                }
+            }
+            Family::Painting => {
+                if let Some(p) = bodies.paintings.get(key) {
+                    f.yaw = f32::from(p.facing & 3) * 90.0;
+                    f.data = [3, 4, 2, 5][usize::from(p.facing & 3)];
+                }
+            }
+            Family::Projectile => {
+                if let Some(p) = bodies.projectiles.get(key) {
+                    f.acceleration = p.is_hurting().then_some(p.acceleration);
+                    f.data = self.owner_data(p.guest, p.owner);
+                }
+            }
+            Family::Trident => {
+                if let Some(t) = bodies.tridents.get(key) {
+                    f.data = self.owner_data(t.guest, Some(Who::Player));
+                }
+            }
+            Family::Falling => {
+                if let Some(falling) = bodies.falling.get(key) {
+                    f.data = falling.state.0 as i32;
+                }
+            }
+            Family::Tnt => f.precise = f.on_ground,
+            Family::Dragon => {
+                f.pitch = 0.0;
+                f.head_yaw = base.yaw;
+                f.fall_flying = fall_flying;
+                f.stepped = true;
+            }
+            Family::Other | Family::General => f.head_yaw = base.yaw,
+            _ => {}
+        }
+        f
+    }
+
+    /// `Entity.updateDataBeforeSync`: a mob's `LivingEntity.updateDirtyEffects`.
+    fn before_sync(&mut self, k: RowKey) {
+        let (key, _) = self.live(k);
+        if let Some(m) = self.bodies.mobs.get_mut(key)
+            && m.effects_dirty
+            && let Some(mut synced) = self.io.synced(ServerOccupant::Entity(key))
+        {
+            sunrise_sim::mobs::turn::project_dirty_effects(m, &mut synced);
+        }
+    }
+
+    fn meta_dirty(&self, k: RowKey) -> bool {
+        let (key, _) = self.live(k);
+        self.io.has_dirty_data(ServerOccupant::Entity(key))
+    }
+
+    fn non_default(&self, k: RowKey, out: &mut Vec<DataEntry>) {
+        let (key, _) = self.live(k);
+        out.clear();
+        self.io.pack_non_default(ServerOccupant::Entity(key), out);
+    }
+
+    /// `add.data`, a hanging entity's live block-anchored spawn, attributes and the leash holder; the hub adds equipment (`equipment_live`) and seats.
+    fn pairing_live(&self, k: RowKey, out: &mut PairingInputs) {
+        let (key, base) = self.live(k);
+        let f = self.facts(k);
+        out.add.data = if self.bodies.general.contains(key) {
+            0
+        } else {
+            f.data
+        };
+        // `ClientboundAddEntityPacket(entity, data, pos)` reads the entity's live rotations and motion, not the tracker's last sent ones.
+        if let Some(anchor) = add_anchor(&*self.bodies, track_family(&*self.bodies, key, base), key)
+        {
+            out.add.position = anchor;
+            out.add.velocity = f.velocity;
+            out.add.pitch = pack_degrees(f.pitch);
+            out.add.yaw = pack_degrees(f.yaw);
+            out.add.head_yaw = pack_degrees(f.head_yaw);
+        }
+        out.attributes.clear();
+        if let Some(m) = self.bodies.mobs.get(key)
+            && let Some(synced) = self.mob_synced(key)
+        {
+            super::lan_attributes::mob_attributes(
+                &self.inputs.attributes,
+                m,
+                synced,
+                &mut self.inputs.speeds.borrow_mut(),
+                &mut out.attributes,
+            );
+        } else if let Some(a) = self.bodies.armor_stands.get(key) {
+            super::lan_attributes::stand_attributes(
+                &self.inputs.attributes,
+                &a.live,
+                &mut out.attributes,
+            );
+        }
+        out.leash_holder = f.leash;
+    }
+
+    fn drain_dirty(&mut self, k: RowKey) -> DirtyBatch {
+        let (key, _) = self.live(k);
+        let mut batch = DirtyBatch::default();
+        self.io
+            .drain_dirty_data(ServerOccupant::Entity(key), &mut batch.data);
+        let bodies = &mut *self.bodies;
+        let live = match bodies.mobs.get_mut(key) {
+            Some(m) => m.extra.live.built_mut(),
+            None => bodies
+                .armor_stands
+                .get_mut(key)
+                .and_then(|a| a.live.built_mut()),
+        };
+        if let Some(live) = live {
+            batch.attributes = super::lan_attributes::snapshot_dirty_attributes(live);
+            super::lan_attributes::clear_dirty_attributes(live);
+        }
+        batch
+    }
+
+    fn take_cart_steps(&mut self, k: RowKey, out: &mut Vec<MinecartStep>) {
+        let (key, _) = self.live(k);
+        if let Some(cart) = self.bodies.carts.get_mut(key) {
+            out.append(&mut cart.lerp_steps);
+        }
+    }
+
+    fn ack_sync(&mut self, k: RowKey, bits: SyncBits) {
+        let (key, _) = self.live(k);
+        let acked = self.io.ack_sync(key, bits);
+        debug_assert!(acked, "K9 row {} acked without runtime bits", k.id());
+    }
+
+    fn riding(&self) -> &dyn RidingLookup {
+        self
+    }
+}
+
+impl RidingLookup for LiveWorld<'_> {
+    fn passengers(&self, vehicle: i32, out: &mut smallvec::SmallVec<[i32; 4]>) {
+        RidingWire::new(&self.io, &self.inputs.riders).passengers(vehicle, out);
+    }
+
+    fn vehicle_of(&self, passenger: i32) -> Option<i32> {
+        RidingWire::new(&self.io, &self.inputs.riders).vehicle_of(passenger)
+    }
+}
+
+impl<'s> WorldTrackSource<'s> for LiveWorld<'s> {
+    fn store_io(&mut self) -> &mut StoreTrackIo<'s> {
+        &mut self.io
+    }
+
+    fn store_read(&self) -> &StoreTrackIo<'s> {
+        &self.io
+    }
+
+    /// The slots `broadcast_living_equipment_changes` publishes for mobs, stands and the dragon, read and projected as it reads them.
+    fn equipment_live(&self, k: RowKey, out: &mut Vec<(u8, Option<ItemStack>)>) {
+        let (key, _) = self.live(k);
+        out.clear();
+        let bodies = &*self.bodies;
+        if let Some(m) = bodies.mobs.get(key) {
+            push_equipment(out, |slot| finalize::equipment_slot(m, slot));
+        } else if let Some(a) = bodies.armor_stands.get(key) {
+            push_equipment(out, |slot| {
+                a.equipment.get(slot as usize).map(EquipmentRead::resident)
+            });
+        } else if let Some(d) = bodies.dragons.get(key) {
+            push_equipment(out, |slot| {
+                d.equipment.get(slot as usize).map(EquipmentRead::resident)
+            });
+        }
+    }
+
+    fn in_entity_ticking_range(&self, chunk_x: i32, chunk_z: i32) -> bool {
+        self.inputs
+            .ticking
+            .in_entity_ticking_range(chunk_x, chunk_z)
+    }
+}
+
+/// Appends each non-empty slot `read` gives, by `EquipmentSlot` ordinal (the wire's slot numbers).
+fn push_equipment<'a>(
+    out: &mut Vec<(u8, Option<ItemStack>)>,
+    read: impl Fn(EquipmentSlot) -> Option<EquipmentRead<'a>>,
+) {
+    for slot in EquipmentSlot::ALL {
+        if let Some(now) = read(slot) {
+            out.push((slot as u8, Some(now.project().into_owned())));
         }
     }
 }
 
 impl ServerGame<'_> {
-    /// Acknowledges only the sync bits, dirty data, dirty attributes and cart steps consumed by the last K9 pass.
-    pub(in crate::game::server_side) fn lan_syncs_looked(
+    /// The inputs a live K9 pass of the turn level reads, the host's speed scratch taken for it; None without a hub.
+    pub(in crate::game::server_side) fn lan_live_inputs(
+        &mut self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> Option<LiveInputs> {
+        let improved_carts = self.minecart_improvements();
+        let level = lp.lv.hub_level();
+        let host = self.server.lan.as_mut()?;
+        let guests = host
+            .hub
+            .guests
+            .iter()
+            .map(|g| GuestWire {
+                conn: g.conn,
+                incarnation: g.incarnation(),
+                uuid: g.uuid,
+                entity_id: g.entity_id,
+                here: host.hub.here(level, g),
+            })
+            .collect();
+        let mut riders = Vec::new();
+        host.hub.fill_rider_wires(
+            &ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl),
+            &mut riders,
+        );
+        let mut speeds = std::mem::take(&mut host.speeds);
+        speeds.clear();
+        Some(LiveInputs {
+            ticking: lp.lv.chunk_ticking.tickets.levels(),
+            guests,
+            riders,
+            attributes: self.common.motion.attributes().clone(),
+            player_uuid: self.common.level.player_uuid,
+            improved_carts,
+            speeds: RefCell::new(speeds),
+        })
+    }
+
+    /// Hands a finished pass's speed scratch back to the host.
+    pub(in crate::game::server_side) fn lan_finish_live(&mut self, live: LiveWorld<'_>) {
+        let mut speeds = live.finish();
+        speeds.clear();
+        if let Some(host) = self.server.lan.as_mut() {
+            host.speeds = speeds;
+        }
+    }
+}
+
+/// `ChunkMap.addEntity` keys in commit order: `parked` arrivals whose section became accessible, then every live entity when the level's tracker starts (`initial`), else its store's released `Joined` notices, each taken once; an arrival in an inaccessible section waits in `parked` by exact key and id.
+pub(in crate::game::server_side) fn lan_admission_keys(
+    lp: &mut crate::game::server_side::ServerTurn,
+    initial: bool,
+    parked: &mut Vec<(EntityKey, u32)>,
+    out: &mut Vec<RowKey>,
+) {
+    out.clear();
+    let joined: Vec<(EntityKey, u32)> = lp
+        .common
+        .lv
+        .store
+        .notices_mut()
+        .drain_released()
+        .filter_map(|notice| match notice {
+            Notice::Joined {
+                at: ServerOccupant::Entity(key),
+                id,
+                ..
+            } => Some((key, id.get())),
+            _ => None,
+        })
+        .collect();
+    let lp = &*lp;
+    parked.retain(|&(key, id)| match arrival(lp, key, id) {
+        Arrival::Admit(row) => {
+            out.push(row);
+            false
+        }
+        Arrival::Park => true,
+        Arrival::Drop => false,
+    });
+    let mut take = |key: EntityKey, id: u32| match arrival(lp, key, id) {
+        Arrival::Admit(row) => out.push(row),
+        Arrival::Park => parked.push((key, id)),
+        Arrival::Drop => {}
+    };
+    if initial {
+        for (key, base) in lp.common.lv.store.iter_live_bases() {
+            take(key, base.id.get());
+        }
+    } else {
+        for (key, id) in joined {
+            take(key, id);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ServerGame<'_> {
+    /// Runs `f` over the turn level's live K9 adapter and every store entity it may track, as the tracker reads them; None without a hub or at rest.
+    pub fn with_lan_live<R>(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
-    ) {
-        let Some(acks) = self
-            .server
-            .lan
-            .as_mut()
-            .map(|host| host.hub.take_track_acks(lp.lv.hub_level()))
-            .filter(|acks| !acks.is_empty())
-        else {
-            return;
-        };
-        let Some(rest) = lp.common.lv.store.level_at_rest() else {
-            return;
-        };
-        for ack in acks {
-            if let Some(body) = ack.player_body {
-                if ack.drained_data {
-                    if let Ok(mut view) = self.view_player_mut(lp, body.key)
-                        && let Some(mut parts) = view.body_mut()
-                        && parts.body.current_guard() == Some(body.guard)
-                    {
-                        parts.body.clear_synced_dirty_at_rest(&rest);
-                    }
-                    lp.common
-                        .lv
-                        .store
-                        .clear_synced_dirty_at_rest(ServerOccupant::Player(body), &rest);
-                }
-                continue;
-            }
-            let Some(key) = ack.key else {
-                continue;
-            };
-            if lp
-                .common
-                .lv
-                .store
-                .base(key)
-                .is_none_or(|base| base.id.get() != ack.id)
-            {
-                continue;
-            }
-            if ack.drained_data {
-                lp.common
-                    .lv
-                    .store
-                    .clear_synced_dirty_at_rest(ServerOccupant::Entity(key), &rest);
-            }
-            if ack.drained_attributes {
-                if let Some(live) = lp
-                    .common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get_mut(key)
-                    .and_then(|m| m.extra.live.built_mut())
-                {
-                    super::lan_attributes::clear_dirty_attributes(live);
-                } else if let Some(live) = lp
-                    .common
-                    .lv
-                    .bodies
-                    .armor_stands
-                    .get_mut(key)
-                    .and_then(|a| a.live.built_mut())
-                {
-                    super::lan_attributes::clear_dirty_attributes(live);
-                }
-            }
-            if ack.drained_cart_steps
-                && let Some(cart) = lp.common.lv.bodies.carts.get_mut(key)
-            {
-                cart.lerp_steps.clear();
-            }
-        }
-    }
-
-    /// A mod's general entity rows (#792), tracked on `sunrise:general_entity` to Sunrise clients only.
-    fn collect_lan_general_states(
-        &self,
-        lp: &crate::game::server_side::ServerTurn,
-        out: &mut States,
-        after: u32,
-    ) {
-        let catalog = super::general::general_type_catalog();
-        let levels = lp.lv.chunk_ticking.tickets.levels();
-        let lv = &lp.common.lv;
-        for (key, base) in lv.store.iter_live_bases() {
-            let id = base.id.get();
-            if id <= after {
-                continue;
-            }
-            let Some(row) = lv.bodies.general.get(key) else {
-                continue;
-            };
-            let tracked = lv.store.tracker().contains(id);
-            let e = base_state(out, base, Some(catalog.key(row.type_slot)));
-            let pos = base.position();
-            e.idle = !levels
-                .in_entity_ticking_range((pos.x.floor() as i32) >> 4, (pos.z.floor() as i32) >> 4);
-            pack_synced(&lv.store, key, tracked, e);
-            e.head_yaw = base.yaw;
-            e.general = Some(catalog.tracking(row.type_slot));
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn lan_general_states(
-        &self,
-        lp: &crate::game::server_side::ServerTurn,
-        out: &mut States,
-        after: u32,
-    ) {
-        self.collect_lan_general_states(lp, out, after);
+        f: impl FnOnce(&mut LiveWorld<'_>, &[RowKey]) -> R,
+    ) -> Option<R> {
+        let rest = lp.common.lv.store.level_at_rest()?;
+        let keys: Vec<RowKey> = lp
+            .common
+            .lv
+            .store
+            .iter_live_bases()
+            .filter_map(|(key, base)| match arrival(lp, key, base.id.get()) {
+                Arrival::Admit(row) => Some(row),
+                Arrival::Park | Arrival::Drop => None,
+            })
+            .collect();
+        let inputs = self.lan_live_inputs(lp)?;
+        let lv = &mut lp.common.lv;
+        let (_, _, io) = lv.store.split_for_k9_pass(&rest);
+        let mut live = LiveWorld::new(io, &mut lv.bodies, inputs);
+        let out = f(&mut live, &keys);
+        self.lan_finish_live(live);
+        Some(out)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mod_api::EntityId;
-    use sunrise_core::geometry::Vec3;
-    use sunrise_sim::store::base::uuid_to_u128;
 
     #[test]
     fn provisional_placement_and_decoded_id_commit_have_distinct_policies() {
@@ -622,37 +918,6 @@ mod tests {
         assert_eq!(next, decoded_id);
     }
 
-    #[test]
-    fn a_state_takes_the_stores_identity_motion_and_ground_flag() {
-        let id = EntityId::new(7).unwrap();
-        let uuid = [1, 2, 3, 4];
-        let mut base = EntityBase::new(
-            id,
-            mod_api::__private::entity_types::OAK_BOAT,
-            uuid,
-            Vec3::new(1.0, 2.0, 3.0),
-            300,
-        );
-        base.velocity = Vec3::new(0.5, 0.0, -0.5);
-        base.yaw = 90.0;
-        base.pitch = 10.0;
-        base.flags.insert(BaseFlags::ON_GROUND);
-
-        let mut states = States::default();
-        let e = base_state(&mut states, &base, None);
-        assert_eq!(e.id, 7);
-        assert_eq!(e.uuid, uuid_to_u128(uuid));
-        assert_eq!(e.kind, mod_api::__private::entity_types::OAK_BOAT);
-        assert_eq!(e.custom_kind, None);
-        assert_eq!(e.position, [1.0, 2.0, 3.0]);
-        assert_eq!(e.velocity, [0.5, 0.0, -0.5]);
-        assert_eq!((e.yaw, e.pitch), (90.0, 10.0));
-        assert!(e.on_ground);
-
-        let e = base_state(&mut states, &base, Some("mod:thing"));
-        assert_eq!(e.custom_kind.as_deref(), Some("mod:thing"));
-    }
-
     fn last_projectile(lp: &crate::game::server_side::ServerTurn) -> (EntityKey, u32) {
         let key = lp
             .common
@@ -664,6 +929,15 @@ mod tests {
             .last()
             .expect("one was admitted");
         (key, lp.common.lv.store.base(key).unwrap().id.get())
+    }
+
+    fn with_live<R>(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+        f: impl FnOnce(&mut LiveWorld<'_>) -> R,
+    ) -> R {
+        game.with_lan_live(lp, |live, _| f(live))
+            .expect("a hub at rest")
     }
 
     /// #6916: non-default throwable items sync on entry 8 and reset to default when cleared.
@@ -680,7 +954,6 @@ mod tests {
         ) {
             return;
         }
-        use sunrise_items::items::ItemStack;
         use sunrise_protocol::{
             buf::Reader,
             entity_data::{Value, serializer},
@@ -700,33 +973,29 @@ mod tests {
                     sunrise_core::position::ChunkPos::new(0, 0),
                 );
                 for kind in ["ender_pearl", "snowball", "egg"] {
+                    let own = format!("minecraft:{kind}");
+                    // `readAdditionalSaveData` always `setItem`s a copy, and `ItemStack` has no `equals`, so even the default item is non-default.
                     for (nbt, sent) in [
-                        (r#"{Item:{id:"minecraft:diamond",count:1}}"#, true),
-                        ("{}", false),
+                        (r#"{Item:{id:"minecraft:diamond",count:1}}"#, "minecraft:diamond"),
+                        ("{}", own.as_str()),
                     ] {
-                        game.summon_with_nbt(lp, &format!("minecraft:{kind}"), [3.0, 64.0, 5.0], nbt)
-                            .unwrap();
+                        game.summon_with_nbt(lp, &own, [3.0, 64.0, 5.0], nbt).unwrap();
                         let (_, id) = last_projectile(lp);
-                        let mut rows = States::default();
-                        game.lan_object_states(lp, &mut rows, false, 0);
-                        let diamond = game
+                        let stack = game
                             .server
                             .lan
                             .as_mut()
                             .unwrap()
                             .hub
-                            .stack(&Some(ItemStack::new("minecraft:diamond", 1)));
-                        let item = rows
-                            .as_slice()
+                            .stack(&Some(ItemStack::new(sent, 1)));
+                        let key = TrackKey::Entity(TrackTag { id });
+                        let mut meta = Vec::new();
+                        with_live(game, lp, |live| live.non_default(key, &mut meta));
+                        let item = meta
                             .iter()
-                            .find(|e| e.id == id as i32)
-                            .unwrap()
-                            .pairing_meta
-                            .as_ref()
-                            .and_then(|meta| meta.as_slice().iter().find(|entry| entry.index == 8))
+                            .find(|entry| entry.index == 8)
                             .map(|entry| entry.to_wire());
-                        let expected =
-                            sent.then(|| (8, serializer::ITEM_STACK, Value::Item(diamond)));
+                        let expected = Some((8, serializer::ITEM_STACK, Value::Item(stack)));
                         assert_eq!(item, expected, "{kind} {nbt}");
                     }
                 }
@@ -749,32 +1018,30 @@ mod tests {
                 let mut level = Entities::default();
                 let mut tracker = Tracker::default();
                 let chunks = [(0, 0)].into_iter().collect();
-                let riding = Riding::default();
+                let present = [TrackKey::Entity(TrackTag { id })];
                 let tick_once = |game: &mut crate::game::ServerGame<'_>,
                                  lp: &mut crate::game::server_side::ServerTurn,
                                  level: &mut Entities,
                                  tracker: &mut Tracker| {
-                    let mut rows = States::default();
-                    game.lan_object_states(lp, &mut rows, false, 0);
                     let mut out = Vec::new();
-                    let mut viewers = [Viewer {
-                        entity_id: 12,
-                        spectator: false,
-                        permission: 0,
-                        sunrise: false,
-                        general_entity: false,
-                        attachment_sender: None,
-                        moved: false,
-                        position: [3.0, 64.0, 5.0],
-                        view_distance: 2,
-                        chunks: &chunks,
-                        sources: None,
-                        far: &[],
-                        tracker,
-                        out: &mut out,
-                    }];
-                    level.tick(rows.as_slice(), &riding, &mut viewers, None, |_, _| {
-                        Some(100)
+                    with_live(game, lp, |live| {
+                        let mut viewers = [Viewer {
+                            entity_id: 12,
+                            spectator: false,
+                            permission: 0,
+                            sunrise: false,
+                            general_entity: false,
+                            attachment_sender: None,
+                            moved: false,
+                            position: [3.0, 64.0, 5.0],
+                            view_distance: 2,
+                            chunks: &chunks,
+                            sources: None,
+                            far: &[],
+                            tracker,
+                            out: &mut out,
+                        }];
+                        level.tick(&present, live, &mut viewers, None, |_, _| Some(100));
                     });
                     out.iter()
                         .map(|body| {

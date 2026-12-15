@@ -47,7 +47,10 @@ impl ClientGame<'_> {
             let Some(synced) = sunrise_sim::mobs::mob_synced_ref(store, key) else {
                 continue;
             };
-            ambient::client_ai_step(m, base, synced, &mut events);
+            let Some(old) = self.client.replicas.old_living(key) else {
+                continue;
+            };
+            ambient::client_ai_step(m, base, old, synced, &mut events);
             ambient::client_particles(m, base, random, &mut events);
             if following && m.species() == sunrise_sim::mobs::Species::Wither {
                 sunrise_sim::mobs::wither::head_particles(m, base, synced, random, &mut events);

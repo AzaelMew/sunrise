@@ -369,7 +369,7 @@ pub(crate) fn prepare_work(
     let key = entity_key(lp, 40);
     game.with_mob_synced(lp, key, |w| w.set_no_gravity(true));
     let mob = mob_at_mut(lp, 40);
-    mob.previous = at;
+    mob.set_server_old_pos(at);
     mob.extra.home = Some(site);
     villager_brain::init(mob, WORK_TICK, WORK_TICK, 40);
 }

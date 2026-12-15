@@ -720,6 +720,9 @@ impl ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
     ) {
+        if self.server.smash_pushes.is_empty() {
+            return;
+        }
         let level = lp.lv.hub_level();
         let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.server.smash_pushes)
             .into_iter()

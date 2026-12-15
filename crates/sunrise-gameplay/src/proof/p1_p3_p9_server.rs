@@ -3361,7 +3361,8 @@ mod tests {
         with_game(|game| {
             game.with_turn(|game, lp| {
                 let id = LevelId::loaded(lp, game, Dim::Overworld).expect("the overworld is open");
-                let lived = level_loan_lifecycle::<sunrise_sim::lan::entity::States>(game, lp, id);
+                let lived =
+                    level_loan_lifecycle::<sunrise_level::world::loan::RandomLoan>(game, lp, id);
                 assert!(matches!(lived, Ok(true)), "{lived:?}");
             });
         });

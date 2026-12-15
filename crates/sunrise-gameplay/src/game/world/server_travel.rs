@@ -148,7 +148,6 @@ macro_rules! server_ctx {
         TickCtx {
             level: $lp.lv.hub_level(),
             world: &mut $lp.common.lv.world,
-            entities: &[],
             next_entity: &mut $s.server.next_entity,
             game_time: $s.common.level_data.game_time,
             spawn,
@@ -2257,7 +2256,6 @@ impl crate::game::ServerGame<'_> {
                     .locator()
                     .map_or(63, |terrain| terrain.sea_level()),
                 world: &mut lp.common.lv.world,
-                entities: &[],
                 next_entity: &mut self.server.next_entity,
                 game_time: self.common.level_data.game_time,
                 spawn,

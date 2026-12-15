@@ -252,17 +252,28 @@ pub fn pack_entity_dirty(
     let (Some(base), Some(body)) = (store.base(key), store.body(key)) else {
         return;
     };
-    if base.synced().dirty == 0 && !body.header().any_dirty() {
+    pack_entity_dirty_parts(base.kind, base.synced(), store.cold(key), body, out);
+}
+
+/// `SynchedEntityData.packDirty` over one entity's parts, in slot order; the caller clears exactly the latches it packed.
+pub(crate) fn pack_entity_dirty_parts(
+    kind: EntityTypeKey,
+    base: &SyncedBase,
+    cold: Option<&ColdBase>,
+    body: &FamilyBody,
+    out: &mut Vec<DataEntry>,
+) {
+    if base.dirty == 0 && !body.header().any_dirty() {
         return;
     }
-    let spec = layout_kind_spec(base.kind, Some(body));
+    let spec = layout_kind_spec(kind, Some(body));
     let source = EntityPackSource {
         spec,
-        base: base.synced(),
-        cold: store.cold(key),
+        base,
+        cold,
         body,
     };
-    push_dirty(base.synced().dirty, *body.header(), &source, out);
+    push_dirty(base.dirty, *body.header(), &source, out);
 }
 
 pub(crate) fn pack_entity_non_default_parts(
@@ -302,7 +313,7 @@ pub fn entity_pairing_snapshot(
     PairingSnapshot::new(entries)
 }
 
-fn pack_player_parts_dirty(
+pub(crate) fn pack_player_parts_dirty(
     base: &SyncedBase,
     cold: &ColdBase,
     slots: &PlayerSyncedSlots,

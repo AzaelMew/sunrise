@@ -9,7 +9,7 @@ use super::{
     goals::{Cx, Float, Goal, LOOK, MOVE, goal_clone},
     nav::NavKind,
 };
-use crate::store::base::EntityBase;
+use crate::store::{base::EntityBase, entity_store::SyncBits};
 use sunrise_core::{
     geometry::{
         Aabb, Vec3,
@@ -329,16 +329,20 @@ pub fn look_control(m: &mut Mob, base: &mut EntityBase) {
 }
 /// `HappyGhast.tick`'s still timeout: it runs out (after the first three
 /// seconds) unless a player stands on top (`scanPlayerAboveGhast`).
-pub fn still_tick(m: &mut Mob, base: &EntityBase, w: &MobWorld) {
+pub fn still_tick(m: &mut Mob, base: &EntityBase, synced: &mut MobSyncedWork, w: &MobWorld) {
+    let was_still = on_still_timeout(m);
     if m.is_baby() {
         m.extra.counter = 0;
-        return;
+    } else {
+        if m.extra.counter > 0 && base.tick_count > 60 {
+            m.extra.counter -= 1;
+        }
+        if player_above(m, base, w) {
+            m.extra.counter = 10;
+        }
     }
-    if m.extra.counter > 0 && base.tick_count > 60 {
-        m.extra.counter -= 1;
-    }
-    if player_above(m, base, w) {
-        m.extra.counter = 10;
+    if on_still_timeout(m) != was_still {
+        synced.request_sync(SyncBits::NEEDS);
     }
 }
 /// `scanPlayerAboveGhast`: a player (not one riding a happy ghast) within
@@ -651,7 +655,7 @@ pub fn ai_step(m: &mut Mob, base: &mut EntityBase, synced: &mut MobSyncedWork, w
             m.heal(base, synced, w.loop_context, &|| w.side.hit_reads(), 1.0);
         }
     }
-    still_tick(m, base, w);
+    still_tick(m, base, synced, w);
 }
 /// Sounds: the ghastling has its own.
 pub fn sounds(m: &Mob) -> [&'static str; 3] {

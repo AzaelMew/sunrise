@@ -137,8 +137,10 @@ pub(crate) fn run_mob_pearls_use_the_hook_and_recheck_listener_writes_without_pl
                     let from = Vec3::new(0.0, 65.0, 0.0);
                     let ty = game.res.mob_types().get("minecraft:cow").unwrap().clone();
                     let mut mob = Mob::new(ty, 37.0);
-                    mob.previous_yaw = -10.0;
-                    mob.previous_head_pitch = 20.0;
+                    let mut old = mob.server_old();
+                    old.yaw = -10.0;
+                    old.pitch = 20.0;
+                    mob.set_server_old(old);
                     let mut base = EntityBase::new(
                         mod_api::EntityId::new(id).unwrap(),
                         mob.kind.type_key,
@@ -213,7 +215,8 @@ pub(crate) fn run_mob_pearls_use_the_hook_and_recheck_listener_writes_without_pl
                             assert_eq!(base.velocity, Vec3::ZERO);
                             assert_eq!(base.fall_distance, 0.0);
                             assert_eq!((base.yaw, base.pitch), (37.0, -12.0));
-                            assert_eq!((m.previous_yaw, m.previous_head_pitch), (37.0, -12.0));
+                            let old = m.server_old();
+                            assert_eq!((old.yaw, old.pitch), (37.0, -12.0));
                             assert_eq!(
                                 sunrise_sim::mobs::mob_synced_ref(
                                     &lp.common.lv.store,

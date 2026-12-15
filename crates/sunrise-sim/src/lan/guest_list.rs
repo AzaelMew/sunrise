@@ -67,33 +67,7 @@ impl GuestList {
         }
     }
 
-    /// Borrow only the tracker and its read-only view inputs for a tracking pass.
-    /// The predicate cannot mutate indexed keys, and no whole mutable guest escapes.
-    pub(super) fn tracking_viewers<'a>(
-        &'a mut self,
-        visible: impl Fn(&Guest) -> bool,
-        outputs: impl IntoIterator<Item = &'a mut Vec<super::Body>>,
-        take_moved: bool,
-        sync_attachments: bool,
-        players: &'a impl PlayerBodies,
-    ) -> (
-        Vec<super::entity::Viewer<'a>>,
-        crate::fast_hash::FxHashMap<i32, (u128, &'a sunrise_mod_runtime::attachments::Attachments)>, // LOOKUP
-    ) {
-        self.tracking_viewers_and_views(
-            visible,
-            outputs,
-            take_moved,
-            sync_attachments,
-            ("", &mut []),
-            players,
-        )
-    }
-
-    /// [`Self::tracking_viewers`], then the clients that view level `views.0` from another
-    /// (#3716, `viewed_levels::entities`), each with its view's tracker, chunks and areas and
-    /// one of `views.1`, in the guests' order. Also borrows each guest's non-empty attachments
-    /// map by entity id so tracked players pair with their `Holder::Player` snapshot lazily.
+    /// Borrow only the tracker and its read-only view inputs for a tracking pass. The predicate cannot mutate indexed keys, and no whole mutable guest escapes. Then the clients that view level `views.0` from another (#3716, `viewed_levels::entities`), each with its view's tracker, chunks and areas and one of `views.1`, in the guests' order. Also borrows each guest's non-empty attachments map by entity id so tracked players pair with their `Holder::Player` snapshot lazily.
     pub(super) fn tracking_viewers_and_views<'a>(
         &'a mut self,
         visible: impl Fn(&Guest) -> bool,

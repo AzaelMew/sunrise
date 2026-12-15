@@ -186,8 +186,6 @@ pub struct ServerLevel {
     pub lan_events: Vec<super::QueuedLevelEvent>,
     pub(in crate::game) codec_cache: crate::game::server_side::codec_cache::CodecContextCache,
     pub lan_queues: LanEventLevelState,
-    /// The hub's tracked entities of this level as its last tick described them.
-    pub lan_states: sunrise_sim::lan::entity::States,
     /// This level's row in the LAN hub; set whenever a hub and this level are both open.
     pub(in crate::game) hub_level: Option<sunrise_sim::lan::hub::levels::HubLevelId>,
     pub anims: BlockEntityLevelTicks,
@@ -2527,7 +2525,6 @@ fn new_level_record(
     let lid_openers = HashMap::new();
     let lid_opener_entities = Default::default();
     let lan_queues = Default::default();
-    let lan_states = Default::default();
     let anims = Default::default();
     let raiding = Default::default();
     // Run SculkState's HashSet defaults in order so thread-local RandomState stays aligned.
@@ -2559,7 +2556,6 @@ fn new_level_record(
             lan_events: Vec::new(),
             codec_cache: Default::default(),
             lan_queues,
-            lan_states,
             hub_level: None,
             anims,
             raiding,

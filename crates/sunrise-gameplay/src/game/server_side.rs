@@ -1679,7 +1679,6 @@ impl ServerState {
             lan_events: Vec::new(),
             codec_cache: Default::default(),
             lan_queues,
-            lan_states: Default::default(),
             hub_level: None,
             anims: Default::default(),
             raiding: raid_level,

@@ -468,12 +468,14 @@ mod owner_save_tests {
             vex.persistent = true;
             let mut test_level = crate::health::TestLevel::new(0);
             let mut events = Vec::new();
+            let old_pos = vex.server_old().pos;
             crate::mobs::ai::tick(
                 &mut crate::mobs::MobTurn {
                     mob: &mut vex,
                     base: &mut vex_base,
                     synced: &mut vex_synced,
                 },
+                old_pos,
                 w,
                 &mut test_level.level(),
                 &mut events,

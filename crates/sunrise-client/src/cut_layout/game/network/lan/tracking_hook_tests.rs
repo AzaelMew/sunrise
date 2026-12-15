@@ -361,7 +361,6 @@ fn a_leaving_player_hears_its_stops_after_logging_out() {
                 lp,
                 host,
                 [HostEvent::Left(Box::new(gone))],
-                &[],
                 [8.5, 64.0, 8.5],
             );
             let told = heard();

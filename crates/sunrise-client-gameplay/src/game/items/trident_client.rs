@@ -1,4 +1,5 @@
 use crate::game::ClientGame;
+use crate::game::client_side::replica_effects::{VisualState, display_fire_animation};
 use crate::game::client_side::replicas::LivePose;
 #[allow(unused_imports)]
 use sunrise_client::mesher::Vertex;
@@ -6,6 +7,7 @@ use sunrise_core::{
     geometry::{Vec3, trig::DEG_TO_RAD},
     position::BlockPos,
 };
+use sunrise_sim::mobs::OldLiving;
 use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::thrown_trident::{HALF, ThrownTrident};
 #[allow(unused_imports)]
@@ -20,7 +22,7 @@ struct TridentDraw<'a> {
     position: Vec3,
     yaw: f32,
     pitch: f32,
-    fire_ticks: i32,
+    flame: Option<Vec3>,
     partial: f32,
     trident: &'a ThrownTrident,
     at: [f64; 3],
@@ -47,8 +49,8 @@ impl ClientGame<'_> {
             let t = lp.common.lv.bodies.tridents.get(key)?;
             let base = view.base(key)?;
             let wire = self.client.replicas.wire_of_key(key)?.get();
-            let pose = self.client.replicas.live_pose(key)?;
-            let previous = pose.old_pos;
+            let old = self.client.replicas.old_living(key)?;
+            let previous = old.pos;
             let position = base.position();
             if self.hides_as_camera(lp, wire)
                 || !self.standing_entity_in_view(
@@ -70,14 +72,20 @@ impl ClientGame<'_> {
                 previous.z + (position.z - previous.z) * alpha,
             ];
             let partial = alpha as f32;
-            let yaw = sunrise_core::mth::rot_lerp_f32(partial, pose.old_yaw, base.yaw);
-            let pitch = sunrise_core::mth::rot_lerp_f32(partial, pose.old_pitch, base.pitch);
+            let yaw = sunrise_core::mth::rot_lerp_f32(partial, old.yaw, base.yaw);
+            let pitch = sunrise_core::mth::rot_lerp_f32(partial, old.pitch, base.pitch);
+            let state = VisualState {
+                fire_ticks: t.fire_ticks,
+                render_offset: self.renderer_offset(key, alpha),
+                ..VisualState::object(base, old, self.tracked_entity_on_fire(wire))
+            };
+            let flame = display_fire_animation(base.kind, &state).then(|| state.flame_at(alpha));
             Some(TridentDraw {
                 wire,
                 position,
                 yaw,
                 pitch,
-                fire_ticks: base.fire_ticks,
+                flame,
                 partial,
                 trident: t,
                 at,
@@ -92,19 +100,14 @@ impl ClientGame<'_> {
         tridents: impl Iterator<Item = TridentDraw<'a>>,
         out: &mut Vec<Vertex>,
     ) {
-        let Some(model) = &self.client.trident_model else {
-            return;
-        };
-        let Some(uv) = self
+        let model = &self.client.trident_model;
+        let uv = self
             .client
             .gui
             .atlas
             .sprites
             .get("entity/trident/trident")
-            .map(|r| [r.u0, r.v0, r.u1, r.v1])
-        else {
-            return;
-        };
+            .map(|r| [r.u0, r.v0, r.u1, r.v1]);
         // The texture's OptiFine emissive overlay, drawn again full bright.
         let glow = self
             .client_res()
@@ -116,6 +119,34 @@ impl ClientGame<'_> {
             .and_then(|e| self.client.gui.atlas.sprites.get(e))
             .map(|r| [r.u0, r.v0, r.u1, r.v1]);
         for draw in tridents {
+            let l = lp.common.lv.world.light(
+                draw.position.x.floor() as i32,
+                draw.position.y.floor() as i32,
+                draw.position.z.floor() as i32,
+            );
+            if let Some(flame) = draw.flame {
+                // The flames face the camera, turned round in the front view.
+                let fire_yaw = if self.client.camera_type
+                    == sunrise_level::camera_math::CameraType::ThirdPersonFront
+                {
+                    lp.common.pl.yaw + 180.0
+                } else {
+                    lp.common.pl.yaw
+                };
+                sunrise_client::fire_render::flames(
+                    [flame.x, flame.y, flame.z],
+                    (2.0 * HALF) as f32,
+                    (2.0 * HALF) as f32,
+                    camera,
+                    fire_yaw,
+                    &self.client.gui.atlas.sprites,
+                    l,
+                    out,
+                );
+            }
+            let (Some(model), Some(uv)) = (model, uv) else {
+                continue;
+            };
             let t = draw.trident;
             self.run_stock_render_state_modifiers(lp, "minecraft:trident", draw.wire, || {
                 super::native_render_state_modifiers::basic_entity_render_state(
@@ -134,31 +165,6 @@ impl ClientGame<'_> {
             let base = glam::Mat4::from_translation(p.as_vec3())
                 * glam::Mat4::from_rotation_y((draw.yaw - 90.0) * DEG_TO_RAD)
                 * glam::Mat4::from_rotation_z((draw.pitch + 90.0) * DEG_TO_RAD);
-            let l = lp.common.lv.world.light(
-                draw.position.x.floor() as i32,
-                draw.position.y.floor() as i32,
-                draw.position.z.floor() as i32,
-            );
-            if draw.fire_ticks > 0 || self.tracked_entity_on_fire(draw.wire) {
-                // The flames face the camera, turned round in the front view.
-                let fire_yaw = if self.client.camera_type
-                    == sunrise_level::camera_math::CameraType::ThirdPersonFront
-                {
-                    lp.common.pl.yaw + 180.0
-                } else {
-                    lp.common.pl.yaw
-                };
-                sunrise_client::fire_render::flames(
-                    draw.at,
-                    0.5,
-                    0.5,
-                    camera,
-                    fire_yaw,
-                    &self.client.gui.atlas.sprites,
-                    l,
-                    out,
-                );
-            }
             let packed = (u32::from(l >> 4) * 16) | ((u32::from(l & 15) * 16) << 8);
             let poses = Poses::new(model);
             sunrise_client::mobs::render::draw(
@@ -208,7 +214,27 @@ impl ClientGame<'_> {
                     position: p.pose.pos,
                     yaw: sunrise_core::mth::rot_lerp_f32(partial, p.pose.old_yaw, p.pose.yaw),
                     pitch: sunrise_core::mth::rot_lerp_f32(partial, p.pose.old_pitch, p.pose.pitch),
-                    fire_ticks: t.fire_ticks,
+                    flame: display_fire_animation(
+                        mod_api::__private::entity_types::TRIDENT,
+                        &VisualState {
+                            fire_ticks: t.fire_ticks,
+                            shared_on_fire: self.tracked_entity_on_fire(p.wire),
+                            ..VisualState::detached(
+                                p.pose.pos,
+                                OldLiving {
+                                    pos: p.pose.old_pos,
+                                    yaw: p.pose.old_yaw,
+                                    pitch: p.pose.old_pitch,
+                                    head_yaw: 0.0,
+                                    body_yaw: 0.0,
+                                },
+                            )
+                        },
+                    )
+                    .then(|| {
+                        let at = super::pickups::position(p, alpha);
+                        Vec3::new(at[0], at[1], at[2])
+                    }),
                     partial,
                     trident: t,
                     at: super::pickups::position(p, alpha),

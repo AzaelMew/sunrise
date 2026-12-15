@@ -85,12 +85,14 @@ pub(crate) mod tests {
                                     base.velocity = velocity;
                                     let mut synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&mob, None);
                                     let mut trample = None;
+                                    let old_pos = mob.server_old().pos;
                                     let progress = ai::tick_until_consumption(
                                         &mut sunrise_sim::mobs::MobTurn {
                                             mob: &mut mob,
                                             base: &mut base,
                                             synced: &mut synced,
                                         },
+                                        old_pos,
                                         &view,
                                         &mut level,
                                         &mut Vec::new(),
