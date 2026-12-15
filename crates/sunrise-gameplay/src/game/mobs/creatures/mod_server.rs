@@ -1491,23 +1491,7 @@ impl crate::game::ServerGame<'_> {
         if let (Some(from_kind), Some(transformed_kind)) = (from_kind, transformed_kind) {
             self.native_living_conversion_post(lp, from_id, &from_kind, id, &transformed_kind);
         }
-        if lp.common.lv.store.is_live(from_key) && lp.common.lv.bodies.mobs.contains(from_key) {
-            #[cfg(feature = "state-digest")]
-            if let Some(old) = lp.common.lv.bodies.mobs.get(from_key) {
-                crate::game::record_departure!(
-                    lp.common.lv.dim(),
-                    from_id,
-                    crate::game::native_hooks::mob_kind(old),
-                    Some("discarded")
-                );
-            }
-            self.release_living_departure(lp, from_key, from_id);
-            self.remove_mob_row(
-                lp,
-                from_key,
-                sunrise_sim::store::base::RemovalReason::Discarded,
-            );
-        }
+        self.discard_converted_mob(lp, from_key);
         Some(id)
     }
     /// A server-built mob not yet admitted: wire id `id` and `uuid`, at `at` facing `mob.previous_yaw`.

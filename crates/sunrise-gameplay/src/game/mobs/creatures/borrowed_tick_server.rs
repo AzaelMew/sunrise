@@ -1617,6 +1617,31 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
+    /// `Mob.convertTo`'s `discard()` of the source once its replacement joined and took its rides: the departure, then the store row and body.
+    pub(in crate::game) fn discard_converted_mob(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) {
+        if !lp.common.lv.store.is_live(key) || !lp.common.lv.bodies.mobs.contains(key) {
+            return;
+        }
+        let Some(id) = lp.common.lv.store.base(key).map(|b| b.id.get()) else {
+            return;
+        };
+        #[cfg(feature = "state-digest")]
+        if let Some(old) = lp.common.lv.bodies.mobs.get(key) {
+            crate::game::record_departure!(
+                lp.common.lv.dim(),
+                id,
+                crate::game::native_hooks::mob_kind(old),
+                Some("discarded")
+            );
+        }
+        self.release_living_departure(lp, key, id);
+        self.remove_mob_row(lp, key, RemovalReason::Discarded);
+    }
+
     /// One mob's whole tick with its pauses: the lent stretches, the callbacks between them, then its tail.
     pub(in crate::game) fn mob_turn(
         &mut self,
@@ -2903,6 +2928,7 @@ impl crate::game::ServerGame<'_> {
         let mut dead_synced = None;
         if kept {
             self.sync_and_drain_mob(lp, key);
+            self.publish_happy_ghast_still_edge(lp, key);
         } else if converting {
             let _ = self
                 .edit_server(lp)

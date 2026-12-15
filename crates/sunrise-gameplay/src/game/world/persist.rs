@@ -385,11 +385,9 @@ fn remembered_tags_raw(tag: &Tag, family_known_keys: &[&str]) -> Option<Tag> {
             map.insert(key.into(), v.clone());
         }
     }
-    if map.is_empty() {
-        return None;
-    }
+    // Genuine unknowns keep their Java keys here; the String-keyed fallback would drop unpaired surrogates.
     sunrise_sim::store::codec::write_unknown_from_raw(tag, family_known_keys, &mut map);
-    Some(Tag::Compound(map))
+    (!map.is_empty()).then_some(Tag::Compound(map))
 }
 
 /// Whether `kind` is a content mod's thrown projectile, which has no generated spec.
@@ -3535,5 +3533,54 @@ mod departure_order_tests {
                 assert!(!resident_memory::is_transient_id(&lp.common.lv.store, id));
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod raw_image_tests {
+    use super::*;
+    use sunrise_core::nbt::{Compound, JavaString};
+
+    fn with_lone_surrogate_key(entries: &[(&str, Tag)]) -> (Tag, JavaString) {
+        let key = JavaString(vec![u16::from(b'k'), 0xD800]);
+        let mut map = Compound::new();
+        for (name, value) in entries {
+            map.insert((*name).into(), value.clone());
+        }
+        map.insert(key.clone(), Tag::Int(42));
+        (Tag::Compound(map), key)
+    }
+
+    fn surrogate_entry<'a>(tag: &'a Tag, key: &JavaString) -> Option<&'a Tag> {
+        match tag {
+            Tag::Compound(map) => map.get(key),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn an_arrow_whose_sole_extra_key_is_a_lone_surrogate_keeps_it_on_save() {
+        let (loaded, key) = with_lone_surrogate_key(&[
+            ("id", Tag::String("minecraft:arrow".into())),
+            ("life", Tag::Short(3)),
+        ]);
+        let raw = remembered_tags_raw(&loaded, entity_nbt::PROJECTILE_OWNS)
+            .expect("an unknown key keeps the raw image");
+        let saved = with_raw(Tag::compound([("life", Tag::Short(4))]), Some(&raw));
+        assert_eq!(surrogate_entry(&saved, &key), Some(&Tag::Int(42)));
+        assert_eq!(saved.get("life"), Some(&Tag::Short(4)));
+    }
+
+    #[test]
+    fn an_orb_whose_sole_extra_key_is_a_lone_surrogate_keeps_it_on_save() {
+        let (loaded, key) = with_lone_surrogate_key(&[("Value", Tag::Short(7))]);
+        let raw = remembered_tags_raw(&loaded, entity_nbt::ExperienceOrbCodec::OWNS)
+            .expect("an unknown key keeps the raw image");
+        let saved = with_raw_over(
+            Tag::compound([("Value", Tag::Short(7))]),
+            Some(&raw),
+            ORB_LIVE,
+        );
+        assert_eq!(surrogate_entry(&saved, &key), Some(&Tag::Int(42)));
     }
 }

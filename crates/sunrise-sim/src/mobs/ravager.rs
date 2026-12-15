@@ -7,7 +7,7 @@ use super::{
     goals::{Float, HurtByTarget, LookAtPlayer, MeleeAttack, NearestTarget, Stroll},
     path::PathType,
 };
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::f32::consts::PI;
 use sunrise_core::geometry::trig::{self, Mth};
 use sunrise_core::jmath;
@@ -139,7 +139,7 @@ pub fn ai_step(
                 }
             }
         }
-        if m.ground.on_ground {
+        if base.flags.contains(BaseFlags::ON_GROUND) {
             if !destroyed {
                 m.ai.jumping = true;
             } else if w.asks_living_destroy_block {
@@ -385,7 +385,7 @@ mod tests {
                 0.0,
             );
             mob.ground.horizontal_collision = true;
-            mob.ground.on_ground = true;
+            mob.base.flags.insert(BaseFlags::ON_GROUND);
             let mut events = Vec::new();
             ai_step(
                 &mut mob.mob,
@@ -546,7 +546,7 @@ mod tests {
                     0.0,
                 );
                 mob.ground.horizontal_collision = true;
-                mob.ground.on_ground = true;
+                mob.base.flags.insert(BaseFlags::ON_GROUND);
                 let mut events = Vec::new();
                 ai_step(
                     &mut mob.mob,
@@ -570,7 +570,7 @@ mod tests {
                     0.0,
                 );
                 mob.ground.horizontal_collision = true;
-                mob.ground.on_ground = true;
+                mob.base.flags.insert(BaseFlags::ON_GROUND);
                 let mut events = Vec::new();
                 ai_step(
                     &mut mob.mob,

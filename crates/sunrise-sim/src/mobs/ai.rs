@@ -964,8 +964,31 @@ pub fn tick(
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
 ) -> bool {
+    run_hostless(t, old_pos, None, w, level, events)
+}
+
+/// [`tick`] for a body a client predicts: `start` is its pre-motion pose (`setOldPosAndRot`), which the tick's history and animation read instead of the moved body.
+pub fn drive(
+    t: &mut MobTurn<'_>,
+    old_pos: Vec3,
+    start: OldLiving,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+) -> bool {
+    run_hostless(t, old_pos, Some(start), w, level, events)
+}
+
+fn run_hostless(
+    t: &mut MobTurn<'_>,
+    old_pos: Vec3,
+    start: Option<OldLiving>,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+) -> bool {
     let (m, base, synced) = (&mut *t.mob, &mut *t.base, &mut *t.synced);
-    let mut progress = tick_until_pause(m, base, synced, old_pos, w, level, events, None);
+    let mut progress = tick_until_pause(m, base, synced, old_pos, start, w, level, events, None);
     loop {
         progress = match progress {
             TickProgress::Complete(kept) => return kept,
@@ -994,7 +1017,7 @@ pub fn tick_until_stab(
     events: &mut Vec<MobEvent>,
 ) -> UntilStab {
     let (m, base, synced) = (&mut *t.mob, &mut *t.base, &mut *t.synced);
-    let mut progress = tick_until_pause(m, base, synced, old_pos, w, level, events, None);
+    let mut progress = tick_until_pause(m, base, synced, old_pos, None, w, level, events, None);
     loop {
         progress = match progress {
             TickProgress::Complete(kept) => return UntilStab::Complete(kept),
@@ -1096,6 +1119,7 @@ pub fn tick_until_consumption(
         t.base,
         t.synced,
         old_pos,
+        None,
         w,
         level,
         events,
@@ -1113,6 +1137,7 @@ fn tick_until_pause(
     base: &mut EntityBase,
     synced: &mut MobSyncedWork,
     old_pos: Vec3,
+    start: Option<OldLiving>,
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
@@ -1131,12 +1156,14 @@ fn tick_until_pause(
         m.invulnerable_time -= 1;
     }
     let known_speed = known_speed(base, old_pos);
-    m.previous = base.position();
-    m.previous_yaw = base.yaw;
     face_body_to_yaw(m, base);
-    m.previous_body_yaw = m.body_yaw;
-    m.previous_head_yaw = m.head_yaw;
-    m.previous_head_pitch = base.pitch;
+    m.set_server_old(start.unwrap_or(OldLiving {
+        pos: base.position(),
+        yaw: base.yaw,
+        pitch: base.pitch,
+        head_yaw: m.head_yaw,
+        body_yaw: m.body_yaw,
+    }));
     m.previous_swell = m.swell;
     m.anim.begin_tick();
     super::camel::tick_age(m, base, w.game_time);
@@ -2318,7 +2345,7 @@ fn ai_step(
     }
     // Blaze.aiStep slows the fall before super.aiStep(), so before travel.
     if m.species() == Species::Blaze {
-        super::nether::blaze_ai_step(m, base);
+        super::nether::blaze_ai_step(base);
     }
     // AbstractHorse.aiStep: the tail swishes now and then (moveTail).
     if super::equine::is_equine(m.species()) {

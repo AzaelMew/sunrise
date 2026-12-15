@@ -10,7 +10,7 @@ use super::{
     },
 };
 use crate::health::DamageLevel;
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::f32::consts::PI;
 use sunrise_core::geometry::trig::{self, DEG_TO_RAD, Mth, RAD_TO_DEG};
 use sunrise_core::{geometry::Vec3, random::RandomSource};
@@ -275,7 +275,7 @@ pub fn travel(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>, w: &
             base.velocity.z * f64::from(0.91_f32),
         ),
     );
-    m.ground.on_ground = false;
+    base.flags.remove(BaseFlags::ON_GROUND);
 }
 /// `Vex.tick`: the limited life costs a heart a second once spent.
 pub fn ai_step(

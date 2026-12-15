@@ -108,25 +108,6 @@ impl CachingDensitySampler {
         cell.buffer = cached;
         result
     }
-    pub(super) fn ensure_volume_populated(
-        &self,
-        context: &mut SamplerContext,
-        volume: DensityVolume,
-    ) -> Result<bool, SampleError> {
-        if !context.prepare_cache(self.id)? {
-            return Ok(false);
-        }
-        self.populate_volume(context, volume)?;
-        Ok(true)
-    }
-    pub(super) fn cached_volume_slice<'a>(
-        &self,
-        context: &'a SamplerContext,
-        volume: DensityVolume,
-    ) -> Option<&'a [f32]> {
-        let cell = context.caches.as_ref()?.get(self.id)?;
-        (!cell.active && cell.volume == Some(volume)).then_some(cell.buffer.as_slice())
-    }
 }
 impl DensitySampler for CachingDensitySampler {
     fn fused_node(&self) -> Option<FusedNode<'_>> {

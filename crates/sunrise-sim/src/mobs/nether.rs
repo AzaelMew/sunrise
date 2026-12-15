@@ -10,7 +10,7 @@ use super::{
     },
 };
 use crate::projectiles::{Projectile, ProjectileKind};
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::f32::consts::PI;
 use sunrise_core::geometry::trig::Mth;
 use sunrise_core::{
@@ -154,8 +154,8 @@ impl Goal for BlazeAttack {
 /// `Blaze.aiStep`: slow falling. The burning sound and the smoke are its
 /// `isClientSide()` branch, which the window's game makes for itself
 /// (`sunrise_client_gameplay::mob_ambient::client_ai_step`): a server neither plays them nor draws for them.
-pub fn blaze_ai_step(m: &mut Mob, base: &mut EntityBase) {
-    if !m.ground.on_ground && base.velocity.y < 0.0 {
+pub fn blaze_ai_step(base: &mut EntityBase) {
+    if !base.flags.contains(BaseFlags::ON_GROUND) && base.velocity.y < 0.0 {
         base.velocity.y *= 0.6;
     }
 }

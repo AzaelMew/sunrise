@@ -324,3 +324,87 @@ fn a_mob_tick_stops_at_its_stabs_before_the_mob_moves() {
         },
     ));
 }
+
+/// A client-driven tick (`Mob::drive_tick`) takes `Entity.computeSpeed` from the prior position it is given, so a mount whose prior position is intact stabs and one whose prior position was overwritten does not; its history and walk animation start from the given pre-motion pose, not from the moved body.
+#[test]
+#[ignore = "daily"]
+fn a_driven_tick_reads_its_given_prior_position_and_pre_motion_pose() {
+    use sunrise_sim::mobs::OldLiving;
+    let root = prepared_root(&[STREAMING_INPUTS, MOB_WORLD_INPUTS]);
+    let target = Mob::new(kind(), 0.0);
+    let target_base = base_of(&target, 2, Vec3::new(0.0, 80.0, 1.6));
+    let target_synced = MobSyncedWork::for_mob(&target, None);
+    let others = [target.seen(
+        &target_base,
+        target_synced.read(),
+        &sunrise_sim::mobs::EmptyRides,
+        None,
+        &sunrise_sim::items::Items::empty(),
+    )];
+    let at = Vec3::new(0.0, 80.0, 0.0);
+    let charging = || {
+        let mut m = spear_zombie();
+        let mut synced = MobSyncedWork::for_mob(&m, None);
+        assert!(start_using_item(&mut m, &mut synced, false));
+        m.extra.using_item = main_hand_kinetic(&m).expect("an iron spear").delay_ticks + 1;
+        let mut base = base_of(&m, 1, at);
+        base.velocity = Vec3::new(0.0, 0.0, 0.1);
+        (m, base, synced)
+    };
+    let stabbed = |events: &[MobEvent]| {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    MobEvent::WeaponAttack(WeaponHit {
+                        target: Who::Mob(2),
+                        ..
+                    })
+                )
+            })
+            .count()
+    };
+    assert!(with_resource_test_world(
+        &root,
+        &others,
+        true,
+        true,
+        |_, _| {},
+        |w, _| {
+            let mut level = sunrise_sim::health::TestLevel::new(0);
+            let drive =
+                |old_pos: Vec3, start_x: f64, level: &mut sunrise_sim::health::TestLevel| {
+                    let (mut m, mut base, mut synced) = charging();
+                    let start = OldLiving {
+                        pos: Vec3::new(start_x, at.y, at.z),
+                        yaw: base.yaw,
+                        pitch: base.pitch,
+                        head_yaw: m.head_yaw,
+                        body_yaw: m.body_yaw,
+                    };
+                    let mut events = Vec::new();
+                    assert!(m.drive_tick(
+                        old_pos,
+                        start,
+                        &mut base,
+                        &mut synced,
+                        w,
+                        &mut level.level(),
+                        &mut events
+                    ));
+                    (m, start, stabbed(&events))
+                };
+            // Last tick it ran 0.1 blocks toward the target: the stab's known speed.
+            let (_, _, hits) = drive(Vec3::new(0.0, 80.0, -0.1), at.x, &mut level);
+            assert_eq!(hits, 1);
+            // A prior position already replaced by the current one leaves it standing still.
+            let (_, _, hits) = drive(at, at.x, &mut level);
+            assert_eq!(hits, 0);
+            // Its pre-motion pose half a block behind: the history is that pose and the legs swing as for a full stride.
+            let (m, start, _) = drive(Vec3::new(0.0, 80.0, -0.1), -0.5, &mut level);
+            assert_eq!(m.server_old(), start);
+            assert_eq!(m.limb_speed, 0.4);
+        },
+    ));
+}

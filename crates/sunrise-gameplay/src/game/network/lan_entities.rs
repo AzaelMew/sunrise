@@ -1,5 +1,6 @@
 //! The entities beyond mobs and items that a server tracks to its clients, who rides what, and the live K9 world adapter.
 use crate::game::ServerGame;
+use crate::game::server_side::maps_server::{FrameMaps, framed_map_id};
 use crate::game::server_side::players::ServerPlayersRef;
 use std::{cell::RefCell, sync::Arc};
 use sunrise_core::equipment_slot::EquipmentSlot;
@@ -15,8 +16,8 @@ use sunrise_sim::{
     lan::{
         PlayerBodies as _, PlayerKey,
         entity::{
-            DirtyBatch, Riding, RidingLookup, RidingWire, RowKey, TrackFacts, TrackIdentity,
-            TrackSource, entity_section_accessible,
+            DirtyBatch, FrameMapPacket, Riding, RidingLookup, RidingWire, RowKey, TrackFacts,
+            TrackIdentity, TrackSource, entity_section_accessible,
         },
         hub::WorldTrackSource,
         player_record::PlayerBody,
@@ -312,6 +313,8 @@ pub struct LiveWorld<'s> {
     io: StoreTrackIo<'s>,
     bodies: &'s mut LevelBodies,
     inputs: LiveInputs,
+    /// The game's maps a scheduled pass's item frames tick; None for passes that send no changes.
+    frame_maps: Option<FrameMaps<'s>>,
 }
 
 /// The tracker family of `key`: a mod's general row first, then the kind's own family.
@@ -380,7 +383,21 @@ impl<'s> LiveWorld<'s> {
         bodies: &'s mut LevelBodies,
         inputs: LiveInputs,
     ) -> Self {
-        Self { io, bodies, inputs }
+        Self {
+            io,
+            bodies,
+            inputs,
+            frame_maps: None,
+        }
+    }
+
+    /// This adapter for a scheduled pass, whose `sendChanges` ticks the item frames' maps over `frame_maps`.
+    pub(in crate::game::server_side) fn with_frame_maps(
+        mut self,
+        frame_maps: FrameMaps<'s>,
+    ) -> Self {
+        self.frame_maps = Some(frame_maps);
+        self
     }
 
     /// The pass's movement-speed scratch, handed back to the host for the next pass.
@@ -513,7 +530,6 @@ impl TrackSource for LiveWorld<'_> {
             vertical_collision: false,
             horizontal_collision: false,
             precise: false,
-            sync_when_precise: false,
             stepped: false,
             improved_cart: false,
             fall_flying: false,
@@ -536,10 +552,9 @@ impl TrackSource for LiveWorld<'_> {
                     f.on_ground = m.ground.on_ground;
                     f.fall_flying = self.mob_synced(key).is_some_and(|s| s.fall_flying());
                     f.stepped = true;
-                    // HappyGhast.aiStep: precise while on a still timeout; the tracker syncs its 0 -> >0 edge at once.
-                    let ghast = m.species() == Species::HappyGhast;
-                    f.precise = ghast && sunrise_sim::mobs::happy_ghast::on_still_timeout(m);
-                    f.sync_when_precise = ghast;
+                    // HappyGhast.aiStep: precise while on a still timeout; its 0 -> >0 edge goes out at event time (`publish_happy_ghast_still_edge`).
+                    f.precise = m.species() == Species::HappyGhast
+                        && sunrise_sim::mobs::happy_ghast::on_still_timeout(m);
                     f.leash = self.mob_leash(key, m);
                 }
             }
@@ -710,6 +725,24 @@ impl TrackSource for LiveWorld<'_> {
         debug_assert!(acked, "K9 row {} acked without runtime bits", k.id());
     }
 
+    fn frame_map(&mut self, k: RowKey, out: &mut Vec<FrameMapPacket>) {
+        let (key, _) = self.live(k);
+        let Some(f) = self.bodies.item_frames.get(key) else {
+            return;
+        };
+        let Some(id) = framed_map_id(f) else {
+            return;
+        };
+        let framed = sunrise_gameplay_common::game::maps::Framed {
+            pos: f.pos,
+            facing: f.facing,
+            id: k.id() as i32,
+        };
+        (self.frame_maps.as_mut())
+            .expect("a pass that sends changes carries its frame maps")
+            .tick(id, framed, out);
+    }
+
     fn riding(&self) -> &dyn RidingLookup {
         self
     }
@@ -812,7 +845,14 @@ impl ServerGame<'_> {
 
     /// Hands a finished pass's speed scratch back to the host.
     pub(in crate::game::server_side) fn lan_finish_live(&mut self, live: LiveWorld<'_>) {
-        let mut speeds = live.finish();
+        self.lan_keep_speeds(live.finish());
+    }
+
+    /// Hands a finished pass's speed scratch back to the host once the adapter that borrowed the game's maps is gone.
+    pub(in crate::game::server_side) fn lan_keep_speeds(
+        &mut self,
+        mut speeds: super::lan_attributes::SpeedByType,
+    ) {
         speeds.clear();
         if let Some(host) = self.server.lan.as_mut() {
             host.speeds = speeds;

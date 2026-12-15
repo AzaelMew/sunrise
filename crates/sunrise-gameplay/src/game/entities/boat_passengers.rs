@@ -671,11 +671,12 @@ impl crate::game::ServerGame<'_> {
             && self.keeps_broken_cart_row(id)
         {
             let key = vehicle_key(lp, id);
-            lp.common.lv.persist.push_removal(target, key);
-            sunrise_gameplay_common::game::resident_memory::mark_vehicle_notified(
-                &mut self.edit_server(lp),
-                id,
-            );
+            // Entity.setRemoved: the runtime removal bit outlives DESTROYING until the row retires.
+            self.with_store_and_persist(lp, |edit, persist| {
+                use sunrise_gameplay_common::game::resident_memory;
+                resident_memory::mark_removal_pending(edit, persist, target, key);
+                resident_memory::mark_vehicle_notified(edit, id);
+            });
             return;
         }
         let Some(key) = vehicle_key(lp, id) else {
@@ -813,5 +814,40 @@ mod tests {
         assert!(!boat_pushes(boat, at(64.1), false));
         assert!(boat_pushes(boat, at(64.5), true));
         assert!(!boat_pushes(boat, at(64.5625), true));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_retained_broken_cart_stays_removal_pending_after_destroying_clears() {
+        use sunrise_gameplay_common::game::minecarts::{CartKind, Minecart, cart_key};
+        use sunrise_sim::store::{
+            base::DEFAULT_MAX_AIR, cold::ColdBase, entity_store::RuntimeBits,
+        };
+        const ID: u32 = 900;
+        crate::game::native_entity_refs::tests::with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let at = Vec3::new(0.5, 64.0, 0.5);
+                let base = EntityBase::new(
+                    mod_api::EntityId::new(ID).unwrap(),
+                    cart_key(CartKind::Rideable),
+                    [0, 0, 0, ID as i32],
+                    at,
+                    DEFAULT_MAX_AIR,
+                );
+                game.server.next_entity = game.server.next_entity.max(ID);
+                let key = game.admit_new_cart(
+                    lp,
+                    base,
+                    ColdBase::new(),
+                    Minecart::new(CartKind::Rideable, at),
+                );
+                game.server.hurt_cart = Some((ID, false));
+                assert!(game.kill_vehicle_object(lp, Target::Cart(ID)));
+                let bits = lp.common.lv.store.life(key).expect("the row is retained");
+                assert_eq!(bits & RuntimeBits::DESTROYING, 0);
+                assert_ne!(bits & RuntimeBits::REMOVAL_PENDING, 0);
+                assert!(crate::game::ordered_tick::entity_removed(lp, key));
+            });
+        });
     }
 }

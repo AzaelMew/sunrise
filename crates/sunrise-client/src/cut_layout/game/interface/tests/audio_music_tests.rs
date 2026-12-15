@@ -103,7 +103,7 @@ fn minecart_loops_gate_both_gains_on_live_interpolated_rails() {
                         .replica_store
                         .edit()
                         .set_position(sunrise_sim::store::occupant::ClientOccupant(cart_key), position(x));
-                    game.tick_remote_objects(lp, |_, at| at, |_, yaw| yaw, |_, _| true);
+                    game.tick_remote_objects(lp, |_, at| at, |_, yaw| yaw, |_, _| true, |_| true);
                     let inputs = ctx(game, lp);
                     assert!(inputs.carts[0].new_behavior);
                     assert_eq!(inputs.carts[0].on_rails, on_rails);

@@ -85,6 +85,7 @@ impl crate::game::ClientGame<'_> {
                     },
                     |_, yaw| yaw,
                     |_, _| false,
+                    |_| true,
                 );
                 let keys = Keys {
                     left: case.keys[0],

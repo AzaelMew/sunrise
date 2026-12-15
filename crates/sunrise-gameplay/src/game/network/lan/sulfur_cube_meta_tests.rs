@@ -187,14 +187,16 @@ pub(in crate::game::server_side) fn run_a_loaded_sulfur_cube_fuse_matches_the_pi
                            mob| {
                 next_id += 1;
                 let at = sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5);
-                super::tests::put_mob_key(
+                let key = super::tests::put_mob_key(
                     game,
                     lp,
                     next_id,
                     mod_api::__private::entity_types::SULFUR_CUBE,
                     at,
                     mob,
-                )
+                );
+                game.sync_and_drain_mob(lp, key);
+                key
             };
             for line in witness.lines().filter(|line| !line.starts_with('#')) {
                 let mut fields = line.split_whitespace();

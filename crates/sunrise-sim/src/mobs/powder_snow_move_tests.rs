@@ -101,7 +101,11 @@ fn powder_snow_move_landing() {
                 Vec3::ZERO,
                 &mut events,
             );
-            if mob.ground.on_ground {
+            if mob
+                .base
+                .flags
+                .contains(crate::store::base::BaseFlags::ON_GROUND)
+            {
                 assert_eq!(mob.base.position().y, 64.0 + f64::from(0.9f32));
                 return;
             }

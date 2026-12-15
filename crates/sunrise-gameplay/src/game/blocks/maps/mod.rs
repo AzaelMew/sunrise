@@ -6,14 +6,100 @@
 //! first-person view and maps in item frames.
 mod part_color;
 use crate::game::ServerGame;
+use std::sync::Arc;
 use sunrise_core::{nbt::Tag, position::BlockPos};
 use sunrise_gameplay_common::game::maps::{
-    Framed, Key, MapData, PLAYER, StaticDecoration, decoration_sprite, map_id,
+    Framed, Key, MapData, Maps, PLAYER, StaticDecoration, decoration_sprite, map_id,
 };
+use sunrise_gameplay_common::game::transactions::Frame;
 use sunrise_items::{blocks::Fluid, items::ItemStack};
+use sunrise_sim::lan::{
+    data::SyncData,
+    entity::FrameMapPacket,
+    track::{ConnIncarnation, ViewerCaps},
+};
 
 /// The host among a map's holders (the guests are their connections).
 pub(in crate::game) const HOST: u32 = u32::MAX;
+/// `MapItem.getSavedData` of a loaded map `id`: the innermost open transaction's new map, else the saved data.
+fn resolve_map<'m>(
+    frames: &'m mut [Box<Frame>],
+    maps: &'m mut Maps,
+    id: i32,
+) -> Option<&'m mut MapData> {
+    match frames
+        .iter_mut()
+        .rev()
+        .find_map(|f| f.new_maps.get_mut(&id))
+    {
+        Some(m) => Some(m),
+        None => maps.data.get_mut(&id),
+    }
+}
+/// The map id of the filled map item frame `f` holds (`itemStack.getItem() instanceof MapItem`), not of any stack carrying one.
+pub(in crate::game) fn framed_map_id(f: &sunrise_sim::entities::ItemFrame) -> Option<i32> {
+    f.item
+        .as_ref()
+        .filter(|i| &*i.item == "minecraft:filled_map")
+        .and_then(map_id)
+}
+/// One player of a level as `MapItemSavedData.tickCarriedBy` reads it for a framed map.
+struct FramedMapViewer {
+    conn: u32,
+    to: ConnIncarnation,
+    caps: ViewerCaps,
+    /// The filled maps it carries (inventory and offhand), by id.
+    carried: Vec<i32>,
+    invisible: bool,
+}
+/// What a scheduled tracker pass's item frames tick their filled maps with, read before the pass so it borrows neither the game nor the hub.
+pub(in crate::game) struct FrameMapInputs {
+    viewers: Vec<FramedMapViewer>,
+    now: i64,
+    sync: Arc<SyncData>,
+}
+/// [`FrameMapInputs`] over the game's maps for one tracker pass (`ServerEntity.sendChanges`).
+pub(in crate::game) struct FrameMaps<'m> {
+    frames: &'m mut [Box<Frame>],
+    maps: &'m mut Maps,
+    inputs: FrameMapInputs,
+}
+impl<'m> FrameMaps<'m> {
+    pub(in crate::game) fn new(
+        frames: &'m mut [Box<Frame>],
+        maps: &'m mut Maps,
+        inputs: FrameMapInputs,
+    ) -> Self {
+        Self {
+            frames,
+            maps,
+            inputs,
+        }
+    }
+    /// `ServerEntity.sendChanges` (SE:106-119) for frame `framed` holding filled map `id`: `tickCarriedBy` then `getUpdatePacket`, player by player.
+    pub(in crate::game) fn tick(&mut self, id: i32, framed: Framed, out: &mut Vec<FrameMapPacket>) {
+        let FrameMapInputs { viewers, now, sync } = &self.inputs;
+        let Some(m) = resolve_map(self.frames, self.maps, id) else {
+            return;
+        };
+        let kind = |name: &str| {
+            sync.id(
+                "minecraft:map_decoration_type",
+                &format!("minecraft:{name}"),
+            )
+        };
+        for v in viewers {
+            m.tick_framed(v.conn, *now, v.carried.contains(&id), v.invisible, framed);
+            if let Some(packet) = m.update_packet(id, v.conn, kind) {
+                out.push(FrameMapPacket {
+                    to: v.to,
+                    caps: v.caps,
+                    packet,
+                });
+            }
+        }
+    }
+}
 /// What a read of a map gives: from the cache when the map is loaded, else from its saved file.
 pub(in crate::game::server_side) fn map_read<T>(
     cached: Option<&MapData>,
@@ -110,16 +196,12 @@ impl ServerGame<'_> {
     /// The map's data, including new maps in the open transaction. Committed maps are
     /// loaded from `data/minecraft/maps/<id>.dat` on first use.
     pub fn map(&mut self, id: i32) -> Option<&mut MapData> {
-        if let Some(idx) = self
-            .common
-            .transactions
-            .frames
-            .iter()
-            .rposition(|frame| frame.new_maps.contains_key(&id))
+        let pending =
+            (self.common.transactions.frames.iter()).any(|frame| frame.new_maps.contains_key(&id));
+        if !pending
+            && !self.common.maps.data.contains_key(&id)
+            && !self.common.maps.missing.contains(&id)
         {
-            return self.common.transactions.frames[idx].new_maps.get_mut(&id);
-        }
-        if !self.common.maps.data.contains_key(&id) && !self.common.maps.missing.contains(&id) {
             let loaded = self
                 .read_world_dat(&Self::map_rel(&format!("{id}.dat")))
                 .and_then(|t| MapData::from_nbt(&t));
@@ -132,7 +214,11 @@ impl ServerGame<'_> {
                 }
             }
         }
-        self.common.maps.data.get_mut(&id)
+        resolve_map(
+            &mut self.common.transactions.frames,
+            &mut self.common.maps,
+            id,
+        )
     }
     /// The next ID in this save, after any map reserved by an open transaction.
     /// Peeking must not dirty the persisted counter, even on a save with no maps.
@@ -664,50 +750,51 @@ impl ServerGame<'_> {
         let ids = carried_maps.iter().filter_map(map_id).collect();
         self.send_map_updates(conn, ids);
     }
-    /// `ServerEntity.sendChanges` for an `ItemFrame` holding a filled map, on the tracker row's every-10-ticks pass: `MapItemSavedData.tickCarriedBy` then the update packet for the viewer `conn` of the frame `frame_id`.
-    pub(in crate::game) fn lan_frame_map_tick(
+    /// The turn level's framed filled maps loaded (`MapItem.getSavedData` reads one from disk on first use) and its players as a scheduled tracker pass's frames tick them; None without a hub.
+    pub(in crate::game) fn lan_frame_map_inputs(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
-        frame_id: u32,
-        conn: u32,
-    ) {
-        let Some(key) = mod_api::EntityId::new(frame_id)
-            .and_then(|id| lp.common.lv.store.by_id(id))
-            .and_then(|e| e.entity_key())
-        else {
-            return;
-        };
-        let Some(f) = lp.common.lv.bodies.item_frames.get(key) else {
-            return;
-        };
-        // Only a framed MapItem (a filled map), not any stack that carries a map id.
-        let Some(item) = f
-            .item
-            .as_ref()
-            .filter(|i| &*i.item == "minecraft:filled_map")
-        else {
-            return;
-        };
-        let Some(id) = map_id(item) else {
-            return;
-        };
-        let framed = Framed {
-            pos: f.pos,
-            facing: f.facing,
-            id: frame_id as i32,
-        };
-        let item = item.clone();
-        let Some((carried_maps, invisible)) = self.guest_carried_maps(lp, conn) else {
-            return;
-        };
-        let carries = carried_maps
-            .iter()
-            .any(|s| s.item == item.item && map_id(s) == Some(id));
-        let now = self.level_data.game_time;
-        if let Some(m) = self.map(id) {
-            m.tick_framed(conn, now, carries, invisible, framed);
-            self.send_map_updates(conn, vec![id]);
+    ) -> Option<FrameMapInputs> {
+        let framed: Vec<i32> = (lp.common.lv.bodies.item_frames.iter())
+            .filter_map(|(_, f)| framed_map_id(f))
+            .collect();
+        for &id in &framed {
+            self.map(id);
         }
+        let host = self.server.lan.as_ref()?;
+        let sync = Arc::clone(host.hub.sync());
+        let level = lp.lv.hub_level();
+        let here: Vec<_> = (host.hub.guests.iter())
+            .filter(|g| !framed.is_empty() && host.hub.here(level, g))
+            .map(|g| {
+                let caps = ViewerCaps {
+                    sunrise_mod_particles: g.is_sunrise(),
+                };
+                (g.conn, g.incarnation(), caps)
+            })
+            .collect();
+        let mut viewers = Vec::with_capacity(here.len());
+        for (conn, to, caps) in here {
+            let Some((carried, invisible)) = self.guest_carried_maps(lp, conn) else {
+                continue;
+            };
+            let carried = (carried.iter())
+                .filter(|s| &*s.item == "minecraft:filled_map")
+                .filter_map(map_id)
+                .collect();
+            viewers.push(FramedMapViewer {
+                conn,
+                to,
+                caps,
+                carried,
+                invisible,
+            });
+        }
+        Some(FrameMapInputs {
+            viewers,
+            now: self.common.level_data.game_time,
+            sync,
+        })
     }
     /// `MapItemSavedData.checkBanners` on map `id` for the column `x`, `z`
     /// that `MapItem.update` is reading.

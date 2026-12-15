@@ -214,6 +214,13 @@ impl crate::game::ClientGame<'_> {
         self.hand_geometry_into(lp, alpha, &mut out, &mut runs);
         (out, runs)
     }
+    /// `Entity.getXRot(partial)` for `FirstPersonHandsAndItemsRenderer`, from `player_model_old`, the `xRotO` turns and snaps move.
+    pub(in crate::game) fn first_person_pitch(&self, lp: &crate::game::ClientTurn, a: f32) -> f32 {
+        let pitch = lp.common.pl.pitch;
+        self.client
+            .player_model_old
+            .map_or(pitch, |old| old.pitch + a * (pitch - old.pitch))
+    }
     /// [`Self::hand_geometry`] into reused buffers, which it clears first.
     pub(in crate::game::client_side) fn hand_geometry_into(
         &mut self,
@@ -239,17 +246,7 @@ impl crate::game::ClientGame<'_> {
             return;
         }
         let a = alpha as f32;
-        let interpolated_pitch = self
-            .client
-            .player_model
-            .as_ref()
-            .and_then(|_| {
-                let (key, _) = self.client.replicas.local()?;
-                self.client.replicas.old_living(key)
-            })
-            .map_or(lp.common.pl.pitch, |old| {
-                old.pitch + a * (lp.common.pl.pitch - old.pitch)
-            });
+        let interpolated_pitch = self.first_person_pitch(lp, a);
         // FirstPersonHandsAndItemsRenderer: the swing goes to the hand that
         // swings; each hand has its inverse arm height (the swap scale is 1
         // for every item but spears).

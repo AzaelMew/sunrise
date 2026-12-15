@@ -792,6 +792,7 @@ pub fn read_nbt(m: &mut Mob, tag: &Tag) {
 mod tests {
     use super::*;
     use crate::mobs::TestMob;
+    use crate::store::base::BaseFlags;
 
     #[test]
     #[ignore = "daily"]
@@ -1001,7 +1002,7 @@ mod tests {
                     Vec3::new(0.5, 1.0, 0.5),
                     0.0,
                 );
-                m.ground.on_ground = true;
+                m.base.flags.insert(BaseFlags::ON_GROUND);
                 m.extra.raider = Some(Box::default());
                 let s = state_mut(&mut m);
                 s.active_raid = true;

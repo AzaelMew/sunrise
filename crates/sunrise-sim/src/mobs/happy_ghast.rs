@@ -9,7 +9,10 @@ use super::{
     goals::{Cx, Float, Goal, LOOK, MOVE, goal_clone},
     nav::NavKind,
 };
-use crate::store::{base::EntityBase, entity_store::SyncBits};
+use crate::store::{
+    base::{BaseFlags, EntityBase},
+    entity_store::SyncBits,
+};
 use sunrise_core::{
     geometry::{
         Aabb, Vec3,
@@ -25,6 +28,9 @@ const HARNESSES: &str = "minecraft:harnesses";
 // `ai.home` the restriction, `counter`
 // the end tick of the follow-an-adult range pick.
 // `scratch[1]` is `leashHolderTime` on the server and `IS_LEASH_HOLDER` (1 or 0) on a client.
+
+/// `scratch[2]` is 1 while a positive still-timeout edge waits for its exact pose to reach the trackers.
+const STILL_EDGE: usize = 2;
 /// `HappyGhast.notifyLeashHolder` for a leashed mob that supports a quad lead.
 pub fn notify_leash_holder(m: &mut Mob) {
     if m.species() == super::Species::HappyGhast {
@@ -228,7 +234,10 @@ fn can_reach(m: &Mob, base: &EntityBase, w: &MobWorld, travel: Vec3) -> bool {
             }
         }
     }
-    let (water, lava) = (m.fluids.in_water, m.fluids.in_lava);
+    let (water, lava) = (
+        base.flags.contains(BaseFlags::IN_WATER),
+        base.flags.contains(BaseFlags::IN_LAVA),
+    );
     let start = base.position();
     let end = start.add_vector(travel);
     sunrise_core::geometry::sweep_intersected_blocks(start, end, dest, 1 << 22, |p, _| {
@@ -327,22 +336,34 @@ pub fn look_control(m: &mut Mob, base: &mut EntityBase) {
         m.body_yaw = base.yaw;
     }
 }
+/// `HappyGhast.setServerStillTimeout`, the one writer of the still timeout: its positive edge latches the exact pose for [`take_still_edge`] before the timeout changes.
+pub fn set_still_timeout(m: &mut Mob, synced: &mut MobSyncedWork, timeout: i32) {
+    let was_still = on_still_timeout(m);
+    if m.extra.counter <= 0 && timeout > 0 {
+        m.extra.scratch[STILL_EDGE] = 1;
+    }
+    m.extra.counter = timeout;
+    if on_still_timeout(m) != was_still {
+        synced.request_sync(SyncBits::NEEDS);
+    }
+}
+/// Takes a latched positive still-timeout edge: whether its `ClientboundEntityPositionSyncPacket` is still owed to the trackers.
+pub fn take_still_edge(m: &mut Mob) -> bool {
+    m.species() == super::Species::HappyGhast
+        && std::mem::take(&mut m.extra.scratch[STILL_EDGE]) != 0
+}
 /// `HappyGhast.tick`'s still timeout: it runs out (after the first three
 /// seconds) unless a player stands on top (`scanPlayerAboveGhast`).
 pub fn still_tick(m: &mut Mob, base: &EntityBase, synced: &mut MobSyncedWork, w: &MobWorld) {
-    let was_still = on_still_timeout(m);
     if m.is_baby() {
-        m.extra.counter = 0;
-    } else {
-        if m.extra.counter > 0 && base.tick_count > 60 {
-            m.extra.counter -= 1;
-        }
-        if player_above(m, base, w) {
-            m.extra.counter = 10;
-        }
+        set_still_timeout(m, synced, 0);
+        return;
     }
-    if on_still_timeout(m) != was_still {
-        synced.request_sync(SyncBits::NEEDS);
+    if m.extra.counter > 0 && base.tick_count > 60 {
+        set_still_timeout(m, synced, m.extra.counter - 1);
+    }
+    if player_above(m, base, w) {
+        set_still_timeout(m, synced, 10);
     }
 }
 /// `scanPlayerAboveGhast`: a player (not one riding a happy ghast) within
@@ -1021,5 +1042,38 @@ mod cloud_heal_tests {
             return;
         }
         assert_eq!(seen, Some(5.0), "rain over a wet biome: the fast heal");
+    }
+}
+
+#[cfg(test)]
+mod still_edge_tests {
+    use super::*;
+    use crate::mobs::Species;
+
+    fn adult() -> (Mob, MobSyncedWork) {
+        let mut t = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        t.species = Species::HappyGhast;
+        let m = Mob::new(std::sync::Arc::new(t), 0.0);
+        let synced = MobSyncedWork::for_mob(&m, None);
+        (m, synced)
+    }
+
+    /// `setServerStillTimeout` owes the trackers an exact pose only on its `<= 0` to `> 0` edge, once.
+    #[test]
+    fn only_the_positive_still_timeout_edge_owes_a_position_sync() {
+        let (mut m, mut synced) = adult();
+        set_still_timeout(&mut m, &mut synced, 10);
+        assert!(take_still_edge(&mut m));
+        assert!(!take_still_edge(&mut m), "taken once");
+        set_still_timeout(&mut m, &mut synced, 9);
+        set_still_timeout(&mut m, &mut synced, 10);
+        assert!(!take_still_edge(&mut m), "a refresh while still is no edge");
+        set_still_timeout(&mut m, &mut synced, 0);
+        assert!(!take_still_edge(&mut m), "running out is no edge");
+        set_still_timeout(&mut m, &mut synced, 10);
+        assert!(
+            take_still_edge(&mut m),
+            "the dismount's 0 -> 10 is an edge again"
+        );
     }
 }

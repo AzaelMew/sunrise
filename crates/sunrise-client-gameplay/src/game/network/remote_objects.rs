@@ -1083,16 +1083,25 @@ impl ClientGame<'_> {
         }
     }
 
-    /// One interpolation tick: `step` and `turn` ease a pose toward the last sent one; `lerp_cart` moves a `NewMinecartBehavior` cart (true when it did).
+    /// One interpolation tick of the objects `ticks` lets tick (`TickRateManager.isEntityFrozen`): `step` and `turn` ease a pose toward the last sent one; `lerp_cart` moves a `NewMinecartBehavior` cart (true when it did).
     pub fn tick_remote_objects(
         &mut self,
         lp: &mut crate::game::ClientTurn,
         mut step: impl FnMut(u32, Vec3) -> Vec3,
         mut turn: impl FnMut(u32, f32) -> f32,
         mut lerp_cart: impl FnMut(EntityKey, &mut super::minecarts::Minecart) -> bool,
+        ticks: impl Fn(EntityKey) -> bool + Copy,
     ) {
         let improved = self.minecart_improvements();
-        let carts: Vec<EntityKey> = lp.common.lv.bodies.carts.iter().map(|(k, _)| k).collect();
+        let carts: Vec<EntityKey> = lp
+            .common
+            .lv
+            .bodies
+            .carts
+            .iter()
+            .map(|(k, _)| k)
+            .filter(|&k| ticks(k))
+            .collect();
         for key in carts {
             let Some(id) = self.client.replicas.wire_of_key(key).map(EntityId::get) else {
                 continue;
@@ -1179,7 +1188,15 @@ impl ClientGame<'_> {
             }
         }
         let driven = self.driven_boat_key();
-        let boats: Vec<EntityKey> = lp.common.lv.bodies.boats.iter().map(|(k, _)| k).collect();
+        let boats: Vec<EntityKey> = lp
+            .common
+            .lv
+            .bodies
+            .boats
+            .iter()
+            .map(|(k, _)| k)
+            .filter(|&k| ticks(k))
+            .collect();
         for key in boats {
             if Some(key) == driven {
                 continue;
@@ -1202,13 +1219,17 @@ impl ClientGame<'_> {
             }
         }
         // `Entity.tickCount` on the client: the lived ticks a painting's and an item frame's renderers read as the age.
-        for (_, painting) in lp.common.lv.bodies.paintings.iter_mut() {
-            painting.ticks = painting.ticks.saturating_add(1);
+        for (key, painting) in lp.common.lv.bodies.paintings.iter_mut() {
+            if ticks(key) {
+                painting.ticks = painting.ticks.saturating_add(1);
+            }
         }
-        for (_, frame) in lp.common.lv.bodies.item_frames.iter_mut() {
-            frame.ticks = frame.ticks.saturating_add(1);
+        for (key, frame) in lp.common.lv.bodies.item_frames.iter_mut() {
+            if ticks(key) {
+                frame.ticks = frame.ticks.saturating_add(1);
+            }
         }
-        self.tick_remote_boat_bubbles(lp);
+        self.tick_remote_boat_bubbles(lp, ticks);
     }
 
     /// The boats, minecarts, armor stands, item frames and paintings in the level, for `status`.
@@ -1489,7 +1510,7 @@ mod tests {
                 // Capture what the level is asked for, ahead of the camera-distance limiter.
                 game.client.particles.0.requested = Some(Vec::new());
                 let mut smoke = || {
-                    game.tick_remote_objects(lp, |_, p| p, |_, yaw| yaw, |_, _| false);
+                    game.tick_remote_objects(lp, |_, p| p, |_, yaw| yaw, |_, _| false, |_| true);
                     let asked = game
                         .client
                         .particles

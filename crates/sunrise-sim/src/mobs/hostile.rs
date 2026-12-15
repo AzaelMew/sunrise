@@ -7,7 +7,7 @@ use super::{
         LookAtPlayer, MOVE, MeleeAttack, NearestTarget, RandomLookAround, Stroll, goal_clone,
     },
 };
-use crate::store::base::{EntityBase, RemovalReason};
+use crate::store::base::{BaseFlags, EntityBase, RemovalReason};
 use sunrise_core::random::RandomSource;
 
 #[cfg(test)]
@@ -432,7 +432,7 @@ pub fn creeper_tick(
             mob: base.id.get(),
             charged: m.extra.charged,
             name,
-            in_water: m.fluids.in_water,
+            in_water: base.flags.contains(BaseFlags::IN_WATER),
             kind: m.kind.id.clone(),
         });
         events.push(MobEvent::Explode(at, radius, m.species(), synced.silent()));

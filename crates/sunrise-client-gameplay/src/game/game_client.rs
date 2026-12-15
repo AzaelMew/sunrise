@@ -1,4 +1,6 @@
+use crate::game::client_side::entity_culling::living_render_edge;
 use crate::game::client_side::key_codes::{glfw_button, glfw_modifiers};
+use crate::game::client_side::minecarts_client::CART_EDGE;
 use crate::game::client_side::replica_effects::{
     VisualState, avatar_offset, display_fire_animation, sampled_once, shadow_offset, shadow_style,
 };
@@ -780,29 +782,29 @@ impl crate::game::ClientGame<'_> {
         let at = old.pos.lerp(base.position(), alpha);
         Some(Vec3::new(p[0] - at.x, p[1] - at.y, p[2] - at.z))
     }
-    /// `EntityRenderer.getRenderOffset` of a mob this frame: sampled on first use, then shared by its model, shadow and flames.
+    /// `EntityRenderer.getRenderOffset` plus the riding cart's `passengerOffset` of a mob this frame: sampled on first use, then shared by its model, layers, shadow and flames.
     pub(in crate::game) fn mob_render_offset(
         &self,
         m: &sunrise_sim::mobs::Mob,
         base: &sunrise_sim::store::base::EntityBase,
         alpha: f32,
     ) -> glam::DVec3 {
-        sampled_once(
-            &mut self.client.mob_offsets.borrow_mut(),
-            base.key(),
-            || sunrise_client::mobs::render::sample_render_offset(m, base, alpha),
-        )
+        let key = base.key();
+        sampled_once(&mut self.client.mob_offsets.borrow_mut(), key, || {
+            let carts = self.renderer_offset(key, f64::from(alpha));
+            sunrise_client::mobs::render::sample_render_offset(m, base, alpha)
+                + glam::DVec3::new(carts.x, carts.y, carts.z)
+        })
     }
-    /// A mob's renderer offset beyond the avatar crouch: its frame's sampled offset plus the cart offsets of [`Self::renderer_offset`].
-    fn mob_offset(
+    /// [`Self::mob_render_offset`] as a world vector, for the shadow and flame submissions.
+    pub(in crate::game) fn mob_offset(
         &self,
-        key: EntityKey,
         m: &sunrise_sim::mobs::Mob,
         base: &sunrise_sim::store::base::EntityBase,
         alpha: f64,
     ) -> Vec3 {
         let own = self.mob_render_offset(m, base, alpha as f32);
-        Vec3::new(own.x, own.y, own.z).add_vector(self.renderer_offset(key, alpha))
+        Vec3::new(own.x, own.y, own.z)
     }
     /// `EntityRenderer.getRenderOffset` shared by every kind: a cart's own lerp offset plus the vehicle cart's for a passenger.
     pub(in crate::game::client_side) fn renderer_offset(&self, key: EntityKey, alpha: f64) -> Vec3 {
@@ -891,6 +893,8 @@ impl crate::game::ClientGame<'_> {
         let fire_view = billboard_frustum.as_ref().filter(|_| {
             self.client.pack_ids.is_none() && self.client.native_shaders.picked.is_empty()
         });
+        // Entity.shouldRenderAtSqrDistance: a body its model would skip submits no flames or shadow either.
+        let view_scale = self.view_scale();
         let fire_visible = |position, width, height| {
             fire_view.is_none_or(|view| {
                 sunrise_client::fire_render::in_view(view, camera, position, width, height)
@@ -1156,11 +1160,20 @@ impl crate::game::ClientGame<'_> {
             }
             let state =
                 VisualState::mob(base, old, m, synced, None, self.tracked_entity_on_fire(id));
-            if display_fire_animation(base.kind, &state) && !base.is_removed() {
+            if display_fire_animation(base.kind, &state)
+                && !base.is_removed()
+                && self.within_render_distance(
+                    id,
+                    base.position(),
+                    living_render_edge(m),
+                    view_scale,
+                    camera,
+                )
+            {
                 let at = state.at(alpha);
                 let flame = at
                     .add_vector(state.render_offset)
-                    .add_vector(self.mob_offset(key, m, base, alpha));
+                    .add_vector(self.mob_offset(m, base, alpha));
                 if !fire_visible([flame.x, flame.y, flame.z], m.width(), m.height()) {
                     continue;
                 }
@@ -1257,7 +1270,16 @@ impl crate::game::ClientGame<'_> {
                     .map_or(0, |c| c.fire_ticks),
                 ..VisualState::object(base, old, self.tracked_entity_on_fire(id))
             };
-            if !display_fire_animation(base.kind, &state) {
+            if !display_fire_animation(base.kind, &state)
+                || (family == Family::Cart
+                    && !self.within_render_distance(
+                        id,
+                        base.position(),
+                        CART_EDGE,
+                        view_scale,
+                        camera,
+                    ))
+            {
                 continue;
             }
             let at = state.at(alpha);
@@ -1381,12 +1403,21 @@ impl crate::game::ClientGame<'_> {
                 let Some(visual) = models.get(&m.kind.id) else {
                     continue;
                 };
+                if !self.within_render_distance(
+                    base.id.get(),
+                    base.position(),
+                    living_render_edge(m),
+                    view_scale,
+                    camera,
+                ) {
+                    continue;
+                }
                 let state = VisualState::mob(base, old, m, synced, visual.shadow, false);
                 if let Some(style) = shadow_style(base.kind, &state) {
                     let state = VisualState {
                         render_offset: state
                             .render_offset
-                            .add_vector(self.mob_offset(key, m, base, alpha)),
+                            .add_vector(self.mob_offset(m, base, alpha)),
                         ..state
                     };
                     let offset = shadow_offset(base.kind, &state);
@@ -1395,10 +1426,10 @@ impl crate::game::ClientGame<'_> {
             }
             for occupant in self.client.replica_store.view().tick_list().iter_live() {
                 let key = occupant.0;
-                match self.client.replicas.column_of(key) {
-                    Some(ReplicaColumn::Body(family)) if family != Family::Mob => {}
+                let family = match self.client.replicas.column_of(key) {
+                    Some(ReplicaColumn::Body(family)) if family != Family::Mob => family,
                     _ => continue,
-                }
+                };
                 let (Some(base), Some(old)) = (
                     self.client.replica_store.base(key),
                     self.client.replicas.old_living(key),
@@ -1406,6 +1437,17 @@ impl crate::game::ClientGame<'_> {
                     continue;
                 };
                 if self.hides_as_camera(lp, base.id.get()) {
+                    continue;
+                }
+                if family == Family::Cart
+                    && !self.within_render_distance(
+                        base.id.get(),
+                        base.position(),
+                        CART_EDGE,
+                        view_scale,
+                        camera,
+                    )
+                {
                     continue;
                 }
                 let state = VisualState::object(base, old, false);

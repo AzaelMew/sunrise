@@ -1201,7 +1201,11 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// `AbstractBoat.tick`: bubble columns, wobble and oars for every boat on this client.
-    pub(in crate::game) fn tick_remote_boat_bubbles(&mut self, lp: &mut crate::game::ClientTurn) {
+    pub(in crate::game) fn tick_remote_boat_bubbles(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        ticks: impl Fn(EntityKey) -> bool,
+    ) {
         let keys: Vec<EntityKey> = lp
             .common
             .lv
@@ -1209,6 +1213,7 @@ impl crate::game::ClientGame<'_> {
             .boats
             .iter()
             .map(|(key, _)| key)
+            .filter(|&key| ticks(key))
             .collect();
         for key in keys {
             let driven = self.controls_vehicle(key);
@@ -1350,6 +1355,12 @@ impl crate::game::ClientGame<'_> {
             head_yaw: mob.head_yaw,
             body_yaw: mob.body_yaw,
         };
+        let old = old_pose.map_or(started, |(pos, yaw, pitch)| OldLiving {
+            pos,
+            yaw,
+            pitch,
+            ..started
+        });
         let mut lent = match sunrise_sim::health::LentLevel::take(&mut lp.common.lv.world) {
             Ok(lent) => lent,
             Err(refusal) => {
@@ -1371,6 +1382,7 @@ impl crate::game::ClientGame<'_> {
             let mut level = self.predicting_damage_level(lp, &mut lent, &hooks);
             let _ = mob.drive_tick(
                 tick_old.pos,
+                old,
                 &mut base,
                 &mut synced,
                 &world,
@@ -1381,12 +1393,6 @@ impl crate::game::ClientGame<'_> {
         if let Err(refusal) = lent.give_back(&mut lp.common.lv.world) {
             log::error!("Sunrise: driven mount could not settle the level random: {refusal:?}");
         }
-        let old = old_pose.map_or(started, |(pos, yaw, pitch)| OldLiving {
-            pos,
-            yaw,
-            pitch,
-            ..started
-        });
         let on_ground = mob.ground.on_ground;
         let head_yaw = mob.head_yaw;
         let mut slots = self.client.replica_store.edit();

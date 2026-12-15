@@ -154,7 +154,7 @@ fn displaced_elders(xs: &[f64]) -> Option<Vec<(bool, Option<[i32; 3]>)>> {
         for &x in xs {
             let mut m = TestMob::new(1, kind.clone(), Vec3::new(0.5, 62.0, 0.5), 0.0);
             register(&mut m);
-            m.fluids.in_water = true;
+            m.base.flags.insert(crate::store::base::BaseFlags::IN_WATER);
             let mut test_level = crate::health::TestLevel::new(0);
             let mut events = Vec::new();
             elder_server_ai_step(

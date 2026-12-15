@@ -27,6 +27,24 @@ use sunrise_sim::{
     raid::{self, Action, BarName, RaidLevel, RaidPlayer, RaiderInfo, RaiderType, Raids, Spawn},
 };
 
+/// `Raid.joinRaid` on a raider not yet admitted: its raid, wave and `setOnGround(true)`, so the first save and network image carry them.
+pub(in crate::game::server_side) fn join_raid_before_admission(
+    mob: &mut crate::game::server_side::natural_spawning::NewMob,
+    raid_id: i32,
+    wave: i32,
+) {
+    let s = raider::state_mut(&mut mob.mob);
+    s.raid_id = Some(raid_id);
+    s.wave = wave;
+    s.can_join_raid = true;
+    s.ticks_outside_raid = 0;
+    s.active_raid = true;
+    s.registered = true;
+    mob.base
+        .flags
+        .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
+}
+
 /// Per-level raid state exchanged on level swap (`ServerLevel.getRaids`).
 #[derive(Default)]
 pub struct RaidLevelState {
@@ -1072,8 +1090,7 @@ impl crate::game::ServerGame<'_> {
         }
         self.native_raid_spawn_wave(lp, raid_id, pos, wave, spawns.len());
     }
-    /// `Raid.joinRaid` for a new raider: placed at the block's centre one
-    /// above, finalized for an event, its raid buffs applied.
+    /// `Raid.joinRaid` for a new raider: placed at the block's centre one above, finalized for an event, joined and grounded before admission, its raid buffs applied.
     pub(in crate::game::server_side) fn spawn_raider(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -1089,22 +1106,14 @@ impl crate::game::ServerGame<'_> {
             f64::from(pos[1]) + 1.0,
             f64::from(pos[2]) + 0.5,
         ];
-        let id = self.spawn_event_mob(lp, kind.entity(), at, leader, raider::Reason::Event)?;
-        let m = self.mob_object_mut(lp, id)?;
-        let s = raider::state_mut(m);
-        s.raid_id = Some(raid_id);
-        s.wave = wave;
-        s.can_join_raid = true;
-        s.ticks_outside_raid = 0;
-        s.active_raid = true;
-        s.registered = true;
-        m.ground.on_ground = true;
+        let mut mob =
+            self.create_event_mob(lp, kind.entity(), at, leader, raider::Reason::Event)?;
+        join_raid_before_admission(&mut mob, raid_id, wave);
+        let id = self.insert_spawned_mob(lp, mob)?;
         self.apply_raid_buffs(lp, id, kind, wave, odds);
         Some(id)
     }
-    /// `EntityType.create` then `finalizeSpawn` for a patrol or a raid: the
-    /// mob keeps the default rotation; a leader is set before finalizing so
-    /// it wears the banner.
+    /// `EntityType.create` then `finalizeSpawn` for a patrol or a raid, then admission.
     pub(in crate::game::server_side) fn spawn_event_mob(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -1113,6 +1122,18 @@ impl crate::game::ServerGame<'_> {
         leader: bool,
         reason: raider::Reason,
     ) -> Option<u32> {
+        let mob = self.create_event_mob(lp, kind, at, leader, reason)?;
+        self.insert_spawned_mob(lp, mob)
+    }
+    /// `EntityType.create` then `finalizeSpawn` for a patrol or a raid, not yet admitted: default rotation, and a leader set before finalizing wears the banner.
+    pub(in crate::game::server_side) fn create_event_mob(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        kind: &str,
+        at: [f64; 3],
+        leader: bool,
+        reason: raider::Reason,
+    ) -> Option<crate::game::server_side::natural_spawning::NewMob> {
         let mut mob = self.create_mob_reason(
             lp,
             kind,
@@ -1137,7 +1158,7 @@ impl crate::game::ServerGame<'_> {
         if !self.finalize_with(lp, &mut mob, spawn_reason, None) {
             return self.discard_unjoined_mob(lp, id);
         }
-        self.insert_spawned_mob(lp, mob)
+        Some(mob)
     }
 
     /// Per-tick raid bookkeeping of every raider (and the ravagers they
@@ -2000,3 +2021,6 @@ use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2 as _;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1 as _;
+
+#[cfg(test)]
+mod join_tests;

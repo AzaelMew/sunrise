@@ -8,6 +8,7 @@ use super::{
         goal_clone, reduced,
     },
 };
+use crate::store::base::BaseFlags;
 use crate::store::synced::types::SlotComponent;
 use sunrise_core::{
     geometry::{Vec3, trig},
@@ -346,7 +347,7 @@ pub fn server_ai_step(
         set_evil(m, synced);
     }
     // RabbitMoveControl.setWantedPosition applies the water override before landing checks.
-    if m.fluids.in_water && m.ai.mov.speed_modifier > 0.0 {
+    if base.flags.contains(BaseFlags::IN_WATER) && m.ai.mov.speed_modifier > 0.0 {
         m.ai.mov.speed_modifier = 1.5;
     }
     if m.extra.ints[MOVE_DELAY] > 0 {
@@ -357,7 +358,7 @@ pub fn server_ai_step(
         m.extra.more_carrot_ticks =
             (m.extra.more_carrot_ticks - m.random.next_int_bound(3).unwrap_or(0)).max(0);
     }
-    if m.ground.on_ground {
+    if base.flags.contains(BaseFlags::ON_GROUND) {
         if !m.extra.flag {
             m.ai.jumping = false;
             m.extra.ints[MOVE_DELAY] = if m.ai.mov.speed_modifier < 2.2 { 10 } else { 3 };
@@ -383,27 +384,27 @@ pub fn server_ai_step(
             start_jumping(m, base, synced.read());
         }
     }
-    m.extra.flag = m.ground.on_ground;
+    m.extra.flag = base.flags.contains(BaseFlags::ON_GROUND);
 }
 
 /// RabbitMoveControl.tick: wait on the ground and restore the last wanted speed in flight.
 pub fn move_control(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>, w: &MobWorld) {
-    prepare_move(m);
+    prepare_move(m, base);
     m.ground_move_tick(base, w, m.movement_speed(synced));
 }
-fn prepare_move(m: &mut Mob) {
+fn prepare_move(m: &mut Mob, base: &EntityBase) {
     if m.ai.mov.speed_modifier > 0.0 {
-        m.extra.vector[0] = if m.fluids.in_water {
+        m.extra.vector[0] = if base.flags.contains(BaseFlags::IN_WATER) {
             1.5
         } else {
             m.ai.mov.speed_modifier
         };
     }
-    if m.ground.on_ground && !m.ai.jumping && !m.ai.jump {
+    if base.flags.contains(BaseFlags::ON_GROUND) && !m.ai.jumping && !m.ai.jump {
         m.ai.mov.speed_modifier = 0.0;
         m.set_speed(0.0);
     } else if m.ai.mov.has_wanted() || m.ai.mov.operation == Operation::Jumping {
-        m.ai.mov.speed_modifier = if m.fluids.in_water {
+        m.ai.mov.speed_modifier = if base.flags.contains(BaseFlags::IN_WATER) {
             1.5
         } else {
             m.extra.vector[0]
@@ -607,7 +608,7 @@ mod tests {
     #[test]
     fn landing_waits_then_real_hop_clock_moves_the_model() {
         let mut m = rabbit();
-        m.ground.on_ground = true;
+        m.base.flags.insert(BaseFlags::ON_GROUND);
         m.ai.mov.set_wanted(0.0, 0.0, 5.0, 0.6);
         server_ai_step(&mut m.mob, &mut m.base, &mut m.synced, None);
         assert_eq!(m.extra.ints[MOVE_DELAY], 10);
@@ -660,7 +661,7 @@ mod tests {
     #[test]
     fn panic_and_explicit_requests_use_their_own_hop_timing() {
         let mut m = rabbit();
-        m.ground.on_ground = true;
+        m.base.flags.insert(BaseFlags::ON_GROUND);
         m.ai.mov.set_wanted(0.0, 0.0, 5.0, 2.2);
         server_ai_step(&mut m.mob, &mut m.base, &mut m.synced, None);
         assert_eq!(m.extra.ints[MOVE_DELAY], 3);
@@ -692,7 +693,7 @@ mod tests {
     #[test]
     fn deep_water_jump_requests_do_not_start_a_client_hop() {
         let mut m = rabbit();
-        m.fluids.in_water = true;
+        m.base.flags.insert(BaseFlags::IN_WATER);
         m.fluids.water = 1.0;
         m.ai.jump = true;
         jump_control(&mut m.mob, &m.base, m.synced.read());
@@ -717,16 +718,16 @@ mod tests {
     #[test]
     fn grounded_movement_waits_and_water_uses_its_hop_speed() {
         let mut m = rabbit();
-        m.ground.on_ground = true;
+        m.base.flags.insert(BaseFlags::ON_GROUND);
         m.ai.mov.set_wanted(0.0, 0.0, 5.0, 0.6);
-        prepare_move(&mut m);
+        prepare_move(&mut m.mob, &m.base);
         assert_eq!(m.ai.mov.speed_modifier, 0.0);
         assert_eq!(m.ai.zza, 0.0);
         m.ai.jumping = true;
-        prepare_move(&mut m);
+        prepare_move(&mut m.mob, &m.base);
         assert_eq!(m.ai.mov.speed_modifier, 0.6);
-        m.fluids.in_water = true;
-        prepare_move(&mut m);
+        m.base.flags.insert(BaseFlags::IN_WATER);
+        prepare_move(&mut m.mob, &m.base);
         assert_eq!(m.ai.mov.speed_modifier, 1.5);
         assert_eq!(m.extra.vector[0], 1.5);
         assert!(m.ai.nav.can_float);

@@ -1,9 +1,9 @@
 use super::RidingLookup;
 use crate::lan::player_record::PlayerBody;
-use crate::lan::track::{DataEntry, General, PairingInputs, TrackKey};
+use crate::lan::track::{ConnIncarnation, DataEntry, General, PairingInputs, TrackKey, ViewerCaps};
 use crate::store::{entity_store::SyncBits, key::EntityKey};
 use mod_api::EntityTypeKey;
-use sunrise_protocol::packets::play::{AttributeSnapshot, MinecartStep};
+use sunrise_protocol::packets::play::{AttributeSnapshot, MapItemData, MinecartStep};
 
 pub type RowKey = TrackKey<PlayerBody>;
 
@@ -55,7 +55,6 @@ pub struct TrackFacts {
     pub vertical_collision: bool,
     pub horizontal_collision: bool,
     pub precise: bool,
-    pub sync_when_precise: bool,
     pub stepped: bool,
     pub improved_cart: bool,
     pub fall_flying: bool,
@@ -82,6 +81,14 @@ pub struct DirtyBatch {
     pub attributes: Vec<AttributeSnapshot>,
 }
 
+/// One `MapItemSavedData.getUpdatePacket` an item frame's `sendChanges` sends one player of its level.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameMapPacket {
+    pub to: ConnIncarnation,
+    pub caps: ViewerCaps,
+    pub packet: MapItemData,
+}
+
 /// The live world a K9 pass reads and drains, by validated row key; a missing row is a lifecycle violation, never zeroed facts.
 pub trait TrackSource {
     /// The live store entity `k` resolves to now (directory occupant); None for players and non-store rows.
@@ -102,6 +109,8 @@ pub trait TrackSource {
     fn take_cart_steps(&mut self, k: RowKey, out: &mut Vec<MinecartStep>);
     /// Clears exactly `bits` of the row's sync requests.
     fn ack_sync(&mut self, k: RowKey, bits: SyncBits);
+    /// `ServerEntity.sendChanges` (SE:106-119) for item frame `k`: ticks its filled map for every player of the level and appends the update packets owed, in player order.
+    fn frame_map(&mut self, k: RowKey, out: &mut Vec<FrameMapPacket>);
     fn riding(&self) -> &dyn RidingLookup;
 }
 
@@ -137,7 +146,6 @@ mod fixture {
         pub vertical_collision: bool,
         pub horizontal_collision: bool,
         pub precise: bool,
-        pub sync_when_precise: bool,
         pub stepped: bool,
         pub fall_flying: bool,
         pub acceleration: Option<f64>,
@@ -160,6 +168,9 @@ mod fixture {
         pub drains: u32,
         pub cart_takes: u32,
         pub acked: SyncBits,
+        /// The map packets each `frame_map` of this row hands out.
+        pub frame_maps: Vec<FrameMapPacket>,
+        pub frame_map_calls: u32,
     }
 
     impl FixtureRow {
@@ -182,7 +193,6 @@ mod fixture {
                 vertical_collision: false,
                 horizontal_collision: false,
                 precise: false,
-                sync_when_precise: false,
                 stepped: false,
                 fall_flying: false,
                 acceleration: None,
@@ -204,6 +214,8 @@ mod fixture {
                 drains: 0,
                 cart_takes: 0,
                 acked: SyncBits::EMPTY,
+                frame_maps: Vec::new(),
+                frame_map_calls: 0,
             }
         }
 
@@ -342,7 +354,6 @@ mod fixture {
                 vertical_collision: r.vertical_collision,
                 horizontal_collision: r.horizontal_collision,
                 precise: r.precise,
-                sync_when_precise: r.sync_when_precise,
                 stepped: r.stepped,
                 improved_cart: r.cart_steps.is_some(),
                 fall_flying: r.fall_flying,
@@ -418,6 +429,12 @@ mod fixture {
             let r = self.row_mut(k);
             r.sync.remove(bits);
             r.acked |= bits;
+        }
+
+        fn frame_map(&mut self, k: RowKey, out: &mut Vec<FrameMapPacket>) {
+            let r = self.row_mut(k);
+            r.frame_map_calls += 1;
+            out.extend(r.frame_maps.iter().cloned());
         }
 
         fn riding(&self) -> &dyn RidingLookup {

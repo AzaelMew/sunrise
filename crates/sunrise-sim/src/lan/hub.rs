@@ -301,6 +301,9 @@ impl TrackSource for NoWorld<'_> {
     fn ack_sync(&mut self, k: RowKey, _bits: SyncBits) {
         no_world_row(k)
     }
+    fn frame_map(&mut self, k: RowKey, _out: &mut Vec<super::entity::FrameMapPacket>) {
+        no_world_row(k)
+    }
     fn riding(&self) -> &dyn RidingLookup {
         self.0
     }
@@ -495,7 +498,6 @@ impl<P: PlayerBodies + ?Sized> TrackSource for HubSource<'_, '_, P> {
             vertical_collision: false,
             horizontal_collision: false,
             precise: false,
-            sync_when_precise: false,
             stepped: false,
             improved_cart: false,
             fall_flying: motion.is_some_and(|m| m.fall_flying),
@@ -628,6 +630,13 @@ impl<P: PlayerBodies + ?Sized> TrackSource for HubSource<'_, '_, P> {
         }
     }
 
+    fn frame_map(&mut self, k: RowKey, out: &mut Vec<super::entity::FrameMapPacket>) {
+        match k {
+            TrackKey::Entity(_) => self.world_mut().frame_map(k, out),
+            TrackKey::Player(_) => unreachable!("player row {} is no item frame", k.id()),
+        }
+    }
+
     fn riding(&self) -> &dyn RidingLookup {
         self
     }
@@ -721,14 +730,6 @@ pub enum HostEvent {
     Warn(String),
     /// A server log error (LOGGER.error).
     Error(String),
-}
-
-/// One `MapItemSavedData.tickCarriedBy` an item frame's `ServerEntity.sendChanges` owes a player of its level.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FrameMapTick {
-    pub level: HubLevelId,
-    pub frame: u32,
-    pub conn: u32,
 }
 
 /// The criteria `CriteriaTriggers.TICK` granted one player.
@@ -856,8 +857,6 @@ pub struct Hub {
     pub attachment_codec_context: sunrise_mod_runtime::attachments::SharedCodecContext,
     /// Criteria `CriteriaTriggers.TICK` granted to players, for the game to tell the mods.
     pub native_advancement_grants: Vec<TickGrants>,
-    /// Framed-map ticks of the levels' last scheduled passes, frame by frame then player by player, for the game to run before the players' `doTick`.
-    pub frame_map_ticks: Vec<FrameMapTick>,
     pub native_reload_pending: bool,
     /// Whether any native mod is loaded: `Input` and `Sneak` events only exist for them, so
     /// the hub queues none otherwise. The game sets it before each poll.
@@ -1583,7 +1582,6 @@ impl Hub {
             sync_attachments: false,
             attachment_codec_context: sunrise_mod_runtime::attachments::SharedCodecContext::empty(),
             native_advancement_grants: Vec::new(),
-            frame_map_ticks: Vec::new(),
             native_reload_pending: false,
             mods_loaded: false,
             hidden: Default::default(),
@@ -3848,9 +3846,6 @@ impl Hub {
         }
         drop(viewers);
         drop(player_attachments);
-        if phase.sends_changes() {
-            self.queue_frame_map_ticks(lvl);
-        }
         self.track_riders = riders;
         self.track_viewer_conns = viewer_meta;
         let send_span = crate::spans::guard("lan_track_send");
@@ -3864,21 +3859,6 @@ impl Hub {
         self.settle_guest_tracks(&tracks, store, players);
         self.track_guests = tracks;
         self.drain_retired_k9(order);
-    }
-
-    /// Replaces `lvl`'s queued framed-map ticks with its pass's frames, each for every guest placed in the level (`level.players()`).
-    fn queue_frame_map_ticks(&mut self, lvl: HubLevelId) {
-        self.frame_map_ticks.retain(|t| t.level != lvl);
-        let dimension = self.row(lvl).key.id();
-        for &frame in self.levels[lvl].entities.frame_map_ticks() {
-            for g in self.guests.iter().filter(|g| g.placed_in(dimension)) {
-                self.frame_map_ticks.push(FrameMapTick {
-                    level: lvl,
-                    frame,
-                    conn: g.conn,
-                });
-            }
-        }
     }
 
     /// The viewers of `dimension`'s tracker in guest order (its guests, and its remote viewers when `viewing`), and one empty output per guest in it.
@@ -9139,6 +9119,9 @@ pub(super) mod tests {
         }
         fn ack_sync(&mut self, k: RowKey, bits: SyncBits) {
             self.fx.ack_sync(k, bits)
+        }
+        fn frame_map(&mut self, k: RowKey, out: &mut Vec<crate::lan::entity::FrameMapPacket>) {
+            self.fx.frame_map(k, out)
         }
         fn riding(&self) -> &dyn RidingLookup {
             self.fx.riding()

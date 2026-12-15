@@ -11,7 +11,7 @@ use super::{
     },
 };
 use crate::items::BlockTagFlags;
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::f32::consts::PI;
 use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
 use sunrise_core::{
@@ -372,7 +372,9 @@ impl Goal for SitWhenOrdered {
         if !m.extra.sitting && !m.extra.tame {
             return false;
         }
-        if m.fluids.in_water || !m.ground.on_ground {
+        if cx.base.flags.contains(BaseFlags::IN_WATER)
+            || !cx.base.flags.contains(BaseFlags::ON_GROUND)
+        {
             return false;
         }
         match owner_distance_sqr(m, cx.base, cx.w) {
@@ -927,7 +929,7 @@ pub fn ai_step(
     }
     interest_tick(m);
     // isWet (extra.flag2), isShaking (counter2 > 0).
-    let wet = m.fluids.in_water || super::ai::in_rain(m, base, w);
+    let wet = base.flags.contains(BaseFlags::IN_WATER) || super::ai::in_rain(m, base, w);
     server_shake(m, base, wet, events);
 }
 /// A server's wolf: `Wolf.aiStep` starts shaking a wet wolf that stands on
@@ -935,7 +937,11 @@ pub fn ai_step(
 /// then `Wolf.tick` runs the shake (`shake_tick`). `wet` is
 /// `isInWaterOrRain`.
 pub(crate) fn server_shake(m: &mut Mob, base: &EntityBase, wet: bool, events: &mut Vec<MobEvent>) {
-    if m.extra.flag2 && m.extra.counter2 == 0 && m.ai.nav.is_done() && m.ground.on_ground {
+    if m.extra.flag2
+        && m.extra.counter2 == 0
+        && m.ai.nav.is_done()
+        && base.flags.contains(BaseFlags::ON_GROUND)
+    {
         start_shaking(m);
         broadcast(base, events, 8);
     }
@@ -2388,7 +2394,7 @@ mod tests {
         k.width = 0.6;
         k.height = 0.85;
         let mut m = crate::mobs::TestMob::new(1, kind, Vec3::ZERO, 0.0);
-        m.ground.on_ground = true;
+        m.base.flags.insert(BaseFlags::ON_GROUND);
         m
     }
     /// `Wolf.die`: the wet flag, the shake counter and both shake animations
@@ -3241,7 +3247,7 @@ mod tamable_panic_tests {
                 } = &mut t;
                 setup(m);
                 m.random.set_seed(99);
-                m.ground.on_ground = true;
+                base.flags.insert(BaseFlags::ON_GROUND);
                 m.last_damage = Some((Damage::of(damage), i64::from(base.tick_count)));
                 let mut events = Vec::new();
                 let mut test_level = crate::health::TestLevel::new(0);
@@ -3345,7 +3351,7 @@ mod non_tame_tests {
         if !with_test_world(&land, |w, _| started = Some(tick(&mut m, w))) {
             return;
         }
-        turtle.fluids.in_water = true;
+        turtle.base.flags.insert(BaseFlags::IN_WATER);
         let water = [turtle.seen(
             &crate::mobs::EmptyRides,
             None,

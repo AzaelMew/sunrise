@@ -18,7 +18,7 @@ use super::{
 };
 use crate::health::DamageLevel;
 use crate::projectiles::{Projectile, ProjectileKind};
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use mod_api::SoundSource;
 use sunrise_core::{
     geometry::{Vec3, trig},
@@ -975,7 +975,7 @@ impl B {
                     return false;
                 }
                 let stuck = cx.w.rides.vehicle(cx.base.id.get()).is_some()
-                    || m.fluids.in_water
+                    || cx.base.flags.contains(BaseFlags::IN_WATER)
                     || m.has_effect("minecraft:levitation");
                 if !stuck {
                     return false;
@@ -996,8 +996,8 @@ impl B {
                 {
                     return false;
                 }
-                if !m.ground.on_ground
-                    || m.fluids.in_water
+                if !cx.base.flags.contains(BaseFlags::ON_GROUND)
+                    || cx.base.flags.contains(BaseFlags::IN_WATER)
                     || super::breeze::pose(m) != super::breeze::STANDING
                 {
                     return false;
@@ -1393,7 +1393,8 @@ fn shoot_tick(m: &mut Mob, cx: &mut Bx) {
 }
 /// `LongJump.canRun`.
 fn long_jump_can_run(m: &mut Mob, cx: &mut Bx) -> bool {
-    if !m.ground.on_ground && !m.fluids.in_water {
+    if !cx.base.flags.contains(BaseFlags::ON_GROUND) && !cx.base.flags.contains(BaseFlags::IN_WATER)
+    {
         return false;
     }
     if m.floats(cx.base) {
@@ -1455,7 +1456,7 @@ fn long_jump_can_run(m: &mut Mob, cx: &mut Bx) -> bool {
 }
 /// `LongJump.tick`.
 fn long_jump_tick(m: &mut Mob, cx: &mut Bx) {
-    let in_water = m.fluids.in_water;
+    let in_water = cx.base.flags.contains(BaseFlags::IN_WATER);
     if !in_water && mem(m).breeze_leaving_water.present() {
         mem(m).breeze_leaving_water.clear();
     }
@@ -1489,8 +1490,10 @@ fn long_jump_tick(m: &mut Mob, cx: &mut Bx) {
         cx.base.velocity = v;
         return;
     }
-    let landed_in_water = m.fluids.in_water && !mem(m).breeze_leaving_water.present();
-    if pose == super::breeze::LONG_JUMPING && (m.ground.on_ground || landed_in_water) {
+    let landed_in_water = in_water && !mem(m).breeze_leaving_water.present();
+    if pose == super::breeze::LONG_JUMPING
+        && (cx.base.flags.contains(BaseFlags::ON_GROUND) || landed_in_water)
+    {
         breeze_sound(cx, "entity.breeze.land", 1.0);
         super::breeze::set_pose(m, super::breeze::STANDING);
         let hurt = mem(m).hurt_by.present();

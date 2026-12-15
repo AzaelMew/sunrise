@@ -14,6 +14,7 @@ use super::{
         MeleeAttack, Panic, RandomLookAround, Stroll, Tempt, goal_clone, reduced,
     },
 };
+use crate::store::base::BaseFlags;
 use sunrise_core::{
     geometry::{
         Vec3,
@@ -211,8 +212,8 @@ fn sneeze(m: &mut Mob, on: bool) {
     }
 }
 /// `Panda.tryToSit`.
-pub fn try_to_sit(m: &mut Mob) {
-    if !m.fluids.in_water {
+pub fn try_to_sit(m: &mut Mob, base: &EntityBase) {
+    if !base.flags.contains(BaseFlags::IN_WATER) {
         m.ai.zza = 0.0;
         m.nav_stop();
         sit(m, true);
@@ -365,7 +366,11 @@ fn handle_roll(m: &mut Mob, base: &mut EntityBase, server: bool) {
             let [x, z] = st(m).roll_delta;
             base.velocity = Vec3::new(x, movement.y, z);
         } else {
-            let y = if m.ground.on_ground { 0.27 } else { movement.y };
+            let y = if base.flags.contains(BaseFlags::ON_GROUND) {
+                0.27
+            } else {
+                movement.y
+            };
             base.velocity = Vec3::new(0.0, y, 0.0);
         }
     }
@@ -483,7 +488,7 @@ pub fn tick(
 ) {
     let thundering = w.thundering;
     if is_worried(m) {
-        if thundering && !m.fluids.in_water {
+        if thundering && !base.flags.contains(BaseFlags::IN_WATER) {
             sit(m, true);
             eat(m, false);
         } else if !is_eating(m) {
@@ -859,8 +864,8 @@ impl Goal for PandaHurtBy {
 }
 
 /// What `PandaSitGoal` and `PandaLieOnBackGoal` ask each tick of their run.
-fn rest_goes_on(m: &mut Mob) -> bool {
-    if !m.fluids.in_water && (is_lazy(m) || rnd(m, reduced(600)) != 1) {
+fn rest_goes_on(m: &mut Mob, base: &EntityBase) -> bool {
+    if !base.flags.contains(BaseFlags::IN_WATER) && (is_lazy(m) || rnd(m, reduced(600)) != 1) {
         rnd(m, reduced(2000)) != 1
     } else {
         false
@@ -883,7 +888,7 @@ impl Goal for PandaSit {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         if self.cooldown > i64::from(cx.base.tick_count)
             || m.is_baby()
-            || m.fluids.in_water
+            || cx.base.flags.contains(BaseFlags::IN_WATER)
             || !acts(m, cx.w)
             || st(m).unhappy > 0
         {
@@ -892,13 +897,13 @@ impl Goal for PandaSit {
         m.extra.main_hand_id().is_some() || st(m).food_near
     }
     #[inline]
-    fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        rest_goes_on(m)
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        rest_goes_on(m, cx.base)
     }
     #[inline]
-    fn tick(&mut self, m: &mut Mob, _: &mut Cx) {
+    fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         if !is_sitting(m) && m.extra.main_hand_id().is_some() {
-            try_to_sit(m);
+            try_to_sit(m, cx.base);
         }
     }
     #[inline]
@@ -908,7 +913,7 @@ impl Goal for PandaSit {
                 m.nav_move_to_entity(cx.base, cx.synced.read(), cx.w, at, 0, f64::from(1.2_f32));
             }
         } else {
-            try_to_sit(m);
+            try_to_sit(m, cx.base);
         }
         self.cooldown = 0;
     }
@@ -953,8 +958,8 @@ impl Goal for PandaLieOnBack {
             && rnd(m, reduced(400)) == 1
     }
     #[inline]
-    fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        rest_goes_on(m)
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        rest_goes_on(m, cx.base)
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
@@ -1077,7 +1082,9 @@ impl Goal for PandaRoll {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if !((m.is_baby() || is_playful(m)) && m.ground.on_ground) || !acts(m, cx.w) {
+        if !((m.is_baby() || is_playful(m)) && cx.base.flags.contains(BaseFlags::ON_GROUND))
+            || !acts(m, cx.w)
+        {
             return false;
         }
         let angle = cx.base.yaw * DEG_TO_RAD;

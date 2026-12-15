@@ -1,5 +1,6 @@
 use super::*;
 use crate::mobs::MobTypes;
+use crate::mobs::turn::tests::Rig;
 use std::sync::Arc;
 
 #[test]
@@ -217,99 +218,111 @@ fn mob_effects_heal_harm_resist_absorb_and_slow_the_fall() {
     assert_eq!(pig.effective_gravity(&pig_base, pig_synced.read()), full);
 }
 
-#[test]
-fn invisibility_flag_updates_only_when_effects_change() {
-    let mut test_level = crate::health::TestLevel::new(0);
-    let level = &mut test_level.level();
+/// One server tick of `pig`'s effects on its stored slots, then `ServerEntity.sendChanges`'s `updateDataBeforeSync`.
+fn tick_then_sync(
+    rig: &mut Rig,
+    key: EntityKey,
+    pig: &mut Mob,
+    base: &mut EntityBase,
+    level: &mut DamageLevel<'_>,
+) {
+    let mut work = rig.lend(key);
+    tick_effects(
+        pig,
+        base,
+        &mut work,
+        crate::test_resources::server_loop_context(),
+        level,
+        None,
+    );
+    rig.write_back(key, pig, &work);
+    rig.before_sync(key, pig);
+}
+
+/// A manual `setInvisible`, published through the stored slots.
+fn set_invisible(rig: &mut Rig, key: EntityKey, pig: &Mob, on: bool) {
+    let mut work = rig.lend(key);
+    work.set_invisible(on);
+    rig.write_back(key, pig, &work);
+}
+
+/// A pig admitted into a test store with `effect` added through its lent slots.
+fn pig_with_effect(effect: &'static str, duration: i32) -> Option<(Rig, EntityKey, Mob)> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../.local/sunrise-client")
         .join(sunrise_core::VANILLA_VERSION);
     if !root.join("entity-types.json").exists() {
-        return;
+        return None;
     }
     let data = MobTypes::load(&root).unwrap();
     let kind = Arc::new(data.types.get("minecraft:pig").unwrap().clone());
     let mut pig = Mob::new(kind, 0.0);
+    let mut rig = Rig::new();
+    let key = rig.admit(&pig);
+    let mut work = rig.lend(key);
+    pig.add_effect(&mut work, effect, duration, 0);
+    rig.write_back(key, &pig, &work);
+    Some((rig, key, pig))
+}
+
+#[test]
+fn invisibility_flag_updates_only_when_effects_change() {
+    let mut test_level = crate::health::TestLevel::new(0);
+    let level = &mut test_level.level();
+    let Some((mut rig, key, mut pig)) = pig_with_effect("invisibility", 4) else {
+        return;
+    };
     let mut pig_base = crate::mobs::living::test_base(&pig, 1, Vec3::new(0.0, 4.0, 0.0));
-    let mut pig_synced = MobSyncedWork::for_mob(&pig, None);
-    pig.add_effect(&mut pig_synced, "invisibility", 4, 0);
-    tick_effects(
-        &mut pig,
-        &mut pig_base,
-        &mut pig_synced,
-        crate::test_resources::server_loop_context(),
-        level,
-        None,
+    assert!(!rig.invisible(key), "adding the effect waits for the sync");
+    tick_then_sync(&mut rig, key, &mut pig, &mut pig_base, level);
+    assert!(rig.invisible(key));
+    set_invisible(&mut rig, key, &pig, false);
+    tick_then_sync(&mut rig, key, &mut pig, &mut pig_base, level);
+    assert!(
+        !rig.invisible(key),
+        "a clean effect list keeps the manual flag"
     );
-    assert!(pig_synced.invisible());
-    pig_synced.set_invisible(false);
-    tick_effects(
-        &mut pig,
-        &mut pig_base,
-        &mut pig_synced,
-        crate::test_resources::server_loop_context(),
-        level,
-        None,
+    let mut work = rig.lend(key);
+    pig.add_effect(&mut work, "speed", 10, 0);
+    rig.write_back(key, &pig, &work);
+    tick_then_sync(&mut rig, key, &mut pig, &mut pig_base, level);
+    assert!(rig.invisible(key));
+    tick_then_sync(&mut rig, key, &mut pig, &mut pig_base, level);
+    assert!(
+        !rig.invisible(key),
+        "the expired invisibility clears the flag"
     );
-    assert!(!pig_synced.invisible());
-    pig.add_effect(&mut pig_synced, "speed", 10, 0);
-    tick_effects(
-        &mut pig,
-        &mut pig_base,
-        &mut pig_synced,
-        crate::test_resources::server_loop_context(),
-        level,
-        None,
-    );
-    assert!(pig_synced.invisible());
-    tick_effects(
-        &mut pig,
-        &mut pig_base,
-        &mut pig_synced,
-        crate::test_resources::server_loop_context(),
-        level,
-        None,
-    );
-    assert!(!pig_synced.invisible());
 }
 
 #[test]
 fn effect_refresh_every_600_ticks_resets_manual_visibility() {
     let mut test_level = crate::health::TestLevel::new(0);
     let level = &mut test_level.level();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/sunrise-client")
-        .join(sunrise_core::VANILLA_VERSION);
-    if !root.join("entity-types.json").exists() {
+    let Some((mut rig, key, mut pig)) = pig_with_effect("speed", 602) else {
         return;
-    }
-    let data = MobTypes::load(&root).unwrap();
-    let kind = Arc::new(data.types.get("minecraft:pig").unwrap().clone());
-    let mut pig = Mob::new(kind, 0.0);
+    };
     let mut pig_base = crate::mobs::living::test_base(&pig, 1, Vec3::new(0.0, 4.0, 0.0));
-    let mut pig_synced = MobSyncedWork::for_mob(&pig, None);
-    pig.add_effect(&mut pig_synced, "speed", 602, 0);
+    tick_then_sync(&mut rig, key, &mut pig, &mut pig_base, level);
+    assert!(!rig.invisible(key));
+    set_invisible(&mut rig, key, &pig, true);
+    let mut work = rig.lend(key);
     tick_effects(
         &mut pig,
         &mut pig_base,
-        &mut pig_synced,
+        &mut work,
         crate::test_resources::server_loop_context(),
         level,
         None,
     );
-    assert!(!pig_synced.invisible());
-    pig_synced.set_invisible(true);
-    tick_effects(
-        &mut pig,
-        &mut pig_base,
-        &mut pig_synced,
-        crate::test_resources::server_loop_context(),
-        level,
-        None,
-    );
+    rig.write_back(key, &pig, &work);
     assert_eq!(pig.extra.effects[0].duration, 600);
     assert!(
-        !pig_synced.invisible(),
+        rig.invisible(key),
+        "the tick only marks the effects dirty; the flag waits for the sync"
+    );
+    rig.before_sync(key, &mut pig);
+    assert!(
+        !rig.invisible(key),
         "LivingEntity's periodic effect update clears the manual flag at duration 600"
     );
 }

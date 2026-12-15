@@ -41,15 +41,21 @@ struct InterpLeaf<'a> {
     len: usize,
 }
 
+/// A cache read whose dense values Phase A copies into the arena at its vanilla DFS point.
+struct CacheLeaf<'a> {
+    sampler: &'a CachingDensitySampler,
+    offset: usize,
+}
+
 struct FusedPlan<'a> {
     ops: Vec<PlanOp>,
     interps: Vec<InterpLeaf<'a>>,
     beardifiers: Vec<&'a Beardifier>,
-    caches: Vec<&'a CachingDensitySampler>,
+    caches: Vec<CacheLeaf<'a>>,
     has_phase_a: Vec<bool>,
     root: u32,
     scratch_cols: usize,
-    total_coarse_len: usize,
+    arena_len: usize,
 }
 
 fn bound_index(field: WorldField) -> usize {
@@ -67,11 +73,11 @@ struct PlanBuilder<'a, 'c> {
     ops: Vec<PlanOp>,
     interps: Vec<InterpLeaf<'a>>,
     beardifiers: Vec<&'a Beardifier>,
-    caches: Vec<&'a CachingDensitySampler>,
+    caches: Vec<CacheLeaf<'a>>,
     has_phase_a: Vec<bool>,
     scratch_depth: Vec<usize>,
     min_scratch_cols: usize,
-    total_coarse_len: usize,
+    arena_len: usize,
 }
 
 impl<'a, 'c> PlanBuilder<'a, 'c> {
@@ -92,7 +98,7 @@ impl<'a, 'c> PlanBuilder<'a, 'c> {
             has_phase_a: Vec::new(),
             scratch_depth: Vec::new(),
             min_scratch_cols: 0,
-            total_coarse_len: 0,
+            arena_len: 0,
         };
         let root_id = builder.lower(root, 0)?;
         if builder.interps.is_empty()
@@ -115,8 +121,18 @@ impl<'a, 'c> PlanBuilder<'a, 'c> {
             has_phase_a: builder.has_phase_a,
             root: root_id,
             scratch_cols,
-            total_coarse_len: builder.total_coarse_len,
+            arena_len: builder.arena_len,
         })
+    }
+
+    fn reserve_arena(&mut self, len: usize) -> Option<usize> {
+        let offset = self.arena_len;
+        let total = offset.checked_add(len)?;
+        if total > isize::MAX as usize / size_of::<f32>() {
+            return None;
+        }
+        self.arena_len = total;
+        Some(offset)
     }
 
     fn push_op(&mut self, op: PlanOp, has_phase_a: bool, scratch_depth: usize) -> Option<u32> {
@@ -229,12 +245,7 @@ impl<'a, 'c> PlanBuilder<'a, 'c> {
                     return None;
                 };
                 let len = grid.coarse.size();
-                let offset = self.total_coarse_len;
-                let total = offset.checked_add(len)?;
-                if total > isize::MAX as usize / size_of::<f32>() {
-                    return None;
-                }
-                self.total_coarse_len = total;
+                let offset = self.reserve_arena(len)?;
                 let idx = self.interps.len() as u32;
                 self.interps.push(InterpLeaf {
                     sampler: interp,
@@ -258,8 +269,12 @@ impl<'a, 'c> PlanBuilder<'a, 'c> {
             }
             FusedNode::Cache(cache) => {
                 self.context.caches.as_ref()?;
+                let offset = self.reserve_arena(self.volume.size())?;
                 let idx = self.caches.len() as u32;
-                self.caches.push(cache);
+                self.caches.push(CacheLeaf {
+                    sampler: cache,
+                    offset,
+                });
                 self.push_op(PlanOp::Cache(idx), true, 0)
             }
         }
@@ -269,7 +284,7 @@ impl<'a, 'c> PlanBuilder<'a, 'c> {
 struct PhaseA<'a, 'p> {
     plan: &'a FusedPlan<'p>,
     context: &'a mut SamplerContext,
-    coarse_arena: &'a mut [f32],
+    arena: &'a mut [f32],
     volume: DensityVolume,
     scratch: &'a mut [f32],
 }
@@ -280,27 +295,24 @@ impl PhaseA<'_, '_> {
         node_id: u32,
         col: (usize, usize),
         col_mask: Option<&[u64]>,
-    ) -> Option<&[f32]> {
+    ) -> &[f32] {
         let sy = self.volume.sizes()[1];
         let (col_buf, eval_scratch) = self.scratch.split_at_mut(sy);
         let env = EvalEnv {
             plan: self.plan,
-            context: self.context,
-            coarse_arena: self.coarse_arena,
+            arena: self.arena,
             volume: self.volume,
         };
-        if !env.eval_column(node_id, col, col_mask, col_buf, eval_scratch) {
-            return None;
-        }
-        Some(&self.scratch[..sy])
+        env.eval_column(node_id, col, col_mask, col_buf, eval_scratch);
+        &self.scratch[..sy]
     }
 
-    fn run(&mut self, node_id: u32, needed: Option<&[u64]>) -> Result<bool, SampleError> {
+    fn run(&mut self, node_id: u32, needed: Option<&[u64]>) -> Result<(), SampleError> {
         if !self.plan.has_phase_a[node_id as usize] {
-            return Ok(true);
+            return Ok(());
         }
         match self.plan.ops[node_id as usize] {
-            PlanOp::Constant(_) | PlanOp::Beardifier(_) => Ok(true),
+            PlanOp::Constant(_) | PlanOp::Beardifier(_) => Ok(()),
             PlanOp::Interpolated(idx) => {
                 let leaf = &self.plan.interps[idx as usize];
                 leaf.sampler.sample_coarse_buffer(
@@ -308,19 +320,21 @@ impl PhaseA<'_, '_> {
                     self.volume,
                     &leaf.grid,
                     needed,
-                    &mut self.coarse_arena[leaf.offset..leaf.offset + leaf.len],
-                )?;
-                Ok(true)
+                    &mut self.arena[leaf.offset..leaf.offset + leaf.len],
+                )
             }
             PlanOp::Cache(idx) => {
-                let cache = self.plan.caches[idx as usize];
-                cache.ensure_volume_populated(self.context, self.volume)
+                let leaf = &self.plan.caches[idx as usize];
+                let len = self.volume.size();
+                leaf.sampler.sample_volume(
+                    self.context,
+                    &mut self.arena[leaf.offset..leaf.offset + len],
+                    self.volume,
+                )
             }
             PlanOp::Unary { input, .. } => self.run(input, needed),
             PlanOp::Binary { left, right, .. } => {
-                if !self.run(left, needed)? {
-                    return Ok(false);
-                }
+                self.run(left, needed)?;
                 self.run(right, needed)
             }
             PlanOp::RangeChoice {
@@ -331,14 +345,10 @@ impl PhaseA<'_, '_> {
                 when_out_of_range,
             } => {
                 // Vanilla evaluates `when_in_range` before `input` in bulk.
-                if !self.run(when_in_range, needed)? {
-                    return Ok(false);
-                }
-                if !self.run(input, needed)? {
-                    return Ok(false);
-                }
+                self.run(when_in_range, needed)?;
+                self.run(input, needed)?;
                 if !self.plan.has_phase_a[when_out_of_range as usize] {
-                    return Ok(true);
+                    return Ok(());
                 }
                 let [sx, sy, sz] = self.volume.sizes();
                 let words = mask_words(sy);
@@ -350,10 +360,7 @@ impl PhaseA<'_, '_> {
                         if col_mask.is_some_and(|m| m.iter().all(|&w| w == 0)) {
                             continue;
                         }
-                        let Some(values) = self.eval_selector_column(input, (x, z), col_mask)
-                        else {
-                            return Ok(false);
-                        };
+                        let values = self.eval_selector_column(input, (x, z), col_mask);
                         for (word, chunk) in values.chunks(64).enumerate() {
                             let wanted = col_mask.map_or(u64::MAX, |m| m[word]);
                             if wanted == 0 {
@@ -375,13 +382,11 @@ impl PhaseA<'_, '_> {
                 first,
                 second,
             } => {
-                if !self.run(alpha, needed)? {
-                    return Ok(false);
-                }
+                self.run(alpha, needed)?;
                 let need_first = self.plan.has_phase_a[first as usize];
                 let need_second = self.plan.has_phase_a[second as usize];
                 if !need_first && !need_second {
-                    return Ok(true);
+                    return Ok(());
                 }
                 let [sx, sy, sz] = self.volume.sizes();
                 let words = mask_words(sy);
@@ -403,10 +408,7 @@ impl PhaseA<'_, '_> {
                         if col_mask.is_some_and(|m| m.iter().all(|&w| w == 0)) {
                             continue;
                         }
-                        let Some(values) = self.eval_selector_column(alpha, (x, z), col_mask)
-                        else {
-                            return Ok(false);
-                        };
+                        let values = self.eval_selector_column(alpha, (x, z), col_mask);
                         for (word, chunk) in values.chunks(64).enumerate() {
                             let wanted = col_mask.map_or(u64::MAX, |m| m[word]);
                             if wanted == 0 {
@@ -429,13 +431,13 @@ impl PhaseA<'_, '_> {
                         }
                     }
                 }
-                if need_first && !self.run(first, Some(&first_needed))? {
-                    return Ok(false);
+                if need_first {
+                    self.run(first, Some(&first_needed))?;
                 }
                 if need_second {
-                    return self.run(second, Some(&second_needed));
+                    self.run(second, Some(&second_needed))?;
                 }
-                Ok(true)
+                Ok(())
             }
         }
     }
@@ -443,8 +445,7 @@ impl PhaseA<'_, '_> {
 
 struct EvalEnv<'a, 'p> {
     plan: &'a FusedPlan<'p>,
-    context: &'a SamplerContext,
-    coarse_arena: &'a [f32],
+    arena: &'a [f32],
     volume: DensityVolume,
 }
 
@@ -456,17 +457,14 @@ impl EvalEnv<'_, '_> {
         col_mask: Option<&[u64]>,
         out: &mut [f32],
         scratch: &mut [f32],
-    ) -> bool {
+    ) {
         let [sx, sy, _] = self.volume.sizes();
         let (x, z) = col;
         match self.plan.ops[node_id as usize] {
-            PlanOp::Constant(value) => {
-                out.fill(value);
-                true
-            }
+            PlanOp::Constant(value) => out.fill(value),
             PlanOp::Interpolated(idx) => {
                 let leaf = &self.plan.interps[idx as usize];
-                let coarse = &self.coarse_arena[leaf.offset..leaf.offset + leaf.len];
+                let coarse = &self.arena[leaf.offset..leaf.offset + leaf.len];
                 match col_mask {
                     Some(mask) => leaf.sampler.interpolate_column_masked(
                         self.volume,
@@ -482,42 +480,23 @@ impl EvalEnv<'_, '_> {
                             .interpolate_column(self.volume, &leaf.grid, coarse, x, z, out)
                     }
                 }
-                true
             }
             PlanOp::Beardifier(idx) => {
                 self.plan.beardifiers[idx as usize].sample_volume_column(self.volume, x, z, out);
-                true
             }
             PlanOp::Cache(idx) => {
-                let Some(slice) =
-                    self.plan.caches[idx as usize].cached_volume_slice(self.context, self.volume)
-                else {
-                    return false;
-                };
-                let col_offset = (x + z * sx) * sy;
-                let Some(src) = slice.get(col_offset..col_offset + sy) else {
-                    return false;
-                };
-                out.copy_from_slice(src);
-                true
+                let start = self.plan.caches[idx as usize].offset + (x + z * sx) * sy;
+                out.copy_from_slice(&self.arena[start..start + sy]);
             }
             PlanOp::Unary { input, op } => {
-                if !self.eval_column(input, col, col_mask, out, scratch) {
-                    return false;
-                }
+                self.eval_column(input, col, col_mask, out, scratch);
                 op.apply_bulk(out);
-                true
             }
             PlanOp::Binary { left, right, op } => {
-                if !self.eval_column(left, col, col_mask, out, scratch) {
-                    return false;
-                }
+                self.eval_column(left, col, col_mask, out, scratch);
                 let (tmp, rest) = scratch.split_at_mut(sy);
-                if !self.eval_column(right, col, col_mask, tmp, rest) {
-                    return false;
-                }
+                self.eval_column(right, col, col_mask, tmp, rest);
                 op.apply_bulk(out, tmp);
-                true
             }
             PlanOp::RangeChoice {
                 input,
@@ -527,9 +506,7 @@ impl EvalEnv<'_, '_> {
                 when_out_of_range,
             } => {
                 let (sel, rest) = scratch.split_at_mut(sy);
-                if !self.eval_column(input, col, col_mask, sel, rest) {
-                    return false;
-                }
+                self.eval_column(input, col, col_mask, sel, rest);
                 let words = mask_words(sy);
                 let mut in_mask = [0u64; MAX_MASK_WORDS];
                 let mut out_mask = [0u64; MAX_MASK_WORDS];
@@ -555,7 +532,7 @@ impl EvalEnv<'_, '_> {
                     any_out |= out_bits != 0;
                 }
                 if !any_in && !any_out {
-                    return true;
+                    return;
                 }
                 if !any_out {
                     return self.eval_column(when_in_range, col, col_mask, out, rest);
@@ -563,33 +540,26 @@ impl EvalEnv<'_, '_> {
                 if !any_in {
                     return self.eval_column(when_out_of_range, col, col_mask, out, rest);
                 }
-                if !self.eval_column(when_in_range, col, Some(&in_mask[..words]), out, rest) {
-                    return false;
-                }
+                self.eval_column(when_in_range, col, Some(&in_mask[..words]), out, rest);
                 let (outside, rest2) = rest.split_at_mut(sy);
-                if !self.eval_column(
+                self.eval_column(
                     when_out_of_range,
                     col,
                     Some(&out_mask[..words]),
                     outside,
                     rest2,
-                ) {
-                    return false;
-                }
+                );
                 for ((o, &i), &out_v) in out.iter_mut().zip(sel.iter()).zip(outside.iter()) {
                     let keep = u32::from(i >= min_inclusive && i < max_exclusive).wrapping_neg();
                     *o = f32::from_bits((o.to_bits() & keep) | (out_v.to_bits() & !keep));
                 }
-                true
             }
             PlanOp::Lerp {
                 alpha,
                 first,
                 second,
             } => {
-                if !self.eval_column(alpha, col, col_mask, out, scratch) {
-                    return false;
-                }
+                self.eval_column(alpha, col, col_mask, out, scratch);
                 let words = mask_words(sy);
                 let mut first_mask = [0u64; MAX_MASK_WORDS];
                 let mut second_mask = [0u64; MAX_MASK_WORDS];
@@ -614,7 +584,7 @@ impl EvalEnv<'_, '_> {
                     any_second |= s_bits != 0;
                 }
                 if !any_first && !any_second {
-                    return true;
+                    return;
                 }
                 if !any_second {
                     return self.eval_column(first, col, col_mask, out, scratch);
@@ -623,17 +593,12 @@ impl EvalEnv<'_, '_> {
                     return self.eval_column(second, col, col_mask, out, scratch);
                 }
                 let (tmp1, rest1) = scratch.split_at_mut(sy);
-                if !self.eval_column(first, col, Some(&first_mask[..words]), tmp1, rest1) {
-                    return false;
-                }
+                self.eval_column(first, col, Some(&first_mask[..words]), tmp1, rest1);
                 let (tmp2, rest2) = rest1.split_at_mut(sy);
-                if !self.eval_column(second, col, Some(&second_mask[..words]), tmp2, rest2) {
-                    return false;
-                }
+                self.eval_column(second, col, Some(&second_mask[..words]), tmp2, rest2);
                 for ((a, &f), &s) in out.iter_mut().zip(tmp1.iter()).zip(tmp2.iter()) {
                     *a = selection::interpolate(*a, f, s);
                 }
-                true
             }
         }
     }
@@ -645,7 +610,7 @@ fn execute_plan(
     context: &mut SamplerContext,
     buffer: &mut [f32],
     volume: DensityVolume,
-) -> Result<bool, SampleError> {
+) -> Result<(), SampleError> {
     let [sx, sy, sz] = volume.sizes();
     let scratch_len = plan.scratch_cols * sy;
     let mut empty_scratch = [];
@@ -660,47 +625,32 @@ fn execute_plan(
         heap_scratch = vec![0.0f32; scratch_len];
         &mut heap_scratch
     };
-    context.with_buffer(plan.total_coarse_len, |context, coarse_arena| {
-        {
-            let mut phase_a = PhaseA {
-                plan,
-                context: &mut *context,
-                coarse_arena: &mut *coarse_arena,
-                volume,
-                scratch: &mut *scratch,
-            };
-            if !phase_a.run(plan.root, None)? {
-                return Ok(false);
-            }
-        }
-        for cache in &plan.caches {
-            if cache
-                .cached_volume_slice(context, volume)
-                .is_none_or(|s| s.len() != volume.size())
-            {
-                return Ok(false);
-            }
-        }
-        let env = EvalEnv {
+    context.with_buffer(plan.arena_len, |context, arena| {
+        PhaseA {
             plan,
             context,
-            coarse_arena,
+            arena: &mut *arena,
+            volume,
+            scratch: &mut *scratch,
+        }
+        .run(plan.root, None)?;
+        let env = EvalEnv {
+            plan,
+            arena,
             volume,
         };
         for z in 0..sz {
             for x in 0..sx {
                 let col_offset = (x + z * sx) * sy;
                 let out = &mut buffer[col_offset..col_offset + sy];
-                if !env.eval_column(plan.root, (x, z), None, out, scratch) {
-                    return Ok(false);
-                }
+                env.eval_column(plan.root, (x, z), None, out, scratch);
             }
         }
-        Ok(true)
+        Ok(())
     })
 }
 
-/// Evaluates an interpolated density graph in two phases (coarse DFS then fused column streaming), returning `Ok(false)` when ineligible.
+/// Evaluates an interpolated density graph in two phases (coarse DFS then fused column streaming), returning `Ok(false)` when ineligible, decided before any cache cell is touched.
 pub fn sample_volume_fused(
     root: &dyn DensitySampler,
     context: &mut SamplerContext,
@@ -723,7 +673,8 @@ pub fn sample_volume_fused(
     let Some(plan) = PlanBuilder::compile(root, &bound_fields, context, volume) else {
         return Ok(false);
     };
-    execute_plan(&plan, context, buffer, volume)
+    execute_plan(&plan, context, buffer, volume)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -977,25 +928,54 @@ mod tests {
     }
 
     #[test]
-    fn fused_handles_cache_evicted_by_coarse_interpolated_without_panicking() {
+    fn fused_cache_reads_survive_eviction_and_leave_cells_as_the_regular_path_does() {
+        #[derive(Debug)]
+        struct Ramp;
+        impl DensitySampler for Ramp {
+            fn sample_value(
+                &self,
+                _: &mut SamplerContext,
+                p: [i32; 3],
+            ) -> Result<f32, SampleError> {
+                Ok(if p[1] <= 0 { 0.1 } else { -0.1 })
+            }
+        }
         let shared: Arc<dyn DensitySampler> =
-            Arc::new(CachingDensitySampler::new(0, noise(17, 0.1, 0.1)).unwrap());
-        let root = BinarySampler {
-            left: shared.clone(),
-            right: interp(shared, 4, 8),
-            operation: BinaryOp::Add,
-        };
+            Arc::new(CachingDensitySampler::new(0, interp(Arc::new(Ramp), 4, 8)).unwrap());
         let volume = DensityVolume::new([4, 16, 4], [0; 3], [1; 3]).unwrap();
-        let mut expected = vec![0.0; volume.size()];
-        root.sample_volume(&mut SamplerContext::cached(), &mut expected, volume)
+        let probe = [0, 4, 0];
+        let scalar = shared
+            .sample_value(&mut SamplerContext::cached(), probe)
             .unwrap();
-        let mut ctx = SamplerContext::cached();
-        let mut actual = vec![0.0; volume.size()];
-        assert!(!sample_volume_fused(&root, &mut ctx, &mut actual, volume).unwrap());
-        root.sample_volume(&mut ctx, &mut actual, volume).unwrap();
-        assert_eq!(
-            actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-        );
+        assert_eq!(scalar.to_bits(), 0.0f32.to_bits());
+        let bulk = f32::from_bits(0x3180_0000);
+        // Dense read then coarse eviction leaves the coarse cell; the reverse leaves the dense one.
+        for (dense_first, probed) in [(true, scalar), (false, bulk)] {
+            let (left, right) = if dense_first {
+                (shared.clone(), interp(shared.clone(), 4, 8))
+            } else {
+                (interp(shared.clone(), 4, 8), shared.clone())
+            };
+            let root = BinarySampler {
+                left,
+                right,
+                operation: BinaryOp::Add,
+            };
+            let mut regular_ctx = SamplerContext::cached();
+            let mut expected = vec![0.0; volume.size()];
+            root.sample_volume(&mut regular_ctx, &mut expected, volume)
+                .unwrap();
+            let mut fused_ctx = SamplerContext::cached();
+            let mut actual = vec![0.0; volume.size()];
+            assert!(sample_volume_fused(&root, &mut fused_ctx, &mut actual, volume).unwrap());
+            assert_eq!(
+                actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            let expected_probe = shared.sample_value(&mut regular_ctx, probe).unwrap();
+            let actual_probe = shared.sample_value(&mut fused_ctx, probe).unwrap();
+            assert_eq!(expected_probe.to_bits(), probed.to_bits());
+            assert_eq!(actual_probe.to_bits(), probed.to_bits());
+        }
     }
 }

@@ -6,7 +6,7 @@
 use super::{
     Mob, MobEvent, MobSyncedRef, MobWorld, Species, control::MoveKind, nav::NavKind, path::PathType,
 };
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use sunrise_core::{geometry::Vec3, random::RandomSource};
 
 /// `Parrot.MOB_SOUND_MAP` (the happy ghast's is `SoundEvents.EMPTY`: "").
@@ -225,13 +225,14 @@ pub fn register(m: &mut Mob) {
 /// falls on the ground or a shoulder, `flapping` restarts at 1 in the air and
 /// decays, and `flap` turns by it. A client runs it for the parrots it only
 /// displays.
-pub fn flap(m: &mut Mob, passenger: bool) {
-    let grounded = m.ground.on_ground || passenger;
+pub fn flap(m: &mut Mob, base: &EntityBase, passenger: bool) {
+    let on_ground = base.flags.contains(BaseFlags::ON_GROUND);
+    let grounded = on_ground || passenger;
     let a = &mut m.anim;
     a.flap_o = a.flap;
     a.flap_speed_o = a.flap_speed;
     a.flap_speed = (a.flap_speed + if grounded { -1.0 } else { 4.0 } * 0.3).clamp(0.0, 1.0);
-    if !m.ground.on_ground && a.flapping < 1.0 {
+    if !on_ground && a.flapping < 1.0 {
         a.flapping = 1.0;
     }
     a.flapping *= 0.9;
@@ -241,8 +242,8 @@ pub fn flap(m: &mut Mob, passenger: bool) {
 /// `Parrot.calculateFlapping`, after the rest of `aiStep`: the wings, and a
 /// parrot falling through the air glides down at 0.6 of the speed.
 pub fn calculate_flapping(m: &mut Mob, base: &mut EntityBase, passenger: bool) {
-    flap(m, passenger);
-    if !m.ground.on_ground && base.velocity.y < 0.0 {
+    flap(m, base, passenger);
+    if !base.flags.contains(BaseFlags::ON_GROUND) && base.velocity.y < 0.0 {
         base.velocity.y *= 0.6;
     }
 }
@@ -273,7 +274,7 @@ pub fn process_flapping(
 /// `WaterAvoidingRandomFlyingGoal.getPosition`.
 pub fn wander_pos(m: &mut Mob, base: &EntityBase, w: &MobWorld) -> Option<[f64; 3]> {
     let mut pos = None;
-    if m.fluids.in_water {
+    if base.flags.contains(BaseFlags::IN_WATER) {
         pos = m.land_random_pos(base, w, 15, 15);
     }
     // WaterAvoidingRandomStrollGoal.probability.
@@ -386,7 +387,7 @@ mod tests {
     fn a_falling_parrot_flaps_and_glides() {
         let mut t = parrot();
         let TestMob { mob: m, base, .. } = &mut t;
-        m.ground.on_ground = false;
+        base.flags.remove(BaseFlags::ON_GROUND);
         base.velocity = Vec3::new(0.1, -0.5, 0.0);
         calculate_flapping(m, base, false);
         assert!((base.velocity.y + 0.3).abs() < 1.0e-12);
@@ -402,7 +403,7 @@ mod tests {
         // On a shoulder (a passenger), flapSpeed falls by 0.3 a tick.
         calculate_flapping(m, base, true);
         assert!((m.anim.flap_speed - 0.7).abs() < 1.0e-6);
-        m.ground.on_ground = true;
+        base.flags.insert(BaseFlags::ON_GROUND);
         base.velocity = Vec3::new(0.0, -0.0784, 0.0);
         calculate_flapping(m, base, false);
         assert!((m.anim.flap_speed - 0.4).abs() < 1.0e-6);

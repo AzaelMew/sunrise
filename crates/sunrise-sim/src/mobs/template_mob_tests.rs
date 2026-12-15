@@ -2,6 +2,7 @@
 //! in a mob world: class behaviour follows the template, tags follow the type id.
 use super::world::test_player;
 use super::{Mob, MobEvent, MobTypes, MobWorld, Species, TestMob, Who};
+use crate::store::base::BaseFlags;
 use mod_api::Side;
 use std::{path::PathBuf, sync::Arc};
 use sunrise_core::geometry::Vec3;
@@ -88,7 +89,7 @@ fn arena(
 
 fn mob(types: &MobTypes, id: &str, at: Vec3) -> TestMob {
     let mut mob = TestMob::new(1, Arc::new(types.types[id].clone()), at, 0.0);
-    mob.ground.on_ground = true;
+    mob.base.flags.insert(BaseFlags::ON_GROUND);
     mob
 }
 
@@ -207,7 +208,7 @@ fn a_mod_type_on_the_drowned_swims_and_fights_in_water() {
             w.player = Some(test_player(player));
             let run = |id: &str| {
                 let mut m = mob(types, id, Vec3::new(5.5, 58.0, 5.5));
-                m.ground.on_ground = false;
+                m.base.flags.remove(BaseFlags::ON_GROUND);
                 let mut test_level = crate::health::TestLevel::new(0);
                 let level = &mut test_level.level();
                 let mut swam = false;
@@ -219,7 +220,10 @@ fn a_mod_type_on_the_drowned_swims_and_fights_in_water() {
                 (m, swam)
             };
             let (m, swam) = run("ruby:diver");
-            assert!(m.fluids.in_water, "it stays in the water");
+            assert!(
+                m.base.flags.contains(BaseFlags::IN_WATER),
+                "it stays in the water"
+            );
             assert!(swam, "it swims (Drowned.setSwimming)");
             assert_eq!(m.ai.target, Some(Who::Player));
             let (vanilla_mob, vanilla_swam) = run("minecraft:drowned");

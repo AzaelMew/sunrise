@@ -1,6 +1,7 @@
 use super::*;
 use crate::mobs::TestMob;
 use crate::mobs::world::{with_built_contact_test_world, with_built_test_world};
+use crate::store::base::BaseFlags;
 use std::sync::Arc;
 use sunrise_world::registry::BlockRegistry;
 
@@ -38,7 +39,7 @@ pub(super) fn enderman(types: &crate::mobs::MobTypes, seed: i64) -> TestMob {
     let mut m = TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
     register(&mut m.mob);
     m.random = sunrise_core::random::LegacyRandom::new(seed);
-    m.ground.on_ground = true;
+    m.base.flags.insert(BaseFlags::ON_GROUND);
     m.stuck_multiplier = Vec3::ZERO;
     m
 }
@@ -632,7 +633,7 @@ fn two_hurts_in_a_tick_each_teleport_inside_their_own_hurt() {
                 // Cramming, then the water's hurt, in a crowd and in water.
                 let mut m = enderman(types, seed * 104_729 + 1_234_567);
                 m.set_position(Vec3::new(8.5, 64.0, 8.5));
-                m.fluids.in_water = true;
+                m.base.flags.insert(BaseFlags::IN_WATER);
                 let mut expected = m.clone();
                 if expected.random.next_int_bound(4).unwrap() == 0 {
                     let kinds = [(6.0, DamageKind::Cramming), (1.0, DamageKind::Drown)];

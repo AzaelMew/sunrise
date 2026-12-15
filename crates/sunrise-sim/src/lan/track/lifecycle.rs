@@ -508,15 +508,7 @@ pub enum TrackOutput {
         dest: i32,
         to: Audience,
     },
-    /// `ServerEntity.sendChanges` ticking an item frame's map for every level player; it sends no tracker packet.
-    FrameMapTick {
-        id: u32,
-    },
 }
-
-static NO_AUDIENCE: Audience = Audience {
-    conns: SmallVec::new_const(),
-};
 
 impl TrackOutput {
     pub fn audience(&self) -> &Audience {
@@ -529,7 +521,6 @@ impl TrackOutput {
             | Self::Equipment { to, .. }
             | Self::Passengers { to, .. }
             | Self::Link { to, .. } => to,
-            Self::FrameMapTick { .. } => &NO_AUDIENCE,
         }
     }
 

@@ -280,6 +280,54 @@ pub mod tests {
     }
 
     #[cfg(test)]
+    /// `RenderHandEvent`'s pitch is `Entity.getXRot(0.5)`: a mouse turn moves `xRotO` with `xRot`, so the eased pitch moves by the whole turn, and a server rotation snaps both.
+    #[test]
+    #[ignore = "daily"]
+    fn render_hand_pitch_follows_turns_and_snaps_between_ticks() {
+        use mod_api::{ClientHost, Flow, Hooks, ModEntry, Mods, RenderHandEvent};
+        use std::sync::{Arc, Mutex};
+
+        struct Mod(Arc<Mutex<Vec<f32>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Mod {
+            fn render_hand(&self, _: &dyn ClientHost, event: &mut RenderHandEvent<'_, '_>) -> Flow {
+                if event.render.stack.is_some() {
+                    self.0.lock().unwrap().push(event.render.interpolated_pitch);
+                }
+                Flow::Continue
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mods: Mods = vec![ModEntry::new("pitch", Box::new(Mod(seen.clone())))].into();
+        sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
+        mod_platform::testing::with_mods(mods, || {
+            super::super::native_entity_refs::tests::with_client_game(|game| {
+                game.with_here(|game, lp| {
+                    lp.common.pl.pitch = 10.0;
+                    stand_in_first_person(game, lp);
+                    lp.common.pl.inventory[lp.common.pl.selected] = Some(
+                        sunrise_items::items::ItemStack::new("minecraft:iron_sword", 1),
+                    );
+                    game.client.visible_hands[0].1 =
+                        lp.common.pl.inventory[lp.common.pl.selected].clone();
+                    game.hand_geometry(lp, 0.5);
+                    // 100 mouse units turn the view down by 15 degrees.
+                    game.apply_player_turn(lp, 0.0, 100.0);
+                    game.hand_geometry(lp, 0.5);
+                    lp.common.pl.pitch = -30.0;
+                    game.snap_player_model_pitch(lp);
+                    game.hand_geometry(lp, 0.5);
+                })
+            });
+        });
+        sunrise_gameplay_common::game::api_values::install_parts(&[]).unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        assert!((seen[1] - (seen[0] + 15.0)).abs() < 1e-4, "{seen:?}");
+        assert_eq!(seen[2], -30.0);
+    }
+
+    #[cfg(test)]
     fn bind_local_player(game: &mut crate::game::ClientGame<'_>) {
         let wire = mod_api::EntityId::new(7).unwrap();
         game.bind_local_replica(wire, 42, true)

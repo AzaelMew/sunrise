@@ -241,7 +241,7 @@ pub fn drowned_move_control(
     w: &super::MobWorld,
 ) {
     let target = m.target_info(w);
-    if drowned_wants_to_swim(m, base, w) && m.fluids.in_water {
+    if drowned_wants_to_swim(m, base, w) && base.flags.contains(BaseFlags::IN_WATER) {
         if target.is_some_and(|t| t.position.y > base.position().y) || m.extra.flag2 {
             base.velocity = Vec3::new(base.velocity.x, base.velocity.y + 0.002, base.velocity.z);
         }
@@ -267,7 +267,7 @@ pub fn drowned_move_control(
             base.velocity.z + s * zd * 0.005,
         );
     } else {
-        if !m.ground.on_ground {
+        if !base.flags.contains(BaseFlags::ON_GROUND) {
             base.velocity = Vec3::new(base.velocity.x, base.velocity.y - 0.008, base.velocity.z);
         }
         let speed = m.movement_speed(synced);
@@ -478,7 +478,7 @@ impl Goal for DrownedGoToBeach {
         self.0.next_start = super::goals::reduced(200 + m.random.next_int_bound(200).unwrap_or(0));
         self.0.find_nearest(m, cx.base, cx.w, beach_target)
             && !cx.w.is_bright_outside()
-            && m.fluids.in_water
+            && cx.base.flags.contains(BaseFlags::IN_WATER)
             && cx.base.position().y >= f64::from(cx.w.sea_level - 3)
     }
     #[inline]
@@ -511,9 +511,9 @@ impl Goal for DrownedSwimUp {
         "DrownedSwimUpGoal"
     }
     #[inline]
-    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+    fn can_use(&mut self, _m: &mut Mob, cx: &mut Cx) -> bool {
         !cx.w.is_bright_outside()
-            && m.fluids.in_water
+            && cx.base.flags.contains(BaseFlags::IN_WATER)
             && cx.base.position().y < f64::from(cx.w.sea_level - 2)
     }
     #[inline]
@@ -1148,7 +1148,7 @@ impl Goal for DrownedGoToWater {
     /// `Drowned.DrownedGoToWaterGoal.canUse`.
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if !cx.w.is_bright_outside() || m.fluids.in_water {
+        if !cx.w.is_bright_outside() || cx.base.flags.contains(BaseFlags::IN_WATER) {
             return false;
         }
         let at = cx.base.position();

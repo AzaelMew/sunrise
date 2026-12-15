@@ -17,8 +17,10 @@ impl ServerGame<'_> {
     ) {
         // removePassenger: held still for half a second, and with no one
         // aboard the ghast forgets its home.
+        if let Some(key) = self.mob_key_by_id(lp, id) {
+            self.set_happy_ghast_still_timeout(lp, key, 10);
+        }
         if let Some(m) = self.mob_object_mut(lp, id) {
-            m.extra.counter = 10;
             m.ai.clear_home();
         }
         let Some((_, m, base)) = self.mob_and_base(lp, id) else {
@@ -31,6 +33,47 @@ impl ServerGame<'_> {
             p.velocity = Vec3::ZERO;
         }
         let _ = self.handle_mob_events(lp, vec![up]);
+    }
+    /// `HappyGhast.setServerStillTimeout` outside the ghast's turn: the timeout through [`happy_ghast::set_still_timeout`], its positive edge's exact pose sent at once.
+    pub(in crate::game) fn set_happy_ghast_still_timeout(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: sunrise_sim::store::key::EntityKey,
+        timeout: i32,
+    ) {
+        let _ = self.with_mob_turn(lp, key, |t| {
+            happy_ghast::set_still_timeout(t.mob, t.synced, timeout)
+        });
+        self.publish_happy_ghast_still_edge(lp, key);
+    }
+    /// The `ClientboundEntityPositionSyncPacket.of(this)` a latched positive still-timeout edge owes the ghast's trackers, sent now.
+    pub(in crate::game) fn publish_happy_ghast_still_edge(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: sunrise_sim::store::key::EntityKey,
+    ) {
+        use sunrise_protocol::packets::play::{Clientbound, EntityPositionSync, PositionPath};
+        let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
+            return;
+        };
+        if !happy_ghast::take_still_edge(m) {
+            return;
+        }
+        let on_ground = m.ground.on_ground;
+        let Some(base) = lp.common.lv.store.base(key) else {
+            return;
+        };
+        let id = base.id.get() as i32;
+        let packet = Clientbound::EntityPositionSync(EntityPositionSync {
+            id,
+            path: PositionPath::Linear(base.position().components()),
+            yaw: base.yaw,
+            pitch: base.pitch,
+            on_ground,
+        });
+        if let Some(host) = &self.server.lan {
+            host.hub.send_to_tracking(lp.lv.hub_level(), id, &packet);
+        }
     }
     /// `DriedGhastBlock.spawnGhastling`: a ghastling facing the way the block did.
     pub(in crate::game) fn spawn_ghastling(
@@ -82,3 +125,32 @@ impl ServerGame<'_> {
 }
 
 use sunrise_gameplay_common::game::creatures::ModGameExt1 as _;
+
+#[cfg(test)]
+mod tests {
+    use sunrise_sim::mobs::happy_ghast;
+
+    /// `HappyGhast.removePassenger`'s `setServerStillTimeout(10)`: the getting-off edge goes through the one setter and its pose is sent at once.
+    #[test]
+    #[ignore = "daily"]
+    fn getting_off_starts_the_still_timeout_through_its_edge() {
+        use crate::game::native_entity_refs::tests::with_resident_game;
+        use sunrise_gameplay_common::game::creatures::SpawnSite;
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let at = [0.5, 64.0, 0.5];
+                let id = game
+                    .spawn_mob(lp, "minecraft:happy_ghast", at, true, SpawnSite::Raw)
+                    .unwrap();
+                let key = game.mob_key_by_id(lp, id).unwrap();
+                assert!(!happy_ghast::on_still_timeout(
+                    lp.common.lv.bodies.mobs.get(key).unwrap()
+                ));
+                game.dismount_happy_ghast(lp, id);
+                let m = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
+                assert_eq!(m.extra.counter, 10);
+                assert!(!happy_ghast::take_still_edge(m), "the edge was published");
+            });
+        });
+    }
+}

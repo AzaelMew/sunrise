@@ -1,7 +1,7 @@
 //! Entity tracking (ChunkMap.TrackedEntity / ServerEntity) for a level's clients.
 pub mod source;
 pub use source::{
-    DirtyBatch, RowKey, TrackFacts, TrackIdentity, TrackPhase, TrackSource,
+    DirtyBatch, FrameMapPacket, RowKey, TrackFacts, TrackIdentity, TrackPhase, TrackSource,
     entity_section_accessible,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -263,7 +263,6 @@ pub(crate) struct ServerEntity {
     spawn: RowSpawn,
     range: i32,
     arrow: bool,
-    precise: bool,
     tracked_steps: Vec<([f64; 3], i32)>,
     ticks_since_step: i32,
     was_riding: bool,
@@ -382,7 +381,6 @@ impl ServerEntity {
             spawn: RowSpawn::Type(0),
             range: 0,
             arrow: false,
-            precise: false,
             tracked_steps: Vec::new(),
             ticks_since_step: -1,
             was_riding: false,
@@ -498,7 +496,6 @@ pub(crate) fn build_row(
         spawn,
         range,
         arrow: is_arrow(facts.kind),
-        precise: facts.precise,
         tracked_steps: Vec::new(),
         ticks_since_step: if facts.stepped { -1 } else { 0 },
         was_riding: false,
@@ -692,15 +689,6 @@ fn send_changes<S: TrackSource>(
     let key = row.key;
     source.before_sync(key);
     let f = source.facts(key);
-    if f.precise && !row.aux.precise && f.sync_when_precise {
-        row.last_sent.position = f.position;
-        emit_trackers(
-            row,
-            stream,
-            play::Clientbound::EntityPositionSync(position_sync(&f, &[])),
-        );
-    }
-    row.aux.precise = f.precise;
     let mut passengers: SmallVec<[i32; 4]> = SmallVec::new();
     source.riding().passengers(f.id, &mut passengers);
     if passengers.as_slice() != row.last_sent.passengers.as_slice() {
@@ -719,8 +707,14 @@ fn send_changes<S: TrackSource>(
     if row.clock.tick_count.is_multiple_of(10)
         && (f.kind == entity_types::ITEM_FRAME || f.kind == entity_types::GLOW_ITEM_FRAME)
     {
-        // ServerEntity.java:112 ticks the framed map for every level player, not only the seen-by set.
-        stream.push(TrackOutput::FrameMapTick { id: row.key.id() });
+        // ServerEntity.java:112 ticks the framed map for every level player, not only the seen-by set, before the frame's dirty data.
+        let mut maps = Vec::new();
+        source.frame_map(key, &mut maps);
+        stream.extend(maps.into_iter().map(|m| TrackOutput::Broadcast {
+            id: row.key.id(),
+            to: Audience::single(m.to, m.caps),
+            packet: play::Clientbound::MapItemData(m.packet),
+        }));
         drained_data |= emit_k9_dirty(row, source, rest, self_caps, stream);
     }
     let sync_position = f.sync.contains(SyncBits::POSITION);
@@ -1338,8 +1332,6 @@ pub struct Entities {
     unpair_pending: Vec<Vec<i32>>,
     unpair_scratch: Vec<u32>,
     drained_dirty: Vec<i32>,
-    /// Item frames whose `FrameMapTick` the last pass delivered, in stream order.
-    frame_map_ticks: Vec<u32>,
 }
 
 const SEES: u8 = 1;
@@ -2141,7 +2133,6 @@ impl Entities {
         self.eligible.clear();
         self.leash_changed.clear();
         self.drained_dirty.clear();
-        self.frame_map_ticks.clear();
         for (v, &(conn, _)) in viewers.iter_mut().zip(viewer_meta) {
             if v.tracker.k9_cleared {
                 self.unpair_scratch.clear();
@@ -2450,11 +2441,6 @@ impl Entities {
         debug_assert_eq!(stale_rows, 0, "stale tracked rows reached a K9 pass");
     }
 
-    /// The item frames of the last pass whose map `ServerEntity.sendChanges` ticks, in stream order.
-    pub(in crate::lan) fn frame_map_ticks(&self) -> &[u32] {
-        &self.frame_map_ticks
-    }
-
     pub(in crate::lan) fn deliver_outputs_to_viewers(
         &mut self,
         stream: &mut Vec<TrackOutput>,
@@ -2482,7 +2468,6 @@ impl Entities {
         let mut delimiter_cache: Option<super::Body> = None;
         for output in stream.drain(..) {
             match &output {
-                TrackOutput::FrameMapTick { id } => self.frame_map_ticks.push(*id),
                 TrackOutput::Unpair { id, to } => {
                     for &(conn, _) in to.iter() {
                         let Some(&v_idx) = self.deliver_index.get(&conn) else {
@@ -2934,21 +2919,6 @@ mod tests {
     }
 
     #[test]
-    fn a_still_timeout_syncs_the_position_at_once() {
-        let mut row = zombie(0.0);
-        row.sync_when_precise = true;
-        let mut fx = one(row);
-        let mut s = added(&mut fx);
-        changes(&mut s, &mut fx);
-        live(&mut fx).precise = true;
-        assert!(matches!(
-            changes(&mut s, &mut fx)[..],
-            [play::Clientbound::EntityPositionSync(_)]
-        ));
-        assert!(changes(&mut s, &mut fx).is_empty());
-    }
-
-    #[test]
     fn a_live_attribute_change_without_dirt_is_sent_only_once_it_is_drained() {
         let drinking = play::AttributeModifier {
             id: "minecraft:drinking".into(),
@@ -3074,10 +3044,25 @@ mod tests {
         assert_eq!(seen(&fx, ID).drains, 2);
     }
 
+    fn framed_map(to: u64) -> FrameMapPacket {
+        FrameMapPacket {
+            to: ConnIncarnation::from_u64(to).unwrap(),
+            caps: ViewerCaps::SUNRISE,
+            packet: play::MapItemData {
+                map_id: 4,
+                scale: 0,
+                locked: false,
+                decorations: Some(Vec::new()),
+                patch: None,
+            },
+        }
+    }
+
     #[test]
     fn an_item_frame_ticks_its_map_every_ten_tracker_ticks_seen_or_not() {
         let mut row = zombie(0.0);
         row.kind = entity_types::ITEM_FRAME;
+        row.frame_maps = vec![framed_map(10)];
         let mut fx = one(row);
         let mut seen_row = added(&mut fx);
         let mut unseen_row =
@@ -3089,17 +3074,80 @@ mod tests {
             for tick in 0..=20 {
                 let mut stream = Vec::new();
                 send_changes(&mut *row, &mut fx, &rest, None, &mut stream);
-                let frames = stream
+                let maps: Vec<_> = stream
                     .iter()
-                    .filter(|o| matches!(o, TrackOutput::FrameMapTick { id } if *id == ID as u32))
-                    .count();
-                if frames > 0 {
-                    assert_eq!(frames, 1);
+                    .filter(|o| {
+                        matches!(
+                            o,
+                            TrackOutput::Broadcast {
+                                packet: play::Clientbound::MapItemData(_),
+                                ..
+                            }
+                        )
+                    })
+                    .collect();
+                if !maps.is_empty() {
+                    assert_eq!(maps.len(), 1);
+                    assert_eq!(
+                        maps[0].audience(),
+                        &Audience::single(framed_map(10).to, ViewerCaps::SUNRISE)
+                    );
                     ticked.push(tick);
                 }
             }
             assert_eq!(ticked, [0, 10, 20]);
         }
+        assert_eq!(seen(&fx, ID).frame_map_calls, 6);
+    }
+
+    #[test]
+    fn a_framed_map_reaches_the_viewer_before_the_frames_dirty_data_within_the_pass() {
+        let mut level = Entities::default();
+        let mut order: TrackOrder<PlayerBody> = TrackOrder::new();
+        let (mut tracker, mut out) = (Tracker::default(), Vec::new());
+        let mut row = zombie(0.5);
+        row.kind = entity_types::ITEM_FRAME;
+        row.frame_maps = vec![framed_map(10)];
+        let mut fx = one(row);
+        admit_one(&mut level, &mut order, &mut fx);
+        pass_once(
+            &mut level,
+            &mut order,
+            &mut fx,
+            TrackPhase::VisibilityOnly,
+            &mut tracker,
+            &mut out,
+        );
+        assert!(tracker.is_tracking(7));
+        assert_eq!(seen(&fx, ID).frame_map_calls, 0);
+        live(&mut fx).dirty_data = vec![int_entry(9, 1)];
+        let sent = pass_once(
+            &mut level,
+            &mut order,
+            &mut fx,
+            TrackPhase::Scheduled,
+            &mut tracker,
+            &mut out,
+        );
+        let at = |found: fn(&play::Clientbound) -> bool| {
+            let hits: Vec<_> = (sent.iter().enumerate())
+                .filter(|(_, p)| found(p))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(hits.len(), 1, "{sent:?}");
+            hits[0]
+        };
+        let map = at(|p| matches!(p, play::Clientbound::MapItemData(m) if m.map_id == 4));
+        let data = at(|p| matches!(p, play::Clientbound::SetEntityData(d) if d.id == ID));
+        assert!(map < data, "{sent:?}");
+        // The frame broken right after its pass owes no later lookup: its map packet already went out.
+        assert!(fx.remove(ID).is_some());
+        let delivered: Vec<_> = out.iter().map(decode_body).collect();
+        assert!(
+            delivered
+                .iter()
+                .any(|p| matches!(p, play::Clientbound::MapItemData(m) if m.map_id == 4))
+        );
     }
 
     #[test]

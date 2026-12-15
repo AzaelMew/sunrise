@@ -1366,10 +1366,10 @@ impl Mob {
             .fluids
             .boat
             .filter(|(id, _)| w.rides.vehicle(base.id.get()) == Some(*id));
-        self.fluids = self.fluid_interaction(base, w, boat.map(|(_, b)| b));
-        self.fluids.boat = boat;
-        base.flags.set(BaseFlags::IN_WATER, self.fluids.in_water);
-        base.flags.set(BaseFlags::IN_LAVA, self.fluids.in_lava);
+        let fluids = self.fluid_interaction(base, w, boat.map(|(_, b)| b));
+        base.flags.set(BaseFlags::IN_WATER, fluids.in_water);
+        base.flags.set(BaseFlags::IN_LAVA, fluids.in_lava);
+        self.fluids = Fluids { boat, ..fluids };
         if (base.flags.contains(BaseFlags::IN_WATER) || base.flags.contains(BaseFlags::IN_LAVA))
             && self.pushed_by_fluid()
             && self.species() != super::Species::Shulker

@@ -286,6 +286,31 @@ impl crate::game::ClientGame<'_> {
             self.client.settings.entity_distance,
         )
     }
+    /// `Entity.shouldRenderAtSqrDistance` from the current position `at`: 64 times `edge` (the box's mean edge) times `scale`; the vehicle the player rides always draws (`LevelExtractor.isEntityVisible`). One gate for a body's model, shadow and flames.
+    pub(in crate::game) fn within_render_distance(
+        &self,
+        wire: u32,
+        at: Vec3,
+        edge: f64,
+        scale: f64,
+        camera: glam::DVec3,
+    ) -> bool {
+        let range = edge * 64.0 * scale;
+        let d = glam::DVec3::new(at.x, at.y, at.z) - camera;
+        self.local_vehicle() == Some(wire) || d.length_squared() < range * range
+    }
+}
+
+/// A living body's box edge for [`crate::game::ClientGame::within_render_distance`]: `(w + h + w) / 3`, ten times for a player (`RemotePlayer.shouldRenderAtSqrDistance`).
+#[cfg(feature = "client")]
+pub(in crate::game) fn living_render_edge(mob: &sunrise_sim::mobs::Mob) -> f64 {
+    let (w, h, _) = mob.dims();
+    let edge = (w + h + w) / 3.0;
+    if &*mob.kind.id == "minecraft:player" {
+        edge * 10.0
+    } else {
+        edge
+    }
 }
 
 #[cfg(feature = "client")]

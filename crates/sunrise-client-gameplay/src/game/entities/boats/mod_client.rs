@@ -624,7 +624,7 @@ impl crate::game::ClientGame<'_> {
                         ];
                         self.tick_fixture_boat(lp, boat_key);
                     }
-                    self.tick_remote_boat_bubbles(lp);
+                    self.tick_remote_boat_bubbles(lp, |_| true);
                     let boat = fixture_boat(lp, boat_key);
                     let rowing = [0.0, 0.25, 0.5, 1.0].map(|a| {
                         [0, 1].map(|side| format!("{:08x}", boat.rowing_time(side, a).to_bits()))
@@ -642,7 +642,7 @@ impl crate::game::ClientGame<'_> {
                 if owned {
                     self.tick_fixture_boat(lp, boat_key);
                 }
-                self.tick_remote_boat_bubbles(lp);
+                self.tick_remote_boat_bubbles(lp, |_| true);
                 let velocity = self
                     .client
                     .replica_store

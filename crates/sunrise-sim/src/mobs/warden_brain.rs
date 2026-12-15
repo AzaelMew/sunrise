@@ -21,7 +21,7 @@ use super::{
     warden::{self, Pose},
 };
 use crate::health::DamageLevel;
-use crate::store::base::{EntityBase, RemovalReason};
+use crate::store::base::{BaseFlags, EntityBase, RemovalReason};
 use sunrise_core::{
     geometry::Vec3,
     random::{LegacyRandom, RandomSource},
@@ -917,14 +917,15 @@ impl B {
                 if mm.attack_target.present() || mm.walk_target.present() {
                     return false;
                 }
-                let liquid = m.fluids.in_water || m.fluids.in_lava;
-                if !(m.ground.on_ground || liquid) {
+                let liquid = cx.base.flags.contains(BaseFlags::IN_WATER)
+                    || cx.base.flags.contains(BaseFlags::IN_LAVA);
+                if !(cx.base.flags.contains(BaseFlags::ON_GROUND) || liquid) {
                     return false;
                 }
                 if !cx.begin(t) {
                     return false;
                 }
-                if m.ground.on_ground {
+                if cx.base.flags.contains(BaseFlags::ON_GROUND) {
                     warden::set_pose(m, cx.base, Pose::Digging);
                     sound(
                         cx.base,

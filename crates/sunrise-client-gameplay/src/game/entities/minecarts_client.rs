@@ -21,6 +21,8 @@ use sunrise_gameplay_common::game::{
 use sunrise_level::fast_hash::FxHashMap;
 use sunrise_level::random_source;
 use sunrise_sim::mobs::anim::Poses;
+use sunrise_sim::store::classes_generated::EntityC;
+use sunrise_sim::store::occupant::ClientOccupant;
 use sunrise_sim::store::{base::EntityBase, key::EntityKey};
 use sunrise_world::registry::BlockStateId;
 
@@ -173,14 +175,18 @@ pub(in crate::game) fn accumulate_rotation(c: &mut Minecart, base: &EntityBase, 
         c.rotation_offset %= 360.0;
     }
 }
-/// `AbstractMinecart.tick`'s lava check on a client cart after its behaviour and fluid update: `isInLava` is false on the first tick, then `lavaIgnite` keeps the longer fire and clears the frost; leaving lava clears nothing.
-pub(in crate::game) fn ignite_in_lava(c: &mut Minecart, lava_height: f64) {
+/// `AbstractMinecart.tick`'s lava check on a client cart after its behaviour and fluid update: `isInLava` is false on the first tick, then `lavaIgnite` keeps the longer fire and clears the frost; leaving lava clears nothing. True when it ignited.
+pub(in crate::game) fn ignite_in_lava(c: &mut Minecart, lava_height: f64) -> bool {
     let first_tick = std::mem::replace(&mut c.first_tick, false);
-    if lava_height > 0.0 && !first_tick {
+    let ignites = lava_height > 0.0 && !first_tick;
+    if ignites {
         c.fire_ticks = c.fire_ticks.max(LAVA_IGNITE_TICKS);
         c.ticks_frozen = 0;
     }
+    ignites
 }
+/// A minecart's box edge for `Entity.shouldRenderAtSqrDistance`, shared by its model, shadow and flames.
+pub(in crate::game) const CART_EDGE: f64 = (WIDTH + HEIGHT + WIDTH) / 3.0;
 /// `Entity.lavaIgnite`: `igniteForSeconds(15)`.
 const LAVA_IGNITE_TICKS: i32 = 300;
 /// `Minecart.positionRider`: double rotLerp, then round back to float.
@@ -203,7 +209,7 @@ pub(in crate::game) fn rotate_passenger(c: &mut Minecart, yaw: &mut f32) {
 impl ClientGame<'_> {
     /// The lava check of a client cart's tick, scanned where the cart stands at the end of its move and never at frame time.
     pub(in crate::game) fn tick_cart_lava(
-        &self,
+        &mut self,
         lp: &mut crate::game::ClientTurn,
         key: EntityKey,
         at: Vec3,
@@ -223,7 +229,17 @@ impl ClientGame<'_> {
             &self.common.res.motion().fluids,
             &self.common.loop_context,
         );
-        ignite_in_lava(c, lava);
+        if !ignite_in_lava(c, lava) {
+            return;
+        }
+        // `Entity.lavaIgnite`'s `setTicksFrozen(0)` lands on the synced `DATA_TICKS_FROZEN`, which the entity's NBT reads.
+        let mut edit = self.client.replica_store.edit();
+        if let Some(mut synced) = edit.synced(ClientOccupant(key))
+            && let Some(mut view) = synced.view::<EntityC>()
+        {
+            let _ = view.set(EntityC::DATA_TICKS_FROZEN, 0);
+        }
+        edit.commit();
     }
 
     pub(in crate::game) fn client_cart_rail_direction(
@@ -438,9 +454,7 @@ impl ClientGame<'_> {
         else {
             return;
         };
-        // Entity.shouldRenderAtSqrDistance: 64 times the bounding box's mean
-        // edge, scaled by the view scale.
-        let range = (WIDTH + HEIGHT + WIDTH) / 3.0 * 64.0 * self.view_scale();
+        let scale = self.view_scale();
         let replicas = &self.client.replicas;
         let store = self.client.replica_store.view();
         for &key in run {
@@ -471,14 +485,12 @@ impl ClientGame<'_> {
                     pose.old_pos.z + (at.z - pose.old_pos.z) * alpha,
                 )
             };
+            if !self.within_render_distance(id, base.position(), CART_EDGE, scale, camera) {
+                continue;
+            }
             // LevelExtractor.isEntityVisible: the cart the player rides always draws.
             let mut shown = None;
             if self.local_vehicle() != Some(id) {
-                let at = base.position();
-                let d = glam::DVec3::new(at.x, at.y, at.z) - camera;
-                if d.length_squared() >= range * range {
-                    continue;
-                }
                 // Looked up once, past the distance cut: the cull and the draw both use it.
                 shown = Some(self.display_state(c));
                 // EntityRenderer.shouldRender: the interpolated box grown by 0.5;

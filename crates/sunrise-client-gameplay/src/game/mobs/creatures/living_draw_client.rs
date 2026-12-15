@@ -122,14 +122,8 @@ impl crate::game::ClientGame<'_> {
             return;
         }
         let is_player = &*mob.kind.id == "minecraft:player";
-        let d = at - camera;
-        // Entity.shouldRenderAtSqrDistance: 64 times the bounding box's
-        // mean edge, scaled by the view scale. RemotePlayer's box counts
-        // ten times.
-        let (w, h, _) = mob.dims();
-        let edge = (w + h + w) / 3.0 * if is_player { 10.0 } else { 1.0 };
-        let range = edge * 64.0 * scale;
-        if d.length_squared() >= range * range {
+        let edge = super::super::entity_culling::living_render_edge(mob);
+        if !self.within_render_distance(wire, pose.pos, edge, scale, camera) {
             return;
         }
         let beam = sunrise_sim::mobs::guardian::beam(mob, alpha as f32);

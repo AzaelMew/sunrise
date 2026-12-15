@@ -959,9 +959,9 @@ impl crate::game::ClientGame<'_> {
                     .map(ClientOccupant::key)
             })
             .filter(|&vehicle| self.controls_vehicle(vehicle));
-        // Each living body but the driven mount takes its old pose in its own turn below, not in bulk.
+        // Each living body takes its old pose in its own turn, the driven mount in `drive_mount` after reading its prior position.
         let mobs = &lp.common.lv.bodies.mobs;
-        let steps_own_living = |key: EntityKey| driven != Some(key) && mobs.get(key).is_some();
+        let steps_own_living = |key: EntityKey| mobs.get(key).is_some();
         if running {
             let displays = &self.client.display_render.0;
             self.client
@@ -1494,7 +1494,7 @@ impl crate::game::ClientGame<'_> {
             // on-ground flag and the shoulder it sits on (the glide is the
             // server's).
             if m.species() == sunrise_sim::mobs::Species::Parrot {
-                sunrise_sim::mobs::parrot::flap(m, self.mob_rides().vehicle(id).is_some());
+                sunrise_sim::mobs::parrot::flap(m, &base, self.mob_rides().vehicle(id).is_some());
             }
             // LivingEntity.updatingUsingItem: the ticks the item has been
             // used before this one. Another player's use particles; a mob's
@@ -1855,131 +1855,136 @@ impl crate::game::ClientGame<'_> {
             }
             // A mod's general rows: the non-living interpolation, and no mod code.
             self.tick_remote_general_rows();
-            self.tick_remote_armor_stands(lp, |_| true);
-            let cart_keys: Vec<EntityKey> = lp
-                .common
-                .lv
-                .bodies
-                .carts
-                .iter()
-                .map(|(key, _)| key)
-                .collect();
-            // LOOKUP
-            let mut stepped_carts: sunrise_level::fast_hash::FxHashSet<EntityKey> =
-                sunrise_level::fast_hash::FxHashSet::default();
-            for key in cart_keys {
-                let Some(base) = self.replica_base(key) else {
-                    continue;
-                };
-                let Some(l) = self.client.replicas.cart_lerp_mut(key) else {
-                    continue;
-                };
-                if let Some((pos, vel, yaw, pitch)) =
-                    l.tick_pose(base.position(), base.velocity, base.yaw, base.pitch)
-                {
-                    let mut edit = self.client.replica_store.edit();
-                    edit.set_position(ClientOccupant(key), pos);
-                    if let Some((mut live, _)) = edit.turn_view(key) {
-                        live.set_velocity(vel);
-                        live.set_rotation(yaw, pitch);
-                    }
-                    stepped_carts.insert(key);
+        }
+        // TickRateManager.isEntityFrozen: in a frozen level only a body carrying a player ticks (`ClientLevel.tickNonPassenger`), its cart lava check included.
+        let ticks_now =
+            |key: EntityKey| running || frozen_ticking.iter().any(|&(ticking, _)| ticking == key);
+        if !running && frozen_ticking.is_empty() {
+            return;
+        }
+        self.tick_remote_armor_stands(lp, ticks_now);
+        let cart_keys: Vec<EntityKey> = lp
+            .common
+            .lv
+            .bodies
+            .carts
+            .iter()
+            .map(|(key, _)| key)
+            .filter(|&key| ticks_now(key))
+            .collect();
+        // LOOKUP
+        let mut stepped_carts: sunrise_level::fast_hash::FxHashSet<EntityKey> =
+            sunrise_level::fast_hash::FxHashSet::default();
+        for key in cart_keys {
+            let Some(base) = self.replica_base(key) else {
+                continue;
+            };
+            let Some(l) = self.client.replicas.cart_lerp_mut(key) else {
+                continue;
+            };
+            if let Some((pos, vel, yaw, pitch)) =
+                l.tick_pose(base.position(), base.velocity, base.yaw, base.pitch)
+            {
+                let mut edit = self.client.replica_store.edit();
+                edit.set_position(ClientOccupant(key), pos);
+                if let Some((mut live, _)) = edit.turn_view(key) {
+                    live.set_velocity(vel);
+                    live.set_rotation(yaw, pitch);
                 }
+                stepped_carts.insert(key);
             }
-            let active_lerp_keys: Vec<(i32, EntityKey)> = self
+        }
+        let active_lerp_keys: Vec<(i32, EntityKey)> = self
+            .client
+            .replicas
+            .iter_live_poses()
+            .filter_map(|(key, pose)| {
+                pose.linear.filter(|l| l.active())?;
+                if self.client.display_render.0.contains(key) {
+                    return None;
+                }
+                let wire = self.client.replicas.wire_of_key(key)?;
+                Some((wire.get() as i32, key))
+            })
+            .collect();
+        type TakenLinear = (
+            EntityKey,
+            sunrise_world::linear_interpolation::LinearInterpolation,
+            f32,
+            f32,
+        );
+        // LOOKUP
+        let mut lerps: sunrise_level::fast_hash::FxHashMap<i32, TakenLinear> =
+            sunrise_level::fast_hash::FxHashMap::default();
+        for (wire_id, key) in active_lerp_keys {
+            let Some(l) = self
                 .client
                 .replicas
-                .iter_live_poses()
-                .filter_map(|(key, pose)| {
-                    pose.linear.filter(|l| l.active())?;
-                    if self.client.display_render.0.contains(key) {
-                        return None;
-                    }
-                    let wire = self.client.replicas.wire_of_key(key)?;
-                    Some((wire.get() as i32, key))
-                })
-                .collect();
-            type TakenLinear = (
-                EntityKey,
-                sunrise_world::linear_interpolation::LinearInterpolation,
-                f32,
-                f32,
-            );
-            // LOOKUP
-            let mut lerps: sunrise_level::fast_hash::FxHashMap<i32, TakenLinear> =
-                sunrise_level::fast_hash::FxHashMap::default();
-            for (wire_id, key) in active_lerp_keys {
-                let Some(l) = self
-                    .client
-                    .replicas
-                    .live_pose_mut(key)
-                    .and_then(|pose| pose.linear.take())
-                else {
-                    continue;
-                };
-                let (yaw, pitch) = self
-                    .replica_base(key)
-                    .map_or((0.0, 0.0), |base| (base.yaw, base.pitch));
-                lerps.insert(wire_id, (key, l, yaw, pitch));
-            }
-            // Boat yaw eases toward the server's over the same steps as its position, read before `step` counts one off.
-            let turns: HashMap<i32, (f32, f32, u32)> = lerps
-                .iter()
-                .filter_map(|(&id, (_, l, _, _))| {
-                    l.target()
-                        .map(|t| (id, (t.yaw, l.last().yaw, l.remaining())))
-                })
-                .collect();
-            // Boats, minecarts, projectiles and the rest ease toward the server's position over three ticks.
-            let mut step = |id: u32, at: Vec3| match lerps.get_mut(&(id as i32)) {
-                Some((_, l, yaw, pitch)) => l
-                    .step(
-                        sunrise_world::stepped_interpolation::PosRot {
-                            position: at.components(),
-                            yaw: *yaw,
-                            pitch: *pitch,
-                        },
-                        |_| true,
-                    )
-                    .map_or(at, |next| {
-                        Vec3::new(next.position[0], next.position[1], next.position[2])
-                    }),
-                None => at,
+                .live_pose_mut(key)
+                .and_then(|pose| pose.linear.take())
+            else {
+                continue;
             };
-            self.tick_remote_objects(
-                lp,
-                &mut step,
-                |id, yaw| {
-                    turns
-                        .get(&(id as i32))
-                        .map_or(yaw, |&(target_yaw, last_yaw, remaining)| {
-                            let adjusted = target_yaw + (yaw - last_yaw);
-                            let alpha = 1.0 / f64::from(remaining);
-                            (sunrise_core::mth::rot_lerp_f64(
-                                alpha,
-                                f64::from(yaw),
-                                f64::from(adjusted),
-                            ) as f32)
-                                % 360.0
-                        })
-                },
-                |key, _| stepped_carts.contains(&key),
-            );
+            let (yaw, pitch) = self
+                .replica_base(key)
+                .map_or((0.0, 0.0), |base| (base.yaw, base.pitch));
+            lerps.insert(wire_id, (key, l, yaw, pitch));
+        }
+        // Boat yaw eases toward the server's over the same steps as its position, read before `step` counts one off.
+        let turns: sunrise_level::fast_hash::FxHashMap<i32, (f32, f32, u32)> = lerps // LOOKUP
+            .iter()
+            .filter_map(|(&id, (_, l, _, _))| {
+                l.target()
+                    .map(|t| (id, (t.yaw, l.last().yaw, l.remaining())))
+            })
+            .collect();
+        // Boats, minecarts, projectiles and the rest ease toward the server's position over three ticks.
+        let mut step = |id: u32, at: Vec3| match lerps.get_mut(&(id as i32)) {
+            Some((_, l, yaw, pitch)) => l
+                .step(
+                    sunrise_world::stepped_interpolation::PosRot {
+                        position: at.components(),
+                        yaw: *yaw,
+                        pitch: *pitch,
+                    },
+                    |_| true,
+                )
+                .map_or(at, |next| {
+                    Vec3::new(next.position[0], next.position[1], next.position[2])
+                }),
+            None => at,
+        };
+        self.tick_remote_objects(
+            lp,
+            &mut step,
+            |id, yaw| {
+                turns
+                    .get(&(id as i32))
+                    .map_or(yaw, |&(target_yaw, last_yaw, remaining)| {
+                        let adjusted = target_yaw + (yaw - last_yaw);
+                        let alpha = 1.0 / f64::from(remaining);
+                        (sunrise_core::mth::rot_lerp_f64(alpha, f64::from(yaw), f64::from(adjusted))
+                            as f32)
+                            % 360.0
+                    })
+            },
+            |key, _| stepped_carts.contains(&key),
+            ticks_now,
+        );
+        if running {
             self.tick_remote_projectiles(lp, &mut step);
-            // ORDER-FREE: inserts into disjoint EntityKey slots in ReplicaRegistry.
-            for (key, l, _, _) in lerps.into_values() {
-                if let Some(pose) = self.client.replicas.live_pose_mut(key)
-                    && pose.linear.is_none()
-                {
-                    pose.linear = Some(l);
-                }
+        }
+        // ORDER-FREE: inserts into disjoint EntityKey slots in ReplicaRegistry.
+        for (key, l, _, _) in lerps.into_values() {
+            if let Some(pose) = self.client.replicas.live_pose_mut(key)
+                && pose.linear.is_none()
+            {
+                pose.linear = Some(l);
             }
+        }
+        if running {
             // LightningBolt.tick on a client.
             self.client_tick_bolts(lp);
-        } else if !frozen_ticking.is_empty() {
-            self.tick_remote_armor_stands(lp, |key| {
-                frozen_ticking.iter().any(|&(ticking, _)| ticking == key)
-            });
         }
     }
     /// SteppedInterpolationHandler's step, as the mobs', `LivingEntity.baseTick`'s
@@ -2498,6 +2503,121 @@ mod previous_tests {
         let pose = game.client.replicas.live_pose(key).expect("the live pose");
         let ticks = game.replica_base(key).expect("the replica base").tick_count;
         (pose.old_living(), pose.tick_count, ticks)
+    }
+
+    /// A zombie riding a cart that plays a lerp step draws its model at the cart's curved `passengerOffset`, the same one its shadow and flames take; a burning cart past its render distance submits nothing, as its model does not.
+    #[test]
+    #[ignore = "daily"]
+    fn a_cart_passengers_model_shadow_and_flames_share_one_offset_and_distance_gate() {
+        use crate::game::client_side::entity_culling::living_render_edge;
+        use crate::game::client_side::minecarts_client::CART_EDGE;
+        use crate::game::client_side::remote_client::minecarts::CartLerpClientExt as _;
+        use sunrise_gameplay_common::game::remote::minecarts::{CartLerp, CartStep};
+        mod_platform::testing::with_mods(Default::default(), || {
+            with_client_game(|game| {
+                game.with_here(|game, lp| {
+                    let _server = logged_client(game, lp);
+                    game.client
+                        .streaming
+                        .insert_remote(&mut lp.common.lv.world, Chunk::empty(0, 0));
+                    let cart = add_entity(game, lp, 531, "minecraft:minecart");
+                    let rider = add_entity(game, lp, 532, "minecraft:zombie");
+                    game.remote_set_passengers(lp, 531, vec![532]);
+                    let start = game.replica_base(cart).unwrap().position();
+                    let mut lerp = CartLerp::new();
+                    // Round a corner: a short step east, then a long one south.
+                    for (position, weight) in [
+                        (Vec3::new(3.5, 64.0, 2.5), 0.5),
+                        (Vec3::new(3.5, 64.0, 5.5), 2.5),
+                    ] {
+                        lerp.pending.push(CartStep {
+                            position,
+                            movement: Vec3::ZERO,
+                            yaw: 0.0,
+                            pitch: 0.0,
+                            weight,
+                        });
+                    }
+                    let (pos, _, _, _) = lerp
+                        .tick_pose(start, Vec3::ZERO, 0.0, 0.0)
+                        .expect("a queued step plays");
+                    move_to(game, cart, pos);
+                    game.client.replicas.set_cart_lerp(cart, lerp);
+                    game.client.mob_offsets.get_mut().clear();
+                    let alpha = 0.5;
+                    let curve = game
+                        .cart_render_offset(cart, alpha)
+                        .expect("a lerping cart");
+                    // At half the tick the cart sits on the corner (3.5, 64, 2.5), while its straight interpolation is at (3, 64, 2.8).
+                    assert_eq!((curve.x, curve.y), (0.5, 0.0));
+                    assert!((curve.z + 0.3).abs() < 1e-6, "{curve:?}");
+                    let base = game.replica_base(rider).unwrap();
+                    let m = lp.common.lv.bodies.mobs.get(rider).unwrap();
+                    // The model's origin (`RenderDataSource::render_offset`) and the effects read one value.
+                    let model = game.mob_render_offset(m, &base, alpha as f32);
+                    assert_eq!(Vec3::new(model.x, model.y, model.z), curve);
+                    assert_eq!(game.mob_offset(m, &base, alpha), curve);
+                    let edge = living_render_edge(m);
+                    let camera = glam::DVec3::new(2.5, 65.0, 2.5);
+                    let scale = game.view_scale();
+                    let wire = game.client.replicas.wire_of_key(cart).unwrap().get();
+                    let near = game.replica_base(cart).unwrap().position();
+                    assert!(game.within_render_distance(wire, near, CART_EDGE, scale, camera));
+                    let far = Vec3::new(2.5 + CART_EDGE * 64.0 * scale + 1.0, 65.0, 2.5);
+                    assert!(!game.within_render_distance(wire, far, CART_EDGE, scale, camera));
+                    let rider_wire = game.client.replicas.wire_of_key(rider).unwrap().get();
+                    assert!(game.within_render_distance(rider_wire, near, edge, scale, camera));
+                })
+            });
+        });
+    }
+
+    /// Under `/tick freeze` a cart carrying a player still ticks (`TickRateManager.isEntityFrozen`): in lava it ignites and its synced `TicksFrozen` drops to 0; an empty cart in the same lava stays frozen and unlit.
+    #[test]
+    #[ignore = "daily"]
+    fn a_player_ridden_cart_ignites_in_lava_during_tick_freeze() {
+        use sunrise_sim::store::classes_generated::EntityC;
+        mod_platform::testing::with_mods(Default::default(), || {
+            with_client_game(|game| {
+                game.with_here(|game, lp| {
+                    let _server = logged_client(game, lp);
+                    game.client
+                        .streaming
+                        .insert_remote(&mut lp.common.lv.world, Chunk::empty(0, 0));
+                    let lava = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:lava")
+                        .unwrap();
+                    lp.common.lv.world.set(2, 64, 2, lava).unwrap();
+                    let ridden = add_entity(game, lp, 541, "minecraft:minecart");
+                    let _player = add_entity(game, lp, 542, "minecraft:player");
+                    game.remote_set_passengers(lp, 541, vec![542]);
+                    let empty = add_entity(game, lp, 543, "minecraft:minecart");
+                    for key in [ridden, empty] {
+                        let mut edit = game.client.replica_store.edit();
+                        if let Some(mut synced) = edit.synced(ClientOccupant(key))
+                            && let Some(mut view) = synced.view::<EntityC>()
+                        {
+                            let _ = view.set(EntityC::DATA_TICKS_FROZEN, 40);
+                        }
+                        edit.commit();
+                    }
+                    // `isInLava` is false on a cart's first tick, so the second one ignites.
+                    for _ in 0..2 {
+                        game.tick_remote_entities(lp, false);
+                    }
+                    let state = |game: &ClientGame<'_>, lp: &ClientTurn, key| {
+                        let fire = lp.common.lv.bodies.carts.get(key).unwrap().fire_ticks;
+                        let frost = game.replica_base(key).unwrap().synced().ticks_frozen;
+                        (fire, frost)
+                    };
+                    assert_eq!(state(game, lp, ridden), (300, 0), "player-ridden");
+                    assert_eq!(state(game, lp, empty), (0, 40), "frozen empty cart");
+                })
+            });
+        });
     }
 
     /// Every skipped living turn snaps the exact live row's old pose to its current one without ageing it; a removed or replaced row takes no write.

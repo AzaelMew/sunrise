@@ -2668,6 +2668,10 @@ impl crate::game::ServerGame<'_> {
         let Some(inputs) = self.lan_live_inputs(lp) else {
             return;
         };
+        let frame_maps = phase
+            .sends_changes()
+            .then(|| self.lan_frame_map_inputs(lp))
+            .flatten();
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
@@ -2675,6 +2679,13 @@ impl crate::game::ServerGame<'_> {
             ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
         let (order, stream, io) = lp.common.lv.store.split_for_k9_pass(&rest);
         let mut live = super::lan_entities::LiveWorld::new(io, &mut lp.common.lv.bodies, inputs);
+        if let Some(frame_maps) = frame_maps {
+            live = live.with_frame_maps(super::maps_server::FrameMaps::new(
+                &mut self.common.transactions.frames,
+                &mut self.common.maps,
+                frame_maps,
+            ));
+        }
         host.hub.track_store_level(
             level,
             lan::hub::StorePass {
@@ -2688,7 +2699,8 @@ impl crate::game::ServerGame<'_> {
             Some(&*self.common.entity_attachments),
             &mut players,
         );
-        self.lan_finish_live(live);
+        let speeds = live.finish();
+        self.lan_keep_speeds(speeds);
     }
 
     /// `ChunkMap.addEntity` for the turn level's arrivals since the last call (every live entity when its tracker starts, and parked ones whose section became accessible), paired from the live world after the tick's events of entities already gone; false when its store is mid-edit and they wait.
@@ -2938,6 +2950,9 @@ impl crate::game::ServerGame<'_> {
                     None
                 }
             };
+            let frame_maps = (phase.sends_changes() && inputs.is_some())
+                .then(|| self.lan_frame_map_inputs(lp))
+                .flatten();
             let clock_rate = self.network_clock_rate();
             let Some(host) = self.server.lan.as_mut() else {
                 return;
@@ -3005,11 +3020,16 @@ impl crate::game::ServerGame<'_> {
             let store = match (rest.as_ref(), inputs) {
                 (Some(rest), Some(inputs)) => {
                     let (order, stream, io) = lp.common.lv.store.split_for_k9_pass(rest);
-                    let world = live.insert(super::lan_entities::LiveWorld::new(
-                        io,
-                        &mut lp.common.lv.bodies,
-                        inputs,
-                    ));
+                    let mut world =
+                        super::lan_entities::LiveWorld::new(io, &mut lp.common.lv.bodies, inputs);
+                    if let Some(frame_maps) = frame_maps {
+                        world = world.with_frame_maps(super::maps_server::FrameMaps::new(
+                            &mut self.common.transactions.frames,
+                            &mut self.common.maps,
+                            frame_maps,
+                        ));
+                    }
+                    let world = live.insert(world);
                     Some(lan::hub::StorePass {
                         order,
                         stream,
@@ -3033,7 +3053,8 @@ impl crate::game::ServerGame<'_> {
             };
             drop(span);
             if let Some(live) = live {
-                self.lan_finish_live(live);
+                let speeds = live.finish();
+                self.lan_keep_speeds(speeds);
             }
             if chunk_map.is_none() {
                 self.lan_finish_track_pass(lp);

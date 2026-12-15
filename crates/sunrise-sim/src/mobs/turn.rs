@@ -1893,7 +1893,7 @@ pub fn mob_read<'l, O: crate::store::column::OccupantKey>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::mobs::sensor_scan_tests;
     use crate::store::entity_store::EntityStore;
@@ -1907,14 +1907,14 @@ mod tests {
     use sunrise_core::LevelKey;
     use sunrise_core::geometry::Vec3;
 
-    struct Rig {
+    pub(crate) struct Rig {
         lives: LevelLives,
         directory: ServerDirectory,
         store: EntityStore<ServerOccupant>,
     }
 
     impl Rig {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let mut lives = LevelLives::default();
             let lifetime = lives.open(LevelKey::OVERWORLD);
             Self {
@@ -1924,7 +1924,7 @@ mod tests {
             }
         }
 
-        fn admit(&mut self, mob: &Mob) -> EntityKey {
+        pub(crate) fn admit(&mut self, mob: &Mob) -> EntityKey {
             let at = Vec3::new(0.5, 64.0, 0.5);
             let id = EntityId::new(1).expect("a non-zero id");
             let kind = mob.kind.type_key;
@@ -1950,14 +1950,14 @@ mod tests {
                 .clear_synced_dirty_at_rest(ServerOccupant::Entity(key), &rest);
         }
 
-        fn lend(&self, key: EntityKey) -> MobSyncedWork {
+        pub(crate) fn lend(&self, key: EntityKey) -> MobSyncedWork {
             let base = self.store.base(key).expect("the mob is live");
             let cold = self.store.cold(key).expect("the mob is live");
             let body = self.store.body(key).expect("the mob is live");
             MobSyncedWork::lend(base, cold, body).expect("a mob body has living slots")
         }
 
-        fn write_back(&mut self, key: EntityKey, mob: &Mob, work: &MobSyncedWork) {
+        pub(crate) fn write_back(&mut self, key: EntityKey, mob: &Mob, work: &MobSyncedWork) {
             let base = *self.store.base(key).expect("the mob is live");
             let pin = self
                 .lives
@@ -1968,6 +1968,25 @@ mod tests {
                 .synced(ServerOccupant::Entity(key))
                 .expect("the mob is live");
             work.write_back(mob, &base, &mut synced);
+        }
+
+        /// `Entity.updateDataBeforeSync` for `mob`: the production [`project_dirty_effects`] over its stored slots.
+        pub(crate) fn before_sync(&mut self, key: EntityKey, mob: &mut Mob) {
+            let pin = self
+                .lives
+                .pin(self.store.lifetime())
+                .expect("the level is open");
+            let mut edit = self.store.edit_server_direct(&mut self.directory, pin);
+            let mut synced = edit
+                .synced(ServerOccupant::Entity(key))
+                .expect("the mob is live");
+            project_dirty_effects(mob, &mut synced);
+        }
+
+        /// The stored (published) invisible shared flag.
+        pub(crate) fn invisible(&self, key: EntityKey) -> bool {
+            let base = self.store.base(key).expect("the mob is live");
+            base.synced().shared_flags & SHARED_FLAG_INVISIBLE != 0
         }
 
         fn dirty_slots(&self, key: EntityKey) -> Vec<u8> {

@@ -141,10 +141,14 @@ impl ServerGame<'_> {
             m.extra.love_player = true;
             loved = true;
         } else {
-            if panda::is_sitting(m) || m.fluids.in_water {
+            if panda::is_sitting(m)
+                || base
+                    .flags
+                    .contains(sunrise_sim::store::base::BaseFlags::IN_WATER)
+            {
                 return false;
             }
-            panda::try_to_sit(m);
+            panda::try_to_sit(m, &base);
             panda::start_eating(m);
             // What it held falls, unless the player has infinite materials.
             if let Some(held) = m.extra.main_hand_id().map(str::to_owned)

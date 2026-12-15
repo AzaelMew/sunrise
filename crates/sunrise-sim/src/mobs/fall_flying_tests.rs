@@ -4,6 +4,7 @@
 //! with `FallFlying:1b` (tools/test_mob_glide_state_parity.py).
 use super::*;
 use crate::mobs::TestMob;
+use crate::store::base::BaseFlags;
 use std::sync::Arc;
 use sunrise_core::nbt::Tag;
 
@@ -123,7 +124,10 @@ fn a_mob_that_cannot_glide_stops_gliding_on_its_first_tick() {
                 for (chest, gliding) in [(None, false), (Some(431), false), (Some(0), true)] {
                     let mut m = husk(types, no_ai, chest);
                     tick_once(&mut m, w);
-                    assert!(!m.ground.on_ground, "the husk is in the air");
+                    assert!(
+                        !m.base.flags.contains(BaseFlags::ON_GROUND),
+                        "the husk is in the air"
+                    );
                     assert_eq!(
                         m.synced.read().fall_flying(),
                         gliding,
@@ -147,7 +151,7 @@ fn a_grounded_riding_or_levitating_mob_stops_gliding() {
         |w, types| {
             for no_ai in [false, true] {
                 let mut grounded = husk(types, no_ai, Some(0));
-                grounded.ground.on_ground = true;
+                grounded.base.flags.insert(BaseFlags::ON_GROUND);
                 let riding = husk(types, no_ai, Some(0));
                 let rides = crate::mobs::WireRides(vec![(1, 99)]);
                 let riding_world = MobWorld {
@@ -211,7 +215,7 @@ fn a_glider_wears_on_the_twentieth_and_fortieth_glide_ticks() {
                 assert_eq!(m.extra.fall_fly_ticks, t, "tick {t}");
             }
             assert_eq!(worn_at, [20, 40]);
-            m.ground.on_ground = true;
+            m.base.flags.insert(BaseFlags::ON_GROUND);
             tick_once(&mut m, w);
             assert!(!m.synced.read().fall_flying());
             assert_eq!(m.extra.fall_fly_ticks, 0, "the count starts again");

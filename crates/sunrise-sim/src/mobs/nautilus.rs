@@ -13,7 +13,7 @@ use super::{
 };
 use crate::blocks::Fluid;
 use crate::health::DamageLevel;
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use sunrise_core::geometry::Vec3;
@@ -207,7 +207,11 @@ pub fn ridden(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>) {
         forward = f;
         up = u;
     }
-    let factor = if m.fluids.in_water { 0.0325 } else { 0.02 };
+    let factor = if base.flags.contains(BaseFlags::IN_WATER) {
+        0.0325
+    } else {
+        0.02
+    };
     m.ai.speed = factor * m.movement_speed(synced) as f32;
     m.ai.xxa = r.strafe;
     m.ai.yya = up;
@@ -249,7 +253,11 @@ fn dash(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>, amount: f3
         f64::from(-pitch.sin()),
         f64::from(yaw.cos() * pitch.cos()),
     );
-    let power = if m.fluids.in_water { 1.2 } else { 0.5 };
+    let power = if base.flags.contains(BaseFlags::IN_WATER) {
+        1.2
+    } else {
+        0.5
+    };
     let k = f64::from(power * amount) * m.movement_speed(synced);
     base.velocity = Vec3::new(
         base.velocity.x + look.x * k,
@@ -332,7 +340,7 @@ pub fn ai_step(
             sound(m, base, dash_ready_sound(m), events);
         }
     }
-    if m.fluids.in_water {
+    if base.flags.contains(BaseFlags::IN_WATER) {
         bubbles(m, base, events);
     }
     // Brain's saved slot lifetime is independent of the existing attack counter.
@@ -427,7 +435,11 @@ fn find_target(
     w: &MobWorld,
     level_random: &mut impl RandomSource,
 ) -> Option<Who> {
-    if m.extra.in_love > 0 || !m.fluids.in_water || m.is_baby() || m.extra.tame {
+    if m.extra.in_love > 0
+        || !base.flags.contains(BaseFlags::IN_WATER)
+        || m.is_baby()
+        || m.extra.tame
+    {
         return None;
     }
     if m.extra.anger > 0
@@ -995,7 +1007,7 @@ mod hostile_target_tests {
             let picks = (0..16)
                 .map(|seed| {
                     let mut t = TestMob::new(1, kind.clone(), Vec3::new(0.5, 62.0, 0.5), 270.0);
-                    t.fluids.in_water = true;
+                    t.base.flags.insert(BaseFlags::IN_WATER);
                     let mut level = sunrise_core::random::LegacyRandom::new(seed);
                     find_target(&mut t.mob, &t.base, w, &mut level)
                 })
@@ -1202,7 +1214,10 @@ mod cooldown_memory_tests {
                                     &mut test_level.level(),
                                     &mut events
                                 ));
-                                assert!(m.fluids.in_water && m.fluids.eye_in_water);
+                                assert!(
+                                    base.flags.contains(BaseFlags::IN_WATER)
+                                        && m.fluids.eye_in_water
+                                );
                                 assert!(m.ai.target.is_none(), "safe no-attack control");
                                 assert!(
                                     !events.iter().any(|e| matches!(

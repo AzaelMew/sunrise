@@ -609,7 +609,6 @@ impl crate::game::ServerGame<'_> {
             .map(|g| g.conn)
             .collect();
         if !across_levels {
-            self.lan_frame_map_ticks(lp);
             for conn in conns {
                 let Some(dim) = self
                     .server
@@ -644,7 +643,6 @@ impl crate::game::ServerGame<'_> {
             let id = crate::game::server_side::levels::LevelId::loaded(lp, self, dim)
                 .ok_or(crate::game::server_side::levels::NotEntered::Stale)?;
             self.run_in_level(lp, id, |g, lp| {
-                g.lan_frame_map_ticks(lp);
                 let collision = (
                     g.placed_moving_colliders(lp),
                     g.common.collision_parts(&lp.common),
@@ -694,25 +692,6 @@ impl crate::game::ServerGame<'_> {
             })?;
         }
         Ok(())
-    }
-    /// The turn level's framed-map ticks its last `ChunkMap.tick` queued, run before its players' `doTick` as vanilla's tracker pass precedes the connection ticks.
-    fn lan_frame_map_ticks(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
-        let level = lp.lv.hub_level();
-        let Some(host) = self.server.lan.as_mut() else {
-            return;
-        };
-        if !host.hub.frame_map_ticks.iter().any(|t| t.level == level) {
-            return;
-        }
-        let mut queued = std::mem::take(&mut host.hub.frame_map_ticks);
-        for t in queued.iter().filter(|t| t.level == level) {
-            self.lan_frame_map_tick(lp, t.frame, t.conn);
-        }
-        queued.retain(|t| t.level != level);
-        if let Some(host) = self.server.lan.as_mut() {
-            queued.append(&mut host.hub.frame_map_ticks);
-            host.hub.frame_map_ticks = queued;
-        }
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn tick_guests_inner(&mut self, lp: &mut crate::game::server_side::ServerTurn) {

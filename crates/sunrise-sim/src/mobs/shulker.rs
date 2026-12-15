@@ -1788,7 +1788,12 @@ mod saved_bytes_tests {
                         &mut level.level(),
                         &mut events
                     ));
-                    assert!(m.fluids.in_water, "tick {tick}: shulker must be in water");
+                    assert!(
+                        m.base
+                            .flags
+                            .contains(crate::store::base::BaseFlags::IN_WATER),
+                        "tick {tick}: shulker must be in water"
+                    );
                     assert_eq!(
                         mob_motion_bits(&m.base),
                         hex_u64_vec3(&row["motion_bits"]),

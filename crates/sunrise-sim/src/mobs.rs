@@ -5168,12 +5168,21 @@ impl Mob {
         events: &mut Vec<MobEvent>,
     ) -> bool {
         let old_pos = self.server_old().pos;
-        self.drive_tick(old_pos, base, synced, w, level, events)
+        self.prepare_tick(base, synced);
+        let mut turn = MobTurn {
+            mob: self,
+            base,
+            synced,
+        };
+        neutral_anger::around_tick(&mut turn, w.game_time, |t| {
+            ai::tick(t, old_pos, w, level, events)
+        })
     }
-    /// [`Self::tick`] with the previous tick's position given, for a client that predicts the mob from its own pose.
+    /// [`Self::tick`] for a client that predicts the mob from its own history: `old_pos` is the previous tick's position (`Entity.computeSpeed`), `start` the pre-motion pose the tick records.
     pub fn drive_tick(
         &mut self,
         old_pos: Vec3,
+        start: OldLiving,
         base: &mut EntityBase,
         synced: &mut MobSyncedWork,
         w: &MobWorld,
@@ -5187,7 +5196,7 @@ impl Mob {
             synced,
         };
         neutral_anger::around_tick(&mut turn, w.game_time, |t| {
-            ai::tick(t, old_pos, w, level, events)
+            ai::drive(t, old_pos, start, w, level, events)
         })
     }
     /// [`Self::tick`], stopping after `LivingEntity.updatingUsingItem` raised stabs, for the

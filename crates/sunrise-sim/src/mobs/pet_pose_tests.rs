@@ -47,7 +47,9 @@ fn ordering_a_pet_to_sit_in_water_leaves_the_pose_alone() {
             };
             // The interaction's flip: the order, no pose.
             mob.extra.sitting = true;
-            mob.fluids.in_water = true;
+            cx.base
+                .flags
+                .insert(crate::store::base::BaseFlags::IN_WATER);
             let mut goal = SitWhenOrdered;
             assert!(
                 !goal.can_use(&mut mob, &mut cx),
@@ -55,13 +57,19 @@ fn ordering_a_pet_to_sit_in_water_leaves_the_pose_alone() {
             );
             assert!(!mob.extra.sitting_pose, "{id}: still standing in the water");
             // In the air (falling, jumping) it does not sit either.
-            mob.fluids.in_water = false;
-            mob.ground.on_ground = false;
+            cx.base
+                .flags
+                .remove(crate::store::base::BaseFlags::IN_WATER);
+            cx.base
+                .flags
+                .remove(crate::store::base::BaseFlags::ON_GROUND);
             assert!(!goal.can_use(&mut mob, &mut cx), "{id}: sits in the air");
             assert!(!mob.extra.sitting_pose, "{id}: still standing in the air");
             // On dry ground it sits, and standing up ends the pose but not
             // the order.
-            mob.ground.on_ground = true;
+            cx.base
+                .flags
+                .insert(crate::store::base::BaseFlags::ON_GROUND);
             assert!(
                 goal.can_use(&mut mob, &mut cx),
                 "{id}: does not sit on land"
@@ -112,7 +120,7 @@ fn a_cat_on_a_chest_is_in_the_sitting_pose() {
                 mut base,
                 mut synced,
             } = pet("minecraft:cat", Species::Cat, Vec3::new(0.5, 65.0, 0.5));
-            mob.ground.on_ground = true;
+            base.flags.insert(crate::store::base::BaseFlags::ON_GROUND);
             let mut cx = Cx {
                 base: &mut base,
                 synced: &mut synced,

@@ -17,7 +17,7 @@ use sunrise_sim::{
         mob_synced_ref, villager, zombie_villager,
     },
     store::{
-        base::{BaseFlags, EntityBase, RemovalReason},
+        base::{BaseFlags, EntityBase},
         key::EntityKey,
         synced::types::SlotComponent,
     },
@@ -82,10 +82,6 @@ impl crate::game::ServerGame<'_> {
         let Some(old_synced) = lend_mob_synced(&lp.common.lv.store, v) else {
             return;
         };
-        self.with_mob_turn(lp, v, |t| {
-            t.mark_removed(RemovalReason::Discarded);
-            t.synced.set_health(0.0);
-        });
         let Some(id) = self.spawn_mob(
             lp,
             "minecraft:zombie_villager",
@@ -133,6 +129,9 @@ impl crate::game::ServerGame<'_> {
         self.settle_mob_row(lp, zkey, Some(&zombie_base), Some(&zombie_synced));
         self.convert_riding(lp, old_base.id.get(), id);
         self.seat_mob(lp, id);
+        if let Some(vkey) = self.mob_key_by_id(lp, victim) {
+            self.discard_converted_mob(lp, vkey);
+        }
         if let Some((_, killer_base)) = mob_body(lp, k)
             && mob_synced_ref(&lp.common.lv.store, k).is_some_and(|s| !s.silent())
         {
@@ -214,7 +213,6 @@ impl crate::game::ServerGame<'_> {
         let Some(old_synced) = lend_mob_synced(&lp.common.lv.store, key) else {
             return;
         };
-        self.with_mob_turn(lp, key, |t| t.mark_removed(RemovalReason::Discarded));
         let at = old_base.position().components();
         let Some(vid) = self.spawn_mob(
             lp,
@@ -258,6 +256,7 @@ impl crate::game::ServerGame<'_> {
         self.settle_mob_row(lp, vkey, Some(&villager_base), Some(&villager_synced));
         self.convert_riding(lp, old_base.id.get(), vid);
         self.seat_mob(lp, vid);
+        self.discard_converted_mob(lp, key);
         for stack in drops {
             self.spawn_item(lp, stack, at, [0.0; 3], 10);
         }
@@ -837,6 +836,73 @@ mod tests {
                 assert_eq!(riding.first_passenger(cured), Some(occupant(chicken)));
                 assert!(!riding.is_passenger(occupant(zombie)));
                 assert!(!riding.has_passengers(occupant(zombie)));
+            });
+        });
+    }
+
+    fn count_of(lp: &crate::game::server_side::ServerTurn, species: Species) -> usize {
+        let mobs = &lp.common.lv.bodies.mobs;
+        mobs.iter().filter(|(_, m)| m.species() == species).count()
+    }
+
+    /// `Mob.convertTo` discards the cured zombie villager, so its next cure step finds nothing to convert.
+    #[test]
+    #[ignore = "daily"]
+    fn the_cure_discards_the_zombie_villager_once() {
+        use crate::game::native_entity_refs::tests::with_resident_game;
+        use sunrise_gameplay_common::game::creatures::SpawnSite;
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let at = [0.5, 64.0, 0.5];
+                let zombie = game
+                    .spawn_mob(lp, "minecraft:zombie_villager", at, true, SpawnSite::Raw)
+                    .unwrap();
+                let key = game.mob_key_by_id(lp, zombie).unwrap();
+                villager::ext_mut(lp.common.lv.bodies.mobs.get_mut(key).unwrap()).cure =
+                    Some(zombie_villager::Cure {
+                        time: 0,
+                        starter: None,
+                    });
+                game.cure_zombie_villager(lp, zombie);
+                assert!(game.mob_key_by_id(lp, zombie).is_none());
+                assert!(!lp.common.lv.store.is_live(key));
+                assert_eq!(count_of(lp, Species::ZombieVillager), 0);
+                assert_eq!(count_of(lp, Species::Villager), 1);
+                game.cure_zombie_villager(lp, zombie);
+                assert_eq!(count_of(lp, Species::Villager), 1, "no second villager");
+            });
+        });
+    }
+
+    /// `Zombie.killedEntity` on Hard discards the infected villager, so a repeated kill notice finds no victim.
+    #[test]
+    #[ignore = "daily"]
+    fn the_infection_discards_the_villager_once() {
+        use crate::game::native_entity_refs::tests::with_resident_game;
+        use sunrise_gameplay_common::game::creatures::SpawnSite;
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                game.level_data.health_rules.difficulty = Difficulty::Hard;
+                let at = [0.5, 64.0, 0.5];
+                let killer = game
+                    .spawn_mob(lp, "minecraft:zombie", at, true, SpawnSite::Raw)
+                    .unwrap();
+                let victim = game
+                    .spawn_mob(lp, "minecraft:villager", at, true, SpawnSite::Raw)
+                    .unwrap();
+                let key = game.mob_key_by_id(lp, victim).unwrap();
+                game.with_mob_synced(lp, key, |w| w.set_health(0.0));
+                game.zombie_killed(lp, killer, victim);
+                assert!(game.mob_key_by_id(lp, victim).is_none());
+                assert!(!lp.common.lv.store.is_live(key));
+                assert_eq!(count_of(lp, Species::Villager), 0);
+                assert_eq!(count_of(lp, Species::ZombieVillager), 1);
+                game.zombie_killed(lp, killer, victim);
+                assert_eq!(
+                    count_of(lp, Species::ZombieVillager),
+                    1,
+                    "no second zombie villager"
+                );
             });
         });
     }

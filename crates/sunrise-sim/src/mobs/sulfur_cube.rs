@@ -1531,7 +1531,7 @@ pub fn tick_fuse(
                 mob: base.id.get(),
                 charged: false,
                 name,
-                in_water: m.fluids.in_water,
+                in_water: base.flags.contains(BaseFlags::IN_WATER),
                 kind: m.kind.id.clone(),
             });
             let p = base.position();
@@ -1573,7 +1573,7 @@ pub fn ai_step(m: &mut Mob, base: &mut EntityBase, w: &MobWorld, events: &mut Ve
     // travelInFluid: a buoyant block bobs up.
     if body && m.is_in_liquid(base) && archetype(m).is_some_and(|a| a.buoyant) {
         let vibe = 0.2 * (base.tick_count as f32 * 0.4).msin();
-        let height = if m.fluids.in_water {
+        let height = if base.flags.contains(BaseFlags::IN_WATER) {
             m.fluids.water
         } else {
             m.fluids.lava
@@ -1650,7 +1650,7 @@ fn player_push(
     let speed = (p.velocity.length() * 2.0 * f64::from(0.3f32)).clamp(0.0, 0.5);
     let push = Vec3::new(
         dx / len * kb * speed,
-        if m.ground.on_ground {
+        if base.flags.contains(BaseFlags::ON_GROUND) {
             kb * f64::from(0.3f32) * speed
         } else {
             0.0

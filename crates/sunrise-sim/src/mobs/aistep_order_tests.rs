@@ -5,6 +5,7 @@ use super::hurt_teleport_contact_tests::{build, enderman, steps};
 use super::*;
 use crate::mobs::world::with_built_test_world;
 use crate::mobs::{Seen, TestMob};
+use crate::store::base::BaseFlags;
 use std::sync::Arc;
 
 const START: Vec3 = Vec3::new(0.5, 64.0, 0.5);
@@ -139,7 +140,7 @@ fn a_wet_frozen_enderman_is_hurt_by_the_freeze_first() {
                 for no_ai in [true, false] {
                     for seed in 0..10 {
                         let mut m = frozen_enderman(types, seed, no_ai);
-                        m.fluids.in_water = true;
+                        m.base.flags.insert(BaseFlags::IN_WATER);
                         let health = m.synced.health();
                         ai_and_finish_tick(
                             &mut m.mob,
@@ -188,7 +189,7 @@ fn a_zombie_out_of_powder_snow_since_last_tick_does_not_burn_yet() {
                         m.random = sunrise_core::random::LegacyRandom::new(seed);
                         m.synced.set_no_ai(no_ai);
                         m.ai.ai_paused = !no_ai;
-                        m.ground.on_ground = true;
+                        m.base.flags.insert(BaseFlags::ON_GROUND);
                         let mut was = m.clone();
                         was.in_powder_snow = true;
                         let mut level = crate::health::TestLevel::new(0);

@@ -2280,7 +2280,7 @@ fn follow_trading_condition(
 ) -> bool {
     m.extra.flag2
         && synced.alive()
-        && !m.fluids.in_water
+        && !base.flags.contains(crate::store::base::BaseFlags::IN_WATER)
         && m.hurt_time <= 0
         && w.selected_player()
             .is_some_and(|p| m.distance_sqr(base, p.position) <= 16.0)

@@ -672,13 +672,12 @@ impl crate::game::ClientGame<'_> {
         // one snaps it.
         let eased_pitch = self
             .client
-            .player_model
-            .is_some()
-            .then(|| self.client.replicas.local())
-            .flatten()
-            .and_then(|(local, _)| self.client.replicas.old_living(local))
+            .player_model_old
             .map(|old| position_packet_pitch(old.pitch, p.pitch, relative_pitch));
         self.ensure_player_model(lp);
+        if let Some(old) = self.client.player_model_old.as_mut() {
+            old.pitch = eased_pitch.unwrap_or(pitch);
+        }
         if let Some((local, _)) = self.client.replicas.local() {
             let mut edit = self.client.replica_store.edit();
             edit.set_position(
