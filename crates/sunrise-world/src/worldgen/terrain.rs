@@ -10,7 +10,7 @@ use crate::{
 };
 use std::io;
 use sunrise_core::{
-    density::{DensitySampler, SampleError, SamplerContext},
+    density::{DensitySampler, SampleError, SamplerContext, sample_volume_fused},
     noise::DensityVolume,
     position::ChunkPos,
     random::PositionalRandom,
@@ -962,7 +962,9 @@ fn fill_noise_inner<B: TerrainBlockStates>(
     }
     chunk.ensure_heightmap(HeightmapType::OceanFloorWg);
     chunk.ensure_heightmap(HeightmapType::WorldSurfaceWg);
-    final_density.sample_volume(context, density, volume)?;
+    if !sample_volume_fused(final_density, context, density, volume)? {
+        final_density.sample_volume(context, density, volume)?;
+    }
     let air_above = aquifer.air_above_y();
     // A non-air, non-fluid default block may be written as a run without asking
     // the aquifer or touching the heightmap below the run's top.

@@ -121,11 +121,16 @@ fn write_replica_synced(
     )
     .unwrap();
     f(&mut work);
+    let base = *game.client.replica_store.base(key).unwrap();
     let mut edit = game.client.replica_store.edit();
     let mut synced = edit
         .synced(sunrise_sim::store::occupant::ClientOccupant(key))
         .unwrap();
-    work.write_back(lp.common.lv.bodies.mobs.get(key).unwrap(), &mut synced);
+    work.write_back(
+        lp.common.lv.bodies.mobs.get(key).unwrap(),
+        &base,
+        &mut synced,
+    );
 }
 
 /// `EntityRef::tick_count` of entity `id`, read through a client host.

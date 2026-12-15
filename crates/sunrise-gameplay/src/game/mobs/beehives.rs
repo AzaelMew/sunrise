@@ -121,20 +121,15 @@ impl crate::game::ServerGame<'_> {
                 redirected = true;
             }
         }
+        let key = self.mob_key_by_id(lp, id);
         if !redirected
             && chosen == Some(Who::Player)
-            && let Some(host) = self.server.lan.as_mut()
+            && let (Some(key), Some(host)) = (key, self.server.lan.as_ref())
         {
-            match player {
-                Some(conn) => {
-                    host.mob_players.insert(id, conn);
-                }
-                None => {
-                    host.mob_players.remove(&id);
-                }
-            }
+            let selected = player.and_then(|conn| host.hub.conn_incarnation(conn));
+            self.edit_living(lp, key, |c| c.selected = selected);
         }
-        let Some(key) = self.mob_key_by_id(lp, id) else {
+        let Some(key) = key else {
             return false;
         };
         let lv = &mut lp.common.lv;

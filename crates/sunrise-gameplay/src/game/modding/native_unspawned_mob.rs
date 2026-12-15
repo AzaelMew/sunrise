@@ -18,7 +18,7 @@ use sunrise_gameplay_common::game::api_values::{TryIntoApi, TryIntoEngine};
 use sunrise_items::items::Items;
 use sunrise_sim::mobs::finalize::{Ageable, Group};
 use sunrise_sim::mobs::{Mob, MobSyncedRef, MobSyncedWork, equine, llama};
-use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
+use sunrise_sim::store::base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase};
 use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::store::synced::types::SlotComponent;
 use sunrise_world::attribute_map::ValueKind;
@@ -89,7 +89,7 @@ impl BorrowedUnspawnedMobMut<'_> {
     fn view(&self) -> Result<(&Mob, MobSyncedRef<'_>), UnspawnedMobError> {
         self.mob
             .as_ref()
-            .map(|(mob, synced)| (&**mob, synced.read()))
+            .map(|(mob, _, synced)| (&**mob, synced.read()))
             .ok_or(UnspawnedMobError::Unsupported)
     }
 }
@@ -193,7 +193,7 @@ impl UnspawnedMobWrite for BorrowedUnspawnedMobMut<'_> {
     }
 
     fn set_invulnerable(&mut self, invulnerable: bool) -> Result<(), UnspawnedMobError> {
-        write_mob_set_invulnerable(lent_mob(&mut self.mob)?, invulnerable)
+        write_mob_set_invulnerable(lent_base(&mut self.mob)?, invulnerable)
     }
 
     fn set_silent(&mut self, on: bool) -> Result<(), UnspawnedMobError> {
@@ -211,17 +211,25 @@ impl UnspawnedMobWrite for BorrowedUnspawnedMobMut<'_> {
     }
 
     fn set_fire_ticks(&mut self, ticks: i32) -> Result<(), UnspawnedMobError> {
-        write_mob_set_fire_ticks(lent_mob(&mut self.mob)?, ticks)
+        write_mob_set_fire_ticks(lent_base(&mut self.mob)?, ticks)
     }
 }
 
-type LentMob<'a> = Option<(&'a mut Mob, &'a mut MobSyncedWork)>;
+type LentMob<'a> = Option<(&'a mut Mob, &'a mut EntityBase, &'a mut MobSyncedWork)>;
 
 /// The lent mob, or `Unsupported` where the game keeps none behind the loan.
 #[inline]
 fn lent_mob<'m>(lent: &'m mut LentMob<'_>) -> Result<&'m mut Mob, UnspawnedMobError> {
     lent.as_mut()
-        .map(|(mob, _)| &mut **mob)
+        .map(|(mob, _, _)| &mut **mob)
+        .ok_or(UnspawnedMobError::Unsupported)
+}
+
+/// The lent mob's base, or `Unsupported` where the game keeps none behind the loan.
+#[inline]
+fn lent_base<'m>(lent: &'m mut LentMob<'_>) -> Result<&'m mut EntityBase, UnspawnedMobError> {
+    lent.as_mut()
+        .map(|(_, base, _)| &mut **base)
         .ok_or(UnspawnedMobError::Unsupported)
 }
 
@@ -229,7 +237,7 @@ fn lent_mob<'m>(lent: &'m mut LentMob<'_>) -> Result<&'m mut Mob, UnspawnedMobEr
 #[inline]
 fn lent_synced<'m>(lent: &'m mut LentMob<'_>) -> Result<&'m mut MobSyncedWork, UnspawnedMobError> {
     lent.as_mut()
-        .map(|(_, synced)| &mut **synced)
+        .map(|(_, _, synced)| &mut **synced)
         .ok_or(UnspawnedMobError::Unsupported)
 }
 
@@ -239,7 +247,7 @@ fn lent_pair<'m>(
     lent: &'m mut LentMob<'_>,
 ) -> Result<(&'m mut Mob, &'m mut MobSyncedWork), UnspawnedMobError> {
     lent.as_mut()
-        .map(|(mob, synced)| (&mut **mob, &mut **synced))
+        .map(|(mob, _, synced)| (&mut **mob, &mut **synced))
         .ok_or(UnspawnedMobError::Unsupported)
 }
 
@@ -462,10 +470,10 @@ pub(super) fn write_mob_set_no_ai(
 /// `Entity.setInvulnerable`: the permanent `Invulnerable` flag, saved as `Invulnerable`.
 #[inline]
 pub(super) fn write_mob_set_invulnerable(
-    mob: &mut Mob,
+    base: &mut EntityBase,
     invulnerable: bool,
 ) -> Result<(), UnspawnedMobError> {
-    mob.invulnerable_flag = invulnerable;
+    base.flags.set(BaseFlags::INVULNERABLE, invulnerable);
     Ok(())
 }
 
@@ -519,8 +527,11 @@ pub(super) fn write_mob_set_health(
 
 /// `Entity.setRemainingFireTicks`.
 #[inline]
-pub(super) fn write_mob_set_fire_ticks(mob: &mut Mob, ticks: i32) -> Result<(), UnspawnedMobError> {
-    mob.fire_ticks = ticks;
+pub(super) fn write_mob_set_fire_ticks(
+    base: &mut EntityBase,
+    ticks: i32,
+) -> Result<(), UnspawnedMobError> {
+    base.fire_ticks = ticks;
     Ok(())
 }
 
@@ -545,7 +556,7 @@ impl ServerGame<'_> {
         &'a self,
         kind: &'a str,
         position: [f64; 3],
-        mob: Option<(&'a mut Mob, &'a mut MobSyncedWork)>,
+        mob: LentMob<'a>,
     ) -> BorrowedUnspawnedMobMut<'a> {
         BorrowedUnspawnedMobMut {
             kind,
@@ -933,35 +944,52 @@ pub mod tests {
         Mob::new(sunrise_sim::mobs::sensor_scan_tests::kind(), 0.0)
     }
 
+    #[cfg(test)]
+    fn base_of(mob: &Mob) -> EntityBase {
+        EntityBase::new(
+            EntityId::new(1).expect("non-zero entity id"),
+            mob.kind.type_key,
+            [0; 4],
+            Vec3::ZERO,
+            DEFAULT_MAX_AIR,
+        )
+    }
+
     /// Writes match `Mob.setNoAi`, `Entity.setPermanentlyInvulnerable`, `setSilent`, `setBaby`, `setHealth`, `setRemainingFireTicks`.
     #[cfg(test)]
     #[test]
     fn flag_and_value_writes_land_on_the_unspawned_mob() {
         let mut mob = cow();
+        let mut base = base_of(&mob);
         let mut synced = MobSyncedWork::for_mob(&mob, None);
         assert_eq!(write_mob_set_no_ai(&mut synced, true), Ok(()));
-        assert_eq!(write_mob_set_invulnerable(&mut mob, true), Ok(()));
+        assert_eq!(write_mob_set_invulnerable(&mut base, true), Ok(()));
         assert_eq!(write_mob_set_silent(&mut synced, true), Ok(()));
         assert_eq!(
             write_mob_set_baby(&mut mob, &mut synced, true, UnspawnedMobError::Unsupported),
             Ok(())
         );
         assert_eq!(write_mob_set_health(&mob, &mut synced, 4.5), Ok(()));
-        assert_eq!(write_mob_set_fire_ticks(&mut mob, 160), Ok(()));
-        assert!(synced.no_ai() && mob.invulnerable_flag && synced.silent() && mob.is_baby());
+        assert_eq!(write_mob_set_fire_ticks(&mut base, 160), Ok(()));
+        assert!(
+            synced.no_ai()
+                && base.flags.contains(BaseFlags::INVULNERABLE)
+                && synced.silent()
+                && mob.is_baby()
+        );
         assert_eq!(synced.health(), 4.5);
-        assert_eq!(mob.fire_ticks, 160);
-        assert!(mob.is_on_fire());
-        assert_eq!(write_mob_set_invulnerable(&mut mob, false), Ok(()));
-        assert!(!mob.invulnerable_flag);
+        assert_eq!(base.fire_ticks, 160);
+        assert!(mob.is_on_fire(&base));
+        assert_eq!(write_mob_set_invulnerable(&mut base, false), Ok(()));
+        assert!(!base.flags.contains(BaseFlags::INVULNERABLE));
         assert_eq!(
             write_mob_set_baby(&mut mob, &mut synced, false, UnspawnedMobError::Unsupported),
             Ok(())
         );
         assert!(!mob.is_baby());
-        assert_eq!(write_mob_set_fire_ticks(&mut mob, -20), Ok(()));
-        assert_eq!(mob.fire_ticks, -20);
-        assert!(!mob.is_on_fire());
+        assert_eq!(write_mob_set_fire_ticks(&mut base, -20), Ok(()));
+        assert_eq!(base.fire_ticks, -20);
+        assert!(!mob.is_on_fire(&base));
     }
 
     /// `LivingEntity.setHealth` clamps to 0 and the max health; a non-finite health and a baby

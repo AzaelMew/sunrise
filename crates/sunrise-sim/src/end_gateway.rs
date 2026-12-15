@@ -5,6 +5,7 @@
 //! `TheEndGatewayBlockEntity.getPortalPosition` (where it lands).
 use crate::nether_portal::{ENTITY_DELAY, PortalState};
 use crate::projectiles::{Projectile, ProjectileKind};
+use crate::store::entity_store::SyncBits;
 use sunrise_core::{geometry::Vec3, position::BlockPos};
 
 /// The End gateway travel of one entity.
@@ -108,7 +109,7 @@ pub fn place_pearl(pearl: &mut Projectile, pos: &mut Vec3, vel: &mut Vec3, at: V
     pearl.yaw = 0.0;
     pearl.pitch = 0.0;
     // A server tells its clients of the jump at once.
-    pearl.needs_sync = true;
+    pearl.request_sync(SyncBits::NEEDS);
 }
 
 /// The bottom centre of a block (`Vec3.atBottomCenterOf`): where a traveller

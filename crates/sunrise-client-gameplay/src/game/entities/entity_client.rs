@@ -337,7 +337,7 @@ impl ClientGame<'_> {
                     let Some(synced) = sunrise_sim::mobs::mob_synced_ref(store, key) else {
                         continue;
                     };
-                    if !m.removed && m.bounds(base).intersects(area) {
+                    if !base.is_removed() && m.bounds(base).intersects(area) {
                         let cand = m.solid_candidate(base, synced, self);
                         if solids.accepts(&cand, || {
                             self.client_boat_collision_root(

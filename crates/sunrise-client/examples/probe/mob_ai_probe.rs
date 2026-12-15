@@ -37,7 +37,7 @@ use sunrise_core::{
     random::{LegacyRandom, LevelRandom, RandomSource},
 };
 use sunrise_sim::store::{
-    base::{DEFAULT_MAX_AIR, EntityBase},
+    base::{DEFAULT_MAX_AIR, EntityBase, RemovalReason},
     key::EntityKey,
     synced::types::SlotComponent,
 };
@@ -337,22 +337,26 @@ fn spawn_seed(index: usize) -> i64 {
 /// A mob, its base and its synced slots, the mob's random seeded by its id and place.
 fn spawn(kind: Arc<MobType>, id: u32, at: Vec3, yaw: f32) -> Row {
     let mut m = Mob::with_random(kind, yaw, sunrise_client::mobs::entity_random(id, at));
-    let base = base_of(&mut m, id, at);
+    let base = base_of(&mut m, id, at, yaw);
     let synced = MobSyncedWork::for_mob(&m, None);
     (m, base, synced)
 }
 
 /// The base of `m` standing at `at`, with the mob's positioned state set up.
-fn base_of(m: &mut Mob, id: u32, at: Vec3) -> EntityBase {
+fn base_of(m: &mut Mob, id: u32, at: Vec3, yaw: f32) -> EntityBase {
     let id = EntityId::new(id).expect("a probe mob's id is not zero");
     let mut base = EntityBase::new(id, m.kind.type_key, [0; 4], at, DEFAULT_MAX_AIR);
-    base.yaw = m.yaw;
+    base.yaw = yaw;
     m.init_positioned(&base);
     base
 }
 
 /// A probe mob with its base and its synced slots.
 type Row = (Mob, EntityBase, MobSyncedWork);
+
+fn is_gone(base: &EntityBase, synced: &MobSyncedWork) -> bool {
+    base.is_removed() || synced.pending_removal().is_some()
+}
 
 /// The scenario's mobs beside their bases, a mob's key being its index.
 struct Rows(Vec<Row>);
@@ -743,9 +747,14 @@ impl HeartHost for Host<'_> {
             .map(turn_of)
     }
     fn mob_for_uuid(&self, uuid: [i32; 4]) -> Option<u32> {
-        self.mob(uuid[3] as u32)
-            .filter(|(m, _)| !m.removed)
-            .map(|(_, base)| base.id.get())
+        let id = uuid[3] as u32;
+        self.mobs
+            .0
+            .iter()
+            .chain(self.added.iter())
+            .find(|row| row.1.id.get() == id)
+            .filter(|(_, base, synced)| !is_gone(base, synced))
+            .map(|(_, base, _)| base.id.get())
     }
     fn creaking_type(&self) -> Option<Arc<MobType>> {
         self.types
@@ -763,7 +772,7 @@ impl HeartHost for Host<'_> {
         (id, mob_uuid(id), m)
     }
     fn add_mob(&mut self, id: u32, uuid: [i32; 4], at: Vec3, mut m: Mob, synced: MobSyncedWork) {
-        let mut base = base_of(&mut m, id, at);
+        let mut base = base_of(&mut m, id, at, 0.0);
         base.uuid = uuid;
         self.added.push((m, base, synced));
     }
@@ -951,7 +960,7 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
 /// killed this tick).
 fn print(out: &mut String, t: i32, i: usize, (m, base, synced): &Row, player_down: bool, now: i64) {
     let _ = write!(out, "{t} {i}");
-    if m.removed {
+    if is_gone(base, synced) {
         // Entity.RemovalReason: the end of the death animation, else a discard.
         let reason = if synced.alive() {
             "DISCARDED"
@@ -977,8 +986,8 @@ fn print(out: &mut String, t: i32, i: usize, (m, base, synced): &Row, player_dow
     let _ = write!(
         out,
         "\tr {},{},{},{}",
-        f(m.yaw),
-        f(m.head_pitch),
+        f(base.yaw),
+        f(base.pitch),
         f(m.head_yaw),
         f(m.body_yaw)
     );
@@ -1637,7 +1646,7 @@ pub fn main() -> sunrise_client::Result<()> {
             let mut snapshot: Vec<Seen> = mobs
                 .0
                 .iter()
-                .filter(|(m, _, _)| !m.removed)
+                .filter(|(_, base, synced)| !is_gone(base, synced))
                 .map(|(m, base, synced)| seen(m, base, synced, &items))
                 .collect();
             // The snapshot by position, kept as the game keeps it.
@@ -1647,7 +1656,7 @@ pub fn main() -> sunrise_client::Result<()> {
             let mut heart_events = Vec::new();
             let mut added = Vec::new();
             for &(tick, i) in &s.hurts {
-                if tick != t || i >= mobs.0.len() || mobs.0[i].0.removed {
+                if tick != t || i >= mobs.0.len() || is_gone(&mobs.0[i].1, &mobs.0[i].2) {
                     continue;
                 }
                 let at = player
@@ -1706,7 +1715,7 @@ pub fn main() -> sunrise_client::Result<()> {
             }
             for (tick, i, item) in &s.feeds {
                 let (tick, i) = (*tick, *i);
-                if tick != t || i >= mobs.0.len() || mobs.0[i].0.removed {
+                if tick != t || i >= mobs.0.len() || is_gone(&mobs.0[i].1, &mobs.0[i].2) {
                     continue;
                 }
                 let (m, base, synced) = &mut mobs.0[i];
@@ -1742,12 +1751,19 @@ pub fn main() -> sunrise_client::Result<()> {
             let mut pushes = sunrise_client::mobs::PendingPushes::default();
             let mut born = Vec::new();
             for i in 0..mobs.0.len() {
-                if mobs.0[i].0.removed {
+                if is_gone(&mobs.0[i].1, &mobs.0[i].2) {
                     continue;
                 }
                 let w = mob_world!(&snapshot, Some(&grid));
                 let (m, base, synced) = &mut mobs.0[i];
-                sunrise_client::mobs::apply_mob_pushes(m, base, &mut pushes);
+                let gone = is_gone(base, synced);
+                sunrise_client::mobs::apply_mob_pushes(
+                    &mut pushes,
+                    base.id.get(),
+                    Rows::key(i),
+                    base,
+                    gone,
+                );
                 let from = events.len();
                 #[cfg(feature = "rng-trace")]
                 sunrise_core::random::trace::set(true);
@@ -1767,7 +1783,7 @@ pub fn main() -> sunrise_client::Result<()> {
                         for (m, base, synced) in mobs.0.iter() {
                             if let Some(k) = snapshot.iter().position(|e| e.id == base.id.get()) {
                                 snapshot[k] = seen(m, base, synced, &items);
-                                snapshot[k].alive &= !m.removed;
+                                snapshot[k].alive &= !is_gone(base, synced);
                                 grid.update(k, snapshot[k].bounds);
                             }
                         }
@@ -1792,7 +1808,7 @@ pub fn main() -> sunrise_client::Result<()> {
                 }
                 sunrise_client::mobs::take_mob_pushes(&mut events, from, &mut pushes);
                 if !alive {
-                    mobs.0[i].0.removed = true;
+                    mobs.0[i].2.mark_removed(RemovalReason::Discarded);
                 }
                 // Apply the same detach/drop event as Game::break_leash.
                 for event in &events[from..] {
@@ -1978,7 +1994,7 @@ pub fn main() -> sunrise_client::Result<()> {
                     };
                     world.block_entities.insert(key, BlockEntity::Beehive(hive));
                     if stored {
-                        mobs.0[i].0.removed = true;
+                        mobs.0[i].2.mark_removed(RemovalReason::Discarded);
                     }
                 }
                 // ServerLevel ticks entities one after another: the ones
@@ -1986,12 +2002,19 @@ pub fn main() -> sunrise_client::Result<()> {
                 let (m, base, synced) = &mobs.0[i];
                 if let Some(k) = snapshot.iter().position(|e| e.id == base.id.get()) {
                     snapshot[k] = seen(m, base, synced, &items);
-                    snapshot[k].alive &= !m.removed;
+                    snapshot[k].alive &= !is_gone(base, synced);
                     grid.update(k, snapshot[k].bounds);
                 }
             }
-            for (m, base, _) in &mut mobs.0 {
-                sunrise_client::mobs::apply_mob_pushes(m, base, &mut pushes);
+            for (i, (_, base, synced)) in mobs.0.iter_mut().enumerate() {
+                let gone = is_gone(base, synced);
+                sunrise_client::mobs::apply_mob_pushes(
+                    &mut pushes,
+                    base.id.get(),
+                    Rows::key(i),
+                    base,
+                    gone,
+                );
             }
             let w = mob_world!(&snapshot);
             // ServerLevel.tickBlockEntities: the hearts (none ticks once uprooted).

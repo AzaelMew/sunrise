@@ -5,7 +5,10 @@ use crate::game::ServerGame;
 use sunrise_core::nbt::{JavaString, Tag};
 use sunrise_sim::{
     mobs::{Mob, Who},
-    store::{base::uuid_to_u128, key::EntityKey},
+    store::{
+        base::{EntityBase, uuid_to_u128},
+        key::EntityKey,
+    },
 };
 
 impl ServerGame<'_> {
@@ -23,6 +26,7 @@ impl ServerGame<'_> {
         &self,
         lp: &crate::game::server_side::ServerTurn,
         m: &Mob,
+        base: &EntityBase,
         tag: &mut Tag,
     ) {
         let Tag::Compound(c) = tag else { return };
@@ -33,11 +37,11 @@ impl ServerGame<'_> {
             c.insert("last_hurt_by_mob".into(), Tag::IntArray(uuid.to_vec()));
             c.insert(
                 "ticks_since_last_hurt_by_mob".into(),
-                Tag::Int((m.age as i32).wrapping_sub(m.ai.last_hurt_by_time)),
+                Tag::Int((base.tick_count as i32).wrapping_sub(m.ai.last_hurt_by_time)),
             );
             return;
         }
-        let since = (m.age as i32).wrapping_sub(m.ai.last_hurt_by_time);
+        let since = (base.tick_count as i32).wrapping_sub(m.ai.last_hurt_by_time);
         let reference = match m.ai.last_hurt_by {
             Some(Who::Mob(attacker)) if since <= 100 => self.credited_mob_uuid(lp, attacker),
             _ => None,

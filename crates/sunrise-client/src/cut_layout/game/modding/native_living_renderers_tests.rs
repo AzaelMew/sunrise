@@ -5,8 +5,8 @@
 //! resource reload resolves it again.
 #![cfg(feature = "client")]
 use mod_api::{
-    BlockEntityDrawContext, EntityRenderLayer, EntityRenderState, EntityRenderer, FrameModel,
-    Hooks, LayerTarget, Pose, RegisterEntityLayersEvent, RegisterEntityRenderersEvent,
+    BlockEntityDrawContext, EntityId, EntityRenderLayer, EntityRenderState, EntityRenderer,
+    FrameModel, Hooks, LayerTarget, Pose, RegisterEntityLayersEvent, RegisterEntityRenderersEvent,
     RegistrationContext, RenderLivingPostEvent, RenderLivingPreEvent,
 };
 use std::sync::{
@@ -15,6 +15,7 @@ use std::sync::{
 };
 use sunrise_client::mesher::Vertex;
 use sunrise_sim::mobs::{Mob, MobSyncedWork};
+use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
 
 /// What the scene's mod heard, in order, and the entities whose `render_living_pre` it cancels.
 #[derive(Default)]
@@ -179,6 +180,16 @@ fn frame(
     let mut out = Vec::new();
     game.mob_geometry(lp, CAMERA, 1.0, &mut out);
     out
+}
+
+fn bare_base(mob: &Mob, id: u32) -> EntityBase {
+    EntityBase::new(
+        EntityId::new(id).unwrap(),
+        mob.kind.type_key,
+        [0, 0, 0, id as i32],
+        sunrise_core::geometry::Vec3::ZERO,
+        DEFAULT_MAX_AIR,
+    )
 }
 
 fn pose_of(
@@ -401,8 +412,10 @@ fn a_sleeping_or_baby_frame_reads_as_the_model_lays_it() {
         villager.extra.age = -24000;
         villager.extra.ints[1] = 4;
         let synced = MobSyncedWork::for_mob(&villager, None);
+        let base = bare_base(&villager, 94);
         let state = sunrise_client_gameplay::game::native_mob_draw::entity_render_state(
             &villager,
+            &base,
             synced.read(),
             94,
             None,
@@ -436,8 +449,10 @@ fn own_yaw_is_independent_of_body_rotation_across_a_wrap() {
         mob.previous_head_yaw = 70.0;
         mob.head_yaw = 90.0;
         let synced = MobSyncedWork::for_mob(&mob, None);
+        let base = bare_base(&mob, 95);
         let state = sunrise_client_gameplay::game::native_mob_draw::entity_render_state(
             &mob,
+            &base,
             synced.read(),
             95,
             None,
@@ -467,15 +482,16 @@ fn extracted_living_signs_death_time_and_hurt_overlay_are_literal() {
         mob.previous_body_yaw = 20.0;
         mob.head_yaw = 50.0;
         mob.previous_head_yaw = 50.0;
-        mob.head_pitch = 15.0;
         mob.previous_head_pitch = 15.0;
         let mut synced = MobSyncedWork::for_mob(&mob, None);
         synced.set_custom_name(Some(sunrise_sim::store::synced::types::SlotComponent(
             sunrise_protocol::text::literal("Dinnerbone"),
         )));
+        let base = bare_base(&mob, 96);
         let frame = |mob: &Mob| {
             sunrise_client_gameplay::game::native_mob_draw::entity_render_state(
                 mob,
+                &base,
                 synced.read(),
                 96,
                 None,

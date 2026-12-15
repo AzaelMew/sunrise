@@ -640,6 +640,7 @@ fn scene_entities_are_drawn_and_refused_as_draw_context_entity_refuses_them() {
         {
             let store = &game.client.replica_store;
             let mob = lp.common.lv.bodies.mobs.get(pig_key).unwrap();
+            let pig_base = *store.base(pig_key).unwrap();
             let mut work = sunrise_sim::mobs::MobSyncedWork::lend(
                 store.base(pig_key).unwrap(),
                 store.cold(pig_key).unwrap(),
@@ -651,7 +652,7 @@ fn scene_entities_are_drawn_and_refused_as_draw_context_entity_refuses_them() {
             let mut synced = edit
                 .synced(sunrise_sim::store::occupant::ClientOccupant(pig_key))
                 .unwrap();
-            work.write_back(mob, &mut synced);
+            work.write_back(mob, &pig_base, &mut synced);
         }
         game.client.frames += 1;
         let mut next_mixed = mixed_scene.clone();
@@ -664,7 +665,12 @@ fn scene_entities_are_drawn_and_refused_as_draw_context_entity_refuses_them() {
             "kept frame refreshes Existing actor state in place"
         );
         // Removing the live entity refuses the scene without drawing.
-        lp.common.lv.bodies.mobs.get_mut(pig_key).unwrap().removed = true;
+        let mut edit = game.client.replica_store.edit();
+        assert!(
+            edit.remove(pig_key, sunrise_sim::store::base::RemovalReason::Discarded)
+                .is_some()
+        );
+        edit.commit();
         assert_eq!(
             draw(game, lp, &next_mixed, view()),
             (Err(SceneError::NoEntity { index: 1 }), 0)

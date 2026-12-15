@@ -16,7 +16,7 @@ use sunrise_gameplay::game::{
 };
 use sunrise_mod_runtime::attachments::Attachments;
 use sunrise_sim::mobs::{Mob, MobSyncedWork, finalize};
-use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
+use sunrise_sim::store::base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase};
 use sunrise_sim::store::cold::ColdBase;
 
 fn initial(
@@ -173,7 +173,7 @@ fn direct_edits_and_raii_drop_preserve_actual_mob_without_publishing() {
             }
             assert_eq!(pending.len(), 3);
             assert_eq!(pending[0].base.id.get(), 71);
-            assert_eq!(pending[0].mob.yaw, 90.0);
+            assert_eq!(pending[0].base.yaw, 90.0);
             assert_eq!(pending[0].base.position(), Vec3::new(1.25, 65.0, -2.5));
             assert!(pending[0].mob.is_baby());
             assert_eq!(pending[0].mob.extra.spawn_tags, ["test:kept"]);
@@ -502,9 +502,9 @@ fn scoped_editors_coexist_with_mutable_server_host() {
                     BabyEntitySpawnChild::new(&mut baby_backing),
                 );
             }
-            assert_eq!(pending[0].mob.yaw, 90.0);
+            assert_eq!(pending[0].base.yaw, 90.0);
             assert_eq!(pending[0].base.position(), Vec3::new(9.25, 65.0, 4.5));
-            assert_eq!(slot.unwrap().mob.yaw, 45.0);
+            assert_eq!(slot.unwrap().base.yaw, 45.0);
         });
     });
 }
@@ -541,7 +541,7 @@ fn nested_pending_editors_use_independent_stack_frames() {
                     inner.get_mut().unwrap().set_yaw(120.0).unwrap();
                     assert_eq!(inner.get().unwrap().position(), Ok([80.0, 64.0, 8.5]));
                 }
-                assert_eq!(inner_slot.unwrap().mob.yaw, 120.0);
+                assert_eq!(inner_slot.unwrap().base.yaw, 120.0);
 
                 // Outer frame remains intact and usable afterward.
                 assert_eq!(outer.len(), 1);
@@ -552,7 +552,7 @@ fn nested_pending_editors_use_independent_stack_frames() {
                     .set_position([5.0, 65.0, 5.0])
                     .unwrap();
             }
-            assert_eq!(outer_children[0].mob.yaw, 30.0);
+            assert_eq!(outer_children[0].base.yaw, 30.0);
             assert_eq!(outer_children[0].base.position(), Vec3::new(5.0, 65.0, 5.0));
         });
     });
@@ -591,9 +591,9 @@ fn pending_editor_and_owned_mob_forward_no_ai_and_invulnerable() {
                 list.push(detached).unwrap();
             }
             assert!(pending[0].synced.no_ai());
-            assert!(pending[0].mob.invulnerable_flag);
+            assert!(pending[0].base.flags.contains(BaseFlags::INVULNERABLE));
             assert!(pending[1].synced.no_ai());
-            assert!(pending[1].mob.invulnerable_flag);
+            assert!(pending[1].base.flags.contains(BaseFlags::INVULNERABLE));
         });
     });
 }

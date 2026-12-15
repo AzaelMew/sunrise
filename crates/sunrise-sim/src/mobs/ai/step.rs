@@ -1,7 +1,7 @@
 //! `Mob.playStepSound` and its overrides: the species' own footstep, or the block
 //! sound at 15%, and the block sound ids the facts carry.
 use super::{Mob, MobSyncedRef, MobWorld, Species};
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::borrow::Cow;
 
 /// `playStepSound`: the species' footstep, or the block's step sound at 15%.
@@ -111,7 +111,7 @@ pub fn inherited_step_sound(
             1.0,
             1.0,
         )),
-        S::Strider if m.fluids.in_lava => {
+        S::Strider if base.flags.contains(BaseFlags::IN_LAVA) => {
             Some((Cow::Borrowed("entity.strider.step_lava"), 1.0, 1.0))
         }
         S::Strider => Some((Cow::Borrowed("entity.strider.step"), 1.0, 1.0)),

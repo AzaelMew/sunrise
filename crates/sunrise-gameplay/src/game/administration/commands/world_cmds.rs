@@ -1215,10 +1215,10 @@ impl crate::game::ServerGame<'_> {
         let Some(rider_key) = self.mob_key_by_id(lp, rider) else {
             return;
         };
-        let Some((mob, _)) = mob_row(lp, rider) else {
+        let Some((_, rider_base)) = mob_row(lp, rider) else {
             return;
         };
-        let removing_rider = mob.removed;
+        let removing_rider = rider_base.is_removed();
         let rider_at = ServerOccupant::Entity(rider_key);
         let Some(vehicle) = lp.common.lv.store.riding().vehicle_of(rider_at) else {
             return;
@@ -1233,9 +1233,7 @@ impl crate::game::ServerGame<'_> {
             return;
         }
         // A callback can remove or remount the rider. Do not overwrite its decision.
-        if self
-            .mob_object(lp, rider)
-            .is_none_or(|mob| mob.removed != removing_rider)
+        if mob_row(lp, rider).is_none_or(|(_, base)| base.is_removed() != removing_rider)
             || lp.common.lv.store.riding().vehicle_of(rider_at) != Some(vehicle)
         {
             return;
@@ -1298,7 +1296,7 @@ impl crate::game::ServerGame<'_> {
         rider: u32,
     ) -> Option<sunrise_core::geometry::Vec3> {
         let (mob, mob_base) = mob_row(lp, rider)?;
-        if let Some((_, vehicle_base)) = mob_row(lp, v).filter(|(vehicle, _)| vehicle.removed) {
+        if let Some((_, vehicle_base)) = mob_row(lp, v).filter(|(_, base)| base.is_removed()) {
             return Some(self.common.removed_vehicle_dismount_point(
                 &lp.common,
                 mob_base.position(),
@@ -1307,25 +1305,45 @@ impl crate::game::ServerGame<'_> {
                 vehicle_base.position().y,
             ));
         }
-        let (store, bodies) = (&lp.common.lv.store, &lp.common.lv.bodies);
-        let removed_y = lp
-            .common
-            .lv
-            .persist
-            .removals
-            .iter()
-            .chain(lp.common.lv.persist.destroying_vehicles.iter())
-            .find_map(|target| match *target {
-                Target::Boat(id) if id == v => super::entity_key_of(store, v)
-                    .filter(|&key| bodies.boats.contains(key))
-                    .and_then(|key| store.base(key))
-                    .map(|b| b.position().y),
-                Target::Cart(id) if id == v => super::entity_key_of(store, v)
-                    .filter(|&key| bodies.carts.contains(key))
-                    .and_then(|key| store.base(key))
-                    .map(|b| b.position().y),
-                _ => None,
-            });
+        let (store, bodies, persist) = (
+            &lp.common.lv.store,
+            &lp.common.lv.bodies,
+            &lp.common.lv.persist,
+        );
+        let removed_y = if let Some(key) = super::entity_key_of(store, v) {
+            let base = store.base(key);
+            let boat_removed = bodies.boats.contains(key)
+                && (sunrise_gameplay_common::game::resident_memory::is_removal_pending(
+                    store,
+                    persist,
+                    &Target::Boat(v),
+                ) || sunrise_gameplay_common::game::resident_memory::is_destroying_vehicle(
+                    store,
+                    persist,
+                    &Target::Boat(v),
+                ));
+            let cart_removed = bodies.carts.contains(key)
+                && (sunrise_gameplay_common::game::resident_memory::is_removal_pending(
+                    store,
+                    persist,
+                    &Target::Cart(v),
+                ) || sunrise_gameplay_common::game::resident_memory::is_destroying_vehicle(
+                    store,
+                    persist,
+                    &Target::Cart(v),
+                ));
+            let mob_removed = bodies.mobs.contains(key)
+                && sunrise_gameplay_common::game::resident_memory::is_removal_pending(
+                    store,
+                    persist,
+                    &Target::Mob(v),
+                );
+            (boat_removed || cart_removed || mob_removed)
+                .then(|| base.map(|b| b.position().y))
+                .flatten()
+        } else {
+            None
+        };
         if let Some(y) = removed_y {
             return Some(self.common.removed_vehicle_dismount_point(
                 &lp.common,
@@ -1335,7 +1353,7 @@ impl crate::game::ServerGame<'_> {
                 y,
             ));
         }
-        let (width, yaw) = (f64::from(mob.width()), mob.yaw);
+        let (width, yaw) = (f64::from(mob.width()), mob_base.yaw);
         if let Some(key) = super::entity_key_of(store, v).filter(|&key| bodies.boats.contains(key))
         {
             return Some(self.boat_dismount_target(lp, key, width, yaw));

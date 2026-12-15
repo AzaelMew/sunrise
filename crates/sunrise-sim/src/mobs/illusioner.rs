@@ -114,7 +114,7 @@ impl Goal for Spell {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         if !m.target_info(cx.w).is_some_and(|t| t.alive)
             || m.extra.counter > 0
-            || i64::from(m.age) < self.next
+            || i64::from(cx.base.tick_count) < self.next
         {
             return false;
         }
@@ -133,7 +133,7 @@ impl Goal for Spell {
         let (casting, interval, sound) = self.timing();
         self.warmup = reduced(20);
         m.extra.counter = casting;
-        self.next = i64::from(m.age) + interval;
+        self.next = i64::from(cx.base.tick_count) + interval;
         let c = m.center(cx.base);
         cx.events
             .push(MobEvent::Sound(sound, [c.x, c.y, c.z], 1.0, 1.0));
@@ -197,7 +197,7 @@ pub fn tick(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
     if !m.has_effect(INVISIBILITY) {
         return;
     }
-    if step(m) {
+    if step(m, base) {
         let p = base.position();
         events.push(MobEvent::Particles {
             kind: "minecraft:cloud",
@@ -223,7 +223,7 @@ pub fn client_tick(
     synced: MobSyncedRef<'_>,
     events: &mut Vec<MobEvent>,
 ) {
-    if !synced.invisible() || !step(m) {
+    if !synced.invisible() || !step(m, base) {
         return;
     }
     let (w, h) = (f64::from(m.width()), f64::from(m.height()));
@@ -242,9 +242,9 @@ pub fn client_tick(
 
 /// The image offsets' clock of an invisible illusioner. True when the images
 /// jumped to new offsets (hurt, or once a minute), which the puff goes with.
-fn step(m: &mut Mob) -> bool {
+fn step(m: &mut Mob, base: &EntityBase) -> bool {
     let hurt = m.hurt_time;
-    let age = m.age;
+    let age = base.tick_count;
     let mut il = m.extra.illusions.take().unwrap_or_default();
     il.ticks = (il.ticks - 1).max(0);
     let jumped = hurt == 1 || age.is_multiple_of(1200);
@@ -308,12 +308,16 @@ pub fn wobble(i: usize, age: f32) -> [f64; 3] {
 
 /// Total mirror-image offsets (`Illusioner.getIllusionOffsets` plus `IllusionerRenderer.submit`
 /// wobble), shared between the body model and held/head item passes.
-pub fn mirror_offsets(m: &Mob, partial: f32) -> [[f64; 3]; COPIES] {
-    let age = m.age as f32 + partial;
-    let base = offsets(m, partial);
+pub fn mirror_offsets(m: &Mob, base: &EntityBase, partial: f32) -> [[f64; 3]; COPIES] {
+    let age = base.tick_count as f32 + partial;
+    let placed = offsets(m, partial);
     std::array::from_fn(|i| {
         let w = wobble(i, age);
-        [base[i][0] + w[0], base[i][1] + w[1], base[i][2] + w[2]]
+        [
+            placed[i][0] + w[0],
+            placed[i][1] + w[1],
+            placed[i][2] + w[2],
+        ]
     })
 }
 
@@ -411,14 +415,14 @@ mod tests {
         });
         let mut mob =
             crate::mobs::TestMob::new(1, mob_type, sunrise_core::geometry::Vec3::ZERO, 0.0);
-        mob.age = 13;
+        mob.base.tick_count = 13;
         mob.extra.illusions = Some(Illusions {
             ticks: 2,
             offsets: [[[1.0, 0.0, 0.0]; COPIES], [[0.0, 0.0, 0.0]; COPIES]],
         });
         let scale_bits = offsets(&mob, 0.35)[0][0].to_bits();
         assert_eq!(scale_bits, 0x3feb_8ebb_cced_4ae9);
-        let combined = mirror_offsets(&mob, 0.25);
+        let combined = mirror_offsets(&mob, &mob.base, 0.25);
         for (i, want_bits) in want_wobble.into_iter().enumerate() {
             let base = offsets(&mob, 0.25)[i];
             let w = want_bits.map(f64::from_bits);

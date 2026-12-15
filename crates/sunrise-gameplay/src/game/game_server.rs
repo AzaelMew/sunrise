@@ -428,7 +428,7 @@ impl crate::game::ServerGame<'_> {
         let instance = lp.common.lv.store.lifetime().instance;
         self.common.clear_shared_entities(&mut lp.common);
         self.server.levels.0.directory_mut().retire_level(instance);
-        self.clear_pending_mob_actions();
+        self.clear_pending_mob_actions(lp);
         self.clear_entities_server_missing_professions();
         self.server.levels.0.clear();
     }
@@ -1165,7 +1165,7 @@ impl crate::game::ServerGame<'_> {
             no_gravity: false,
             ground: Default::default(),
             fire_ticks: 0,
-            sync_velocity: false,
+            sync_delta: sunrise_sim::store::entity_store::SyncBits::EMPTY,
             drop_item,
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
@@ -1655,8 +1655,9 @@ impl crate::game::ServerGame<'_> {
             .riding()
             .root_of(sunrise_sim::store::occupant::ServerOccupant::Player(body))
             .entity_key()
-            .and_then(|key| store.base(key))
-            .is_some_and(|base| lp.common.lv.persist.transient.contains(&base.id.get()));
+            .is_some_and(|key| {
+                sunrise_gameplay_common::game::resident_memory::is_transient(store, key)
+            });
         if root_transient {
             saved.entity = None;
         }
@@ -3640,7 +3641,6 @@ mod tests {
         use crate::game::server_side::lan::tests::put_mob_key;
         use crate::game::world_loading::WorldRequest;
         use mod_api::__private::entity_types as vt;
-        use sunrise_gameplay_common::game::creatures::{MobOutputBatch, NormalMobActions};
         use sunrise_gameplay_common::game::native_lifecycle_common::NativeLifecycleCommonGameExt1 as _;
         use sunrise_sim::{
             mobs::{Mob, MobEvent, sensor_scan_tests},
@@ -3784,7 +3784,6 @@ mod tests {
                     "warmed tick_entities_walk with LAN guests must add 0 allocations per mob"
                 );
 
-                let level_id = lp.common.lv.dim().id();
                 game.common
                     .creatures
                     .guest_buf_pool
@@ -3799,17 +3798,11 @@ mod tests {
                             1.0,
                             1.0,
                         ));
-                        let guests = creatures.take_guest_buf();
-                        creatures
-                            .pending
-                            .entry(level_id)
-                            .or_default()
-                            .batches
-                            .push_back(MobOutputBatch {
-                                normal: NormalMobActions::new(events),
-                                guests,
-                            });
-                        game.deliver_pending_mob_actions(lp, level_id).unwrap();
+                        let mut guests = creatures.take_guest_buf();
+                        lp.lv.mob_outputs.append(&mut events, &mut guests);
+                        creatures.recycle_event_buf(events);
+                        creatures.recycle_guest_buf(guests);
+                        game.deliver_pending_mob_actions(lp).unwrap();
                     };
                 for _ in 0..3 {
                     cycle(game, lp);

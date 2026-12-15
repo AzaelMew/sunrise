@@ -139,7 +139,7 @@ impl Sink {
     /// One tick of `checkExtraStartConditions`, `canStillUse`, `tick` and
     /// `stop` for the walk target.
     pub fn tick(&mut self, m: &mut Mob, cx: &mut Cx, walk: &mut Option<WalkTarget>) {
-        let now = m.age as i32;
+        let now = cx.base.tick_count as i32;
         if let Some(until) = self.until {
             let still = !m.ai.nav.is_done() && walk.is_some_and(|w| !w.reached(cx.base));
             if now > until || !still {

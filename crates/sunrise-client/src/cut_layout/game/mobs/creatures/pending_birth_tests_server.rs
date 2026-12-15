@@ -77,8 +77,8 @@ fn panicking_spawn_listeners_lose_cancellation_but_keep_direct_child_edits() {
                 let base = dying_base(game, &dying);
                 game.split_cube_children(lp, &mut dying, &base, dying_synced.read());
                 assert_eq!(mob_count(lp), 2, "the cancellation was not applied");
-                assert_eq!(mobs_placed(lp)[0].yaw, 1.0);
-                assert_eq!(mobs_placed(lp)[1].yaw, YAWS[2]);
+                assert_eq!(mobs_placed(lp)[0].base.yaw, 1.0);
+                assert_eq!(mobs_placed(lp)[1].base.yaw, YAWS[2]);
             });
         },
     );
@@ -141,8 +141,8 @@ fn breeding_spawns_after_parent_host_edit_and_cancel_resets_both_parents() {
                 assert_eq!(find(game, lp, parent).position.x, 2.0);
                 // Post-event snap tracks the live parent after listener teleport and zeroes yaw/pitch.
                 assert_eq!(baby.position, Vec3::new(2.0, 64.0, 0.0));
-                assert_eq!(baby.yaw, 0.0);
-                assert_eq!(baby.head_pitch, 0.0);
+                assert_eq!(baby.base.yaw, 0.0);
+                assert_eq!(baby.base.pitch, 0.0);
                 for id in [parent, partner] {
                     let mob = find(game, lp, id);
                     assert_eq!(mob.extra.age, 6000);
@@ -226,8 +226,16 @@ fn credit_goes_to_the_player_only_when_the_baby_is_accepted() {
                     1,
                     "an accepted baby is credited once"
                 );
-                assert!(!game.server.love_cause.contains_key(&parent));
-                assert!(!game.server.love_cause.contains_key(&partner));
+                let has_love = |lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32| {
+                    sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                        &lp.common.lv.store,
+                        id,
+                    )
+                    .and_then(|k| lp.common.lv.bodies.living(k))
+                    .is_some_and(|c| c.love.is_some())
+                };
+                assert!(!has_love(lp, parent));
+                assert!(!has_love(lp, partner));
             });
         },
     );
@@ -242,11 +250,16 @@ fn credit_goes_to_the_player_only_when_the_baby_is_accepted() {
                     0,
                     "a vetoed baby earns no statistic"
                 );
-                assert!(
-                    !game.server.love_cause.contains_key(&parent),
-                    "the credit is spent"
-                );
-                assert!(!game.server.love_cause.contains_key(&partner));
+                let has_love = |lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32| {
+                    sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                        &lp.common.lv.store,
+                        id,
+                    )
+                    .and_then(|k| lp.common.lv.bodies.living(k))
+                    .is_some_and(|c| c.love.is_some())
+                };
+                assert!(!has_love(lp, parent), "the credit is spent");
+                assert!(!has_love(lp, partner));
             });
         },
     );
@@ -324,7 +337,7 @@ fn edit_remove_push_commits_a_c_d_once() {
                 let kids = spawned(game, lp);
                 // [A, C, D]: A with yaw 90, C the vanilla third child, D pushed.
                 assert_eq!(kids.len(), 3);
-                assert_eq!(kids[0].yaw, 90.0);
+                assert_eq!(kids[0].base.yaw, 90.0);
                 assert_eq!(kids[0].id, first);
                 assert_eq!(
                     kids[1].position.x.to_bits(),
@@ -335,11 +348,11 @@ fn edit_remove_push_commits_a_c_d_once() {
                     kids[1].position.z.to_bits(),
                     (AT[2] + SPLIT_DISPLACEMENT).to_bits()
                 );
-                assert_eq!(kids[1].yaw, YAWS[2]);
+                assert_eq!(kids[1].base.yaw, YAWS[2]);
                 assert_eq!(kids[1].id, first + 2);
                 assert_eq!(kids[2].position.x, 3.0);
                 assert_eq!(kids[2].position.y, 70.0);
-                assert_eq!(kids[2].yaw, 12.0);
+                assert_eq!(kids[2].base.yaw, 12.0);
                 assert_eq!(kids[2].id, first + 3);
                 assert_eq!(kids[2].extra.size, 2);
             });

@@ -43,8 +43,8 @@ impl ClientGame<'_> {
             return;
         };
         // Entity.calculateViewVector(xRot, yRot): the look's x and z.
-        let x_rad = m.head_pitch * DEG_TO_RAD;
-        let y_rad = -m.yaw * DEG_TO_RAD;
+        let x_rad = base.pitch * DEG_TO_RAD;
+        let y_rad = -base.yaw * DEG_TO_RAD;
         let look = [
             f64::from(y_rad.msin() * x_rad.mcos()),
             f64::from(y_rad.mcos() * x_rad.mcos()),
@@ -58,8 +58,8 @@ impl ClientGame<'_> {
                 f64::from(m.random.next_float()) * 0.1 + 0.1,
                 0.0,
             )
-            .rotate_x(-m.head_pitch * DEG_TO_RAD)
-            .rotate_y(-m.yaw * DEG_TO_RAD);
+            .rotate_x(-base.pitch * DEG_TO_RAD)
+            .rotate_y(-base.yaw * DEG_TO_RAD);
             spawned.push((
                 [at[0] + look[0] / 2.0, at[1], at[2] + look[1] / 2.0],
                 [d.x, d.y + 0.05, d.z],

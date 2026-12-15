@@ -40,7 +40,7 @@ pub(crate) mod tests {
                      lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
                         game.command_target_nbt(lp, Target::Boat(id)).unwrap()
                     };
-                assert!(!lp.common.lv.persist.raw.contains_key(&id));
+                assert!(game.common.persist_raw(&lp.common, id).is_none());
                 assert_eq!(
                     read(game, lp).get("UUID"),
                     Some(&Tag::IntArray(uuid.to_vec()))
@@ -58,11 +58,7 @@ pub(crate) mod tests {
                 assert_eq!(read(game, lp).get("leash"), Some(&expected));
                 assert_eq!(read(game, lp).get("leash"), Some(&expected));
                 let delayed = Tag::compound([("UUID", Tag::IntArray(unknown.to_vec()))]);
-                lp.common
-                    .lv
-                    .persist
-                    .raw
-                    .insert(id, Tag::compound([("leash", delayed.clone())]));
+                game.replace_persist_raw(lp, id, Some(Tag::compound([("leash", delayed.clone())])));
                 assert_eq!(read(game, lp).get("leash"), Some(&expected));
                 lp.common.lv.bodies.boats.get_mut(boat_key).unwrap().leash = None;
                 lp.common

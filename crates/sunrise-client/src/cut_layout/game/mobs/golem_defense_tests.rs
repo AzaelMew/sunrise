@@ -9,6 +9,7 @@ use crate::settings::Settings;
 use std::sync::{Arc, atomic::AtomicI32, mpsc};
 use sunrise_core::geometry::Vec3;
 use sunrise_gameplay_common::game::Options;
+use sunrise_gameplay_common::game::commands_common::entity_key_of;
 use sunrise_gameplay_common::game::resource_load::Progress;
 use sunrise_level::chunk::Chunk;
 use sunrise_protocol::packets::configuration::ClientInformation;
@@ -194,6 +195,20 @@ fn scene(
     assert!(gossips.concat().contains("[I; 0, 0, 0, 2]"), "{gossips:?}");
 }
 
+/// The guest on LAN that mob `id` is bound to, from its selected incarnation.
+fn selected_conn(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+) -> Option<u32> {
+    let key = entity_key_of(&lp.common.lv.store, id)?;
+    let hub = &game.server.lan.as_ref()?.hub;
+    let incarnation = lp.common.lv.bodies.living(key)?.selected?;
+    hub.guests
+        .by_incarnation(incarnation)
+        .map(|guest| guest.conn)
+}
+
 /// Whether the golem targets the guest after `ticks` server ticks.
 fn targets_guest(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
@@ -214,7 +229,7 @@ fn targets_guest(
         .expect("the golem");
     let id = lp.common.lv.store.base(key).unwrap().id.get();
     golem.ai.target == Some(sunrise_sim::mobs::Who::Player)
-        && game.server.lan.as_ref().unwrap().mob_players.get(&id) == Some(&2)
+        && selected_conn(game, lp, id) == Some(2)
 }
 
 #[test]
@@ -312,8 +327,8 @@ fn control_a_hated_host_does_not_turn_the_golem_on_the_selected_guest() {
     let (golem_id, target) = golem_of(game, lp);
     assert_eq!(target, Some(sunrise_sim::mobs::Who::Player));
     assert_ne!(
-        game.server.lan.as_ref().unwrap().mob_players.get(&golem_id),
-        Some(&2),
+        selected_conn(game, lp, golem_id),
+        Some(2),
         "the target is the host, not the guest"
     );});
 }

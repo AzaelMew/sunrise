@@ -346,12 +346,12 @@ impl crate::game::ServerGame<'_> {
         let (base, held) = (store.base(key)?, store.cold(key)?);
         let mut cold = ColdBase::with_tags(held.tags().clone());
         cold.custom_name = held.custom_name.clone();
-        cold.unknown_nbt = held.unknown_nbt.clone();
+        let unknown = crate::game::server_side::entity_io::unknown_nbt_view(store, key)?;
         let mut out = Compound::new();
         if include_id {
             out.insert("id".into(), Tag::String("minecraft:lightning_bolt".into()));
         }
-        EntityBaseCodec.write_base(&(*base, cold), &mut out);
+        EntityBaseCodec.write_base_with_unknown(base, &cold, unknown, &[], &mut out);
         Some(Tag::Compound(out))
     }
     /// `spawnFire`: fire at the strike point and `extra` random neighbours (from the bolt's own `random`), wherever `BaseFireBlock.getState` fire can survive, when a player is within the fire-spread radius. Returns how many blocks it set on fire.
@@ -871,9 +871,9 @@ impl crate::game::ServerGame<'_> {
             }
             // Entity.thunderHit: burning (8 seconds) and 5 lightning damage.
             if !m.mod_fire_immune {
-                m.fire_ticks += 1;
-                if m.fire_ticks == 0 {
-                    m.ignite_for_ticks(&mut synced, 160);
+                base.fire_ticks += 1;
+                if base.fire_ticks == 0 {
+                    m.ignite_for_ticks(&mut base, &mut synced, 160);
                 }
             }
 
@@ -1294,17 +1294,22 @@ mod strike_tests {
                     fn live_mob(
                         lp: &crate::game::server_side::ServerTurn,
                         id: u32,
-                    ) -> Option<&Mob> {
-                        entity_key(lp, id)
-                            .and_then(|key| lp.common.lv.bodies.mobs.get(key))
-                            .filter(|m| !m.removed)
+                    ) -> Option<(&Mob, &EntityBase)> {
+                        let key = entity_key(lp, id)?;
+                        let base = lp.common.lv.store.base(key).filter(|b| !b.is_removed())?;
+                        let m = lp.common.lv.bodies.mobs.get(key)?;
+                        Some((m, base))
                     }
                     assert_eq!(
-                        live_mob(lp, spared).map(|m| m.species()),
+                        live_mob(lp, spared).map(|(m, _)| m.species()),
                         Some(Species::Pig)
                     );
-                    assert_eq!(live_mob(lp, struck).map(|m| m.species()), None, "converted");
-                    assert!(live_mob(lp, spared).unwrap().fire_ticks <= 0, "no fire");
+                    assert_eq!(
+                        live_mob(lp, struck).map(|(m, _)| m.species()),
+                        None,
+                        "converted"
+                    );
+                    assert!(live_mob(lp, spared).unwrap().1.fire_ticks <= 0, "no fire");
                     let mut heard = heard.lock().unwrap().clone();
                     heard.sort();
                     assert_eq!(heard, [(spared, 77), (struck, 77)]);

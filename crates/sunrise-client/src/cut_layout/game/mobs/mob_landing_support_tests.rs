@@ -9,6 +9,7 @@ use crate::settings::Settings;
 use std::sync::Arc;
 use sunrise_core::position::ChunkPos;
 use sunrise_level::chunk::Chunk;
+use sunrise_sim::store::base::BaseFlags;
 use {
     crate::game::*,
     sunrise_gameplay_common::game::{Options, Progress, execution_role},
@@ -101,12 +102,15 @@ fn drop_pig(x: f64) -> (f32, Option<[i32; 3]>, f64) {
             .iter()
             .find(|(_, m)| m.species() == sunrise_sim::mobs::Species::Pig)
             .expect("the pig");
-        assert!(pig.ground.on_ground, "the pig has landed");
+        let base = lp.common.lv.store.base(pig_key).unwrap();
+        assert!(
+            base.flags.contains(BaseFlags::ON_GROUND),
+            "the pig has landed"
+        );
         let support = pig.ground.supporting_block.map(|p| [p.x, p.y, p.z]);
         let health = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, pig_key)
             .unwrap()
             .health();
-        let base = lp.common.lv.store.base(pig_key).unwrap();
         let (y, id) = (base.position().y, base.id.get());
         let handle = game.entity(lp, id).expect("the landed pig's live handle");
         assert!(game.run_command(lp, "fill 8 99 8 9 99 8 air"));

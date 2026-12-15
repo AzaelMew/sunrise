@@ -12,7 +12,7 @@ use super::{
     path::PathType,
 };
 use crate::containers::BlockEntity;
-use crate::store::base::EntityBase;
+use crate::store::base::{EntityBase, RemovalReason};
 use std::collections::HashMap;
 use sunrise_core::{
     geometry::{Vec3, trig::DEG_TO_RAD},
@@ -92,7 +92,7 @@ pub fn death_limit(m: &Mob) -> i32 {
 pub fn tear_down(
     m: &mut Mob,
     base: &EntityBase,
-    synced: MobSyncedRef<'_>,
+    synced: &mut MobSyncedWork,
     events: &mut Vec<MobEvent>,
 ) {
     let b = m.bounds(base);
@@ -109,8 +109,8 @@ pub fn tear_down(
             (hi.z - lo.z) * 0.3,
         ],
     });
-    m.voice(base, synced, "entity.creaking.death", events);
-    m.removed = true;
+    m.voice(base, synced.read(), "entity.creaking.death", events);
+    synced.mark_removed(RemovalReason::Discarded);
 }
 /// Result of `Creaking.hurtServer` before `LivingEntity`'s health damage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,9 +270,9 @@ fn tick_animation_clocks(m: &mut Mob) {
 }
 
 /// The client's `aiStep` timers and `Creaking.tick` visuals.
-pub fn animate(m: &mut Mob) {
+pub fn animate(m: &mut Mob, base: &EntityBase) {
     tick_animation_clocks(m);
-    let age = m.age as f32;
+    let age = base.tick_count as f32;
     m.anim.states[0].animate_when(m.extra.ints[ATTACKING] > 0, age);
     m.anim.states[1].animate_when(m.extra.ints[INVULNERABLE] > 0, age);
     m.anim.states[2].animate_when(tearing_down(m), age);

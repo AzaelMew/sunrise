@@ -15,7 +15,7 @@ use super::{
     sync,
 };
 use crate::blocks::Fluid;
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use mod_api::SoundSource;
 use std::fmt::Debug;
 use std::ops::ControlFlow;
@@ -138,15 +138,15 @@ pub fn register(m: &mut Mob) {
 }
 
 /// `Entity.setPose` and `Frog.onSyncedDataUpdated(DATA_POSE)`.
-pub fn set_pose(m: &mut Mob, id: u8) {
+pub fn set_pose(m: &mut Mob, base: &EntityBase, id: u8) {
     let old = std::mem::replace(&mut m.extra.pose, id);
     if old != id {
-        pose_changed(m);
+        pose_changed(m, base);
     }
 }
 /// The animation states of the pose the frog has taken.
-pub fn pose_changed(m: &mut Mob) {
-    let age = m.age as f32;
+pub fn pose_changed(m: &mut Mob, base: &EntityBase) {
+    let age = base.tick_count as f32;
     let pose = m.extra.pose;
     let states = &mut m.anim.states;
     for (state, on) in [
@@ -163,9 +163,9 @@ pub fn pose_changed(m: &mut Mob) {
 }
 /// `Frog.tick` on a client: the idle swim while it floats still. The server
 /// runs it too, for a window that shows its own mobs.
-pub fn tick(m: &mut Mob) {
-    let age = m.age as f32;
-    let still = m.fluids.in_water && m.limb_speed <= 1.0e-5;
+pub fn tick(m: &mut Mob, base: &EntityBase) {
+    let age = base.tick_count as f32;
+    let still = base.flags.contains(BaseFlags::IN_WATER) && m.limb_speed <= 1.0e-5;
     m.anim.states[SWIM_IDLE].animate_when(still, age);
 }
 /// `Frog.travelInWater`: `moveRelative(getSpeed(), input)`, the move, then
@@ -251,13 +251,13 @@ impl Goal for Croak {
         MOVE
     }
     #[inline]
-    fn can_use(&mut self, m: &mut Mob, _cx: &mut Cx) -> bool {
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         // checkExtraStartConditions (standing), no walk target, and not in
         // a liquid (start does nothing there).
         m.extra.pose == sync::STANDING
-            && m.ground.on_ground
-            && !m.fluids.in_water
-            && !m.fluids.in_lava
+            && cx.base.flags.contains(BaseFlags::ON_GROUND)
+            && !cx.base.flags.contains(BaseFlags::IN_WATER)
+            && !cx.base.flags.contains(BaseFlags::IN_LAVA)
             && m.ai.nav.is_done()
             && m.random.next_int_bound(4).unwrap_or(0) != 0
     }
@@ -266,13 +266,13 @@ impl Goal for Croak {
         m.extra.frog.croak < CROAK_TICKS
     }
     #[inline]
-    fn start(&mut self, m: &mut Mob, _cx: &mut Cx) {
+    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         m.extra.frog.croak = 0;
-        set_pose(m, sync::CROAKING);
+        set_pose(m, cx.base, sync::CROAKING);
     }
     #[inline]
-    fn stop(&mut self, m: &mut Mob, _cx: &mut Cx) {
-        set_pose(m, sync::STANDING);
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
+        set_pose(m, cx.base, sync::STANDING);
     }
     #[inline]
     fn tick(&mut self, m: &mut Mob, _cx: &mut Cx) {
@@ -414,7 +414,9 @@ impl LaySpawn {
         }
     }
     fn lay(m: &mut Mob, cx: &mut Cx) {
-        if m.fluids.in_water || !m.ground.on_ground {
+        if cx.base.flags.contains(BaseFlags::IN_WATER)
+            || !cx.base.flags.contains(BaseFlags::ON_GROUND)
+        {
             return;
         }
         let below = [
@@ -630,7 +632,7 @@ impl Goal for ShootTongue {
             s.set_tongue_target(None);
         }
         f.phase = Phase::Done;
-        set_pose(m, sync::STANDING);
+        set_pose(m, cx.base, sync::STANDING);
     }
     #[inline]
     fn every_tick(&self) -> bool {
@@ -661,7 +663,7 @@ impl Goal for ShootTongue {
                         2.0,
                         1.0,
                     ));
-                    set_pose(m, sync::USING_TONGUE);
+                    set_pose(m, cx.base, sync::USING_TONGUE);
                     // `target.setDeltaMovement(vectorTo(frog).normalize().scale(0.75))`: the
                     // target's own motion is replaced, and it is drawn in.
                     let pull = cx.base.position().subtract(pos).normalize().scale(0.75);
@@ -780,7 +782,7 @@ fn set_jump_pose(m: &mut Mob, base: &mut EntityBase, w: &MobWorld, id: u8) {
     if m.species() == Species::Goat {
         super::goat::set_pose(m, base, w, id);
     } else {
-        set_pose(m, id);
+        set_pose(m, base, id);
     }
 }
 
@@ -919,7 +921,7 @@ impl LongJump {
     /// with `entity.frog.step`), or the end of a search.
     fn end(&mut self, m: &mut Mob, cx: &mut Cx) {
         if self.mid_jump {
-            if m.ground.on_ground {
+            if cx.base.flags.contains(BaseFlags::ON_GROUND) {
                 // multiply(0.1F, 1.0, 0.1F): the float widened.
                 let slow = f64::from(0.1_f32);
                 cx.base.velocity = cx.base.velocity.multiply(Vec3::new(slow, 1.0, slow));
@@ -1005,7 +1007,7 @@ impl Goal for LongJump {
         // breed target are not gated: Tempt and Breed hold MOVE at a better priority.
         if jump_cooldown(m).is_some()
             || m.species() == Species::Frog && is_pregnant(m)
-            || m.species() != Species::Goat && m.fluids.in_water
+            || m.species() != Species::Goat && cx.base.flags.contains(BaseFlags::IN_WATER)
         {
             return false;
         }
@@ -1021,9 +1023,9 @@ impl Goal for LongJump {
             cx.base.position().y.floor() as i32,
             cx.base.position().z.floor() as i32,
         );
-        let can = m.ground.on_ground
-            && !m.fluids.in_water
-            && !m.fluids.in_lava
+        let can = cx.base.flags.contains(BaseFlags::ON_GROUND)
+            && !cx.base.flags.contains(BaseFlags::IN_WATER)
+            && !cx.base.flags.contains(BaseFlags::IN_LAVA)
             && cx.w.block_name(x, y, z) != "minecraft:honey_block";
         if !can && let Ok(random) = cx.level.random() {
             sample_cooldown(m, random, 2);
@@ -1070,13 +1072,13 @@ impl Goal for LongJump {
                 }
                 Some(t) => self.in_air = Some(t + 1),
             }
-            return !m.ground.on_ground
-                && (m.species() == Species::Goat || !m.fluids.in_water)
+            return !cx.base.flags.contains(BaseFlags::ON_GROUND)
+                && (m.species() == Species::Goat || !cx.base.flags.contains(BaseFlags::IN_WATER))
                 && self.in_air.is_some_and(|t| t <= MID_JUMP_DURATION);
         }
         let valid = self.initial == Some(cx.base.position())
             && self.tries > 0
-            && !m.fluids.in_water
+            && !cx.base.flags.contains(BaseFlags::IN_WATER)
             && !(self.chosen.is_none() && self.candidates.is_empty());
         if !valid && let Ok(random) = cx.level.random() {
             sample_cooldown(m, random, 2);
@@ -1106,7 +1108,7 @@ impl Goal for LongJump {
         }
         // The leap: the body's facing, no friction, the arc's velocity
         // lengthened by jump boost.
-        m.yaw = m.body_yaw;
+        cx.base.yaw = m.body_yaw;
         set_discard_friction(m, true);
         let len = jump.length();
         let boost = m
@@ -1256,7 +1258,7 @@ mod tests {
                         synced,
                     } = &mut t;
                     register(m);
-                    m.ground.on_ground = true;
+                    base.flags.insert(BaseFlags::ON_GROUND);
                     m.extra.frog.nearest = Some(2);
                     let mut events = Vec::new();
                     let mut fixture = crate::health::TestLevel::new(0);
@@ -1310,10 +1312,10 @@ mod tests {
             let mut m = frog();
             m.attrs.speed = 1.0;
             m.ai.speed = 0.25;
-            m.yaw = 0.0;
+            m.base.yaw = 0.0;
             m.base.velocity = Vec3::new(1.0, -0.5, 0.125);
             let mut test_level = crate::health::TestLevel::new(0);
-            m.fluids.in_water = true;
+            m.base.flags.insert(BaseFlags::IN_WATER);
             m.set_position(Vec3::new(0.5, 80.0, 0.5));
             m.mob.travel(
                 &mut m.base,
@@ -1499,12 +1501,12 @@ mod tests {
                     synced,
                 } = &mut t;
                 register(m);
-                m.ground.on_ground = true;
+                base.flags.insert(BaseFlags::ON_GROUND);
                 // An environmental hit inside the 40 tick panic window
                 // (`DamageTypeTags.PANIC_CAUSES`).
                 m.last_damage = Some((
                     super::super::Damage::of(super::super::DamageKind::Freeze),
-                    i64::from(m.age),
+                    i64::from(base.tick_count),
                 ));
                 let mut events = Vec::new();
                 let mut fixture = crate::health::TestLevel::new(0);
@@ -1600,7 +1602,7 @@ mod tests {
             |w, _| {
                 let mut m = frog();
                 m.set_position(Vec3::new(8.5, 64.0, 8.5));
-                m.ground.on_ground = true;
+                m.base.flags.insert(BaseFlags::ON_GROUND);
                 set_pregnant(&mut m, true);
                 let mut lr = crate::health::TestLevel::new(3);
                 let mut events = Vec::new();

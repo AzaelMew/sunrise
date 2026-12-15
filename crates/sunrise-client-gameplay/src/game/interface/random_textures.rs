@@ -46,6 +46,7 @@ impl ClientGame<'_> {
             let seen = (!m.random_textures.has_seen()).then(|| self.seen_at(lp, at));
             let names = sunrise_client::mobs::render::drawn_textures(
                 m,
+                base,
                 synced,
                 &crate::game::client_side::ClientAtRef { g: self, lp: &*lp },
             );

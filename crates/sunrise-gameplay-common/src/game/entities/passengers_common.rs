@@ -17,14 +17,21 @@ impl crate::game::CommonGame<'_> {
     /// The vehicle's attachment for this passenger's actual place in `getPassengers`.
     pub fn mob_passenger_attachment(
         vehicle: &sunrise_sim::mobs::Mob,
+        vehicle_base: &sunrise_sim::store::base::EntityBase,
         rider_is_animal: bool,
         seat: usize,
         count: usize,
     ) -> [f64; 3] {
         if sunrise_sim::mobs::camel::is_camel(vehicle.species()) {
-            sunrise_sim::mobs::camel::passenger_attachment_at(vehicle, seat, count, rider_is_animal)
+            sunrise_sim::mobs::camel::passenger_attachment_at(
+                vehicle,
+                vehicle_base,
+                seat,
+                count,
+                rider_is_animal,
+            )
         } else {
-            riders::passenger_attachment_at(vehicle, seat)
+            riders::passenger_attachment_at(vehicle, vehicle_base, seat)
         }
     }
 }

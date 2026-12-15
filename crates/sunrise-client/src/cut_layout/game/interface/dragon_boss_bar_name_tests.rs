@@ -171,9 +171,10 @@ fn the_dragon_boss_bar_takes_the_dragons_custom_name() {
         );
         // The name a summoned dragon carries: `remember_tags` keeps its
         // `CustomName` for `/data get`, and `updateDragon` reads it.
-        lp.common.lv.persist.raw.insert(
+        game.replace_persist_raw(
+            lp,
             id,
-            Tag::compound([("CustomName", Tag::String("Bob".into()))]),
+            Some(Tag::compound([("CustomName", Tag::String("Bob".into()))])),
         );
         game.publish_boss_bars(lp);
         drain(&near, &mut overlay);
@@ -191,9 +192,13 @@ fn the_dragon_boss_bar_takes_the_dragons_custom_name() {
             .get_mut(dragon)
             .expect("the fight's dragon")
             .no_ai = true;
-        lp.common.lv.persist.raw.insert(
+        game.replace_persist_raw(
+            lp,
             id,
-            Tag::compound([("CustomName", Tag::String("Not Yet".into()))]),
+            Some(Tag::compound([(
+                "CustomName",
+                Tag::String("Not Yet".into()),
+            )])),
         );
         game.publish_boss_bars(lp);
         drain(&near, &mut overlay);

@@ -7,6 +7,8 @@
 //! extraction retains the published generation, not the live synced holder. The row's behaviour
 //! is the server's.
 use super::Remote;
+#[cfg(feature = "client")]
+use crate::game::client_side::replicas::ReplicaColumn;
 use indexmap::IndexMap;
 use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_game_data::text::Text;
@@ -206,7 +208,7 @@ impl crate::game::ClientGame<'_> {
         let row = RemoteGeneral::new(type_slot, uuid, position, rotation, render_attachments);
         // Tracked: the id-keyed move, position sync, teleport and removal handlers apply.
         // Snapshot any old emitter body before publishing this new row.
-        self.spawn_entity_with_uuid(
+        let key = self.spawn_entity_with_uuid(
             lp,
             id,
             sunrise_sim::lan::playerdata::uuid_ints(uuid),
@@ -215,14 +217,23 @@ impl crate::game::ClientGame<'_> {
             [rotation[0], rotation[1], rotation[0]],
         );
         if let Some(r) = self.client.remote.as_mut() {
-            r.general.rows.insert(id, row);
-            if let Some(pose) = self
-                .client
-                .replicas
-                .key_by_wire_i32(id)
-                .and_then(|key| self.client.replicas.live_pose_mut(key))
-            {
-                pose.linear = None;
+            if let Some(key) = key {
+                if let Err(err) = self
+                    .client
+                    .replicas
+                    .finish_placement(key, ReplicaColumn::General)
+                {
+                    log::warn!(
+                        "Sunrise: failed to finish placement for general entity {id} ({type_key}): {err}"
+                    );
+                    return;
+                }
+                r.general.rows.insert(id, row);
+                if let Some(pose) = self.client.replicas.live_pose_mut(key) {
+                    pose.linear = None;
+                }
+            } else {
+                r.general.rows.insert(id, row);
             }
         }
         self.pick_section_sync_id(lp, id as u32);

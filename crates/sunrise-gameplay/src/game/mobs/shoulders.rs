@@ -42,7 +42,10 @@ impl ServerGame<'_> {
         else {
             return;
         };
-        if !parrot.synced.alive() || parrot.mob.removed || parrot.mob.species() != Species::Parrot {
+        if !parrot.synced.alive()
+            || parrot.base.is_removed()
+            || parrot.mob.species() != Species::Parrot
+        {
             return;
         }
         let Some(p) = lp.common.pl.player.as_ref() else {
@@ -161,7 +164,7 @@ impl ServerGame<'_> {
                     &lp.common.lv.store,
                     key,
                 )?;
-                (m.synced.alive() && !m.mob.removed && m.mob.bounds(m.base).intersects(area))
+                (m.synced.alive() && !m.base.is_removed() && m.mob.bounds(m.base).intersects(area))
                     .then(|| (m.mob.kind.id.as_str(), m.synced.silent()))
             })
             .collect();

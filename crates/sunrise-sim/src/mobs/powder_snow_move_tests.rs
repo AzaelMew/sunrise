@@ -132,7 +132,11 @@ fn powder_snow_move_main_hand_scaffolding() {
         }
         assert_eq!(mob.base.position().y, 65.0);
         assert!(
-            mob.collision_subject(w.items.map(|items| items.entity_type_tags.as_ref()))
+            mob.mob
+                .collision_subject(
+                    &mob.base,
+                    w.items.map(|items| items.entity_type_tags.as_ref())
+                )
                 .main_hand
                 .unwrap()
                 .is_item("minecraft:scaffolding")

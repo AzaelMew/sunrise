@@ -299,6 +299,7 @@ fn block_entity_entity_renderer_scene_and_two_view_isolation() {
                 let pose = game.replica_owned_pose(key, mob).unwrap();
                 let synced =
                     sunrise_sim::mobs::mob_synced_ref(&game.client.replica_store, key).unwrap();
+                let base = game.client.replica_store.base(key).unwrap();
                 let renderer = RegisteredEntityRenderer::new(
                     Arc::new(MobObserver {
                         log: entity_observations.clone(),
@@ -309,6 +310,7 @@ fn block_entity_entity_renderer_scene_and_two_view_isolation() {
                     let riding = game.mob_riding(77);
                     let state = entity_render_state(
                         mob,
+                        base,
                         synced,
                         77,
                         riding.vehicle,

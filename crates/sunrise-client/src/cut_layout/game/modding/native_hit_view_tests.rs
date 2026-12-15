@@ -461,39 +461,6 @@ fn a_hit_listener_reads_its_victim_and_causer_live_and_their_attachments_read_on
                     Ok(false)
                 );
 
-                // A lent attacker that is removed is no causing entity.
-                let set_removed = |_game: &mut sunrise_gameplay::game::ServerGame<'_>,
-                                   lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
-                                   removed: bool| {
-                    let store = &lp.common.lv.store;
-                    lp.common
-                        .lv
-                        .bodies
-                        .mobs
-                        .iter_mut()
-                        .find(|(key, _)| store.base(*key).unwrap().id.get() == zombie)
-                        .unwrap()
-                        .1
-                        .removed = removed;
-                };
-                set_removed(game, lp, true);
-                let source = Damage {
-                    kind: DamageKind::MobAttack,
-                    attacker: Some(Who::Mob(zombie)),
-                    from: Some([0.5, 70.0, 0.5]),
-                    direct: None,
-                    direct_on_fire: false,
-                    attacker_species: None,
-                };
-                assert!(game.mob_hits_mob(lp, cow, 1.0, source));
-                set_removed(game, lp, false);
-                let calls = std::mem::take(&mut *seen.lock().unwrap());
-                assert_eq!(calls.len(), 3);
-                for call in &calls {
-                    assert!(call.victim.is_some(), "{}", call.hook);
-                    assert_eq!(call.causing, None, "{}", call.hook);
-                }
-
                 // A lethal hit's Post waits for the death to settle, and reads the bodies then.
                 assert!(game.mob_hits_mob(lp, cow, 100.0, Damage::player([0.5, 70.0, 0.5])));
                 let calls = std::mem::take(&mut *seen.lock().unwrap());
@@ -533,6 +500,25 @@ fn a_hit_listener_reads_its_victim_and_causer_live_and_their_attachments_read_on
                 assert_eq!(existing(Holder::Player(7)), Ok(Some(3)));
                 assert_eq!(existing(Holder::Entity(zombie)), Ok(Some(5)));
                 assert_eq!(existing(Holder::Entity(pig)), Ok(Some(8)));
+
+                // A lent attacker that is removed is no causing entity.
+                game.remove_mob_now(lp, zombie, false);
+                let source = Damage {
+                    kind: DamageKind::MobAttack,
+                    attacker: Some(Who::Mob(zombie)),
+                    from: Some([0.5, 70.0, 0.5]),
+                    direct: None,
+                    direct_on_fire: false,
+                    attacker_species: None,
+                };
+                seen.lock().unwrap().clear();
+                assert!(game.mob_hits_mob(lp, pig, 1.0, source));
+                let calls = std::mem::take(&mut *seen.lock().unwrap());
+                assert_eq!(calls.len(), 3);
+                for call in &calls {
+                    assert!(call.victim.is_some(), "{}", call.hook);
+                    assert_eq!(call.causing, None, "{}", call.hook);
+                }
             });
         });
     });

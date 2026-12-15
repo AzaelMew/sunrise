@@ -49,9 +49,12 @@ impl crate::game::ServerGame<'_> {
                     return false;
                 };
                 // Own random, effective fire immunity, sound outbox, then clearFire.
-                mob.extinguish_fire(base);
-                let fire_ticks = mob.fire_ticks;
-                mob.needs_sync = true;
+                let mut base = *base;
+                mob.extinguish_fire(&mut base);
+                let fire_ticks = base.fire_ticks;
+                let mut edit = self.edit_server(lp);
+                edit.request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
+                edit.commit();
                 self.edit_actor(lp, key, |actor| actor.set_fire_ticks(fire_ticks));
                 self.write_back_mob(lp, key, None);
                 true

@@ -80,6 +80,17 @@ impl CustomSpawnerLevel for crate::game::server_side::ServerAt<'_, '_> {
     ) -> Option<u32> {
         crate::game::ServerGame::spawn_event_mob(self.g, &mut *self.lp, kind, at, leader, reason)
     }
+    fn set_event_mob_yaw(&mut self, id: u32, yaw: f32) {
+        let Some(key) = self.g.mob_key_by_id(&*self.lp, id) else {
+            return;
+        };
+        let Some(pitch) = self.lp.common.lv.store.base(key).map(|base| base.pitch) else {
+            return;
+        };
+        if let Some((mut actor, _)) = self.g.edit_server(&mut *self.lp).turn_view(key) {
+            actor.set_rotation(yaw, pitch);
+        }
+    }
     fn structure_tag(&self, tag: &str) -> Vec<String> {
         crate::game::ServerGame::structure_tag(self.g, tag)
     }

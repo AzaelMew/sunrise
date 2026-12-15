@@ -66,9 +66,11 @@ fn reload_preserves_runtime_identity(kind: &str) {
                 Target::Mob(id) => {
                     let key = entity_key(lp, id).unwrap();
                     let mob = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
-                    mob.age = 17;
                     mob.invulnerable = 9;
                     mob.last_hurt = 2.0;
+                    let mut base = *lp.common.lv.store.base(key).unwrap();
+                    base.tick_count = 17;
+                    game.commit_base(lp, key, &base);
                 }
                 Target::Item(id) => {
                     let key = entity_key(lp, id).unwrap();
@@ -105,14 +107,10 @@ fn reload_preserves_runtime_identity(kind: &str) {
             );
             match target {
                 Target::Mob(id) => {
-                    let mob = lp
-                        .common
-                        .lv
-                        .bodies
-                        .mobs
-                        .get(entity_key(lp, id).unwrap())
-                        .unwrap();
-                    assert_eq!((mob.age, mob.invulnerable, mob.last_hurt), (17, 9, 2.0));
+                    let key = entity_key(lp, id).unwrap();
+                    let mob = lp.common.lv.bodies.mobs.get(key).unwrap();
+                    let tick_count = lp.common.lv.store.base(key).unwrap().tick_count;
+                    assert_eq!((tick_count, mob.invulnerable, mob.last_hurt), (17, 9, 2.0));
                 }
                 Target::Item(id) => assert_eq!(
                     lp.common

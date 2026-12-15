@@ -100,7 +100,7 @@ impl SideOps for crate::game::server_side::ServerState {
         id: u32,
     ) -> Option<ServerResident> {
         let entity_id = mod_api::EntityId::new(id)?;
-        let target = game.server.levels.0.directory().resolve(entity_id)?;
+        let target = crate::game::server_side::ServerAtRef { g: game, lp }.target(entity_id)?;
         match target {
             ServerTarget::Entity(entry) => {
                 let (store, dim) = level_store(lp, game, entry.level)?;
@@ -137,9 +137,12 @@ impl SideOps for crate::game::server_side::ServerState {
                     return None;
                 }
                 store
-                    .part_aliases(key)
-                    .iter()
-                    .any(|&(pid, candidate)| pid == entity_id && candidate == alias)
+                    .parts_of(key)
+                    .any(|part| {
+                        part.part_id == entity_id
+                            && part.dragon_id == alias.dragon
+                            && part.part == alias.part
+                    })
                     .then_some(())?;
                 Some(ServerResident {
                     level: alias.level,
@@ -298,16 +301,16 @@ fn mob_body_removed(
     key: EntityKey,
 ) -> bool {
     let installed = &lp.common.lv;
-    let mob = if installed.store.instance() == level {
-        installed.bodies.mobs.get(key)
+    let base = if installed.store.instance() == level {
+        installed.store.base(key)
     } else {
         game.server
             .levels
             .0
             .parked_level_by_instance(level)
-            .and_then(|(common, _)| common.bodies.mobs.get(key))
+            .and_then(|(common, _)| common.store.base(key))
     };
-    mob.is_some_and(|mob| mob.removed)
+    base.is_some_and(|base| base.is_removed())
 }
 
 fn player_target(

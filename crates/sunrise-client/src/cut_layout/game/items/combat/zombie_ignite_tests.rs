@@ -61,18 +61,18 @@ fn blows(cases: &[Case]) -> Vec<(i32, f32)> {
                 }
                 let type_ = g.res.mob_types().get(kind).unwrap().clone();
                 let mut m = Mob::new(type_, 0.0);
-                m.fire_ticks = if burning { 100 } else { 0 };
                 m.extra.set_main_hand(hand.map(Arc::from));
                 m.random = LegacyRandom::new(seed);
                 let id = g.take_entity_id();
                 previous = Some(id);
-                let base = EntityBase::new(
+                let mut base = EntityBase::new(
                     mod_api::EntityId::new(id).unwrap(),
                     m.kind.type_key,
                     [0, 0, 0, id as i32],
                     Vec3::new(2.5, 64.0, 0.5),
                     DEFAULT_MAX_AIR,
                 );
+                base.fire_ticks = if burning { 100 } else { 0 };
                 let key = g.admit_new_mob(lp, base, ColdBase::new(), m);
                 // The mob out of the level while its own blow runs, as in its tick.
                 let mut mob = lp.common.lv.bodies.mobs.remove(key).unwrap();

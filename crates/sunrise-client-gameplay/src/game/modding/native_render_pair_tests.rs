@@ -745,7 +745,13 @@ fn zombie_frame(
     if mob_body(game, lp, 91).is_none() {
         spawn_entity(game, lp, "minecraft:zombie", 91, [0.5, 64.0, 0.5], 0);
     }
-    mob_mut(game, lp, 91).fire_ticks = if burning { 100 } else { 0 };
+    let key = game.client.replicas.key_by_wire_i32(91).unwrap();
+    {
+        let mut edit = game.client.replica_store.edit();
+        let (mut live, _) = edit.turn_view(key).unwrap();
+        live.set_fire_ticks(if burning { 100 } else { 0 });
+        edit.flush();
+    }
     game.client.settings.entity_shadows = shadows;
     entity_frame(game, lp)
 }

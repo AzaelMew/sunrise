@@ -72,8 +72,7 @@ impl EntityServerAccess for GeneralTickAccess<'_, '_, '_> {
                 .common
                 .lv
                 .persist
-                .removals
-                .contains(&Target::General(self.subject.id().get()))
+                .contains_removal(&Target::General(self.subject.id().get()))
         {
             return;
         }

@@ -1,7 +1,7 @@
 //! Entity save routes (K11): one traversal per `SavePurpose`, store admission of loaded bodies, and the retained-branch tree loader.
 use std::collections::HashSet;
 
-use mod_api::EntityId;
+use mod_api::{EntityId, EntityTypeKey};
 use smallvec::SmallVec;
 use sunrise_core::{
     fast_hash::{FxHashMap, FxHashSet},
@@ -30,12 +30,13 @@ use sunrise_sim::{
         base::{BaseFlags, EntityBase, SHARED_FLAG_ON_FIRE},
         classes_generated::{EntityC, ExperienceOrbC},
         codec::{
-            Anchor, BASE_KNOWN_KEYS, NESTED_TOP, NodeOutcome, Occurrence, PlanRoot, PlanState,
-            Provenance, RecordPlan, RetainedBranch, SavePurpose, SectionLedger, TopEncode,
-            capture_unknown_top_level, merge_passenger_order, write_tags, write_unknown_top_level,
+            Anchor, BASE_KNOWN_KEYS, FamilyCodec as _, NESTED_TOP, NodeOutcome, Occurrence,
+            PlanRoot, PlanState, Provenance, RecordPlan, RetainedBranch, SavePurpose,
+            SectionLedger, TopEncode, UnknownNbtView, capture_unknown_top_level,
+            merge_passenger_order, write_tags, write_unknown_overlay,
         },
         cold::ColdBase,
-        entity_store::FamilyBody,
+        entity_store::{EntityStore, FamilyBody},
         family::Family,
         key::EntityKey,
         occupant::ServerOccupant,
@@ -84,12 +85,40 @@ pub(in crate::game) fn set_constructed_no_physics(base: &mut EntityBase) {
 pub fn admit_loaded_body(
     game: &mut ServerGame<'_>,
     lp: &mut ServerTurn,
+    base: EntityBase,
+    cold: ColdBase,
+    bounds: Aabb,
+    family_body: FamilyBody,
+    part_ids: &[EntityId],
+    ticking: bool,
+    insert_body: impl FnOnce(&mut LevelBodies, EntityKey),
+) -> Option<EntityKey> {
+    admit_loaded_body_with_raw(
+        game,
+        lp,
+        base,
+        cold,
+        bounds,
+        family_body,
+        part_ids,
+        ticking,
+        None,
+        insert_body,
+    )
+}
+
+/// Spawns a loaded body into the level's store with an optional raw NBT image committed atomically, then files its family body.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_loaded_body_with_raw(
+    game: &mut ServerGame<'_>,
+    lp: &mut ServerTurn,
     mut base: EntityBase,
     cold: ColdBase,
     bounds: Aabb,
     family_body: FamilyBody,
     part_ids: &[EntityId],
     ticking: bool,
+    raw: Option<Tag>,
     insert_body: impl FnOnce(&mut LevelBodies, EntityKey),
 ) -> Option<EntityKey> {
     set_constructed_no_physics(&mut base);
@@ -116,9 +145,72 @@ pub fn admit_loaded_body(
                 return None;
             }
         };
+    if let Some(raw) = raw {
+        edit.replace_raw(key, Some(raw));
+    }
     edit.commit()?;
     insert_body(&mut lp.common.lv.bodies, key);
     Some(key)
+}
+
+/// Returns the typed unknown-NBT view for `key`, choosing `Raw` whenever `RuntimeBits::RAW_PRESENT` holds a raw image.
+pub(in crate::game) fn unknown_nbt_view(
+    store: &EntityStore<ServerOccupant>,
+    key: EntityKey,
+) -> Option<UnknownNbtView<'_>> {
+    if let Some(raw) = store.raw(key) {
+        return Some(UnknownNbtView::Raw(raw));
+    }
+    store
+        .cold(key)
+        .map(|cold| UnknownNbtView::Filtered(&cold.unknown_nbt))
+}
+
+/// Top-level NBT keys owned by the family codec of `kind` beyond `BASE_KNOWN_KEYS`.
+pub(in crate::game) fn family_known_keys(kind: EntityTypeKey) -> &'static [&'static str] {
+    use mod_api::__private::entity_types as vt;
+    use sunrise_gameplay_common::game::general::format as general_format;
+    const GENERAL_KNOWN_KEYS: &[&str] = &[
+        general_format::OWNER,
+        general_format::PAYLOAD_VERSION,
+        general_format::PAYLOAD,
+    ];
+    let Some(family) = store_family(kind) else {
+        return &[];
+    };
+    match family {
+        Family::Mob => entity_nbt::MobCodec::OWNS,
+        Family::Item => entity_nbt::ItemEntityCodec::OWNS,
+        Family::Orb => entity_nbt::ExperienceOrbCodec::OWNS,
+        Family::Projectile => entity_nbt::PROJECTILE_OWNS,
+        Family::Trident => entity_nbt::TridentCodec::OWNS,
+        Family::Rocket => entity_nbt::FireworkRocketCodec::OWNS,
+        Family::Tnt => entity_nbt::TntCodec::OWNS,
+        Family::Falling => entity_nbt::FallingBlockCodec::OWNS,
+        Family::Boat => entity_nbt::BoatCodec::OWNS,
+        Family::Cart => entity_nbt::MinecartCodec::OWNS,
+        Family::ArmorStand => entity_nbt::ArmorStandCodec::OWNS,
+        Family::ItemFrame => entity_nbt::ItemFrameCodec::OWNS,
+        Family::Painting => entity_nbt::PaintingCodec::OWNS,
+        Family::Cushion => entity_nbt::CushionCodec::OWNS,
+        Family::Knot => entity_nbt::LeashKnotCodec::OWNS,
+        Family::EyeOfEnder => entity_nbt::EyeOfEnderCodec::OWNS,
+        Family::Hook => entity_nbt::FishingHookCodec::OWNS,
+        Family::Bolt => entity_nbt::LightningBoltCodec::OWNS,
+        Family::Crystal => entity_nbt::EndCrystalCodec::OWNS,
+        Family::Fangs => entity_nbt::EvokerFangsCodec::OWNS,
+        Family::OminousSpawner => entity_nbt::OminousItemSpawnerCodec::OWNS,
+        Family::Cloud => entity_nbt::AreaEffectCloudCodec::OWNS,
+        Family::Dragon => entity_nbt::EnderDragonCodec::OWNS,
+        Family::Other => match kind {
+            vt::TEXT_DISPLAY => entity_nbt::TextDisplayCodec::OWNS,
+            vt::BLOCK_DISPLAY => entity_nbt::BlockDisplayCodec::OWNS,
+            vt::ITEM_DISPLAY => entity_nbt::ItemDisplayCodec::OWNS,
+            vt::INTERACTION => entity_nbt::InteractionCodec::OWNS,
+            _ => entity_nbt::OtherEntityCodec::OWNS,
+        },
+        Family::General => GENERAL_KNOWN_KEYS,
+    }
 }
 
 /// OD-G3(a): keeps every top-level key neither the base nor the family codec owns, to write back verbatim.
@@ -135,10 +227,26 @@ pub(in crate::game) fn capture_unknown_on_load(
     cold.unknown_nbt = unknown;
 }
 
-/// OD-G3(a): writes the kept unknown keys after the modelled ones, never over them.
-pub(in crate::game) fn overlay_unknown_on_save(cold: &ColdBase, tag: &mut Tag) {
+/// Writes preserved unknown top-level keys from `unknown` after modelled keys without overwriting them.
+pub(in crate::game) fn overlay_unknown_view_on_save(
+    unknown: UnknownNbtView<'_>,
+    family_known_keys: &[&str],
+    tag: &mut Tag,
+) {
     if let Tag::Compound(out) = tag {
-        write_unknown_top_level(&cold.unknown_nbt, out);
+        write_unknown_overlay(unknown, family_known_keys, out);
+    }
+}
+
+/// Writes `key`'s preserved unknown top-level keys (raw or filtered) after modelled keys without overwriting them.
+pub(in crate::game) fn overlay_unknown_on_save(
+    store: &EntityStore<ServerOccupant>,
+    key: EntityKey,
+    family_known_keys: &[&str],
+    tag: &mut Tag,
+) {
+    if let Some(unknown) = unknown_nbt_view(store, key) {
+        overlay_unknown_view_on_save(unknown, family_known_keys, tag);
     }
 }
 
@@ -558,6 +666,7 @@ pub(in crate::game) fn encode_entity_with_children(
     chunks: Option<&HashSet<ChunkKey>>,
 ) -> Option<Tag> {
     let base = lp.common.lv.store.base(key)?;
+    let kind = base.kind;
     let me = ServerOccupant::Entity(key);
     if let Some(chunks) = chunks {
         let at = base.position();
@@ -591,7 +700,7 @@ pub(in crate::game) fn encode_entity_with_children(
     let cold = lp.common.lv.store.cold(key)?;
     out.remove(&"Tags".into());
     write_tags(cold, out);
-    overlay_unknown_on_save(cold, &mut tag);
+    overlay_unknown_on_save(&lp.common.lv.store, key, family_known_keys(kind), &mut tag);
     let mut passengers = passenger_rows(game, lp, key);
     // Riders no loader took stay in the vehicle's kept compound until ColdBase can take them after spawn.
     passengers.extend(held);
@@ -1877,5 +1986,85 @@ mod vehicle_owner_tests {
         let saved = save.load_entities(1, 0).unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(entity_nbt::uuid(&saved[0]), Some(boat));
+    }
+}
+
+#[cfg(test)]
+mod raw_nbt_tests {
+    use super::*;
+    use mod_api::__private::entity_types as vt;
+    use sunrise_core::{level_key::LevelKey, nbt::JavaString};
+    use sunrise_sim::store::{
+        base::DEFAULT_MAX_AIR,
+        level_lifetime::{LevelLives, LevelRegistryPin as _},
+        owner::ServerDirectory,
+    };
+
+    #[test]
+    fn unknown_nbt_view_and_overlay_distinguish_raw_from_filtered_rows() {
+        let mut lives = LevelLives::default();
+        let lifetime = lives.open(LevelKey::OVERWORLD);
+        let mut store = EntityStore::<ServerOccupant>::new(lifetime);
+        let mut dir = ServerDirectory::default();
+
+        let mut filtered_cold = ColdBase::new();
+        filtered_cold
+            .unknown_nbt
+            .push((String::new(), Tag::Int(11)));
+        let base = EntityBase::new(
+            EntityId::new(1).unwrap(),
+            vt::ITEM_FRAME,
+            [1, 2, 3, 4],
+            Vec3::ZERO,
+            DEFAULT_MAX_AIR,
+        );
+        let bounds = Aabb::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+        let key = {
+            let mut edit = store.edit_server_direct(&mut dir, lives.pin(lifetime).unwrap());
+            edit.spawn(base, filtered_cold, bounds, true).unwrap()
+        };
+
+        let expected_filtered = [(String::new(), Tag::Int(11))];
+        assert_eq!(
+            unknown_nbt_view(&store, key),
+            Some(UnknownNbtView::Filtered(&expected_filtered))
+        );
+
+        let non_utf8 = JavaString(vec![0xD800, u16::from(b'f')]);
+        let mut raw_fields = Compound::new();
+        raw_fields.insert("CustomName".into(), Tag::String("cleared".into()));
+        raw_fields.insert("Item".into(), Tag::Int(7));
+        raw_fields.insert("mod:existing".into(), Tag::Int(1));
+        raw_fields.insert("mod:extra".into(), Tag::Int(2));
+        raw_fields.insert(non_utf8.clone(), Tag::Int(3));
+        {
+            let mut edit = store.edit_server_direct(&mut dir, lives.pin(lifetime).unwrap());
+            edit.replace_raw(key, Some(Tag::Compound(raw_fields)));
+        }
+
+        assert!(matches!(
+            unknown_nbt_view(&store, key),
+            Some(UnknownNbtView::Raw(Tag::Compound(_)))
+        ));
+
+        let mut out_fields = Compound::new();
+        out_fields.insert("mod:existing".into(), Tag::Int(99));
+        let mut tag = Tag::Compound(out_fields);
+        overlay_unknown_on_save(&store, key, family_known_keys(vt::ITEM_FRAME), &mut tag);
+
+        let Tag::Compound(saved) = &tag else {
+            panic!("compound tag");
+        };
+        assert_eq!(saved.get_str(""), None);
+        assert_eq!(saved.get_str("CustomName"), None);
+        assert_eq!(saved.get_str("Item"), None);
+        assert_eq!(saved.get_str("mod:existing"), Some(&Tag::Int(99)));
+        assert_eq!(saved.get_str("mod:extra"), Some(&Tag::Int(2)));
+        assert_eq!(saved.get(&non_utf8), Some(&Tag::Int(3)));
+
+        assert!(family_known_keys(vt::TEXT_DISPLAY).contains(&"text"));
+        assert!(family_known_keys(vt::BLOCK_DISPLAY).contains(&"block_state"));
+        assert!(family_known_keys(vt::ITEM_DISPLAY).contains(&"item_display"));
+        assert!(family_known_keys(vt::INTERACTION).contains(&"response"));
     }
 }

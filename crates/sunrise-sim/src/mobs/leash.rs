@@ -3,7 +3,7 @@
 //! the lead snapping past twelve, `PathfinderMob`'s walk toward the holder
 //! while the rope is slack).
 use super::{Mob, MobEvent, MobRides, MobSyncedRef, MobWorld, Species, Who};
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use sunrise_core::geometry::Vec3;
 use sunrise_core::nbt::Tag;
 
@@ -313,13 +313,14 @@ fn elastic_pull_with_distance(
     Some((force, torque))
 }
 /// `Entity.checkFallDistanceAccumulation`.
-pub(super) fn check_fall_distance(m: &mut Mob, base: &EntityBase) {
-    if base.velocity.y > -0.5 && m.fall_distance > 1.0 {
-        m.fall_distance = 1.0;
+pub(super) fn check_fall_distance(_m: &mut Mob, base: &mut EntityBase) {
+    if base.velocity.y > -0.5 && base.fall_distance > 1.0 {
+        base.fall_distance = 1.0;
     }
 }
 /// Whether a mob can be put on a lead (`Mob.canBeLeashed` and overrides).
-pub fn can_be_leashed(m: &Mob, id: u32, rides: &dyn MobRides) -> bool {
+pub fn can_be_leashed(m: &Mob, base: &EntityBase, rides: &dyn MobRides) -> bool {
+    let id = base.id.get();
     use Species as S;
     match m.species() {
         S::Hoglin | S::Zoglin => true,
@@ -350,7 +351,7 @@ pub fn can_be_leashed(m: &Mob, id: u32, rides: &dyn MobRides) -> bool {
         // refuses the lead, but a tamed zombie horse takes it anyway.
         S::CamelHusk => !super::equine::mob_passenger(m, id, rides),
         S::ZombieHorse => m.extra.tame || !super::equine::mob_passenger(m, id, rides),
-        _ => !m.is_enemy() && !m.removed,
+        _ => !m.is_enemy() && !base.is_removed(),
     }
 }
 
@@ -363,7 +364,7 @@ pub fn can_have_a_leash_attached(
     rides: &dyn MobRides,
     center: Vec3,
 ) -> bool {
-    if !can_be_leashed(m, base.id.get(), rides) || !synced.alive() {
+    if !can_be_leashed(m, base, rides) || !synced.alive() {
         return false;
     }
     let b = m.bounds(base);
@@ -473,7 +474,7 @@ pub fn tick(
     let pulled = stretched
         && elastic_pull_with_distance(
             base.position(),
-            m.yaw,
+            base.yaw,
             (f64::from(m.width()), f64::from(m.height())),
             &state,
             base.velocity,
@@ -508,12 +509,12 @@ pub fn tick(
     }
     // tickLeash: `setYRot((float)(getYRot() - angularMomentum))` widens the
     // float yaw, subtracts the double momentum, then narrows once.
-    m.yaw = (f64::from(m.yaw) - m.extra.leash_spin) as f32;
+    base.yaw = (f64::from(base.yaw) - m.extra.leash_spin) as f32;
     // Leashable.angularFriction: the block under the mob's movement decides
     // the ground friction, whatever the lead's shape; the product is a float.
-    let friction = if m.ground.on_ground {
+    let friction = if base.flags.contains(BaseFlags::ON_GROUND) {
         m.friction_at(base, w, m.on_pos(base, 0.500_001)) * 0.91_f32
-    } else if m.is_in_liquid() {
+    } else if m.is_in_liquid(base) {
         0.8_f32
     } else {
         0.91_f32
@@ -571,7 +572,7 @@ pub fn follow_speed(m: &Mob) -> f64 {
     }
 }
 /// `Mob.leashable` position of the rope on a mob (`getLeashOffset`).
-pub fn leash_offset(m: &Mob) -> [f64; 3] {
+pub fn leash_offset(m: &Mob, base: &EntityBase) -> [f64; 3] {
     if super::llama::is_llama(m.species()) {
         // Llama.getLeashOffset.
         [0.0, 0.75 * m.eye_height(), f64::from(m.width()) * 0.5]
@@ -589,7 +590,7 @@ pub fn leash_offset(m: &Mob) -> [f64; 3] {
         m.species(),
         super::Species::Camel | super::Species::CamelHusk
     ) {
-        super::camel::leash_offset(m)
+        super::camel::leash_offset(m, base)
     } else if m.species() == super::Species::Bee {
         // Bee.getLeashOffset: half the eye height, a fifth of the width ahead.
         [0.0, 0.5 * m.eye_height(), f64::from(m.width() * 0.2)]
@@ -799,7 +800,7 @@ mod tests {
                             None,
                         );
                     }
-                    mob.ground.on_ground = false;
+                    mob.base.flags.remove(BaseFlags::ON_GROUND);
                     mob.ai.nav.path = Some(Path {
                         nodes: vec![PathNode {
                             x: 8,
@@ -883,7 +884,7 @@ mod tests {
                 let state = holder_state(&w, Holder::Mob(holder.base.id.get())).unwrap();
                 let (force, torque) = elastic_pull(
                     mob.base.position(),
-                    mob.yaw,
+                    mob.base.yaw,
                     (f64::from(mob.width()), f64::from(mob.height())),
                     &state,
                     Vec3::ZERO,
@@ -904,7 +905,7 @@ mod tests {
                     "{kind} held by {holder_kind}"
                 );
                 let yaw = (90.0 - 10.0 * torque) as f32;
-                assert_eq!(mob.yaw, yaw);
+                assert_eq!(mob.base.yaw, yaw);
                 assert!(
                     !events
                         .iter()
@@ -999,7 +1000,7 @@ mod tests {
                     Vec3::ZERO,
                     0.0,
                 );
-                let o = leash_offset(&m);
+                let o = leash_offset(&m, &m.base);
                 let h = f64::from(factor * m.eye_height() as f32);
                 let z = f64::from(m.width() * forwards as f32);
                 assert!((o[1] - h).abs() < 1e-9, "{kind}: height {} vs {h}", o[1]);
@@ -1031,7 +1032,7 @@ mod tests {
                     Vec3::ZERO,
                     0.0,
                 );
-                let o = leash_offset(&m);
+                let o = leash_offset(&m, &m.base);
                 let h = f64::from(factor * m.eye_height() as f32);
                 let z = f64::from(m.width() * 0.4);
                 assert!((o[1] - h).abs() < 1e-9, "{kind}: height {} vs {h}", o[1]);
@@ -1062,25 +1063,29 @@ mod tests {
             let none = crate::mobs::EmptyRides;
             let ridden_by_mob = crate::mobs::WireRides(vec![(2, 1)]);
             let calm = new("minecraft:nautilus");
-            assert!(can_be_leashed(&calm, 1, &none), "a calm nautilus");
+            assert!(can_be_leashed(&calm, &calm.base, &none), "a calm nautilus");
             let mut angry = new("minecraft:nautilus");
             angry.extra.anger = 400;
-            assert!(!can_be_leashed(&angry, 1, &none), "ANGRY_AT");
+            assert!(!can_be_leashed(&angry, &angry.base, &none), "ANGRY_AT");
             let mut charging = new("minecraft:zombie_nautilus");
             charging.ai.target = Some(crate::mobs::Who::Player);
-            assert!(!can_be_leashed(&charging, 1, &none), "ATTACK_TARGET");
             assert!(
-                can_be_leashed(&new("minecraft:zombie_nautilus"), 1, &none),
+                !can_be_leashed(&charging, &charging.base, &none),
+                "ATTACK_TARGET"
+            );
+            let calm_zombie = new("minecraft:zombie_nautilus");
+            assert!(
+                can_be_leashed(&calm_zombie, &calm_zombie.base, &none),
                 "a calm zombie nautilus"
             );
             let jockey = new("minecraft:zombie_nautilus");
             assert!(
-                !can_be_leashed(&jockey, 1, &ridden_by_mob),
+                !can_be_leashed(&jockey, &jockey.base, &ridden_by_mob),
                 "isMobControlled"
             );
             let ridden = new("minecraft:nautilus");
             assert!(
-                can_be_leashed(&ridden, 1, &ridden_by_mob),
+                can_be_leashed(&ridden, &ridden.base, &ridden_by_mob),
                 "a plain nautilus has no check"
             );
         });
@@ -1106,25 +1111,26 @@ mod tests {
             let none = crate::mobs::EmptyRides;
             let ridden_by_mob = crate::mobs::WireRides(vec![(2, 1)]);
             let husk = new("minecraft:camel_husk");
-            assert!(can_be_leashed(&husk, 1, &none), "a riderless camel husk");
+            assert!(
+                can_be_leashed(&husk, &husk.base, &none),
+                "a riderless camel husk"
+            );
             let ridden = new("minecraft:camel_husk");
             assert!(
-                !can_be_leashed(&ridden, 1, &ridden_by_mob),
+                !can_be_leashed(&ridden, &ridden.base, &ridden_by_mob),
                 "a mob rides the husk"
             );
-            assert!(
-                can_be_leashed(&new("minecraft:zombie_horse"), 1, &none),
-                "wild"
-            );
+            let wild_horse = new("minecraft:zombie_horse");
+            assert!(can_be_leashed(&wild_horse, &wild_horse.base, &none), "wild");
             let mut tamed = new("minecraft:zombie_horse");
             tamed.extra.tame = true;
             assert!(
-                can_be_leashed(&tamed, 1, &ridden_by_mob),
+                can_be_leashed(&tamed, &tamed.base, &ridden_by_mob),
                 "a tamed zombie horse"
             );
             let wild = new("minecraft:zombie_horse");
             assert!(
-                !can_be_leashed(&wild, 1, &ridden_by_mob),
+                !can_be_leashed(&wild, &wild.base, &ridden_by_mob),
                 "a mob rides the wild horse"
             );
         });
@@ -1260,7 +1266,7 @@ mod tests {
                     Vec3::new(0.5, 64.0, 0.5),
                     0.0,
                 );
-                cow.ground.on_ground = true;
+                cow.base.flags.insert(BaseFlags::ON_GROUND);
                 cow.extra.leash = Some(Holder::Player);
                 cow.extra.leash_spin = 1.0;
                 let mut w = world.clone();
@@ -1281,7 +1287,7 @@ mod tests {
                 );
                 assert_eq!(cow.extra.leash_spin, expected, "blue ice, not 0.6");
                 // Off the ground the same lead keeps vanilla's plain drag.
-                cow.ground.on_ground = false;
+                cow.base.flags.remove(BaseFlags::ON_GROUND);
                 cow.extra.leash_spin = 1.0;
                 tick(
                     &mut cow.mob,
@@ -1337,7 +1343,7 @@ mod tests {
             let mut full = new();
             full.extra.set_body(Some("minecraft:stone".into()));
             for m in [&empty, &full] {
-                let o = leash_offset(m);
+                let o = leash_offset(m, &m.base);
                 let h = f64::from(m.height() / 2.0);
                 assert!(
                     (o[1] - h).abs() < 1e-9,
@@ -1348,10 +1354,13 @@ mod tests {
             }
             let rides = crate::mobs::EmptyRides;
             assert!(
-                !can_be_leashed(&empty, 1, &rides),
+                !can_be_leashed(&empty, &empty.base, &rides),
                 "a cube with no block in it"
             );
-            assert!(can_be_leashed(&full, 1, &rides), "a cube holding a block");
+            assert!(
+                can_be_leashed(&full, &full.base, &rides),
+                "a cube holding a block"
+            );
         });
     }
 }

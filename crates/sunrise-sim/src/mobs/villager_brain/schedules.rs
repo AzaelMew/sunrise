@@ -221,7 +221,7 @@ fn tick_sensors(
                     sense_bed(m, base, synced, w, lr);
                 }
             }
-            4 => sense_hurt(m, w),
+            4 => sense_hurt(m, base, w),
             5 => sense_hostiles(m, base, w),
             6 => sense_babies(m, base, w),
             7 => sense_secondary(m, base, w),

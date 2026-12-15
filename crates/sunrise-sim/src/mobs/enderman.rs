@@ -238,18 +238,18 @@ pub fn attacking_speed(m: &Mob) -> f64 {
 pub fn stare_sound(m: &mut Mob, base: &EntityBase, synced: MobSyncedRef<'_>) -> Option<[f64; 3]> {
     if m.extra
         .last_stare_sound
-        .is_some_and(|last| m.age < last.saturating_add(400))
+        .is_some_and(|last| base.tick_count < last.saturating_add(400))
     {
         return None;
     }
-    m.extra.last_stare_sound = Some(m.age);
+    m.extra.last_stare_sound = Some(base.tick_count);
     (!synced.silent()).then(|| [base.position().x, m.eye_y(base), base.position().z])
 }
 /// Enderman.customServerAiStep: in daylight, flee by teleporting via `MobWorld::is_bright_outside`.
 pub fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
     // The goals just ran: what `setTarget` did there.
     set_target_effects(m, cx.base, cx.synced.read(), cx.events);
-    if cx.w.is_bright_outside() && m.age as i32 >= m.extra.counter + 600 {
+    if cx.w.is_bright_outside() && cx.base.tick_count as i32 >= m.extra.counter + 600 {
         let br = super::hostile::mob_brightness(m, cx.base, cx.w);
         let (x, y, z) = (
             cx.base.position().x.floor() as i32,
@@ -286,7 +286,7 @@ fn set_target_effects(
         play_stare_sound(m, base, synced, events);
     }
     if creepy {
-        m.extra.counter = m.age as i32;
+        m.extra.counter = base.tick_count as i32;
     } else {
         m.extra.counter = 0;
         m.extra.flag2 = false;
@@ -301,7 +301,7 @@ fn play_stare_sound(
     synced: MobSyncedRef<'_>,
     events: &mut Vec<MobEvent>,
 ) {
-    let now = m.age as i32;
+    let now = base.tick_count as i32;
     let last = m.extra.scratch[0];
     if last != 0 && now < last - 1 + 400 {
         return;

@@ -11,16 +11,19 @@
 //! lists the game is walking. A container vehicle spills before its logical removal;
 //! only taking the row out of its list waits for the sweep.
 use super::commands::{Target, entity_key_of};
-use super::native_mob_refs::{mob_body, mob_key};
+use super::native_mob_refs::mob_key;
 use crate::game::server_side::lan_entities::candidate_entity_id;
 use mod_api::{EntityRef, LevelWriteError, RemovalReason};
 use sunrise_core::geometry::Vec3;
 use sunrise_gameplay_common::game::native_entity_refs_common::{
     server_occupant_matches_incarnation, store_family,
 };
+use sunrise_gameplay_common::game::resident_memory;
 use sunrise_items::items::ItemStack;
 use sunrise_sim::entities::ItemEntity;
-use sunrise_sim::store::{base::RemovalReason as StoreRemoval, family::Family, key::EntityKey};
+use sunrise_sim::store::{
+    base::RemovalReason as StoreRemoval, entity_store::RuntimeBits, family::Family, key::EntityKey,
+};
 
 impl crate::game::ServerGame<'_> {
     /// Removes the entity with no death and no loot (`Entity.discard`): a
@@ -56,7 +59,15 @@ impl crate::game::ServerGame<'_> {
         match self.native_entity_target(lp, entity) {
             // A part leaves the level with its dragon, never alone.
             None | Some(Target::Player | Target::Guest(_) | Target::DragonPart(_)) => false,
-            Some(t) if lp.common.lv.persist.preparing_vehicle_removals.contains(&t) => false,
+            Some(t)
+                if resident_memory::is_preparing_vehicle_removal(
+                    &lp.common.lv.store,
+                    &lp.common.lv.persist,
+                    &t,
+                ) =>
+            {
+                false
+            }
             Some(t)
                 if self
                     .common
@@ -147,8 +158,11 @@ impl crate::game::ServerGame<'_> {
                 |game, lp| game.prepare_vehicle_removal(lp, t, id),
                 |game, lp| {
                     // Keep the logical removal visible after the guard is released.
-                    lp.common.lv.persist.removals.push(t);
-                    lp.common.lv.persist.notified_vehicle_removals.insert(id);
+                    let key = resident_memory::resolve_target_key(&lp.common.lv.store, &t);
+                    game.with_store_and_persist(lp, |edit, persist| {
+                        resident_memory::mark_removal_pending(edit, persist, t, key);
+                        resident_memory::mark_vehicle_notified(edit, id);
+                    });
                     game.score_destroyed_vehicle_once(lp, id);
                     game.native_entity_left(lp, id);
                 },
@@ -159,7 +173,10 @@ impl crate::game::ServerGame<'_> {
         // `Entity.setRemoved`: the reason first, so the hooks below see
         // it removed; then the riding links are ended and the level is told.
         let mount = self.native_vehicle_id(lp, t);
-        lp.common.lv.persist.removals.push(t);
+        let key = resident_memory::resolve_target_key(&lp.common.lv.store, &t);
+        self.with_store_and_persist(lp, |edit, persist| {
+            resident_memory::mark_removal_pending(edit, persist, t, key);
+        });
         if let Some(vehicle) = mount {
             // The object is already leaving even if its dismount is vetoed.
             self.native_mob_may_ride(lp, id, vehicle, false);
@@ -175,7 +192,8 @@ impl crate::game::ServerGame<'_> {
         ) {
             // The physical sweep uses the same destruction paths, but a
             // passenger veto here must not trigger another attempt there.
-            lp.common.lv.persist.notified_vehicle_removals.insert(id);
+            let mut edit = self.edit_server(lp);
+            resident_memory::mark_vehicle_notified(&mut edit, id);
         }
         if let Some([_, y, _]) = position {
             self.dismount_removed_passengers(lp, id, y);
@@ -251,7 +269,23 @@ impl crate::game::ServerGame<'_> {
         killed: bool,
         prepare: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn),
     ) {
-        if !mob_body(lp, id).is_some_and(|m| !m.removed) {
+        let live_mob = |lp: &crate::game::server_side::ServerTurn| {
+            mob_key(lp, id).is_some_and(|key| {
+                lp.common.lv.bodies.mobs.contains(key)
+                    && lp
+                        .common
+                        .lv
+                        .store
+                        .base(key)
+                        .is_some_and(|b| !b.is_removed())
+                    && !resident_memory::is_removal_pending(
+                        &lp.common.lv.store,
+                        &lp.common.lv.persist,
+                        &Target::Mob(id),
+                    )
+            })
+        };
+        if !live_mob(lp) {
             return;
         }
         if self
@@ -262,7 +296,7 @@ impl crate::game::ServerGame<'_> {
                 }
             })
             .is_some()
-            && mob_body(lp, id).is_some_and(|m| !m.removed)
+            && live_mob(lp)
         {
             self.finish_mob_removal(lp, id);
         }
@@ -278,16 +312,40 @@ impl crate::game::ServerGame<'_> {
         let Some(key) = mob_key(lp, id) else {
             return;
         };
-        let lv = &mut lp.common.lv;
-        let (Some(base), Some(mob)) = (lv.store.base(key), lv.bodies.mobs.get_mut(key)) else {
+        let Some(position) = lp
+            .common
+            .lv
+            .store
+            .base(key)
+            .filter(|b| !b.is_removed() && lp.common.lv.bodies.mobs.contains(key))
+            .map(|b| b.position())
+        else {
             return;
         };
-        mob.removed = true;
-        let position = base.position();
-        self.server.last_hurt_by_player.remove(&id);
+        let target = Target::Mob(id);
+        if resident_memory::is_removal_pending(&lp.common.lv.store, &lp.common.lv.persist, &target)
+        {
+            return;
+        }
+        self.with_store_and_persist(lp, |edit, persist| {
+            resident_memory::mark_removal_pending(edit, persist, target, Some(key));
+        });
+        self.set_living_credit(lp, key, None);
         self.dismount_mob(lp, id);
         self.dismount_removed_passengers(lp, id, position.y);
         self.native_entity_left(lp, id);
+        self.with_store_and_persist(lp, |edit, persist| {
+            resident_memory::clear_removal_pending(edit, persist, &target, Some(key));
+        });
+        let reason = if sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)
+            .is_some_and(|s| !s.alive())
+        {
+            StoreRemoval::Killed
+        } else {
+            StoreRemoval::Discarded
+        };
+        self.release_living_departure(lp, key, id);
+        self.remove_mob_row(lp, key, reason);
     }
     /// What a killed mob's effects do on removal (Oozing's slimes, Weaving's cobwebs, Wind
     /// Charged's burst).
@@ -333,13 +391,14 @@ impl crate::game::ServerGame<'_> {
         let dim = lp.common.lv.dim();
         let lv = &mut lp.common.lv;
         let mut gone = Vec::new();
-        lv.persist.removals.retain(|target| {
-            let Target::Item(id) = *target else {
+        lv.persist.removals.retain(|&(target, entry_key)| {
+            let Target::Item(id) = target else {
                 return true;
             };
-            if let Some(key) =
-                entity_key_of(&lv.store, id).filter(|&key| lv.bodies.items.contains(key))
-            {
+            let key = entry_key
+                .filter(|&k| lv.store.base(k).is_some_and(|b| b.id.get() == id))
+                .or_else(|| entity_key_of(&lv.store, id));
+            if let Some(key) = key.filter(|&key| lv.bodies.items.contains(key)) {
                 gone.push((key, id));
             }
             false
@@ -357,6 +416,27 @@ impl crate::game::ServerGame<'_> {
             }
         }
     }
+    pub(in crate::game) fn with_store_and_persist<R>(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        f: impl FnOnce(
+            &mut sunrise_sim::store::entity_store::ServerEdit<'_>,
+            &mut sunrise_gameplay_common::game::entity_memory::EntityMemory,
+        ) -> R,
+    ) -> R {
+        self.ensure_host_store_scope(lp);
+        let pin = self
+            .server
+            .levels
+            .0
+            .pin_lifetime(lp.common.lv.store.lifetime())
+            .expect("installed level lifetime is open");
+        let lv = &mut lp.common.lv;
+        let mut edit = lv
+            .store
+            .edit_server_direct(self.server.levels.0.directory_mut(), pin);
+        f(&mut edit, &mut lv.persist)
+    }
     /// Removes `keys` from the store in one journaled edit; false when the level cannot be pinned.
     fn commit_removals(
         &mut self,
@@ -365,6 +445,17 @@ impl crate::game::ServerGame<'_> {
     ) -> bool {
         if keys.is_empty() {
             return true;
+        }
+        for &key in keys {
+            if let Some(id) = lp.common.lv.store.base(key).map(|base| base.id.get()) {
+                self.release_living_departure(lp, key, id);
+                resident_memory::release_score_destroyed(
+                    &lp.common.lv.store,
+                    &mut lp.common.lv.persist,
+                    key,
+                    id,
+                );
+            }
         }
         self.ensure_host_store_scope(lp);
         let Ok(pin) = self
@@ -410,12 +501,22 @@ impl crate::game::ServerGame<'_> {
     /// Takes out the entities mods removed since the last sweep.
     pub fn native_removals_flush(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         self.native_item_removals_flush(lp, |_| {});
-        if lp.common.lv.persist.removals.is_empty() {
+        if !lp.common.lv.persist.has_removals() {
             return;
         }
         // Keep every deferred vehicle logically removed while callbacks in
         // this sweep can inspect the remaining physical owning slots.
         let pending = std::mem::take(&mut lp.common.lv.persist.removals);
+        {
+            let mut edit = self.edit_server(lp);
+            for &(target, entry_key) in &pending {
+                if let Some(key) =
+                    entry_key.or_else(|| resident_memory::resolve_target_key(edit.store(), &target))
+                {
+                    edit.clear_life_bits(key, RuntimeBits::REMOVAL_PENDING);
+                }
+            }
+        }
         let already_marked = self.retire_projectiles_and_mark_deferred_vehicles(lp, &pending);
         self.retire_remaining_deferred_entities(lp, pending, &already_marked);
     }
@@ -424,10 +525,10 @@ impl crate::game::ServerGame<'_> {
     fn retire_projectiles_and_mark_deferred_vehicles(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
-        pending: &[Target],
+        pending: &[(Target, Option<EntityKey>)],
     ) -> Vec<Target> {
         let mut already_marked = Vec::new();
-        for &target in pending {
+        for &(target, _) in pending {
             match target {
                 // Discard already announced the leave. Remove these owning rows
                 // before any callback in the sweep can resolve them again.
@@ -448,10 +549,13 @@ impl crate::game::ServerGame<'_> {
                     self.remove_family_body(lp, id, Family::Trident);
                     self.forget_entity(lp, id);
                 }
-                Target::Boat(_) | Target::Cart(_)
-                    if !lp.common.lv.persist.destroying_vehicles.insert(target) =>
-                {
-                    already_marked.push(target);
+                Target::Boat(_) | Target::Cart(_) => {
+                    let entered = self.with_store_and_persist(lp, |edit, persist| {
+                        resident_memory::enter_destroying_vehicle(edit, persist, target)
+                    });
+                    if !entered {
+                        already_marked.push(target);
+                    }
                 }
                 _ => {}
             }
@@ -463,10 +567,10 @@ impl crate::game::ServerGame<'_> {
     fn retire_remaining_deferred_entities(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
-        pending: Vec<Target>,
+        pending: Vec<(Target, Option<EntityKey>)>,
         already_marked: &[Target],
     ) {
-        for t in pending {
+        for (t, _) in pending {
             match t {
                 Target::Projectile(_) | Target::Trident(_) => {}
                 Target::Crystal(id) => {
@@ -500,16 +604,24 @@ impl crate::game::ServerGame<'_> {
                 Target::Boat(id) | Target::Cart(id) => {
                     let marked = !already_marked.contains(&t);
                     let uuid = self.entity_uuid_in_level(lp, id);
-                    if lp.common.lv.persist.notified_vehicle_removals.remove(&id) {
+                    let notified = {
+                        let mut edit = self.edit_server(lp);
+                        resident_memory::take_vehicle_notified(&mut edit, id)
+                    };
+                    if notified {
                         self.take_destroyed_vehicle_row(lp, t, id);
                     } else if marked {
                         // A raw deferred entry still needs the whole removal.
-                        lp.common.lv.persist.destroying_vehicles.remove(&t);
+                        self.with_store_and_persist(lp, |edit, persist| {
+                            resident_memory::leave_destroying_vehicle(edit, persist, &t);
+                        });
                         self.kill_vehicle_object(lp, t);
                     }
                     self.score_destroyed_vehicle_with_uuid(lp, id, uuid);
                     if marked {
-                        lp.common.lv.persist.destroying_vehicles.remove(&t);
+                        self.with_store_and_persist(lp, |edit, persist| {
+                            resident_memory::leave_destroying_vehicle(edit, persist, &t);
+                        });
                     }
                     self.native_entity_left(lp, id);
                 }
@@ -703,7 +815,10 @@ mod tests {
                 );
                 let (key, _) = lp.common.lv.bodies.items.iter().next().unwrap();
                 let id = lp.common.lv.store.base(key).unwrap().id;
-                lp.common.lv.persist.removals.push(Target::Item(id.get()));
+                lp.common
+                    .lv
+                    .persist
+                    .push_removal(Target::Item(id.get()), Some(key));
                 let mut retired = Vec::new();
                 game.native_item_removals_flush(lp, |item| {
                     retired.push(item.stack.item.to_string());
@@ -893,7 +1008,7 @@ mod tests {
                     .world
                     .chunks
                     .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                admit_other(
+                let key = admit_other(
                     game,
                     lp,
                     12,
@@ -902,7 +1017,8 @@ mod tests {
                 );
                 let mut tag = Compound::new();
                 tag.insert("teleport_duration".into(), Tag::Int(4));
-                lp.common.lv.persist.raw.insert(12, Tag::Compound(tag));
+                game.edit_server(lp)
+                    .replace_raw(key, Some(Tag::Compound(tag)));
                 game.save_entities(lp, true).unwrap();
                 assert_eq!(
                     SaveDir::new(root.clone(), shape, None)
@@ -915,7 +1031,7 @@ mod tests {
                 assert!(entity.discard(&mut game.at(lp)));
                 assert!(!entity.discard(&mut game.at(lp)));
                 game.native_removals_flush(lp);
-                assert!(!lp.common.lv.persist.raw.contains_key(&12));
+                assert!(game.common.persist_raw(&lp.common, 12).is_none());
                 game.save_entities(lp, true).unwrap();
                 assert!(
                     SaveDir::new(root.clone(), shape, None)
@@ -939,7 +1055,7 @@ mod tests {
                 let key = admit_mob(game, lp, 12, "minecraft:zombie", Vec3::ZERO);
                 let mob = game.entity(lp, 12).unwrap();
                 assert!(mob.discard(&mut game.at(lp)));
-                assert!(lp.common.lv.bodies.mobs.get(key).unwrap().removed);
+                assert!(lp.common.lv.store.base(key).unwrap().is_removed());
                 assert!(!mob.discard(&mut game.at(lp)));
                 let console_body = Box::new(PlayerMotion::new(game.motion, Vec3::ZERO));
                 game.with_console_body(lp, console_body, |game, lp| {
@@ -1107,16 +1223,13 @@ mod tests {
 
         with_game(|game| {
             game.with_turn(|game, lp| {
-                admit_other(game, lp, 12, "minecraft:marker", Vec3::ZERO);
-                lp.common
-                    .lv
-                    .persist
-                    .raw
-                    .insert(12, Tag::Compound(Compound::new()));
+                let key = admit_other(game, lp, 12, "minecraft:marker", Vec3::ZERO);
+                game.edit_server(lp)
+                    .replace_raw(key, Some(Tag::Compound(Compound::new())));
                 game.ui.registries.permission = 4;
                 assert!(game.run_command(lp, "kill @e[type=minecraft:marker]"));
                 assert_eq!(others_len(lp), 0);
-                assert!(!lp.common.lv.persist.raw.contains_key(&12));
+                assert!(game.common.persist_raw(&lp.common, 12).is_none());
             })
         });
     }
@@ -1631,11 +1744,15 @@ mod departure_order_tests {
                         game.native_joins_flush(lp, false, 0);
                         assert!(game.entity(lp, second).is_some());
                         observations.lock().unwrap().setup = Some([projectile, first, second]);
-                        lp.common.lv.persist.removals.extend([
+                        for target in [
                             Target::Boat(first),
                             Target::Projectile(projectile),
                             Target::Boat(second),
-                        ]);
+                        ] {
+                            let key =
+                                resident_memory::resolve_target_key(&lp.common.lv.store, &target);
+                            lp.common.lv.persist.push_removal(target, key);
+                        }
 
                         game.native_removals_flush(lp);
 

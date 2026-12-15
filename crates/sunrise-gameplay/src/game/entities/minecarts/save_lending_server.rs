@@ -1,4 +1,5 @@
 use super::*;
+use sunrise_gameplay_common::game::resident_memory::is_destroying_vehicle;
 
 impl crate::game::ServerGame<'_> {
     /// `MinecartTNT.explode`: with explosions off, only a primed cart is discarded.
@@ -27,7 +28,7 @@ impl crate::game::ServerGame<'_> {
             return true;
         };
         let target = super::super::commands::Target::Cart(id);
-        if lp.common.lv.persist.destroying_vehicles.contains(&target) {
+        if is_destroying_vehicle(&lp.common.lv.store, &lp.common.lv.persist, &target) {
             return true;
         }
         let power = if explodes {
@@ -46,7 +47,7 @@ impl crate::game::ServerGame<'_> {
         };
         let at = [position.x, position.y, position.z];
         // Publish the tick state and random draw before dismount hooks; a hurt-broken cart (`MinecartTNT.tick` still explodes it) keeps its removed row, which takes them too, and the attachment lifetime moves to the replacement.
-        if !self.hurt_broke(id) && lp.common.lv.persist.removals.contains(&target) {
+        if !self.hurt_broke(id) && lp.common.lv.persist.contains_removal(&target) {
             return true;
         }
         if let Some(resident) = lp.common.lv.bodies.carts.get_mut(key) {

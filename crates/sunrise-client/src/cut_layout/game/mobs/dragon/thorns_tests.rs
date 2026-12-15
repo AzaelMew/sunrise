@@ -7,7 +7,7 @@ use sunrise_sim::{
     mobs::{Damage, Mob, MobEvent, Who, finalize as f, mob_synced_ref},
     projectiles::{Hit, Projectile, ProjectileKind},
     store::{
-        base::{DEFAULT_MAX_AIR, EntityBase},
+        base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
         cold::ColdBase,
     },
 };
@@ -252,16 +252,16 @@ fn a_still_guardian_spikes_the_player_who_hit_it() {
             }
             discard_mobs(g, lp);
             let kind = g.res.mob_types().get("minecraft:guardian").unwrap().clone();
-            let mut guardian = Mob::new(kind.clone(), 0.0);
-            // Even a refused hit retaliates, before LivingEntity's guards.
-            guardian.invulnerable_flag = true;
-            let base = EntityBase::new(
+            let guardian = Mob::new(kind.clone(), 0.0);
+            let mut base = EntityBase::new(
                 EntityId::new(41).unwrap(),
                 kind.type_key,
                 [0, 0, 0, 41],
                 Vec3::new(10.5, 64.0, 0.5),
                 DEFAULT_MAX_AIR,
             );
+            // Even a refused hit retaliates, before LivingEntity's guards.
+            base.flags.set(BaseFlags::INVULNERABLE, true);
             let guardian_key = g.admit_new_mob(lp, base, ColdBase::new(), guardian);
             let before: Vec<_> = [11, 22]
                 .into_iter()

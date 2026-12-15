@@ -42,7 +42,11 @@ impl crate::game::ServerGame<'_> {
         let h = lp.common.lv.bodies.hooks.remove(key)?;
         let target_removed = Target::Hook(id);
         if self.removal_pending(lp, &target_removed)
-            || lp.common.lv.persist.removals.contains(&target_removed)
+            || sunrise_gameplay_common::game::resident_memory::is_removal_pending(
+                &lp.common.lv.store,
+                &lp.common.lv.persist,
+                &target_removed,
+            )
         {
             // The deferred removal made the handle stale: drop the body and clear the owner's line.
             return None;

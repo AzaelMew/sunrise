@@ -103,8 +103,8 @@ impl crate::game::ServerGame<'_> {
                         None,
                         lp.pl.combat.0.attack(),
                     );
-                    let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
                     let hit_dim = lp.common.lv.dim();
+                    let mut credit = plan.lend(mob, &mut lp.common.lv.bodies.living);
                     let Some(mut base) = lp.common.lv.store.base(mob).copied() else {
                         continue;
                     };

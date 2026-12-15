@@ -506,13 +506,20 @@ impl crate::game::ClientGame<'_> {
         lp: &mut crate::game::ClientTurn,
         id: u32,
     ) {
-        lp.common.lv.persist.transient.remove(&id);
-        lp.common.lv.persist.score_destroyed.remove(&id);
         self.forget_entity_initialization(lp, mod_api::Holder::Entity(id));
         self.common.entity_attachments.remove(&id);
         self.common.entity_attachments.remove_collider(id);
-        lp.common.lv.persist.raw.remove(&id);
-        lp.common.lv.persist.piston_movement.remove(&id);
+        if let Some(key) = mod_api::EntityId::new(id)
+            .and_then(|eid| lp.common.lv.store.by_id(eid))
+            .and_then(|occ| occ.entity_key())
+        {
+            lp.common.lv.bodies.remove_piston_movement(key);
+        }
+        if let Some(key) = self.client.replicas.key_by_wire_i32(id as i32) {
+            let mut edit = self.client.replica_store.edit();
+            edit.replace_raw(key, None);
+            edit.commit();
+        }
     }
 
     /// The reach of the block entity a block state holds (see [`Self::block_entity_reach_entry`]).

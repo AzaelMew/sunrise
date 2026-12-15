@@ -62,7 +62,6 @@ impl ServerGame<'_> {
             && let Some(at) = self.with_mob_turn(lp, key, |t| {
                 // The baby age lands before the first tick, so the ghastling setup runs now.
                 sunrise_sim::mobs::finalize::set_age(t.mob, t.base, t.synced, -24000, None);
-                t.mob.yaw = yaw;
                 t.mob.body_yaw = yaw;
                 t.mob.head_yaw = yaw;
                 t.base.yaw = yaw;

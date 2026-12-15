@@ -6,7 +6,7 @@ use super::{
     anim::{Poses, State},
     keyframes::Animation,
 };
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use mod_api::Pose;
 use std::collections::HashMap;
 use sunrise_core::{
@@ -309,8 +309,8 @@ pub fn emit_ground_particles(
 }
 /// The client's pose-driven animation states (`onSyncedDataUpdated` and
 /// `Breeze.tick`).
-pub fn ai_step(m: &mut Mob, _base: &EntityBase) {
-    let age = m.age as f32;
+pub fn ai_step(m: &mut Mob, base: &EntityBase) {
+    let age = base.tick_count as f32;
     let current = pose(m);
     if current != m.extra.variant {
         // resetAnimations, then the pose's own animation.
@@ -353,7 +353,7 @@ pub fn client_sounds(
         if roll < t {
             let ridden = m.rider.is_some();
             m.ambient_timer = m.ambient_interval(ridden).wrapping_neg();
-            if let Some(s) = ambient(m)
+            if let Some(s) = ambient(m, base)
                 && !synced.silent()
             {
                 let p = base.position();
@@ -364,11 +364,11 @@ pub fn client_sounds(
 }
 /// `Breeze.playAmbientSound` (a local sound at volume and pitch 1) and its
 /// sound selection.
-pub fn ambient(m: &Mob) -> Option<&'static str> {
-    if m.ai.target.is_some() && m.ground.on_ground {
+pub fn ambient(m: &Mob, base: &EntityBase) -> Option<&'static str> {
+    if m.ai.target.is_some() && base.flags.contains(BaseFlags::ON_GROUND) {
         return None;
     }
-    Some(if m.ground.on_ground {
+    Some(if base.flags.contains(BaseFlags::ON_GROUND) {
         "entity.breeze.idle_ground"
     } else {
         "entity.breeze.idle_air"
@@ -708,7 +708,7 @@ mod invulnerability_tests {
         assert_eq!(b.synced.health(), initial_health);
 
         // Invulnerable flag on Mob:
-        b.invulnerable_flag = true;
+        b.base.flags.insert(BaseFlags::INVULNERABLE);
         // Normal damage does not bypass invulnerability flag
         let normal_player = Damage::player([0.0, 0.0, 0.0]);
         assert!(

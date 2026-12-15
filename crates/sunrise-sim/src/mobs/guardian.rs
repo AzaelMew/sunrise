@@ -14,7 +14,7 @@ use super::{
     trader::MoveTowardsRestriction,
 };
 use crate::health::DamageLevel;
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::f32::consts::PI;
 use std::ops::ControlFlow;
 use sunrise_core::geometry::trig::{self, DEG_TO_RAD, Mth};
@@ -186,14 +186,14 @@ pub fn move_control(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>
     let length = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
     let (xd, yd, zd) = (d.x / length, d.y / length, d.z / length);
     let y_rot = trig::atan2_degrees(d.z, d.x) - 90.0;
-    m.yaw = rotlerp(m.yaw, y_rot, 90.0);
-    m.body_yaw = m.yaw;
+    base.yaw = rotlerp(base.yaw, y_rot, 90.0);
+    m.body_yaw = base.yaw;
     let target = (m.ai.mov.speed_modifier * m.movement_speed(synced)) as f32;
     let speed = m.ai.speed + (target - m.ai.speed) * 0.125;
     m.set_speed(speed);
-    let t = f64::from(m.age as i32 + base.id.get() as i32);
+    let t = f64::from(base.tick_count as i32 + base.id.get() as i32);
     let push = jmath::sin(t * 0.5) * 0.05;
-    let angle = f64::from(m.yaw * DEG_TO_RAD);
+    let angle = f64::from(base.yaw * DEG_TO_RAD);
     let (cos, sin) = (jmath::cos(angle), jmath::sin(angle));
     let y_push = jmath::sin(t * 0.75) * 0.05;
     base.velocity = base.velocity.add_vector(Vec3::new(
@@ -250,9 +250,9 @@ pub(super) fn travel(
     )
 }
 /// `Guardian.aiStep`'s client-only tail and spikes animation update.
-pub fn tail_and_spikes(m: &mut Mob) {
+pub fn tail_and_spikes(m: &mut Mob, base: &EntityBase) {
     let moving = m.extra.flag2;
-    let in_water = m.fluids.in_water;
+    let in_water = base.flags.contains(BaseFlags::IN_WATER);
     // Tail and spikes (clientSideTailAnimation / clientSideSpikesAnimation).
     let a = &mut m.anim;
     let speed = &mut a.v[TAIL_SPEED];
@@ -288,16 +288,16 @@ pub fn ai_step(
     if !synced.read().alive() {
         return;
     }
-    let in_water = m.fluids.in_water;
+    let in_water = base.flags.contains(BaseFlags::IN_WATER);
     client_tick(m);
     if in_water {
         synced.set_air(300);
-    } else if m.ground.on_ground {
+    } else if base.flags.contains(BaseFlags::ON_GROUND) {
         let r = &mut m.random;
         let (x, z) = (r.next_float(), r.next_float());
         base.velocity = base.velocity.add_vector(flop_kick(x, z));
-        m.yaw = m.random.next_float() * 360.0;
-        m.ground.on_ground = false;
+        base.yaw = m.random.next_float() * 360.0;
+        base.flags.set(BaseFlags::ON_GROUND, false);
         if !synced.read().silent() {
             let flop = if is_elder(m) {
                 "entity.elder_guardian.flop"
@@ -309,7 +309,7 @@ pub fn ai_step(
         }
     }
     if m.extra.flag {
-        m.yaw = m.head_yaw;
+        base.yaw = m.head_yaw;
     }
     // The eye follows the active target, else the player (the camera).
     let look = match m.target_info(w).filter(|_| m.extra.flag) {
@@ -375,7 +375,7 @@ pub fn look_at(m: &mut Mob, base: &EntityBase, look: [f64; 3]) {
         1.0
     };
     let yaw = m.head_yaw * DEG_TO_RAD;
-    let pitch = m.head_pitch * DEG_TO_RAD;
+    let pitch = base.pitch * DEG_TO_RAD;
     let view = [-yaw.msin() * pitch.mcos(), yaw.mcos() * pitch.mcos()];
     let p = base.position();
     let d = [p.x - look[0], p.z - look[2]];
@@ -395,7 +395,7 @@ pub fn elder_curse_param(silent: bool) -> f32 {
 /// players within 50 blocks; a home within 16 blocks.
 pub fn elder_server_ai_step(m: &mut Mob, cx: &mut Cx) {
     let p = cx.base.position();
-    if (m.age as i64 + i64::from(cx.base.id.get())) % 1200 == 0 {
+    if (i64::from(cx.base.tick_count) + i64::from(cx.base.id.get())) % 1200 == 0 {
         cx.events.push(MobEvent::ElderCurse {
             at: [p.x, p.y, p.z],
             silent: cx.synced.read().silent(),
@@ -594,8 +594,8 @@ mod tests {
                 );
                 register(&mut mob);
                 mob.random.set_seed(42);
-                mob.ground.on_ground = true;
-                mob.fluids.in_water = false;
+                mob.base.flags.set(BaseFlags::ON_GROUND, true);
+                mob.base.flags.set(BaseFlags::IN_WATER, false);
                 mob.synced.set_silent(true);
                 ai_step(
                     &mut mob.mob,
@@ -617,7 +617,7 @@ mod tests {
                         0xbfd6_cd17_a000_0000
                     ]
                 );
-                assert_eq!(mob.yaw.to_bits(), 0x4375_f5df);
+                assert_eq!(mob.base.yaw.to_bits(), 0x4375_f5df);
             }),
             "vanilla data is missing"
         );
@@ -634,8 +634,8 @@ mod tests {
                 0.0,
             );
             register(&mut mob);
-            mob.ground.on_ground = true;
-            mob.fluids.in_water = false;
+            mob.base.flags.set(BaseFlags::ON_GROUND, true);
+            mob.base.flags.set(BaseFlags::IN_WATER, false);
             mob.synced.set_silent(silent);
             let mut events = Vec::new();
             ai_step(&mut mob.mob, &mut mob.base, &mut mob.synced, w, &mut events);
@@ -661,7 +661,7 @@ mod tests {
                     return;
                 };
                 assert!(
-                    !mob.ground.on_ground && mob.base.velocity.y > 0.0,
+                    !mob.base.flags.contains(BaseFlags::ON_GROUND) && mob.base.velocity.y > 0.0,
                     "{kind} flops"
                 );
                 let sounds: Vec<_> = events

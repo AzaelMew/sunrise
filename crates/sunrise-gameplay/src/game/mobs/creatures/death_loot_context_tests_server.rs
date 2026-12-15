@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 use sunrise_sim::store::{
-    base::{DEFAULT_MAX_AIR, EntityBase},
+    base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
     cold::ColdBase,
 };
 
@@ -220,9 +220,17 @@ fn death_loot_killer_is_not_the_acting_guest() {
                     victim.ai.last_hurt_by_player = 100;
                     victim.last_damage = Some((Damage::player([0.0; 3]), 0));
                     let (victim, base, synced) = admit_stored(game, lp, id, &ty, victim);
-                    game.server.last_hurt_by_player.insert(
+                    let key = sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                        &lp.common.lv.store,
                         id,
-                        sunrise_gameplay_common::game::combat_common::PlayerCredit(12),
+                    )
+                    .unwrap();
+                    game.set_living_credit(
+                        lp,
+                        key,
+                        Some(sunrise_gameplay_common::game::combat_common::PlayerCredit(
+                            12,
+                        )),
                     );
                     if let Some(conn) = acting {
                         game.as_player(lp, conn, |g, lp| {
@@ -374,9 +382,10 @@ fn death_loot_uses_call_scoped_source_and_hand() {
                     // Predicate attempts cannot become the source of a later unrelated death.
                     for (id, refused) in [(76, false), (77, true)] {
                         let mut victim = Mob::new(ty.clone(), 0.0);
-                        victim.invulnerable_flag = refused;
                         victim.last_damage = Some((Damage::fall(), 0));
-                        let victim_key = admit(game, lp, id, &ty, victim);
+                        let mut base = base_of(id, &ty);
+                        base.flags.set(BaseFlags::INVULNERABLE, refused);
+                        let victim_key = game.admit_new_mob(lp, base, ColdBase::new(), victim);
                         let landed = game.mob_hits_mob(
                             lp,
                             id,
@@ -386,8 +395,10 @@ fn death_loot_uses_call_scoped_source_and_hand() {
                         if refused {
                             assert!(!landed);
                         }
+                        let mut base = *lp.common.lv.store.base(victim_key).unwrap();
+                        base.flags.set(BaseFlags::INVULNERABLE, false);
+                        game.commit_base(lp, victim_key, &base);
                         let victim = lp.common.lv.bodies.mobs.get_mut(victim_key).unwrap();
-                        victim.invulnerable_flag = false;
                         victim.invulnerable = 0;
                         let before = seen.lock().unwrap().len();
                         assert!(game.mob_hits_mob(lp, id, 1000.0, Damage::fall()));

@@ -127,13 +127,13 @@ fn still_pose(at: OwnedPose, (_, head, _, _): (f32, f32, f32, f32)) -> OwnedPose
     }
 }
 
-/// `mob` turned for the screen by the turn `turn` gives it.
-fn turn_mob(mob: &mut Mob, (body, head, pitch, _): (f32, f32, f32, f32)) {
+/// `mob` and its `base` turned for the screen by the turn `turn` gives it.
+fn turn_mob(mob: &mut Mob, base: &mut EntityBase, (body, head, pitch, _): (f32, f32, f32, f32)) {
     mob.body_yaw = body;
     mob.previous_body_yaw = body;
     mob.head_yaw = head;
     mob.previous_head_yaw = head;
-    mob.head_pitch = pitch;
+    base.pitch = pitch;
     mob.previous_head_pitch = pitch;
     // `extractEntityInInventory` divides the size by the entity's scale.
     mob.extra.model_scale = 0.0;
@@ -227,14 +227,13 @@ impl ClientGame<'_> {
             }
             GuiEntity::Kind { kind, data } => {
                 let at = self.made_entity(&mut scratch.made, kind, data)?;
-                let base = scratch.made[at].base;
                 let made = &mut scratch.made[at];
-                turn_mob(&mut made.mob, turned);
+                turn_mob(&mut made.mob, &mut made.base, turned);
                 let owned = still_pose(drawn_pose(&made.mob), turned);
                 self.gui_entity_geometry(
                     lp,
                     &made.mob,
-                    &base,
+                    &made.base,
                     made.synced.read(),
                     u32::MAX,
                     &owned,
@@ -264,9 +263,9 @@ impl ClientGame<'_> {
                     DRAGON_HEIGHT
                 }
                 Some(target) => {
-                    let (base, mut existing, synced, wire, base_pose) =
+                    let (mut base, mut existing, synced, wire, base_pose) =
                         self.existing_gui_mob(lp, target)?;
-                    turn_mob(&mut existing, turned);
+                    turn_mob(&mut existing, &mut base, turned);
                     let owned = still_pose(base_pose, turned);
                     self.gui_entity_geometry(
                         lp,
@@ -388,13 +387,15 @@ impl ClientGame<'_> {
                     .bodies
                     .mobs
                     .get(key)
-                    .filter(|m| !m.removed)
                     .ok_or(GuiEntityError::NoEntity)?;
                 let base = *self
                     .client
                     .replica_store
                     .base(key)
                     .ok_or(GuiEntityError::NoEntity)?;
+                if base.is_removed() {
+                    return Err(GuiEntityError::NoEntity);
+                }
                 let pose = self
                     .replica_owned_pose(key, mob)
                     .ok_or(GuiEntityError::NoEntity)?;
@@ -574,6 +575,7 @@ impl ClientGame<'_> {
             self.extract_living_render_state(
                 lp,
                 mob,
+                base,
                 synced,
                 wire,
                 pose,
@@ -587,6 +589,7 @@ impl ClientGame<'_> {
         let modded = self.mod_living_renderer_geometry_with_state(
             lp,
             mob,
+            base,
             synced,
             wire,
             pose,

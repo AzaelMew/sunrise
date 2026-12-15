@@ -6,8 +6,8 @@ use sunrise_sim::mobs::MobRead;
 impl GoalCx<'_, '_> {
     pub(super) fn r_entity_on_block(&self, entity: EntityRef) -> Option<[i32; 3]> {
         let (mob, base) = match self.resolve(entity)? {
-            Resolved::Own if !self.m.removed => (&*self.m, &*self.base),
-            Resolved::Live(read) if !read.mob.removed => (read.mob, read.base),
+            Resolved::Own if !self.own().is_removed() => (&*self.m, &*self.base),
+            Resolved::Live(read) if !read.is_removed() => (read.mob, read.base),
             _ => return None,
         };
         Some(self.w.goal_host?.mob_on_block(mob, base))
@@ -20,8 +20,8 @@ impl GoalCx<'_, '_> {
     ) -> Option<bool> {
         let mob = |handle| -> Option<Option<MobRead<'_>>> {
             match self.resolve(handle) {
-                Some(Resolved::Own) if !self.m.removed => Some(Some(self.own())),
-                Some(Resolved::Live(read)) if !read.mob.removed => Some(Some(read)),
+                Some(Resolved::Own) if !self.own().is_removed() => Some(Some(self.own())),
+                Some(Resolved::Live(read)) if !read.is_removed() => Some(Some(read)),
                 Some(
                     Resolved::Seen(_) | Resolved::Own | Resolved::Live(..) | Resolved::Unavailable,
                 ) => None,

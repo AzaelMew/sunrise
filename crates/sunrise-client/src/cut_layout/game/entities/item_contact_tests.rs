@@ -463,8 +463,20 @@ fn item_restitution_uses_the_legacy_contact_on_both_simulating_sides() {
                         }
                         part.calls.lock().unwrap().clear();
                         part.bounced.lock().unwrap().clear();
-                        lp.common.lv.persist.sync_body_position.clear();
                         let mut item = make_item(game, lp, [x, y, 4.5], [0.0, vy, 0.0]);
+                        if let Some(key) =
+                            sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                                &lp.common.lv.store,
+                                item.id,
+                            )
+                            && let Some(rest) = lp.common.lv.store.level_at_rest()
+                        {
+                            lp.common.lv.store.ack_sync(
+                                &rest,
+                                key,
+                                sunrise_sim::store::entity_store::SyncBits::POSITION,
+                            );
+                        }
                         let dim = lp.common.lv.dim().id();
                         let result =
                             sunrise_sim::block_contact::in_level(game.tick, Some(dim), || {
@@ -478,7 +490,14 @@ fn item_restitution_uses_the_legacy_contact_on_both_simulating_sides() {
                             "floor {floor:?}, start {y}"
                         );
                         assert_eq!(
-                            lp.common.lv.persist.sync_body_position.contains(&item.id),
+                            sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                                &lp.common.lv.store,
+                                item.id,
+                            )
+                            .and_then(|key| lp.common.lv.store.sync(key))
+                            .is_some_and(|bits| {
+                                bits.contains(sunrise_sim::store::entity_store::SyncBits::POSITION)
+                            }),
                             !client && expected_y > 0.0
                         );
                         let bounced = part.bounced.lock().unwrap();
@@ -1692,6 +1711,7 @@ fn contact_hurt_uses_the_world_damage_type_tags_and_death_message() {
                     game.tick_mobs(lp).unwrap();
                     let dead_key = entity_key(lp, 73).unwrap();
                     let dead = lp.common.lv.bodies.mobs.get(dead_key).unwrap().clone();
+                    let dead_ticks = lp.common.lv.store.base(dead_key).unwrap().tick_count;
                     let dead_synced = sunrise_sim::mobs::MobSyncedWork::lend(
                         lp.common.lv.store.base(dead_key).unwrap(),
                         lp.common.lv.store.cold(dead_key).unwrap(),
@@ -1700,7 +1720,7 @@ fn contact_hurt_uses_the_world_damage_type_tags_and_death_message() {
                     .unwrap();
                     assert_eq!(dead_synced.health(), 0.0);
                     assert_eq!(
-                        game.mob_death_message(lp, &dead, dead_synced.read(), None)
+                        game.mob_death_message(lp, &dead, dead_synced.read(), dead_ticks, None)
                             .component()["translate"],
                         "death.attack.stove_burn"
                     );

@@ -67,7 +67,8 @@ impl ServerGame<'_> {
         }
         let lv = &lp.common.lv;
         let key = lv.store.by_id(EntityId::new(id)?)?.entity_key()?;
-        let position = lv.store.base(key)?.position().components();
+        let base = lv.store.base(key)?;
+        let position = base.position().components();
         if lv.bodies.tridents.contains(key) {
             return Some(SoundEntityState {
                 position,
@@ -75,11 +76,11 @@ impl ServerGame<'_> {
                 removed: false,
             });
         }
-        let m = lv.bodies.mobs.get(key)?;
+        lv.bodies.mobs.get(key)?;
         Some(SoundEntityState {
             position,
             silent: sunrise_sim::mobs::mob_synced_ref(&lv.store, key)?.silent(),
-            removed: m.removed,
+            removed: base.is_removed(),
         })
     }
 }

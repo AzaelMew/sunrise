@@ -7,7 +7,7 @@ use super::{
     goals::{Cx, Goal, JUMP, LOOK, MOVE, goal_clone, reduced},
 };
 use crate::blocks::Fluid;
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::ops::ControlFlow;
 use sunrise_core::geometry::trig::Mth;
 use sunrise_core::random::RandomSource;
@@ -243,7 +243,7 @@ impl Goal for Jump {
         if m.random.next_int_bound(self.interval).unwrap_or(1) != 0 {
             return false;
         }
-        let [sx, sz] = motion_step(m.yaw);
+        let [sx, sz] = motion_step(cx.base.yaw);
         let at = cx.base.position();
         let (bx, by, bz) = (
             at.x.floor() as i32,
@@ -261,25 +261,25 @@ impl Goal for Jump {
         })
     }
     #[inline]
-    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+    fn can_continue(&mut self, _: &mut Mob, cx: &mut Cx) -> bool {
         let yd = cx.base.velocity.y;
         (yd * yd >= f64::from(0.03f32)
-            || m.head_pitch == 0.0
-            || m.head_pitch.abs() >= 10.0
-            || !m.fluids.in_water)
-            && !m.ground.on_ground
+            || cx.base.pitch == 0.0
+            || cx.base.pitch.abs() >= 10.0
+            || !cx.base.flags.contains(BaseFlags::IN_WATER))
+            && !cx.base.flags.contains(BaseFlags::ON_GROUND)
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let [sx, sz] = motion_step(m.yaw);
+        let [sx, sz] = motion_step(cx.base.yaw);
         cx.base.velocity.x += f64::from(sx) * 0.6;
         cx.base.velocity.y += 0.7;
         cx.base.velocity.z += f64::from(sz) * 0.6;
         m.nav_stop();
     }
     #[inline]
-    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
-        m.head_pitch = 0.0;
+    fn stop(&mut self, _: &mut Mob, cx: &mut Cx) {
+        cx.base.pitch = 0.0;
     }
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -296,11 +296,11 @@ impl Goal for Jump {
             m.sound(cx.base, cx.synced.read(), "entity.dolphin.jump", cx.events);
         }
         let v = cx.base.velocity;
-        if v.y * v.y < f64::from(0.03f32) && m.head_pitch != 0.0 {
+        if v.y * v.y < f64::from(0.03f32) && cx.base.pitch != 0.0 {
             // Mth.rotLerp(0.2, xRot, 0).
-            m.head_pitch += 0.2 * super::living::wrap(0.0 - m.head_pitch);
+            cx.base.pitch += 0.2 * super::living::wrap(0.0 - cx.base.pitch);
         } else if v.length() > f64::from(1.0e-5f32) {
-            m.head_pitch = breach_pitch(v);
+            cx.base.pitch = breach_pitch(v);
         }
     }
 }
@@ -533,7 +533,7 @@ fn drop_item(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) -> bool
     let dir = m.random.next_float() * (std::f32::consts::PI * 2.0);
     let pow2 = 0.02_f32 * m.random.next_float();
     let to_rad = std::f32::consts::PI / 180.0;
-    let (yaw, pitch) = (m.yaw * to_rad, m.head_pitch * to_rad);
+    let (yaw, pitch) = (base.yaw * to_rad, base.pitch * to_rad);
     let motion = [
         f64::from(pow * -yaw.msin() * pitch.mcos() + dir.mcos() * pow2),
         f64::from(pow * pitch.msin() * 1.5),
@@ -855,7 +855,7 @@ mod jump_turn_tests {
                     let kind = Arc::new(types.types["minecraft:dolphin"].clone());
                     let mut t = TestMob::new(1, kind, Vec3::new(2.5, 64.0, 2.5), 0.0);
                     t.base.velocity = Vec3::new(v[0], v[1], v[2]);
-                    t.head_pitch = pitch;
+                    t.base.pitch = pitch;
                     let mut test_level = crate::health::TestLevel::new(0);
                     let level = &mut test_level.level();
                     let mut events = Vec::new();
@@ -873,7 +873,7 @@ mod jump_turn_tests {
                         bits(v[1]),
                         bits(v[2]),
                         pitch.to_bits(),
-                        t.head_pitch.to_bits()
+                        t.base.pitch.to_bits()
                     ));
                 }
             }

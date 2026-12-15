@@ -1,6 +1,8 @@
 //! The damage engine's tests, beside the mob body they build.
 
 use crate::health::*;
+use crate::store::base::BaseFlags;
+use crate::store::entity_store::SyncBits;
 #[test]
 fn a_hook_can_refuse_one_damage_type_and_allow_another() {
     use crate::mobs::{Damage, DamageKind, TestMob};
@@ -288,7 +290,7 @@ fn a_mobs_gear_resists_knockback() {
             Default::default(),
             0.0,
         );
-        m.ground.on_ground = true;
+        m.base.flags.insert(BaseFlags::ON_GROUND);
         m.attrs.knockback_resistance = own;
         m.extra.gear_knockback = gear.map(|amount| {
             Box::new(crate::mobs::GearKnockback {
@@ -325,7 +327,7 @@ fn the_native_knockback_hook_changes_or_cancels_a_mobs_push() {
             Default::default(),
             0.0,
         );
-        m.ground.on_ground = true;
+        m.base.flags.insert(BaseFlags::ON_GROUND);
         m.attrs.knockback_resistance = resistance;
         m
     };
@@ -340,11 +342,11 @@ fn the_native_knockback_hook_changes_or_cancels_a_mobs_push() {
     // No mod in the way (the hook leaves 9100 alone): vanilla's push, away from x = 3.
     let plain = push(9100, 0.0);
     assert_eq!(velocity(&plain), (-0.4, 0.4, 0.0));
-    assert!(plain.needs_sync);
+    assert!(plain.synced.sync_requests().contains(SyncBits::NEEDS));
     // Canceled: no motion, no resync. The hook saw the push the game made.
     let kept = push(9101, 0.0);
     assert_eq!(velocity(&kept), (0.0, 0.0, 0.0));
-    assert!(!kept.needs_sync);
+    assert!(!kept.synced.sync_requests().contains(SyncBits::NEEDS));
     let made = Knock {
         strength: 0.4,
         x: 3.0,

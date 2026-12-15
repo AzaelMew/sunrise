@@ -19,7 +19,7 @@ use sunrise_gameplay_common::game::{
 };
 use sunrise_sim::mobs::MobSyncedWork;
 use sunrise_sim::store::{
-    base::{DEFAULT_MAX_AIR, EntityBase},
+    base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
     cold::ColdBase,
     key::EntityKey,
 };
@@ -102,6 +102,7 @@ pub(crate) use crate::game::server_side::creatures_server::pending_birth_tests::
 pub(crate) struct Placed {
     pub(crate) id: u32,
     pub(crate) position: Vec3,
+    pub(crate) base: EntityBase,
     mob: Mob,
     pub(crate) synced: MobSyncedWork,
 }
@@ -136,6 +137,7 @@ fn placed(
     Placed {
         id: base.id.get(),
         position: base.position(),
+        base: *base,
         mob: mob.clone(),
         synced,
     }
@@ -237,7 +239,7 @@ pub(crate) fn assert_vanilla_children(children: &[Placed], kind: &str, first_id:
             [child.position.x, child.position.y, child.position.z].map(f64::to_bits),
             expected[i].map(f64::to_bits)
         );
-        assert_eq!(child.yaw, YAWS[i]);
+        assert_eq!(child.base.yaw, YAWS[i]);
     }
 }
 
@@ -380,7 +382,7 @@ fn replace_c_with_e_commits_a_b_e() {
                 assert_eq!(kids[1].kind.id, "minecraft:slime");
                 assert_eq!(kids[2].kind.id, "minecraft:magma_cube");
                 assert_eq!(kids[2].position.x, 8.0);
-                assert_eq!(kids[2].yaw, 33.0);
+                assert_eq!(kids[2].base.yaw, 33.0);
             });
         },
     );
@@ -649,8 +651,8 @@ fn breeding_replaces_the_cow_baby_with_a_pig_baby() {
                 );
                 // Post-event snap places the selected child at the parent's position with yaw/pitch 0.
                 assert_eq!(child.position, live_parent.position);
-                assert_eq!(child.yaw, 0.0);
-                assert_eq!(child.head_pitch, 0.0);
+                assert_eq!(child.base.yaw, 0.0);
+                assert_eq!(child.base.pitch, 0.0);
                 assert!(
                     game.tags_of(lp, Target::Mob(child.id))
                         .iter()
@@ -780,7 +782,13 @@ fn clearing_the_baby_without_cancel_leaves_parents_and_credit_untouched() {
                     game.with_mob_synced(lp, key, |w| w.set_no_gravity(true));
                 }
                 game.native_joins_skip(lp);
-                game.server.love_cause.insert(parent, None);
+                let parent_key =
+                    sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                        &lp.common.lv.store,
+                        parent,
+                    )
+                    .unwrap();
+                lp.common.lv.bodies.ensure_living_mut(parent_key).love = Some(None);
                 for _ in 0..100 {
                     let ids: Vec<u32> = lp
                         .common
@@ -815,7 +823,13 @@ fn clearing_the_baby_without_cancel_leaves_parents_and_credit_untouched() {
                     "the actual goal must breed"
                 );
                 assert_eq!(animals_bred(game, lp), 0);
-                assert!(game.server.love_cause.contains_key(&parent));
+                assert!(
+                    lp.common
+                        .lv
+                        .bodies
+                        .living(parent_key)
+                        .is_some_and(|c| c.love.is_some())
+                );
                 assert_eq!(mob_count(lp), 2, "only the parents remain");
                 for (_, mob) in lp.common.lv.bodies.mobs.iter() {
                     assert_eq!(mob.extra.age, 0);
@@ -1412,7 +1426,7 @@ fn breeding_dispatches_when_proposed_child_is_none_and_accepts_replacement() {
                 let baby = find(game, lp, child.expect("populated empty slot should spawn"));
                 assert_eq!(baby.kind.id, "minecraft:pig");
                 assert_eq!(baby.position, Vec3::new(3.0, 64.0, 4.0));
-                assert_eq!(baby.yaw, 0.0);
+                assert_eq!(baby.base.yaw, 0.0);
                 assert!(
                     game.tags_of(lp, Target::Mob(baby.id))
                         .iter()
@@ -1555,8 +1569,8 @@ fn fox_breeding_rejects_non_fox_and_trusts_breeders_on_replaced_fox() {
                 );
                 assert!(sunrise_sim::mobs::fox::trusts(kit.synced.read(), feeder));
                 assert_eq!(kit.position, live_parent.position);
-                assert_eq!(kit.yaw, 0.0);
-                assert_eq!(kit.head_pitch, 0.0);
+                assert_eq!(kit.base.yaw, 0.0);
+                assert_eq!(kit.base.pitch, 0.0);
                 for id in [parent, partner] {
                     let p = find(game, lp, id);
                     assert_eq!(p.extra.age, 6000);
@@ -1593,8 +1607,20 @@ fn baby_spawn_resolves_the_partners_feeder_when_the_first_left() {
         sunrise_gameplay::game::server_side::native_guest_turn_tests::with_guests(|game| {
             game.with_turn(|game, lp| {
                 let parent = add_ready_pair(game, lp);
-                game.server.love_cause.insert(parent, Some(999)); // no longer connected
-                game.server.love_cause.insert(parent + 1, Some(12));
+                let parent_key =
+                    sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                        &lp.common.lv.store,
+                        parent,
+                    )
+                    .unwrap();
+                let partner_key =
+                    sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                        &lp.common.lv.store,
+                        parent + 1,
+                    )
+                    .unwrap();
+                lp.common.lv.bodies.ensure_living_mut(parent_key).love = Some(Some(999));
+                lp.common.lv.bodies.ensure_living_mut(partner_key).love = Some(Some(12));
                 let _ = game.breed(
                     lp,
                     parent,
@@ -1787,7 +1813,7 @@ fn split_listener_reads_the_parents_drop_chance_and_child_flags_reach_the_spawn(
                     let id = kid.id;
                     assert!(kid.synced.no_ai(), "NoAI on the joined child {id}");
                     assert!(
-                        kid.invulnerable_flag,
+                        kid.base.flags.contains(BaseFlags::INVULNERABLE),
                         "Invulnerable on the joined child {id}"
                     );
                     // Verify handle reads and saved NBT keys on each joined child.

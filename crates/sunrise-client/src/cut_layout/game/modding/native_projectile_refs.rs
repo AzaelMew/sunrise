@@ -422,7 +422,9 @@ mod tests {
                 );
                 assert_eq!(p.yaw, yaw + (170.0 + draw * 20.0));
                 assert_eq!(p.owner, None);
-                assert!(p.needs_sync);
+                assert!(lp.common.lv.store.sync(key).is_some_and(|bits| {
+                    bits.contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+                }));
 
                 // AIM_DEFLECT along the deflector's look, scaled by the power.
                 let look = game.entity_view_vector(lp, mob).unwrap();

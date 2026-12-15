@@ -15,7 +15,7 @@ impl super::Mob {
         CollisionContext<'_>,
         crate::collisions::PowderSnowSubject<'_>,
     ) {
-        let subject = self.collision_subject(tags);
+        let subject = self.collision_subject(base, tags);
         let context = CollisionContext::for_entity(
             CollisionEntity {
                 identity: EntityIdentity(u64::from(base.id.get())),
@@ -31,11 +31,12 @@ impl super::Mob {
 
     pub(super) fn collision_subject(
         &self,
+        base: &EntityBase,
         tags: Option<&EntityTypeTags>,
     ) -> crate::collisions::PowderSnowSubject<'_> {
         use sunrise_world::collision_context::CollisionItem;
         crate::collisions::PowderSnowSubject {
-            fall_distance: self.fall_distance,
+            fall_distance: base.fall_distance,
             walkable_type: tags.is_some_and(|tags| {
                 tags.has_bit(
                     self.kind.flags.entity_tag_slot,

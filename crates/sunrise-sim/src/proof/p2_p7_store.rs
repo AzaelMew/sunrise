@@ -34,7 +34,8 @@ mod tests {
     };
     use crate::store::cold::ColdBase;
     use crate::store::entity_store::{
-        EntityStore, FamilyBody, Notice, PlayerBodyError, PlayerSyncedBody, ServerEdit,
+        EntityStore, FamilyBody, Notice, PlayerBodyError, PlayerSyncedBody, RuntimeBits,
+        ServerEdit, SyncBits,
     };
     use crate::store::journal::{CommitOutcome, DerivedUndo, Inverse};
     use crate::store::key::EntityKey;
@@ -44,6 +45,7 @@ mod tests {
     use crate::store::owner::{
         DirectoryEntry, PartAlias, ServerClash, ServerDirectory, ServerTarget,
     };
+    use crate::store::query::{AnyKind, QueryControl, QueryHit, QueryRoute, visit_store};
     use crate::store::riding::{RideRules, RideState, RidingGraph};
     use crate::store::riding_authority::Side;
     use crate::store::section_index::{SectionSeat, section_for_position};
@@ -294,6 +296,11 @@ mod tests {
             passengers: SmallVec::new(),
             vehicle: None,
             leash_holder: None,
+            tracked: Arc::new(crate::lan::entity::Tracked {
+                uuid: u128::from(id),
+                kind: Arc::from("minecraft:zombie"),
+            }),
+            general: None,
         })
     }
 
@@ -305,6 +312,7 @@ mod tests {
             Delivery::Trackers,
             PairingSnapshot::default(),
             0,
+            crate::lan::entity::ServerEntity::fixture(u128::from(id)),
         )
     }
 
@@ -751,7 +759,8 @@ mod tests {
             let uuid = edit.base(key).expect("base").uuid_u128();
             assert_eq!(edit.view().directory().by_id(eid(7)), Some(o));
             assert_eq!(edit.view().directory().by_uuid(uuid), Some(o));
-            assert!(edit.directory().resolve_in(instance, eid(7)).is_some());
+            assert_eq!(edit.directory().route(eid(7)), Some(instance));
+            assert!(edit.resolve_in(instance, eid(7)).is_some());
             assert_eq!(
                 edit.view().section_of(o).map(|s| s.section),
                 Some(section_for_position(pos))
@@ -811,7 +820,8 @@ mod tests {
             .spawn(body(7, 7, pos), ColdBase::new(), bounds_at(pos), false)
             .expect("same id and uuid spawn again without a clash");
         assert_eq!(h.store.directory().by_id(eid(7)), Some(occ(again)));
-        assert!(h.dir.resolve_in(instance, eid(7)).is_some());
+        assert_eq!(h.dir.route(eid(7)), Some(instance));
+        assert!(h.store.resolve_in(instance, eid(7)).is_some());
         assert_eq!(h.store.notices().released().len(), 1);
     }
 
@@ -1638,7 +1648,7 @@ mod tests {
         assert_eq!(store.riding().vehicle_of(first), Some(vehicle));
         assert_eq!(store.riding().ride_state_raw(vehicle), latched());
         assert_eq!(store.directory().by_id(eid(4)), None);
-        assert_eq!(dir.resolve(eid(4)), None);
+        assert_eq!(dir.route(eid(4)), None);
         assert_eq!(store.len(), 3);
     }
 
@@ -1848,7 +1858,7 @@ mod tests {
         assert_eq!(synced_of(&store, item), synced_before);
         assert_eq!(*store.tracker(), tracker_before);
         assert_eq!(store.directory().by_id(eid(4)), None);
-        assert_eq!(dir.resolve(eid(4)), None);
+        assert_eq!(dir.route(eid(4)), None);
     }
 
     #[test]
@@ -2119,22 +2129,23 @@ mod tests {
                 )
                 .expect("dragon with 8 parts");
             let occ_dragon = occ(key);
-            assert_eq!(edit.directory().len(), 1);
-            assert_eq!(edit.directory().part_len(), 8);
+            assert_eq!(edit.directory().len(), 9);
+            assert_eq!(edit.directory().route(dragon_id), Some(instance));
             assert_eq!(
-                edit.directory().resolve_in(instance, dragon_id),
+                edit.resolve_in(instance, dragon_id),
                 Some(ServerTarget::Entity(DirectoryEntry {
                     level: instance,
                     occupant: occ_dragon,
                 }))
             );
             assert_eq!(
-                edit.directory().by_uuid(instance, dragon_uuid),
+                edit.view().directory().by_uuid(dragon_uuid),
                 Some(occ_dragon)
             );
             for (index, &part_id) in part_ids.iter().enumerate() {
+                assert_eq!(edit.directory().route(part_id), Some(instance));
                 assert_eq!(
-                    edit.directory().resolve_in(instance, part_id),
+                    edit.resolve_in(instance, part_id),
                     Some(ServerTarget::Part(PartAlias {
                         level: instance,
                         dragon: dragon_id,
@@ -2155,11 +2166,13 @@ mod tests {
         assert_unwound(&lives, &store);
         assert!(store.is_empty());
         assert!(dir.is_empty());
-        assert_eq!((dir.len(), dir.part_len()), (0, 0));
-        assert_eq!(dir.resolve(dragon_id), None);
-        assert_eq!(dir.by_uuid(instance, dragon_uuid), None);
+        assert_eq!(dir.len(), 0);
+        assert_eq!(dir.route(dragon_id), None);
+        assert_eq!(store.resolve_in(instance, dragon_id), None);
+        assert_eq!(store.directory().by_uuid(dragon_uuid), None);
         for &part_id in &part_ids {
-            assert_eq!(dir.resolve(part_id), None);
+            assert_eq!(dir.route(part_id), None);
+            assert_eq!(store.resolve_in(instance, part_id), None);
         }
         assert_eq!(lives.close(instance).map(|l| l.instance), Ok(instance));
     }
@@ -2191,7 +2204,7 @@ mod tests {
             assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
             key
         };
-        assert_eq!((dir.len(), dir.part_len()), (1, 8));
+        assert_eq!(dir.len(), 9);
         assert_eq!(lives.pins(instance), Some(0));
 
         {
@@ -2199,16 +2212,14 @@ mod tests {
             let mut edit = store.edit_server(&mut dir, pin);
             assert!(edit.remove(dragon, RemovalReason::Killed).is_some());
             assert!(edit.base(dragon).is_none());
-            assert_eq!(
-                (edit.directory().len(), edit.directory().part_len()),
-                (1, 8)
-            );
+            assert_eq!(edit.directory().len(), 9);
             assert_eq!(lives.close(instance), Err(CloseRefused::Busy { pins: 1 }));
         }
         assert_unwound(&lives, &store);
         assert!(store.base(dragon).expect("restored").removal().is_none());
-        assert_eq!((dir.len(), dir.part_len()), (1, 8));
-        assert!(dir.resolve_in(instance, dragon_id).is_some());
+        assert_eq!(dir.len(), 9);
+        assert_eq!(dir.route(dragon_id), Some(instance));
+        assert!(store.resolve_in(instance, dragon_id).is_some());
 
         {
             let pin = lives.pin(store.lifetime()).expect("open instance");
@@ -2218,19 +2229,18 @@ mod tests {
                 assert!(child.remove(dragon, RemovalReason::Killed).is_some());
                 assert!(matches!(child.commit(), Some(CommitOutcome::Nested)));
             }
-            assert_eq!(
-                (root.directory().len(), root.directory().part_len()),
-                (1, 8)
-            );
+            assert_eq!(root.directory().len(), 9);
             assert!(matches!(root.commit(), Some(CommitOutcome::Root { .. })));
         }
         assert_unwound(&lives, &store);
         assert!(store.is_empty());
         assert!(dir.is_empty());
-        assert_eq!(dir.resolve(dragon_id), None);
-        assert_eq!(dir.by_uuid(instance, dragon_uuid), None);
+        assert_eq!(dir.route(dragon_id), None);
+        assert_eq!(store.resolve_in(instance, dragon_id), None);
+        assert_eq!(store.directory().by_uuid(dragon_uuid), None);
         for &part_id in &part_ids {
-            assert_eq!(dir.resolve(part_id), None);
+            assert_eq!(dir.route(part_id), None);
+            assert_eq!(store.resolve_in(instance, part_id), None);
         }
         assert_eq!(lives.close(instance).map(|l| l.instance), Ok(instance));
     }
@@ -2301,7 +2311,7 @@ mod tests {
         }
         assert_eq!(lives.pins(instance), Some(0));
         assert_eq!(store.len(), 2);
-        assert_eq!(dir.resolve(eid(3)), None);
+        assert_eq!(dir.route(eid(3)), None);
 
         {
             let pin = lives.pin(store.lifetime()).expect("open instance");
@@ -2313,7 +2323,498 @@ mod tests {
             drop(edit);
         }
         assert_unwound(&lives, &store);
-        assert_eq!(dir.resolve(eid(4)), None);
+        assert_eq!(dir.route(eid(4)), None);
         assert_eq!(lives.close(instance).map(|l| l.instance), Ok(instance));
+    }
+
+    #[test]
+    fn route_unwind_never_retires_successor() {
+        let mut lives = LevelLives::default();
+        let mut store_a = Store::new(lives.open(LevelKey::OVERWORLD));
+        let mut store_b = Store::new(lives.open(LevelKey::NETHER));
+        let inst_a = store_a.instance();
+        let inst_b = store_b.instance();
+        let mut dir = ServerDirectory::default();
+        let pos = Vec3::new(1.0, 64.0, 1.0);
+
+        let key_a = {
+            let pin = lives.pin(store_a.lifetime()).expect("open a");
+            let mut edit = store_a.edit_server(&mut dir, pin);
+            let k = edit
+                .spawn(body(10, 10, pos), ColdBase::new(), bounds_at(pos), false)
+                .expect("spawn in a");
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            k
+        };
+        assert_eq!(dir.route(eid(10)), Some(inst_a));
+
+        {
+            let pin = lives.pin(store_a.lifetime()).expect("open a");
+            let mut edit = store_a.edit_server(&mut dir, pin);
+            assert!(edit.remove(key_a, RemovalReason::Discarded).is_some());
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+        }
+        assert_eq!(dir.route(eid(10)), None);
+
+        {
+            let pin = lives.pin(store_b.lifetime()).expect("open b");
+            let mut edit = store_b.edit_server(&mut dir, pin);
+            edit.spawn(body(10, 110, pos), ColdBase::new(), bounds_at(pos), false)
+                .expect("successor spawn in b");
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+        }
+        assert_eq!(dir.route(eid(10)), Some(inst_b));
+
+        {
+            let pin = lives.pin(store_a.lifetime()).expect("open a");
+            let mut edit = store_a.edit_server(&mut dir, pin);
+            let clash = edit.spawn(body(10, 210, pos), ColdBase::new(), bounds_at(pos), false);
+            assert_eq!(
+                clash,
+                Err(ServerClash::Routed {
+                    id: eid(10),
+                    level: inst_b,
+                })
+            );
+            let dragon_clash = edit.spawn_with_body_and_parts(
+                body_of(20, vt::ENDER_DRAGON, pos),
+                ColdBase::new(),
+                bounds_at(pos),
+                FamilyBody::for_kind(vt::ENDER_DRAGON),
+                &[eid(21), eid(10), eid(22)],
+                false,
+            );
+            assert_eq!(
+                dragon_clash,
+                Err(ServerClash::Routed {
+                    id: eid(10),
+                    level: inst_b,
+                })
+            );
+            let temp = edit
+                .spawn(body(30, 30, pos), ColdBase::new(), bounds_at(pos), false)
+                .expect("temp spawn in a");
+            assert_eq!(edit.directory().route(eid(30)), Some(inst_a));
+            assert!(edit.remove(temp, RemovalReason::Killed).is_some());
+            assert!(edit.abort());
+        }
+        assert_eq!(dir.route(eid(10)), Some(inst_b));
+        assert_eq!(dir.route(eid(20)), None);
+        assert_eq!(dir.route(eid(21)), None);
+        assert_eq!(dir.route(eid(22)), None);
+        assert_eq!(dir.route(eid(30)), None);
+        assert_eq!(dir.len(), 1);
+
+        {
+            let pin = lives.pin(store_a.lifetime()).expect("open a");
+            let mut edit = store_a.edit_server(&mut dir, pin);
+            let kept = edit
+                .spawn(body(31, 31, pos), ColdBase::new(), bounds_at(pos), false)
+                .expect("spawn in a");
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            let pin2 = lives.pin(store_a.lifetime()).expect("open a");
+            let mut edit2 = store_a.edit_server(&mut dir, pin2);
+            assert!(edit2.remove(kept, RemovalReason::Killed).is_some());
+            assert!(edit2.abort());
+        }
+        assert_eq!(dir.route(eid(31)), Some(inst_a));
+        assert_eq!(dir.retire_level(inst_a), 1);
+        assert_eq!(dir.route(eid(31)), None);
+        assert_eq!(dir.route(eid(10)), Some(inst_b));
+    }
+
+    #[test]
+    fn dragon_part_order_after_middle_remove_and_abort() {
+        let mut h = Harness::new();
+        let pos = Vec3::new(10.0, 64.0, 10.0);
+        let query_box = Aabb::new(Vec3::new(0.0, 60.0, 0.0), Vec3::new(20.0, 75.0, 20.0));
+        let part_box = |offset: f64| {
+            Aabb::new(
+                Vec3::new(10.0 + offset, 64.0, 10.0),
+                Vec3::new(11.0 + offset, 65.0, 11.0),
+            )
+        };
+
+        let (d1, d2, d3) = {
+            let mut edit = h.scoped();
+            let d1 = edit
+                .spawn_with_body_and_parts(
+                    body_of(100, vt::ENDER_DRAGON, pos),
+                    ColdBase::new(),
+                    bounds_at(pos),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &[eid(101), eid(102)],
+                    true,
+                )
+                .expect("d1");
+            let d2 = edit
+                .spawn_with_body_and_parts(
+                    body_of(200, vt::ENDER_DRAGON, pos),
+                    ColdBase::new(),
+                    bounds_at(pos),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &[eid(201), eid(202)],
+                    true,
+                )
+                .expect("d2");
+            let d3 = edit
+                .spawn_with_body_and_parts(
+                    body_of(300, vt::ENDER_DRAGON, pos),
+                    ColdBase::new(),
+                    bounds_at(pos),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &[eid(301), eid(302)],
+                    true,
+                )
+                .expect("d3");
+            for (i, d) in [d1, d2, d3].into_iter().enumerate() {
+                assert!(edit.set_dragon_part_bounds(d, 0, part_box((i * 2) as f64)));
+                assert!(edit.set_dragon_part_bounds(d, 1, part_box((i * 2 + 1) as f64)));
+            }
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            (d1, d2, d3)
+        };
+
+        let collect_part_ids = |store: &Store| -> Vec<EntityId> {
+            store.dragon_parts().iter().map(|p| p.part_id).collect()
+        };
+        assert_eq!(
+            collect_part_ids(&h.store),
+            vec![eid(101), eid(102), eid(201), eid(202), eid(301), eid(302)]
+        );
+        let d2_part0_box = h.store.part(eid(201)).expect("d2 part 0").bounds;
+        assert_eq!(d2_part0_box, part_box(2.0));
+
+        {
+            let far = Aabb::new(Vec3::new(500.0, 64.0, 500.0), Vec3::new(501.0, 65.0, 501.0));
+            let mut edit = h.scoped();
+            assert!(edit.set_dragon_part_bounds(d2, 0, far));
+            assert_eq!(edit.part(eid(201)).expect("updated").bounds, far);
+            assert!(edit.abort());
+        }
+        assert_eq!(
+            h.store.part(eid(201)).expect("restored").bounds,
+            d2_part0_box
+        );
+
+        {
+            let mut edit = h.scoped();
+            assert!(edit.remove(d2, RemovalReason::Killed).is_some());
+            assert!(edit.part(eid(201)).is_none());
+            assert!(edit.parts_of(d2).next().is_none());
+            let mut untyped_parts = Vec::new();
+            visit_store(
+                edit.view(),
+                query_box,
+                QueryRoute::Untyped { except: None },
+                |hit| {
+                    if let QueryHit::Part { part_id, .. } = hit {
+                        untyped_parts.push(part_id);
+                    }
+                    QueryControl::Continue
+                },
+            );
+            assert_eq!(untyped_parts, vec![eid(101), eid(102), eid(301), eid(302)]);
+            assert!(edit.abort());
+        }
+        assert_eq!(
+            collect_part_ids(&h.store),
+            vec![eid(101), eid(102), eid(201), eid(202), eid(301), eid(302)]
+        );
+        assert_eq!(
+            h.store.part(eid(201)).expect("d2 part 0 back").bounds,
+            d2_part0_box
+        );
+
+        {
+            let mut edit = h.scoped();
+            assert!(edit.remove(d2, RemovalReason::Killed).is_some());
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+        }
+        assert_eq!(
+            collect_part_ids(&h.store),
+            vec![eid(101), eid(102), eid(301), eid(302)]
+        );
+        assert_eq!(
+            h.store.parts_of(d1).map(|p| p.part_id).collect::<Vec<_>>(),
+            vec![eid(101), eid(102)]
+        );
+        assert_eq!(
+            h.store.parts_of(d3).map(|p| p.part_id).collect::<Vec<_>>(),
+            vec![eid(301), eid(302)]
+        );
+
+        let mut untyped_parts = Vec::new();
+        visit_store(
+            h.store.view(),
+            query_box,
+            QueryRoute::Untyped { except: None },
+            |hit| {
+                if let QueryHit::Part { part_id, .. } = hit {
+                    untyped_parts.push(part_id);
+                }
+                QueryControl::Continue
+            },
+        );
+        assert_eq!(untyped_parts, vec![eid(101), eid(102), eid(301), eid(302)]);
+
+        let mut typed_parts = Vec::new();
+        visit_store(
+            h.store.view(),
+            query_box,
+            QueryRoute::Typed {
+                test: &AnyKind,
+                max: 0,
+            },
+            |hit| {
+                if let QueryHit::Part { part_id, .. } = hit {
+                    typed_parts.push(part_id);
+                }
+                QueryControl::Continue
+            },
+        );
+        assert_eq!(typed_parts, vec![eid(101), eid(102), eid(301), eid(302)]);
+    }
+
+    #[test]
+    fn server_clash_routed_and_duplicate_id_validation() {
+        let mut lives = LevelLives::default();
+        let mut store_a = Store::new(lives.open(LevelKey::OVERWORLD));
+        let mut store_b = Store::new(lives.open(LevelKey::NETHER));
+        let inst_b = store_b.instance();
+        let mut dir = ServerDirectory::default();
+        let pos = Vec3::new(1.0, 64.0, 1.0);
+
+        {
+            let pin = lives.pin(store_b.lifetime()).expect("open b");
+            let mut edit = store_b.edit_server(&mut dir, pin);
+            edit.spawn(body(50, 50, pos), ColdBase::new(), bounds_at(pos), false)
+                .expect("spawn in b");
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+        }
+
+        {
+            let pin = lives.pin(store_a.lifetime()).expect("open a");
+            let mut edit = store_a.edit_server(&mut dir, pin);
+            assert_eq!(
+                edit.spawn(body(50, 150, pos), ColdBase::new(), bounds_at(pos), false),
+                Err(ServerClash::Routed {
+                    id: eid(50),
+                    level: inst_b,
+                })
+            );
+            assert_eq!(
+                edit.spawn_with_body_and_parts(
+                    body_of(60, vt::ENDER_DRAGON, pos),
+                    ColdBase::new(),
+                    bounds_at(pos),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &[eid(61), eid(50), eid(62)],
+                    false,
+                ),
+                Err(ServerClash::Routed {
+                    id: eid(50),
+                    level: inst_b,
+                })
+            );
+            assert_eq!(
+                edit.spawn_with_body_and_parts(
+                    body_of(70, vt::ENDER_DRAGON, pos),
+                    ColdBase::new(),
+                    bounds_at(pos),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &[eid(71), eid(70)],
+                    false,
+                ),
+                Err(ServerClash::DuplicateId(eid(70)))
+            );
+            assert_eq!(
+                edit.spawn_with_body_and_parts(
+                    body_of(70, vt::ENDER_DRAGON, pos),
+                    ColdBase::new(),
+                    bounds_at(pos),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &[eid(71), eid(72), eid(71)],
+                    false,
+                ),
+                Err(ServerClash::DuplicateId(eid(71)))
+            );
+            let too_many: Vec<EntityId> = (1000..1257).map(eid).collect();
+            assert_eq!(
+                edit.spawn_with_body_and_parts(
+                    body_of(80, vt::ENDER_DRAGON, pos),
+                    ColdBase::new(),
+                    bounds_at(pos),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &too_many,
+                    false,
+                ),
+                Err(ServerClash::TooManyParts)
+            );
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+        }
+
+        assert!(store_a.is_empty());
+        assert_eq!(dir.len(), 1);
+        assert_eq!(dir.route(eid(50)), Some(inst_b));
+        for leaked in [60, 61, 62, 70, 71, 72, 80, 1000] {
+            assert_eq!(dir.route(eid(leaked)), None);
+        }
+    }
+
+    #[test]
+    fn runtime_bits_sync_ack_and_journal_unwind() {
+        let mut h = Harness::new();
+        let pos = Vec3::new(1.0, 64.0, 1.0);
+        let key = h.spawn_kind(1, vt::ZOMBIE, pos);
+
+        assert_eq!(h.store.runtime(key), Some(RuntimeBits::default()));
+        assert_eq!(h.store.sync(key), Some(SyncBits::EMPTY));
+        assert_eq!(h.store.life(key), Some(0));
+
+        {
+            let mut edit = h.scoped();
+            assert!(edit.request_sync(key, SyncBits::NEEDS));
+            assert!(edit.request_sync(key, SyncBits::POSITION));
+            assert_eq!(edit.sync(key), Some(SyncBits::NEEDS | SyncBits::POSITION));
+            assert!(edit.set_life_bits(key, RuntimeBits::TRANSIENT | RuntimeBits::LIVE_SEEN));
+            assert_eq!(
+                edit.life(key),
+                Some(RuntimeBits::TRANSIENT | RuntimeBits::LIVE_SEEN)
+            );
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+        }
+
+        {
+            let mut edit = h.scoped();
+            assert!(edit.request_sync(key, SyncBits::VELOCITY));
+            assert!(edit.set_life_bits(key, RuntimeBits::PREPARING));
+            assert!(edit.clear_life_bits(key, RuntimeBits::TRANSIENT));
+            assert_eq!(edit.sync(key), Some(SyncBits::ALL));
+            assert_eq!(
+                edit.life(key),
+                Some(RuntimeBits::LIVE_SEEN | RuntimeBits::PREPARING)
+            );
+            assert!(edit.abort());
+        }
+        assert_eq!(
+            h.store.sync(key),
+            Some(SyncBits::NEEDS | SyncBits::POSITION)
+        );
+        assert_eq!(
+            h.store.life(key),
+            Some(RuntimeBits::TRANSIENT | RuntimeBits::LIVE_SEEN)
+        );
+
+        {
+            let rest = h.store.level_at_rest().expect("at rest");
+            assert!(h.store.ack_sync(&rest, key, SyncBits::NEEDS));
+        }
+        assert_eq!(h.store.sync(key), Some(SyncBits::POSITION));
+
+        {
+            let mut edit = h.scoped();
+            assert!(edit.request_sync(key, SyncBits::VELOCITY));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+        }
+        {
+            let rest = h.store.level_at_rest().expect("at rest");
+            let (_, _, mut read) = h.store.split_for_k9_pass(&rest);
+            assert_eq!(
+                read.sync(key),
+                Some(SyncBits::POSITION | SyncBits::VELOCITY)
+            );
+            assert_eq!(
+                read.life(key),
+                Some(RuntimeBits::TRANSIENT | RuntimeBits::LIVE_SEEN)
+            );
+            assert!(read.ack_sync(key, SyncBits::POSITION));
+            assert_eq!(read.sync(key), Some(SyncBits::VELOCITY));
+        }
+        assert_eq!(h.store.sync(key), Some(SyncBits::VELOCITY));
+    }
+
+    #[test]
+    fn raw_nbt_discriminator_preserves_tag_and_unwinds() {
+        let mut h = Harness::new();
+        let pos = Vec3::new(1.0, 64.0, 1.0);
+        let initial_unknown = vec![
+            (String::new(), Tag::Int(99)),
+            ("custom".to_string(), Tag::Byte(2)),
+        ];
+        let key = {
+            let mut cold = ColdBase::new();
+            cold.unknown_nbt = initial_unknown.clone();
+            let mut edit = h.scoped();
+            let k = edit
+                .spawn(body(1, 1, pos), cold, bounds_at(pos), false)
+                .expect("spawn");
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            k
+        };
+
+        assert_eq!(h.store.raw(key), None);
+        assert_eq!(
+            h.store.cold(key).expect("cold").unknown_nbt,
+            initial_unknown
+        );
+
+        {
+            let mut edit = h.scoped();
+            assert_eq!(edit.replace_raw(key, None), None);
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+        }
+        assert_eq!(h.store.raw(key), None);
+        assert_eq!(
+            h.store.cold(key).expect("cold").unknown_nbt,
+            initial_unknown
+        );
+
+        {
+            let mut edit = h.scoped();
+            assert_eq!(edit.replace_raw(key, Some(Tag::Int(7))), None);
+            assert_eq!(edit.raw(key), Some(&Tag::Int(7)));
+            assert!(edit.abort());
+        }
+        assert_eq!(h.store.raw(key), None);
+        assert_eq!(
+            h.store.life(key).expect("life") & RuntimeBits::RAW_PRESENT,
+            0
+        );
+        assert_eq!(
+            h.store.cold(key).expect("cold").unknown_nbt,
+            initial_unknown
+        );
+
+        {
+            let mut edit = h.scoped();
+            assert_eq!(edit.replace_raw(key, Some(Tag::Int(7))), None);
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+        }
+        assert_eq!(h.store.raw(key), Some(&Tag::Int(7)));
+        assert_ne!(
+            h.store.life(key).expect("life") & RuntimeBits::RAW_PRESENT,
+            0
+        );
+
+        {
+            let mut edit = h.scoped();
+            let prev = edit.mutate_raw(key, |slot| slot.replace(Tag::Int(42)));
+            assert_eq!(prev, Some(Some(Tag::Int(7))));
+            assert_eq!(edit.raw(key), Some(&Tag::Int(42)));
+            assert!(edit.abort());
+        }
+        assert_eq!(h.store.raw(key), Some(&Tag::Int(7)));
+
+        {
+            let mut edit = h.scoped();
+            assert_eq!(edit.replace_raw(key, None), Some(Tag::Int(7)));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+        }
+        assert_eq!(h.store.raw(key), None);
+        assert_eq!(
+            h.store.life(key).expect("life") & RuntimeBits::RAW_PRESENT,
+            0
+        );
     }
 }

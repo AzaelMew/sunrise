@@ -37,6 +37,7 @@ use sunrise_sim::store::{
     classes_generated::kind_spec,
     entity_store::EntityStore,
     family::Family,
+    key::EntityKey,
     level_lifetime::{
         CloseRefused, LevelInstance, LevelLifetime, LevelLives, LevelPin as StorePin,
         LevelRegistryPin as _, PinMiss as StorePinMiss, RegisterRefused,
@@ -133,17 +134,16 @@ pub(in crate::game) fn entity_counts(lv: &CommonLevel) -> EntityCountView<'_> {
     EntityCountView { store: &lv.store }
 }
 
-/// The ids of the level's live entities, their dragon parts and the entities it holds a raw record for.
+/// The ids of the level's live entities, their dragon parts, and any raw-backed store rows.
 fn level_entity_ids(lv: &CommonLevel) -> Vec<u32> {
-    let mut ids: Vec<u32> = lv.persist.raw.keys().copied().collect();
-    for (key, base) in lv.store.iter_live_bases() {
-        ids.push(base.id.get());
-        ids.extend(
-            lv.store
-                .part_aliases(key)
-                .iter()
-                .map(|(part, _)| part.get()),
-        );
+    let mut ids = Vec::new();
+    for (key, base) in lv.store.view().iter_bases() {
+        if !base.is_removed() {
+            ids.push(base.id.get());
+            ids.extend(lv.store.parts_of(key).map(|part| part.part_id.get()));
+        } else if lv.store.raw(key).is_some() {
+            ids.push(base.id.get());
+        }
     }
     ids
 }
@@ -203,6 +203,8 @@ pub struct ServerLevel {
     pub fight: super::dragon::Fight,
     /// The others' view this level's mobs read during its walk.
     pub(in crate::game) seen: crate::game::server_side::creatures_server::seen_cache::SeenCache,
+    pub mob_outputs: sunrise_gameplay_common::game::creatures::MobOutputLog,
+    pub tick_pass: u64,
 }
 
 impl ServerLevel {
@@ -217,6 +219,27 @@ impl ServerLevel {
         id: Option<sunrise_sim::lan::hub::levels::HubLevelId>,
     ) {
         self.hub_level = id;
+    }
+
+    pub fn advance_tick_pass(
+        &mut self,
+        bodies: &mut sunrise_gameplay_common::game::resident_state::LevelBodies,
+    ) -> u64 {
+        if self.tick_pass >= u64::MAX - 1 {
+            bodies.reset_ticked_passes();
+            self.tick_pass = 1;
+        } else {
+            self.tick_pass += 1;
+        }
+        self.tick_pass
+    }
+
+    pub fn was_ticked(
+        &self,
+        bodies: &sunrise_gameplay_common::game::resident_state::LevelBodies,
+        key: EntityKey,
+    ) -> bool {
+        bodies.was_ticked(key, self.tick_pass)
     }
 }
 
@@ -708,7 +731,7 @@ pub struct Levels {
     poisoned: Option<&'static str>,
     /// The one lifetime authority: it witnesses every slot's instance and counts every hold on it, from any layer.
     lives: LevelLives,
-    /// The server-wide wire-id and UUID lookup over every open level's store.
+    /// The server-wide wire-id router over every open level's store.
     directory: ServerDirectory,
     /// Where each player record's body lives, for transfers that carry players.
     player_homes: PlayerRecordHomes,
@@ -904,8 +927,9 @@ impl Levels {
     pub(in crate::game) fn home_target_visible(&self, dim: Dim, target: &Target) -> Option<bool> {
         let home = self.home(dim)?;
         Some(
-            !home.common.persist.removals.contains(target)
-                && !home.common.persist.destroying_vehicles.contains(target),
+            home.common
+                .persist
+                .is_target_visible(&home.common.store, target),
         )
     }
 
@@ -1412,6 +1436,26 @@ impl Levels {
         }
     }
 
+    pub(in crate::game) fn clear_all_mob_outputs(&mut self) {
+        for slot in &mut self.slots {
+            match &mut slot.state {
+                SlotState::Home { record, .. }
+                | SlotState::Faulted {
+                    record: Some(record),
+                    ..
+                }
+                | SlotState::Shell {
+                    record: Some(record),
+                    ..
+                } => record.server.mob_outputs.clear(),
+                SlotState::Vacant { .. }
+                | SlotState::InTurn { .. }
+                | SlotState::Faulted { record: None, .. }
+                | SlotState::Shell { record: None, .. } => {}
+            }
+        }
+    }
+
     /// Every parked level's store, for open-edit counts across levels.
     pub(in crate::game) fn parked_stores(
         &self,
@@ -1431,6 +1475,74 @@ impl Levels {
             }
             _ => None,
         }
+    }
+
+    pub(in crate::game) fn bind_parked_player_directory(
+        &mut self,
+        instance: LevelInstance,
+        body: sunrise_sim::lan::player_record::PlayerBody,
+        id: mod_api::EntityId,
+        uuid: u128,
+    ) -> Option<std::result::Result<(), sunrise_sim::store::owner::ServerClash>> {
+        let slot_id = *self.by_instance.get(&instance.get())?;
+        let position = *self.positions.get(slot_id.index as usize)? as usize;
+        let slot = self.slots.get_mut(position)?;
+        if slot.state.generation() != slot_id.generation {
+            return None;
+        }
+        let SlotState::Home { record, life, .. } = &mut slot.state else {
+            return None;
+        };
+        if life.lifetime().instance != instance
+            || life.is_faulted()
+            || life.phase() == LifePhase::Retired
+        {
+            return None;
+        }
+        let pin = self.lives.pin(life.lifetime()).ok()?;
+        let mut edit = record
+            .common
+            .store
+            .edit_server_direct(&mut self.directory, pin);
+        Some(edit.bind_player_directory(body, id, uuid))
+    }
+
+    pub(in crate::game) fn unbind_parked_player_directory(
+        &mut self,
+        instance: LevelInstance,
+        body: sunrise_sim::lan::player_record::PlayerBody,
+        id: mod_api::EntityId,
+        uuid: u128,
+    ) -> bool {
+        let Some(&slot_id) = self.by_instance.get(&instance.get()) else {
+            return false;
+        };
+        let Some(&position) = self.positions.get(slot_id.index as usize) else {
+            return false;
+        };
+        let Some(slot) = self.slots.get_mut(position as usize) else {
+            return false;
+        };
+        if slot.state.generation() != slot_id.generation {
+            return false;
+        }
+        let SlotState::Home { record, life, .. } = &mut slot.state else {
+            return false;
+        };
+        if life.lifetime().instance != instance
+            || life.is_faulted()
+            || life.phase() == LifePhase::Retired
+        {
+            return false;
+        }
+        let Ok(pin) = self.lives.pin(life.lifetime()) else {
+            return false;
+        };
+        let mut edit = record
+            .common
+            .store
+            .edit_server_direct(&mut self.directory, pin);
+        edit.unbind_player_directory(body, id, uuid)
     }
 
     /// The two stores a transfer commit moves between, with the registry parts it writes; `installed` is the turn's.
@@ -2458,6 +2570,8 @@ fn new_level_record(
             spawn_counts: None,
             fight: Default::default(),
             seen: Default::default(),
+            mob_outputs: Default::default(),
+            tick_pass: 1,
         }),
     }
 }

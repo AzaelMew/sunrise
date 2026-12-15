@@ -95,7 +95,7 @@ impl GoalCx<'_, '_> {
     }
 
     pub(super) fn r_entity_permanently_invulnerable(&self, entity: EntityRef) -> Option<bool> {
-        Some(self.entity_mob(entity)?.mob.invulnerable_flag)
+        Some(self.entity_mob(entity)?.invulnerable())
     }
 
     pub(super) fn r_entity_invulnerable_time(&self, entity: EntityRef) -> Option<i32> {
@@ -110,11 +110,12 @@ impl GoalCx<'_, '_> {
         &self,
         entity: EntityRef,
     ) -> Option<bool> {
-        Some(self.entity_mob(entity)?.mob.is_invulnerable())
+        let read = self.entity_mob(entity)?;
+        Some(read.mob.is_invulnerable(read.base))
     }
 
     pub(super) fn r_entity_no_physics(&self, entity: EntityRef) -> Option<bool> {
-        self.entity_mob(entity).map(|read| read.mob.no_physics)
+        self.entity_mob(entity).map(|read| read.no_physics())
     }
 
     pub(super) fn r_entity_spectator(&self, entity: EntityRef) -> Option<bool> {
@@ -142,7 +143,7 @@ impl GoalCx<'_, '_> {
     }
 
     pub(super) fn r_entity_fire_ticks(&self, entity: EntityRef) -> Option<i32> {
-        Some(self.entity_mob(entity)?.mob.fire_ticks)
+        Some(self.entity_mob(entity)?.fire_ticks())
     }
 
     pub(super) fn r_entity_air_supply(&self, entity: EntityRef) -> Option<i32> {
@@ -170,7 +171,7 @@ impl GoalCx<'_, '_> {
     }
 
     pub(super) fn r_entity_tick_count(&self, entity: EntityRef) -> Option<i32> {
-        Some(self.entity_mob(entity)?.mob.age as i32)
+        Some(self.entity_mob(entity)?.tick_count() as i32)
     }
 
     pub(super) fn r_entity_is_invisible(&self, entity: EntityRef) -> Option<bool> {
@@ -214,7 +215,7 @@ impl GoalCx<'_, '_> {
         ])
     }
     pub(super) fn r_entity_direction(&self, entity: EntityRef) -> Option<&'static str> {
-        Some(facing(self.entity_mob(entity)?.mob.yaw))
+        Some(facing(self.entity_mob(entity)?.yaw()))
     }
 
     pub(super) fn r_entity_pose(&self, entity: EntityRef) -> Option<&'static str> {
@@ -230,14 +231,14 @@ impl GoalCx<'_, '_> {
     }
 
     pub(super) fn r_entity_view_vector(&self, entity: EntityRef) -> Option<[f64; 3]> {
-        let mob = self.entity_mob(entity)?.mob;
-        let v = sunrise_world::view_direction::view_vector(mob.head_pitch, mob.yaw);
+        let read = self.entity_mob(entity)?;
+        let v = sunrise_world::view_direction::view_vector(read.pitch(), read.yaw());
         Some([v.x, v.y, v.z])
     }
 
     pub(super) fn r_entity_up_vector(&self, entity: EntityRef) -> Option<[f64; 3]> {
-        let mob = self.entity_mob(entity)?.mob;
-        let v = sunrise_world::view_direction::view_vector(mob.head_pitch - 90.0, mob.yaw);
+        let read = self.entity_mob(entity)?;
+        let v = sunrise_world::view_direction::view_vector(read.pitch() - 90.0, read.yaw());
         Some([v.x, v.y, v.z])
     }
 
@@ -299,7 +300,7 @@ impl GoalCx<'_, '_> {
         let (mob, base) = (read.mob, read.base);
         let from = [base.position().x, mob.eye_y(base), base.position().z];
         // LivingEntity.getViewYRot(1.0F) is head yaw, not body yaw.
-        let v = sunrise_world::view_direction::view_vector(mob.head_pitch, mob.head_yaw);
+        let v = sunrise_world::view_direction::view_vector(base.pitch, mob.head_yaw);
         let look = [v.x, v.y, v.z];
         let to = std::array::from_fn(|i| from[i] + look[i] * distance);
         let level = self.r_entity_level(entity)?;

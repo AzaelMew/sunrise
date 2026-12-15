@@ -288,7 +288,7 @@ impl GoalCx<'_, '_> {
 
     pub(super) fn r_living_last_attacker(&self, living: LivingRef) -> Option<mod_api::EntityRef> {
         let read = self.entity_row(living.entity())?;
-        let id = match read.mob.recent_hurt_by()? {
+        let id = match read.mob.recent_hurt_by(read.base)? {
             sunrise_sim::mobs::Who::Mob(id) => {
                 return self
                     .lookup_entity(id)

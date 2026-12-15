@@ -379,7 +379,7 @@ impl ServerGame<'_> {
         let pose = ["standing", "sitting", "running", "star"]
             [m.random.next_int_bound(4).unwrap_or(0) as usize];
         let facing = ["south", "west", "north", "east"]
-            [((f64::from(m.yaw) / 90.0 + 0.5).floor() as i32 & 3) as usize];
+            [((f64::from(base.yaw) / 90.0 + 0.5).floor() as i32 & 3) as usize];
         let state = BlockState {
             name: "minecraft:oxidized_copper_golem_statue".into(),
             properties: [
@@ -418,9 +418,8 @@ impl ServerGame<'_> {
         let saved = lp
             .common
             .lv
-            .persist
-            .raw
-            .get(&id)
+            .store
+            .raw(key)
             .and_then(|raw| raw.get("CustomName"))
             .filter(|name| *name == plain);
         Some(saved.cloned().unwrap_or_else(|| plain.clone()))
@@ -434,16 +433,13 @@ impl ServerGame<'_> {
         if let Some(key) = self.mob_key_by_id(lp, id) {
             let component = sunrise_sim::store::synced::types::SlotComponent(name.clone());
             self.with_mob_synced(lp, key, |w| w.set_custom_name(Some(component)));
-        }
-        if let Tag::Compound(raw) = lp
-            .common
-            .lv
-            .persist
-            .raw
-            .entry(id)
-            .or_insert_with(|| Tag::Compound(Default::default()))
-        {
-            raw.insert("CustomName".into(), name);
+            self.edit_server(lp).mutate_raw(key, |slot| {
+                if let Tag::Compound(raw) =
+                    slot.get_or_insert_with(|| Tag::Compound(Default::default()))
+                {
+                    raw.insert("CustomName".into(), name);
+                }
+            });
         }
     }
     pub(in crate::game) fn golem_drop_equipment(
@@ -508,7 +504,6 @@ impl ServerGame<'_> {
         }
         if let Some(key) = self.mob_key_by_id(lp, id) {
             if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
-                m.yaw = yaw;
                 m.previous_yaw = yaw;
                 m.body_yaw = yaw;
                 m.previous_body_yaw = yaw;

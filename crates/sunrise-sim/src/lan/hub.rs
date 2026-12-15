@@ -542,8 +542,8 @@ pub struct Hub {
     track_riders: Vec<(super::player_record::PlayerBody, i32)>,
     /// What one tick of entity tracking sends each guest, kept between ticks.
     entity_out: Vec<Vec<super::Body>>,
-    /// Guest row indices placed in the level during entity tracking, kept between ticks.
-    track_placed: Vec<usize>,
+    /// Placed guest indices and exact player bodies during entity tracking, kept between ticks.
+    track_placed: Vec<(usize, super::player_record::PlayerBody)>,
     /// Guest entity states built during entity tracking, reused across ticks.
     track_guest_states: super::entity::States,
     /// Reused viewer `(ConnIncarnation, ViewerCaps)` slice aligned with `tracking_viewers_and_views`.
@@ -552,8 +552,8 @@ pub struct Hub {
     track_present: crate::fast_hash::FxHashSet<u32>, // LOOKUP
     /// Reused id scratch for retiring rows absent from the level.
     track_gone: Vec<u32>,
-    /// The attribute dirt each placed player's tick left, by entity id, until its tracker row reads it.
-    player_attribute_dirt: crate::fast_hash::FxHashMap<i32, Vec<play::AttributeSnapshot>>, // LOOKUP
+    /// Guarded player bodies whose dirty attributes are eligible to sync on the tracker pass (#5560).
+    player_attributes_ready: crate::fast_hash::FxHashSet<super::player_record::PlayerBody>, // LOOKUP
     /// Server mods' commands, a root in the commands report's format, sent
     /// after vanilla's; the key the game last set them for.
     mod_commands: (serde_json::Value, Option<u64>),
@@ -1150,7 +1150,7 @@ impl Hub {
             track_viewer_conns: Vec::new(),
             track_present: Default::default(),
             track_gone: Vec::new(),
-            player_attribute_dirt: Default::default(),
+            player_attributes_ready: Default::default(),
             mod_commands: (serde_json::Value::Null, None),
             selector_tokens: Vec::new(),
             native_menu_events: Vec::new(),
@@ -1510,9 +1510,9 @@ impl Hub {
 
     /// How many passes `level`'s entity tracking has run (None before its first).
     pub fn tracking_ticks(&self, level: HubLevelId) -> Option<u32> {
-        let entities = &self.row(level).entities;
-        let ticks = entities.ticks();
-        (ticks > 0 || !entities.is_empty()).then_some(ticks)
+        let row = self.row(level);
+        let ticks = row.entities.ticks();
+        (ticks > 0 || !row.standalone_order.is_empty()).then_some(ticks)
     }
     /// Whether a guest is sent `level`: the players placed in it, and
     /// the held ones, which look at it without being part of it.
@@ -2998,20 +2998,22 @@ impl Hub {
     fn fill_guest_track_state(
         &mut self,
         i: usize,
+        body: super::player_record::PlayerBody,
         state: &mut EntityState,
         new_row: bool,
         players: &impl PlayerProgress,
     ) {
         self.fill_guest_equipment(i, players, &mut state.equipment);
         let g = &self.guests[i];
-        let body = self.body_of(i, players);
-        let mode = players.mode_view(g.player).expect(NO_RECORD);
-        state.position = body.body.position();
-        state.yaw = body.yaw;
-        state.pitch = body.pitch;
-        state.head_yaw = body.presence.head_yaw;
-        state.on_ground = body.body.on_ground();
-        if let Some(entity) = body.body.state().entity() {
+        let view = players.body_view(body.key).expect(NO_RECORD);
+        let guard_matches = view.body.current_guard() == Some(body.guard);
+        let mode = players.mode_view(body.key).expect(NO_RECORD);
+        state.position = view.body.position();
+        state.yaw = view.yaw;
+        state.pitch = view.pitch;
+        state.head_yaw = view.presence.head_yaw;
+        state.on_ground = view.body.on_ground();
+        if guard_matches && let Some(entity) = view.body.state().entity() {
             let dirty = crate::lan::track::player_entity_has_dirty_data(entity);
             if dirty {
                 crate::lan::track::pack_player_entity_dirty(entity, &mut state.dirty_meta);
@@ -3021,20 +3023,31 @@ impl Hub {
                     Some(crate::lan::track::player_entity_pairing_snapshot(entity));
             }
         }
-        let motion = body.body.motion();
+        let motion = guard_matches.then(|| view.body.motion()).flatten();
         if let Some(m) = motion {
             state
                 .attributes
                 .extend(super::attributes::syncable_snapshots(&m.attributes));
-        }
-        if let Some(dirty) = self.player_attribute_dirt.remove(&g.entity_id) {
-            state.dirty_attributes = dirty;
+            if self.player_attributes_ready.contains(&body) && !m.attributes.sync().is_empty() {
+                for handle in m.attributes.sync().values().flatten() {
+                    if let (Ok(key), Ok(instance)) = (
+                        m.attributes.attribute(handle),
+                        m.attributes.instance(handle),
+                    ) {
+                        state
+                            .dirty_attributes
+                            .push(super::attributes::snapshot(key.attribute(), instance));
+                    }
+                }
+            }
         }
         state.velocity = motion.map_or([0.0; 3], |m| [m.velocity.x, m.velocity.y, m.velocity.z]);
-        state.needs_sync = g.needs_sync;
-        state.sync_velocity = g.sync_velocity;
+        state.sync = motion.map_or(crate::store::entity_store::SyncBits::EMPTY, |m| {
+            m.sync_bits()
+        });
+        state.fall_flying = motion.is_some_and(|m| m.fall_flying);
         state.spectator = mode.spectator();
-        state.watching = body.presence.watching;
+        state.watching = view.presence.watching;
         state.hidden = self.hidden.get(&g.uuid).copied();
     }
 
@@ -3078,25 +3091,14 @@ impl Hub {
         out
     }
 
-    /// Whether an entity is tracked in `level`.
-    pub fn tracks(&self, level: HubLevelId, id: i32) -> bool {
-        self.row(level).entities.tracks(id)
-    }
-
     /// The entity ids whose dirty synced data `lvl`'s tracker drained, once for the caller to clear at rest.
     pub fn take_drained_dirty(&mut self, lvl: HubLevelId) -> Vec<i32> {
         self.levels[lvl].entities.take_drained_dirty()
     }
 
-    /// Prunes auxiliary tracker state, and the equipment last broadcast, for rows already retired from `order`.
-    pub fn prune_retired_aux(
-        &mut self,
-        level: HubLevelId,
-        order: &super::track::TrackOrder<super::player_record::PlayerBody>,
-    ) {
-        for id in self.levels[level].entities.prune_retired_aux(order) {
-            self.equipment_sent.remove(id);
-        }
+    /// Consuming per-row tracker acknowledgements from `level`'s last pass.
+    pub fn take_track_acks(&mut self, level: HubLevelId) -> Vec<crate::lan::entity::RowAck> {
+        self.levels[level].entities.take_row_acks()
     }
 
     /// Each guest's current player body with its entity id, then the host's (`console_rider`): the riders a `RidingWire` names.
@@ -3124,9 +3126,18 @@ impl Hub {
             if !row.pending_k9_removals.contains(&entry) {
                 row.pending_k9_removals.push(entry);
             }
-            if let Some(eid) = retire_entity_id {
-                row.entities.remove_aux(eid);
-            }
+        }
+    }
+
+    pub(in crate::lan) fn drain_retired_k9(
+        &mut self,
+        lvl: HubLevelId,
+        order: &mut super::track::TrackOrder<super::player_record::PlayerBody>,
+    ) {
+        let level = &mut self.levels[lvl].entities;
+        for id in order.drain_retired() {
+            self.equipment_sent.remove(&id);
+            level.drop_pending_equipment(id);
         }
     }
 
@@ -3137,29 +3148,29 @@ impl Hub {
         rest: &super::track::LevelAtRest,
     ) {
         let pending = std::mem::take(&mut self.levels[lvl].pending_k9_removals);
-        if pending.is_empty() {
-            return;
-        }
-        let mut ids = std::mem::take(&mut self.track_gone);
-        let mut drop_stream = Vec::new();
-        let level = &mut self.levels[lvl].entities;
-        for (conn, retire_entity_id) in pending {
-            ids.clear();
-            for (id, tracked) in order.iter() {
-                if tracked.seen_by().contains(conn) {
-                    ids.push(id);
+        if !pending.is_empty() {
+            let mut ids = std::mem::take(&mut self.track_gone);
+            let mut drop_stream = Vec::new();
+            let level = &mut self.levels[lvl].entities;
+            for (conn, retire_entity_id) in pending {
+                ids.clear();
+                for (id, tracked) in order.iter() {
+                    if tracked.seen_by().contains(conn) {
+                        ids.push(id);
+                    }
+                }
+                drop_stream.clear();
+                let mut view = super::track::TrackingView::at_rest(order, rest, &mut drop_stream);
+                for &id in &ids {
+                    view.remove_viewer(id, conn);
+                }
+                if let Some(eid) = retire_entity_id {
+                    level.retire_k9(&mut view, eid);
                 }
             }
-            drop_stream.clear();
-            let mut view = super::track::TrackingView::at_rest(order, rest, &mut drop_stream);
-            for &id in &ids {
-                view.remove_viewer(id, conn);
-            }
-            if let Some(eid) = retire_entity_id {
-                level.retire_k9(&mut view, eid);
-            }
+            self.track_gone = ids;
         }
-        self.track_gone = ids;
+        self.drain_retired_k9(lvl, order);
     }
 
     /// Flushes queued K9 viewer removals and entity retirements into `store`'s tracker at rest.
@@ -3174,80 +3185,9 @@ impl Hub {
         self.apply_pending_k9_removals(lvl, order, rest);
     }
 
-    pub(in crate::lan) fn seed_transient_k9_order(
-        &self,
-        lvl: HubLevelId,
-        order: &mut super::track::TrackOrder<super::player_record::PlayerBody>,
-        rest: &super::track::LevelAtRest,
-        players: &impl PlayerBodies,
-        include_world: bool,
-    ) {
-        let dimension = self.row(lvl).key.id();
-        let viewing = self.viewed.active();
-        let viewer_ok = |g: &Guest| {
-            g.watches_level(dimension)
-                || (viewing && super::viewed_levels::entities::tracks_view(g, dimension))
-        };
-        // LOOKUP
-        let mut player_rows: crate::fast_hash::FxHashMap<
-            u32,
-            (
-                super::player_record::PlayerBody,
-                super::track::ConnIncarnation,
-            ),
-        > = Default::default();
-        for i in 0..self.guests.len() {
-            let g = &self.guests[i];
-            if self.here(lvl, g) && g.body_present(players.body_view(g.player).expect(NO_RECORD)) {
-                let body = players.current_player_body(g.player).unwrap_or(
-                    super::player_record::PlayerBody {
-                        key: g.player,
-                        guard: super::player_record::BodyGuard::FIRST,
-                    },
-                );
-                player_rows.insert(g.entity_id as u32, (body, g.incarnation()));
-            }
-        }
-        self.levels[lvl].entities.seed_transient_order(
-            order,
-            rest,
-            include_world,
-            |id| {
-                player_rows.get(&id).map(|&(body, conn)| {
-                    (
-                        super::track::TrackKey::Player(super::track::PlayerTrack { id, body }),
-                        super::track::Delivery::TrackersAndSelf(conn),
-                    )
-                })
-            },
-            |id| {
-                let mut audience = super::track::Audience::new();
-                for g in self.guests.iter() {
-                    if viewer_ok(g) && g.tracker.is_tracking(id as i32) {
-                        audience.push(
-                            g.incarnation(),
-                            super::track::ViewerCaps {
-                                sunrise_mod_particles: g.is_sunrise(),
-                            },
-                        );
-                    }
-                }
-                audience
-            },
-            |id, out| {
-                let Some(&(body, _)) = player_rows.get(&id) else {
-                    return false;
-                };
-                let Some(view) = players.body_view(body.key) else {
-                    return false;
-                };
-                let Some(entity) = view.body.state().entity() else {
-                    return false;
-                };
-                crate::lan::track::pack_player_entity_non_default(entity, out);
-                true
-            },
-        );
+    /// Marks `level` as backed by an `EntityStore` at registration so it never falls back to a standalone order.
+    pub fn mark_store_backed(&mut self, level: HubLevelId) {
+        self.levels[level].store_backed = true;
     }
 
     /// `ChunkMap.tick`'s K9 entity pass driven directly against `store`'s `TrackOrder` at rest.
@@ -3260,10 +3200,10 @@ impl Hub {
         entity_attachments: Option<
             &crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
         >,
-        players: &impl PlayerProgress,
+        players: &mut impl PlayerProgress,
     ) {
         self.levels[lvl].store_backed = true;
-        let (order, stream, store_read) = store.split_for_k9_pass(rest);
+        let (order, stream, mut store_read) = store.split_for_k9_pass(rest);
         self.run_k9_level_tracking(
             lvl,
             order,
@@ -3274,6 +3214,15 @@ impl Hub {
             entity_attachments,
             players,
         );
+        for ack in self.levels[lvl].entities.row_acks() {
+            if let Some(key) = ack.key
+                && !ack.sync.is_empty()
+                && mod_api::EntityId::new(ack.id).and_then(|eid| store_read.by_id(eid))
+                    == Some(crate::store::occupant::ServerOccupant::Entity(key))
+            {
+                store_read.ack_sync(key, ack.sync);
+            }
+        }
     }
 
     /// `ChunkMap.tick`'s K9 entity pass for `lvl` when the caller has no `EntityStore` handle.
@@ -3284,13 +3233,14 @@ impl Hub {
         entity_attachments: Option<
             &crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
         >,
-        players: &impl PlayerProgress,
+        players: &mut impl PlayerProgress,
     ) {
-        let mut order = super::track::TrackOrder::default();
-        let mut stream = Vec::new();
+        if self.levels[lvl].is_store_backed() {
+            return;
+        }
+        let mut order = std::mem::take(&mut self.levels[lvl].standalone_order);
+        let mut stream = std::mem::take(&mut self.levels[lvl].standalone_stream);
         let rest = super::track::LevelAtRest::assert_at_rest(0).expect("hub level tracker at rest");
-        let include_world = !self.levels[lvl].store_backed;
-        self.seed_transient_k9_order(lvl, &mut order, &rest, players, include_world);
         self.run_k9_level_tracking(
             lvl,
             &mut order,
@@ -3301,6 +3251,8 @@ impl Hub {
             entity_attachments,
             players,
         );
+        self.levels[lvl].standalone_order = order;
+        self.levels[lvl].standalone_stream = stream;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3315,42 +3267,34 @@ impl Hub {
         entity_attachments: Option<
             &crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>,
         >,
-        players: &impl PlayerProgress,
+        players: &mut impl PlayerProgress,
     ) {
         let prepare_span = crate::spans::guard("lan_track_prepare");
         let mut riders = std::mem::take(&mut self.track_riders);
-        self.fill_rider_wires(players, &mut riders);
+        self.fill_rider_wires(&*players, &mut riders);
         let wire = store_read.map(|read| super::entity::RidingWire::new(read, riders.as_slice()));
-        let store_backed = self.levels[lvl].store_backed;
-        if store_read.is_some() || !store_backed {
-            self.apply_pending_k9_removals(lvl, order, rest);
-        }
+        self.apply_pending_k9_removals(lvl, order, rest);
         let dimension = self.row(lvl).key.id();
         let mut placed = std::mem::take(&mut self.track_placed);
         placed.clear();
         for i in 0..self.guests.len() {
             if self.here(lvl, &self.guests[i])
-                && self.guests[i].body_present(self.body_of(i, players))
+                && let Some(body) = players.current_player_body(self.guests[i].player)
+                && self.guests[i].body_present(self.body_of(i, &*players))
             {
-                placed.push(i);
+                placed.push((i, body));
             }
         }
         let mut guest_states = std::mem::take(&mut self.track_guest_states);
         guest_states.clear();
-        for &i in &placed {
+        for &(i, body) in &placed {
             let (entity_id, uuid) = (self.guests[i].entity_id, self.guests[i].uuid);
-            let body = players
-                .current_player_body(self.guests[i].player)
-                .unwrap_or(super::player_record::PlayerBody {
-                    key: self.guests[i].player,
-                    guard: super::player_record::BodyGuard::FIRST,
-                });
             let new_row = !matches!(
                 order.match_player(entity_id as u32, &body),
                 super::track::RowMatch::Exact
             );
             let state = guest_states.add(entity_id, uuid, mod_api::__private::entity_types::PLAYER);
-            self.fill_guest_track_state(i, state, new_row, players);
+            self.fill_guest_track_state(i, body, state, new_row, &*players);
         }
         let mut present = std::mem::take(&mut self.track_present);
         present.clear();
@@ -3358,33 +3302,30 @@ impl Hub {
         gone.clear();
         {
             let level = &mut self.levels[lvl].entities;
-            let (types, sync, equipment_sent) =
-                (&mut self.entity_types, &self.sync, &mut self.equipment_sent);
+            let (types, sync, equipment_sent, player_attributes_ready) = (
+                &mut self.entity_types,
+                &self.sync,
+                &mut self.equipment_sent,
+                &mut self.player_attributes_ready,
+            );
             let riding: &dyn super::entity::RidingLookup = match &wire {
                 Some(wire) => wire,
                 None => &self.riding,
             };
             let mut view = super::track::TrackingView::at_rest(order, rest, stream);
-            for (&i, state) in placed.iter().zip(guest_states.as_slice()) {
+            for (&(i, body), state) in placed.iter().zip(guest_states.as_slice()) {
                 let id = state.id as u32;
                 let conn = self.guests[i].incarnation();
-                let body = players
-                    .current_player_body(self.guests[i].player)
-                    .unwrap_or(super::player_record::PlayerBody {
-                        key: self.guests[i].player,
-                        guard: super::player_record::BodyGuard::FIRST,
-                    });
                 match view.order().match_player(id, &body) {
-                    super::track::RowMatch::Exact => {
-                        level.ensure_aux_for_admitted(
-                            view.order(),
-                            state,
-                            riding,
-                            |kind, custom| entity_type(types, sync, kind, custom),
-                        );
-                    }
+                    super::track::RowMatch::Exact => {}
                     super::track::RowMatch::Replaced => {
+                        if let Some(super::track::TrackKey::Player(old_player)) =
+                            view.order().get(id).map(|row| row.key)
+                        {
+                            player_attributes_ready.remove(&old_player.body);
+                        }
                         level.retire_k9(&mut view, id);
+                        equipment_sent.remove(&id);
                         level.admit_k9(
                             &mut view,
                             super::track::TrackKey::Player(super::track::PlayerTrack { id, body }),
@@ -3393,7 +3334,6 @@ impl Hub {
                             riding,
                             super::track::Audience::new(),
                             |kind, custom| entity_type(types, sync, kind, custom),
-                            true,
                         );
                     }
                     super::track::RowMatch::Gone => {
@@ -3405,7 +3345,6 @@ impl Hub {
                             riding,
                             super::track::Audience::new(),
                             |kind, custom| entity_type(types, sync, kind, custom),
-                            true,
                         );
                     }
                 }
@@ -3424,12 +3363,7 @@ impl Hub {
                         riding,
                         super::track::Audience::new(),
                         |kind, custom| entity_type(types, sync, kind, custom),
-                        true,
                     );
-                } else {
-                    level.ensure_aux_for_admitted(view.order(), e, riding, |kind, custom| {
-                        entity_type(types, sync, kind, custom)
-                    });
                 }
                 if view.order().contains(id) {
                     present.insert(id);
@@ -3446,10 +3380,9 @@ impl Hub {
                     equipment_sent.remove(&id);
                 }
             }
-            if store_read.is_some() || (!store_backed && !world_entities.is_empty()) {
-                for id in level.prune_retired_aux(order) {
-                    equipment_sent.remove(id);
-                }
+            for id in order.drain_retired() {
+                equipment_sent.remove(&id);
+                level.drop_pending_equipment(id);
             }
         }
         self.track_present = present;
@@ -3477,7 +3410,7 @@ impl Hub {
             true,
             self.sync_attachments,
             (dimension, &mut views),
-            players,
+            &*players,
         );
         debug_assert_eq!(viewer_meta.len(), viewers.len());
         let attachment_lookup = |e: &EntityState| {
@@ -3520,7 +3453,6 @@ impl Hub {
         drop(viewers);
         drop(player_attachments);
         self.track_riders = riders;
-        self.track_guest_states = guest_states;
         self.track_viewer_conns = viewer_meta;
         let send_span = crate::spans::guard("lan_track_send");
         let hold = tracking_pass::tracking_listened();
@@ -3549,50 +3481,46 @@ impl Hub {
         self.entity_out = outs;
         self.send_view_entities(lvl, views);
         drop(send_span);
-        let drained = self.levels[lvl].entities.drained_dirty();
-        for (&i, state) in placed.iter().zip(self.track_guest_states.as_slice()) {
-            let drained_skin = drained.contains(&self.guests[i].entity_id)
-                && state.dirty_meta.iter().any(|entry| entry.index == 16);
-            let sync_vel = self.guests.update(i, |g| {
-                if drained_skin {
+        for (&(i, body), state) in placed.iter().zip(guest_states.as_slice()) {
+            let Some(ack) = self.levels[lvl]
+                .entities
+                .row_acks()
+                .iter()
+                .copied()
+                .find(|ack| ack.player_body == Some(body))
+            else {
+                continue;
+            };
+            let guard_matches = players
+                .body_view(body.key)
+                .is_some_and(|view| view.body.current_guard() == Some(body.guard));
+            if ack.drained_data
+                && guard_matches
+                && state.dirty_meta.iter().any(|entry| entry.index == 16)
+            {
+                self.guests.update(i, |g| {
                     g.sent_model_customisation = g.info.model_customisation;
+                });
+            }
+            let clear_attrs = ack.drained_attributes
+                && self.player_attributes_ready.contains(&body)
+                && !state.dirty_attributes.is_empty();
+            if (clear_attrs || !ack.sync.is_empty())
+                && let Some(mut parts) = players.body_parts(body.key)
+                && parts.body.current_guard() == Some(body.guard)
+                && let Some(motion) = parts.body.motion_mut()
+            {
+                if clear_attrs {
+                    motion.attributes.sync_mut().clear();
                 }
-                let sync = g.sync_velocity;
-                g.needs_sync = false;
-                g.sync_velocity = false;
-                sync.then(|| {
-                    let velocity = players
-                        .body_view(g.player)
-                        .expect(NO_RECORD)
-                        .body
-                        .motion()
-                        .map_or([0.0; 3], |m| [m.velocity.x, m.velocity.y, m.velocity.z]);
-                    (g.entity_id, velocity)
-                })
-            });
-            if let Some((id, velocity)) = sync_vel {
-                self.guests[i].send(&C::SetEntityMotion(play::SetEntityMotion { id, velocity }));
+                if !ack.sync.is_empty() {
+                    motion.ack_sync(ack.sync);
+                }
             }
         }
+        self.track_guest_states = guest_states;
         self.track_placed = placed;
-    }
-
-    /// Keeps a player's attribute dirt, the newest snapshot of each, until its tracker row reads it.
-    fn stash_player_attribute_dirt(
-        &mut self,
-        entity_id: i32,
-        values: Vec<play::AttributeSnapshot>,
-    ) {
-        if values.is_empty() {
-            return;
-        }
-        let dirt = self.player_attribute_dirt.entry(entity_id).or_default();
-        for value in values {
-            match dirt.iter_mut().find(|d| d.attribute == value.attribute) {
-                Some(kept) => *kept = value,
-                None => dirt.push(value),
-            }
-        }
+        self.drain_retired_k9(lvl, order);
     }
 
     /// ServerPlayer.stopSleepInBed: the wake-up animation goes to those around, then the wake-up fade (100) starts.
@@ -3631,15 +3559,28 @@ impl Hub {
         players: &mut impl PlayerProgress,
     ) {
         for i in 0..self.guests.len() {
-            if self.here(level, &self.guests[i]) {
-                self.sync_guest_live_metadata(i, players);
+            let player = self.guests[i].player;
+            if self.here(level, &self.guests[i])
+                && let Some(body) = players.current_player_body(player)
+            {
+                self.sync_guest_live_metadata(i, body, players);
             }
         }
     }
 
     /// Updates a guest's `PlayerEntity` live synced metadata slots from current body and client info.
-    fn sync_guest_live_metadata(&mut self, i: usize, players: &mut impl PlayerProgress) {
-        let (_, mut body, progress, mode) = players.all(self.guests[i].player).expect(NO_RECORD);
+    fn sync_guest_live_metadata(
+        &mut self,
+        i: usize,
+        expected: super::player_record::PlayerBody,
+        players: &mut impl PlayerProgress,
+    ) {
+        let Some((_, mut body, progress, mode)) = players.all(expected.key) else {
+            return;
+        };
+        if body.body.current_guard() != Some(expected.guard) {
+            return;
+        }
         let progress = progress.as_ref();
         let effect_meta = self.player_effect_meta(
             &self.guests[i],
@@ -3676,21 +3617,27 @@ impl Hub {
     /// ServerPlayer.doTick: health, food, experience and the inventory menu.
     fn sync_player_state(&mut self, i: usize, players: &mut impl PlayerProgress) {
         let first_tick = self.guests[i].sent_health.is_none();
-        let entity_id = self.guests[i].entity_id;
+        let player_key = self.guests[i].player;
         let after_first_batch = {
             let g = &self.guests[i];
             g.unacknowledged > 0 || g.max_unacknowledged > 1
         };
-        let (_, mut body, progress, _) = players.all(self.guests[i].player).expect(NO_RECORD);
+        let (_, body, progress, _) = players.all(player_key).expect(NO_RECORD);
+        let current_body =
+            body.body
+                .current_guard()
+                .map(|guard| super::player_record::PlayerBody {
+                    key: player_key,
+                    guard,
+                });
         let progress = progress.as_ref();
         // The first tick's attribute instances wait for the first chunk batch (#5560).
-        if let Some(m) = body
-            .body
-            .motion_mut()
-            .filter(|_| !first_tick && after_first_batch)
+        if let Some(player_body) = current_body
+            && !first_tick
+            && after_first_batch
+            && body.body.motion().is_some()
         {
-            let values = super::attributes::take_dirty(&mut m.attributes);
-            self.stash_player_attribute_dirt(entity_id, values);
+            self.player_attributes_ready.insert(player_body);
         }
         let view = body.view();
         let (hp, food, saturation) = (view.body.health(), view.body.food(), view.body.saturation());
@@ -4484,6 +4431,17 @@ pub(super) mod tests {
         let mut body = parts_of(hub, slab, i).body;
         let y = body.view().position()[1];
         body.set_position([x, y, z]);
+    }
+
+    fn settle_test_body(slab: &mut crate::lan::TestSlab, key: crate::lan::PlayerKey) {
+        let mut parts = slab.body_parts(key).unwrap();
+        let pos = parts.body.view().position();
+        parts.body.install(|_| {
+            Box::new(crate::motion::PlayerMotion::for_test_at(
+                sunrise_core::geometry::Vec3::new(pos[0], pos[1], pos[2]),
+            ))
+        });
+        parts.body.settle(crate::lan::HealthApply::Always);
     }
 
     /// Queued one-shot fields wait out a change nobody sees, go in one built tag to
@@ -5443,7 +5401,7 @@ pub(super) mod tests {
             "minecraft:entity_type".into(),
             sunrise_protocol::registry::Ids::from_names(vec!["minecraft:mooshroom".into()]),
         );
-        let (mut hub, rx, slab) = hub_with_sync(sync);
+        let (mut hub, rx, mut slab) = hub_with_sync(sync);
         let own = hub.guests[0].entity_id;
         hub.guests.update(0, |g| g.sent_chunks.insert((0, 0)));
         let near = EntityState {
@@ -5486,7 +5444,7 @@ pub(super) mod tests {
             streaming: None,
             ticking: None,
         };
-        hub.track_level_entities(ctx.level, ctx.entities, None, &slab);
+        hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
         assert!(hub.guests[0].tracker.is_tracking(37));
         assert!(!hub.guests[0].tracker.is_tracking(38));
         while rx.try_recv().is_ok() {}
@@ -5947,7 +5905,7 @@ pub(super) mod tests {
             streaming: None,
             ticking: None,
         };
-        hub.track_level_entities(ctx.level, ctx.entities, None, &slab);
+        hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
         assert!(!hub.guests[0].tracker.is_tracking(2));
         assert!(hub.guests[1].tracker.ids().is_empty());
         {
@@ -6087,6 +6045,7 @@ pub(super) mod tests {
         );
         ann.placed = true;
         ann.dimension = "minecraft:overworld".into();
+        settle_test_body(&mut slab, ann.player);
         let record = slab.record_mut(ann.player).unwrap();
         record.offhand = Some(ItemStack::new("minecraft:shield", 1));
         record.equipment[BODY] = Some(ItemStack::new("minecraft:white_carpet", 1));
@@ -6119,7 +6078,7 @@ pub(super) mod tests {
             streaming: None,
             ticking: None,
         };
-        hub.track_level_entities(ctx.level, ctx.entities, None, &slab);
+        hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
         assert!(hub.guests[0].tracker.is_tracking(2));
         let slots = queued_play_packets(&rx)
             .filter_map(|packet| match packet {
@@ -8151,6 +8110,7 @@ pub(super) mod tests {
             g.sent_chunks.insert((0, 0));
             g.player
         });
+        settle_test_body(&mut slab, bob);
         slab.record_mut(bob)
             .unwrap()
             .attachments
@@ -8223,7 +8183,7 @@ pub(super) mod tests {
             streaming: None,
             ticking: None,
         };
-        hub.track_level_entities(ctx.level, ctx.entities, None, &slab);
+        hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
         assert!(hub.guests[1].tracker.is_tracking(1));
         if held {
             assert!(!hub.guests[0].tracker.is_tracking(2));
@@ -8736,6 +8696,7 @@ pub(super) mod tests {
             sunrise_protocol::registry::Ids::from_names(vec!["minecraft:stone".to_string()]),
         );
         let (mut hub, first_rx, mut slab) = hub_with_sync(sync);
+        settle_test_body(&mut slab, hub.guests[0].player);
         hub.guests.update(0, |g| {
             g.sent_chunks.insert((0, 0));
         });
@@ -8743,8 +8704,10 @@ pub(super) mod tests {
         for k in 1..guests {
             let (tx, rx) = std::sync::mpsc::channel();
             let pos = [0.5 + (k % 8) as f64 * 0.5, 64.0, 0.5 + (k / 8) as f64 * 0.5];
+            let key = slab.alloc_at(pos);
+            settle_test_body(&mut slab, key);
             let mut g = Guest::new(
-                slab.alloc_at(pos),
+                key,
                 crate::lan::Joined {
                     conn: k as u32 + 1,
                     uuid: k as u128 + 1,
@@ -8794,7 +8757,7 @@ pub(super) mod tests {
         hub: &mut Hub,
         store: &mut crate::store::entity_store::EntityStore<crate::store::occupant::ServerOccupant>,
         entities: &[EntityState],
-        slab: &crate::lan::TestSlab,
+        slab: &mut crate::lan::TestSlab,
     ) {
         let level = overworld(hub);
         let rest = store.level_at_rest().expect("test store at rest");
@@ -8836,9 +8799,14 @@ pub(super) mod tests {
                 &mut reused,
                 &mut reused_store,
                 &reused_entities,
-                &reused_slab,
+                &mut reused_slab,
             );
-            run_track_pass(&mut fresh, &mut fresh_store, &fresh_entities, &fresh_slab);
+            run_track_pass(
+                &mut fresh,
+                &mut fresh_store,
+                &fresh_entities,
+                &mut fresh_slab,
+            );
 
             for (i, (rx_a, rx_b)) in reused_rxs.iter().zip(&fresh_rxs).enumerate() {
                 assert_eq!(
@@ -8870,7 +8838,7 @@ pub(super) mod tests {
             }
             let (_lives, mut store) = new_test_store();
             for _ in 0..2 {
-                run_track_pass(&mut hub, &mut store, &entities, &slab);
+                run_track_pass(&mut hub, &mut store, &entities, &mut slab);
                 for rx in &rxs {
                     let _ = drain_wire_bytes(rx);
                 }
@@ -8879,7 +8847,7 @@ pub(super) mod tests {
             let placed_cap = hub.track_placed.capacity();
             let active_cap = hub.levels[level].entities.active_capacity();
             let (_, counts) = sunrise_threads::allocation_probe::measure(|| {
-                run_track_pass(&mut hub, &mut store, &entities, &slab);
+                run_track_pass(&mut hub, &mut store, &entities, &mut slab);
             });
             assert_eq!(store.tracker().len(), guests + world_entities);
             assert!(hub.track_placed.capacity() >= placed_cap && placed_cap >= guests);
@@ -8959,6 +8927,7 @@ pub(super) mod tests {
                     g.sent_chunks.insert((0, 0));
                     g.player
                 });
+                settle_test_body(&mut slab, bob);
                 if with_badge {
                     slab.record_mut(bob)
                         .unwrap()
@@ -9057,12 +9026,13 @@ pub(super) mod tests {
             }
 
             // Wire packets with sync_attachments=false match a session with no attachments.
-            let (mut disabled_hub, disabled_slab, disabled_queued) = make_hub(true, true, false);
-            let (mut plain_hub, plain_slab, plain_queued) = make_hub(false, true, false);
+            let (mut disabled_hub, mut disabled_slab, disabled_queued) =
+                make_hub(true, true, false);
+            let (mut plain_hub, mut plain_slab, plain_queued) = make_hub(false, true, false);
             let (_lives_a, mut store_a) = new_test_store();
             let (_lives_b, mut store_b) = new_test_store();
-            run_track_pass(&mut disabled_hub, &mut store_a, &[], &disabled_slab);
-            run_track_pass(&mut plain_hub, &mut store_b, &[], &plain_slab);
+            run_track_pass(&mut disabled_hub, &mut store_a, &[], &mut disabled_slab);
+            run_track_pass(&mut plain_hub, &mut store_b, &[], &mut plain_slab);
             assert_eq!(disabled_queued(), plain_queued());
 
             #[cfg(not(feature = "tracker-send-bench"))]
@@ -9197,5 +9167,102 @@ pub(super) mod tests {
         assert_eq!(swapped.frog, Some(0));
         assert_eq!(swapped.pig, None);
         assert_eq!(swapped.cow, Some(2));
+    }
+
+    #[test]
+    fn player_body_sync_bits_and_store_backed_isolation() {
+        use crate::store::entity_store::SyncBits;
+        use sunrise_core::geometry::Vec3;
+
+        let mut sync = SyncData::empty();
+        sync.builtin.registries.insert(
+            "minecraft:entity_type".to_string(),
+            sunrise_protocol::registry::Ids::from_names(vec!["minecraft:player".to_string()]),
+        );
+        let (mut hub, bob_rx, mut slab) = hub_with_sync(sync);
+        let bob = hub.guests[0].player;
+        settle_test_body(&mut slab, bob);
+        hub.guests.update(0, |g| g.sent_chunks.insert((0, 0)));
+        let (tx, ann_rx) = std::sync::mpsc::channel();
+        let ann_key = slab.alloc_at([2.5, 64.0, 0.5]);
+        settle_test_body(&mut slab, ann_key);
+        let mut ann = Guest::new(
+            ann_key,
+            crate::lan::Joined {
+                conn: 2,
+                uuid: 2,
+                name: "Ann".into(),
+                properties: Vec::new(),
+                info: sunrise_protocol::packets::configuration::ClientInformation::new(8),
+                brand: "vanilla".into(),
+                sender: crate::lan::PlayerSender::new(tx, std::sync::Arc::default()),
+                latency: std::sync::Arc::default(),
+                address: "127.0.0.1:25566".parse().unwrap(),
+                expected: false,
+            },
+            2,
+            [2.5, 64.0, 0.5],
+            8,
+        );
+        ann.placed = true;
+        ann.dimension = "minecraft:overworld".into();
+        ann.sent_chunks.insert((0, 0));
+        hub.guests.push(ann, &mut slab);
+
+        let level = overworld(&hub);
+        let (_lives, mut store) = new_test_store();
+        run_track_pass(&mut hub, &mut store, &[], &mut slab);
+        let _ = drain_wire_bytes(&bob_rx);
+        let _ = drain_wire_bytes(&ann_rx);
+        let _ = hub.take_track_acks(level);
+
+        {
+            let mut parts = parts_of(&hub, &mut slab, 0);
+            let motion = parts.body.motion_mut().unwrap();
+            motion.velocity = Vec3::new(0.25, 0.5, 0.0);
+            motion.request_sync(SyncBits::VELOCITY);
+        }
+        // Store-backed level must ignore track_level_entities and leave sync bits untouched.
+        hub.track_level_entities(level, &[], None, &mut slab);
+        assert_eq!(
+            view_of(&hub, &slab, 0).body.motion().unwrap().sync_bits(),
+            SyncBits::VELOCITY
+        );
+
+        run_track_pass(&mut hub, &mut store, &[], &mut slab);
+        assert_eq!(
+            view_of(&hub, &slab, 0).body.motion().unwrap().sync_bits(),
+            SyncBits::EMPTY
+        );
+        let self_motions: Vec<_> = queued_play_packets(&bob_rx)
+            .filter(|p| matches!(p, C::SetEntityMotion(m) if m.id == 1))
+            .collect();
+        let tracker_motions: Vec<_> = queued_play_packets(&ann_rx)
+            .filter(|p| matches!(p, C::SetEntityMotion(m) if m.id == 1))
+            .collect();
+        assert_eq!(self_motions.len(), 1);
+        assert_eq!(tracker_motions.len(), 1);
+        let acks = hub.take_track_acks(level);
+        assert!(acks.iter().any(|ack| {
+            ack.id == 1 && ack.player_body.is_some() && ack.sync.contains(SyncBits::VELOCITY)
+        }));
+
+        {
+            let mut parts = parts_of(&hub, &mut slab, 0);
+            let motion = parts.body.motion_mut().unwrap();
+            motion.velocity = Vec3::new(0.0, 0.75, 0.0);
+            motion.request_sync(SyncBits::NEEDS);
+        }
+        run_track_pass(&mut hub, &mut store, &[], &mut slab);
+        assert_eq!(
+            view_of(&hub, &slab, 0).body.motion().unwrap().sync_bits(),
+            SyncBits::EMPTY
+        );
+        assert!(
+            !queued_play_packets(&bob_rx).any(|p| matches!(p, C::SetEntityMotion(m) if m.id == 1))
+        );
+        assert!(
+            queued_play_packets(&ann_rx).any(|p| matches!(p, C::SetEntityMotion(m) if m.id == 1))
+        );
     }
 }

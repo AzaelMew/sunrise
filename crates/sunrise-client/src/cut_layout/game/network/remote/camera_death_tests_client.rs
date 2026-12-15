@@ -83,11 +83,16 @@ pub(in crate::game) fn run_a_spectated_dying_living_entity_squeezes_the_fov_26_3
                 )
                 .unwrap();
                 work.set_health(health);
+                let base = *game.client.replica_store.base(key).unwrap();
                 let mut edit = game.client.replica_store.edit();
                 let mut synced = edit
                     .synced(sunrise_sim::store::occupant::ClientOccupant(key))
                     .unwrap();
-                work.write_back(lp.common.lv.bodies.mobs.get(key).unwrap(), &mut synced);
+                work.write_back(
+                    lp.common.lv.bodies.mobs.get(key).unwrap(),
+                    &base,
+                    &mut synced,
+                );
             }
             game.client.view = Default::default();
             for _ in 0..8 {

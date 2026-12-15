@@ -521,7 +521,7 @@ pub(crate) mod tests {
                     for id in ids {
                         assert!(game.mob_object(lp, id).is_none());
                         assert!(entity_uuid_of(&lp.common.lv.store, id).is_none());
-                        assert!(!lp.common.lv.persist.raw.contains_key(&id));
+                        assert!(game.common.persist_raw(&lp.common, id).is_none());
                     }
                     game.set_root_dim(lp, Dim::Nether).unwrap();
                     assert_eq!(state.get(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, Holder::Entity(leaf), Clone::clone), Ok(77));

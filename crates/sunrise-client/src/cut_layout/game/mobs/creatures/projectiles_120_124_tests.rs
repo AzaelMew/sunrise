@@ -1261,7 +1261,7 @@ pub(crate) fn summon_rocket_seeded(
 }
 
 pub(crate) fn check_review_entity(
-    _game: &sunrise_gameplay::game::ServerGame<'_>,
+    game: &sunrise_gameplay::game::ServerGame<'_>,
     lp: &sunrise_gameplay::game::server_side::ServerTurn,
     label: &str,
     tick: usize,
@@ -1301,7 +1301,7 @@ pub(crate) fn check_review_entity(
     };
     match tracked {
         ReviewTracked::Mob(id) => {
-            let live = live_mob(lp, id).filter(|r| !r.mob.removed);
+            let live = live_mob(lp, id).filter(|r| !r.base.is_removed());
             let present = live.is_some();
             let alive = live.is_some_and(|r| r.synced.alive());
             if present != exp.present || alive != exp.alive {
@@ -1322,10 +1322,10 @@ pub(crate) fn check_review_entity(
                     ));
                     return false;
                 }
-                if m.fire_ticks != exp.fire_ticks {
+                if base.fire_ticks != exp.fire_ticks {
                     failures.push(format!(
                         "{label} t={tick} {key}: fire_ticks expected {} got {}",
-                        exp.fire_ticks, m.fire_ticks
+                        exp.fire_ticks, base.fire_ticks
                     ));
                     return false;
                 }
@@ -1406,11 +1406,8 @@ pub(crate) fn check_review_entity(
                     return false;
                 }
                 let frozen = sunrise_sim::save::number(
-                    lp.common
-                        .lv
-                        .persist
-                        .raw
-                        .get(&id)
+                    game.common
+                        .persist_raw(&lp.common, id)
                         .and_then(|t| t.get("TicksFrozen")),
                 )
                 .unwrap_or(0) as i32;

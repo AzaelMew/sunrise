@@ -559,13 +559,13 @@ fn passive_player_uuid(
 }
 
 fn passive_uuid(
-    _game: &ServerGame<'_>,
+    game: &ServerGame<'_>,
     lp: &crate::game::server_side::ServerTurn,
     id: u32,
     live: Option<[i32; 4]>,
 ) -> Option<u128> {
     let words = live.or_else(|| {
-        let Tag::IntArray(words) = lp.common.lv.persist.raw.get(&id)?.get("UUID")? else {
+        let Tag::IntArray(words) = game.common.persist_raw(&lp.common, id)?.get("UUID")? else {
             return None;
         };
         words.as_slice().try_into().ok()
@@ -574,11 +574,11 @@ fn passive_uuid(
 }
 
 fn passive_saved_invulnerable_time(
-    _game: &ServerGame<'_>,
+    game: &ServerGame<'_>,
     lp: &crate::game::server_side::ServerTurn,
     id: u32,
 ) -> i32 {
-    match lp.common.lv.persist.raw.get(&id) {
+    match game.common.persist_raw(&lp.common, id) {
         Some(Tag::Compound(map)) => match map.get_str("invulnerable_time") {
             Some(Tag::Int(ticks)) => *ticks,
             _ => 0,
@@ -681,7 +681,6 @@ pub(in crate::game) fn thrown_potion_type(item: &str) -> &'static str {
 struct Walk<'a, 'g> {
     game: &'a ServerGame<'g>,
     lp: &'a crate::game::server_side::ServerTurn,
-    removals: &'a [Target],
     in_ticking: &'a dyn Fn(Vec3) -> bool,
 }
 
@@ -743,7 +742,13 @@ impl Walk<'_, '_> {
                 continue;
             };
             let id = base.id.get();
-            if target.is_some_and(|target| self.removals.contains(&target(id))) {
+            if target.is_some_and(|target| {
+                sunrise_gameplay_common::game::resident_memory::is_removal_pending(
+                    store,
+                    &self.lp.common.lv.persist,
+                    &target(id),
+                )
+            }) {
                 continue;
             }
             let mut member = build(self, id, base, e);
@@ -773,7 +778,6 @@ fn collect_members(
     let walk = Walk {
         game,
         lp,
-        removals: &lp.common.lv.persist.removals,
         in_ticking: &in_ticking,
     };
     let mut members = Vec::new();
@@ -856,11 +860,11 @@ fn collect_members(
             sunrise_sim::mobs::mob_synced_ref(&w.lp.common.lv.store, base.key()).expect(NO_RECORD);
         Member {
             motion: Some(base.velocity),
-            rot: Some([e.yaw, e.head_pitch]),
+            rot: Some([base.yaw, base.pitch]),
             ground: Some(e.ground.on_ground),
-            tick_count: Some(e.age as i32),
-            fall_distance: Some(e.fall_distance),
-            fire: Some(e.fire_ticks),
+            tick_count: Some(base.tick_count as i32),
+            fall_distance: Some(base.fall_distance),
+            fire: Some(base.fire_ticks),
             air: Some(synced.air()),
             invulnerable_time: Some(e.invulnerable_time),
             no_gravity: Some(synced.no_gravity()),

@@ -85,9 +85,10 @@ pub fn pose_id(m: &Mob) -> u8 {
     }
 }
 /// `Entity.onSyncedDataUpdated(DATA_POSE)` on a client.
-pub(super) fn set_pose_id(m: &mut Mob, id: u8) {
+pub(super) fn set_pose_id(m: &mut Mob, base: &EntityBase, id: u8) {
     set_pose(
         m,
+        base,
         match id {
             11 => Pose::Roaring,
             12 => Pose::Sniffing,
@@ -106,12 +107,12 @@ pub fn digging_or_emerging(m: &Mob) -> bool {
     matches!(pose(m), Pose::Digging | Pose::Emerging)
 }
 /// `Entity.setPose`, with `onSyncedDataUpdated` starting the keyframes.
-pub(super) fn set_pose(m: &mut Mob, new: Pose) {
+pub(super) fn set_pose(m: &mut Mob, base: &EntityBase, new: Pose) {
     if pose(m) == new {
         return;
     }
     m.extra.counter = new.code();
-    let age = m.age as f32;
+    let age = base.tick_count as f32;
     match new {
         Pose::Emerging => m.anim.states[EMERGE].start(age),
         Pose::Digging => m.anim.states[DIGGING].start(age),
@@ -482,7 +483,7 @@ pub fn finalize(
         .dig_cooldown
         .set_ttl((), DIGGING_COOLDOWN);
     if triggered {
-        set_pose(m, Pose::Emerging);
+        set_pose(m, base, Pose::Emerging);
         warden_brain::mem(m)
             .is_emerging
             .set_ttl((), EMERGE_DURATION);
@@ -532,8 +533,8 @@ pub fn heard_by(ctx: Context, teams: TeamsView<'_>, warden: u32) -> Context {
 
 /// The mob part of `Warden.canTargetEntity` that a `GameEvent.Context`'s
 /// `targetable` flag carries: alive, not a warden, not invulnerable.
-pub fn can_be_targeted(m: &Mob, synced: MobSyncedRef<'_>) -> bool {
-    synced.alive() && m.species() != Species::Warden && !m.is_invulnerable()
+pub fn can_be_targeted(m: &Mob, base: &EntityBase, synced: MobSyncedRef<'_>) -> bool {
+    synced.alive() && m.species() != Species::Warden && !m.is_invulnerable(base)
 }
 
 /// `Warden.canTargetEntity`: living, neither creative nor spectator, not a
@@ -712,7 +713,7 @@ pub(super) fn do_hurt_target(
     events: &mut Vec<MobEvent>,
 ) {
     m.anim.states[ROAR].stop();
-    m.anim.states[ATTACK].start(m.age as f32);
+    m.anim.states[ATTACK].start(base.tick_count as f32);
     events.push(MobEvent::EntityEvent {
         mob: base.id.get(),
         event: 4,
@@ -801,7 +802,7 @@ pub fn listen(
         return true;
     }
     if !sculk::valid_vibration(tags, listens, event, ctx)
-        || !can_receive_vibration(m, synced, i64::from(m.age), ctx)
+        || !can_receive_vibration(m, synced, i64::from(base.tick_count), ctx)
         || occluded(pos, eye)
     {
         return false;
@@ -852,7 +853,7 @@ pub fn hear_mob_events(
         let who = mobs.key_of(source).and_then(|key| mobs.row(key)).map(|r| {
             (
                 r.mob.species() == Species::Warden,
-                can_be_targeted(r.mob, r.synced),
+                can_be_targeted(r.mob, r.base, r.synced),
             )
         });
         let name = &w.facts.get(state).name;
@@ -1041,13 +1042,13 @@ pub fn server_ai_step(
     }
     handle_hurt(m, base, synced.read(), w, events);
     warden_brain::tick(m, base, synced, w, level, events);
-    if (i64::from(m.age) + i64::from(base.id.get())) % 120 == 0 {
+    if (i64::from(base.tick_count) + i64::from(base.id.get())) % 120 == 0 {
         events.push(MobEvent::Darkness {
             at: at(base),
             radius: DARKNESS_RADIUS,
         });
     }
-    if m.age.is_multiple_of(20)
+    if base.tick_count.is_multiple_of(20)
         && let Some(st) = m.extra.warden.as_mut()
     {
         st.anger.tick(
@@ -1157,12 +1158,12 @@ pub fn ai_step(
     synced: MobSyncedRef<'_>,
     events: &mut Vec<MobEvent>,
 ) {
-    heartbeat(m, synced);
+    heartbeat(m, base, synced);
     animate(m, base, events);
 }
 /// The heart's beat on its clock, from the client's anger level: whether
 /// this tick has one (its sound is the caller's).
-fn heartbeat(m: &mut Mob, synced: MobSyncedRef<'_>) -> bool {
+fn heartbeat(m: &mut Mob, base: &EntityBase, synced: MobSyncedRef<'_>) -> bool {
     if m.extra.warden.is_none() {
         return false;
     }
@@ -1170,7 +1171,7 @@ fn heartbeat(m: &mut Mob, synced: MobSyncedRef<'_>) -> bool {
         return false;
     };
     let delay = heart_beat_delay(client_anger);
-    let beat = i64::from(m.age) % i64::from(delay) == 0;
+    let beat = i64::from(base.tick_count) % i64::from(delay) == 0;
     if beat {
         m.anim.v[HEART] = 10.0;
     }
@@ -1188,7 +1189,7 @@ pub fn client_tick(
     events: &mut Vec<MobEvent>,
 ) {
     m.anim.vo = m.anim.v;
-    if heartbeat(m, synced) && !synced.silent() {
+    if heartbeat(m, base, synced) && !synced.silent() {
         let pitch = m.voice_pitch();
         events.push(MobEvent::LocalSound(
             "entity.warden.heartbeat",
@@ -1206,9 +1207,10 @@ fn animate(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
             m.anim.v[slot] -= 1.0;
         }
     }
+    let age = base.tick_count as f32;
     let digging_clock = |m: &Mob, slot: usize| {
         m.anim.states[slot]
-            .millis(m.age as f32)
+            .millis(age)
             .is_some_and(|ms| (ms as f32) < 4500.0)
     };
     match pose(m) {
@@ -1235,13 +1237,13 @@ fn animate(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
         m.anim.states[DIGGING].stop();
     }
     if m.anim.states[ATTACK]
-        .millis(m.age as f32)
+        .millis(age)
         .is_some_and(|ms| ms > 1000)
     {
         m.anim.states[ATTACK].stop();
     }
     if m.anim.states[SONIC_BOOM]
-        .millis(m.age as f32)
+        .millis(age)
         .is_some_and(|ms| ms > 3500)
     {
         m.anim.states[SONIC_BOOM].stop();
@@ -1360,8 +1362,12 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &Animations) {
 }
 /// The emissive layers of `WardenRenderer`: the bioluminescent skin, the
 /// pulsating spots, the tendrils and the heart, as (model, texture, alpha).
-pub fn emissive_layers(m: &Mob, partial: f32) -> [(&'static str, &'static str, f32); 5] {
-    let age = m.age as f32 + partial;
+pub fn emissive_layers(
+    m: &Mob,
+    base: &EntityBase,
+    partial: f32,
+) -> [(&'static str, &'static str, f32); 5] {
+    let age = base.tick_count as f32 + partial;
     [
         (
             "warden#bioluminescent",
@@ -1760,17 +1766,17 @@ mod digging_tests {
     /// dropping it.
     #[test]
     fn an_emerging_warden_hands_its_digging_particles_back() {
-        let Some((mut m, base, synced)) = mob("minecraft:warden") else {
+        let Some((mut m, mut base, synced)) = mob("minecraft:warden") else {
             return;
         };
         let mut out = Vec::new();
         // The client moves the age on before it ticks (`tickCount++`), so a
         // warden's first client tick is never at age 0, a heartbeat tick.
-        m.age += 1;
+        base.tick_count += 1;
         client_tick(&mut m, &base, synced.read(), &mut out);
         assert!(out.is_empty(), "a standing warden digs nothing: {out:?}");
 
-        set_pose(&mut m, Pose::Emerging);
+        set_pose(&mut m, &base, Pose::Emerging);
         client_tick(&mut m, &base, synced.read(), &mut out);
         assert!(
             out.iter()
@@ -1779,7 +1785,7 @@ mod digging_tests {
         );
 
         // Past 4500 ms the animation has played out.
-        m.age += 20 * 5;
+        base.tick_count += 20 * 5;
         out.clear();
         client_tick(&mut m, &base, synced.read(), &mut out);
         assert!(

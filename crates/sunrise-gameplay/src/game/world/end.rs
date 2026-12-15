@@ -19,6 +19,7 @@ use sunrise_sim::projectiles::Projectile;
 use sunrise_sim::store::{
     base::{BaseFlags, RemovalReason, SHARED_FLAG_ON_FIRE},
     classes_generated::{EntityC, EyeOfEnderC},
+    entity_store::SyncBits,
     family::Family,
     key::EntityKey,
     occupant::ServerOccupant,
@@ -1302,7 +1303,7 @@ impl crate::game::ServerGame<'_> {
                 if let Some(p) = lp.common.lv.bodies.projectiles.get_mut(pearl) {
                     p.previous = at;
                     // A server tells its clients of the jump at once.
-                    p.needs_sync = true;
+                    p.request_sync(SyncBits::NEEDS);
                 }
                 // ThrownEnderpearl.teleport: placePortalTicket where it came out.
                 self.common.end.tickets.retain(|(c, _)| *c != key);

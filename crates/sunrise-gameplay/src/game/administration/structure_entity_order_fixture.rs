@@ -3,6 +3,7 @@ use sunrise_world::level::{TemplateSettings, flags};
 
 use crate::game::native_entity_refs::tests::{prepare_entity_ticking_neighborhood, with_game};
 use sunrise_core::position::ChunkPos;
+use sunrise_gameplay_common::game::commands_common::entity_key_of;
 use sunrise_world::worldgen::structure::{Mirror, Rotation};
 
 #[test]
@@ -106,7 +107,10 @@ pub(in crate::game) fn run_live_structure_section_order() {
             ids.sort_unstable();
             let placed: Vec<_> = ids
                 .iter()
-                .map(|id| label(&lp.common.lv.persist.raw[id]))
+                .map(|&id| {
+                    let key = entity_key_of(&lp.common.lv.store, id).unwrap();
+                    label(lp.common.lv.store.raw(key).unwrap())
+                })
                 .collect();
 
             let expected = ["positive_z", "resident", "reentered", "low", "positive_x"];

@@ -509,7 +509,7 @@ impl ServerGame<'_> {
             [base.yaw, base.pitch],
             uuid,
             owner,
-            lp.common.lv.persist.raw.get(&id),
+            lp.common.lv.store.raw(key),
         );
         if let sunrise_core::nbt::Tag::Compound(map) = &mut tag {
             if no_gravity {
@@ -621,7 +621,7 @@ impl ServerGame<'_> {
         lp: &crate::game::server_side::ServerTurn,
         id: u32,
     ) -> Option<(Who, Option<u32>)> {
-        let uuid = sunrise_sim::entity_nbt::tnt_owner(lp.common.lv.persist.raw.get(&id)?)?;
+        let uuid = sunrise_sim::entity_nbt::tnt_owner(self.common.persist_raw(&lp.common, id)?)?;
         let guest = self.server.lan.as_ref().and_then(|host| {
             let mut guests = host.hub.guests.iter();
             guests.find(|g| uuid_ints(g.uuid) == uuid).map(|g| g.conn)

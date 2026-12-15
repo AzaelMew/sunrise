@@ -11,6 +11,7 @@ fn trident() -> EntityState {
         kind: entity_types::TRIDENT,
         position: [0.5, 65.5, 0.5],
         velocity: [0.25, 0.0, 0.0],
+        pairing_meta: Some(PairingSnapshot::default()),
         ..EntityState::default()
     }
 }
@@ -56,7 +57,17 @@ fn late_pairing_does_not_duplicate_or_spend_the_next_arrow_update() {
         |_, _| Some(0),
     );
     assert_eq!(level.tick, 1);
-    assert_eq!(level.states.get(37).unwrap().seen, level.tick);
+    assert_eq!(
+        level
+            .standalone_order
+            .as_ref()
+            .unwrap()
+            .get(37)
+            .unwrap()
+            .aux
+            .seen,
+        level.tick
+    );
     assert!(viewers[0].tracker.is_tracking(37));
     assert_eq!(
         viewers[0]
@@ -78,15 +89,27 @@ fn late_pairing_does_not_duplicate_or_spend_the_next_arrow_update() {
     );
     assert!(viewers[0].out.is_empty());
     assert!(viewers[0].tracker.take_events().is_empty());
-    assert_eq!(level.states.get(37).unwrap().seen, level.tick);
+    assert_eq!(
+        level
+            .standalone_order
+            .as_ref()
+            .unwrap()
+            .get(37)
+            .unwrap()
+            .aux
+            .seen,
+        level.tick
+    );
     // It hits a block between its introduction and the next tracking pass.
     e.position[0] += 0.25;
     e.velocity = [0.0; 3];
-    e.dirty_meta.push(DataEntry {
+    let hit = DataEntry {
         index: 10,
         serializer: serializer::BOOLEAN,
         value: Value::Bool(true),
-    });
+    };
+    e.dirty_meta.push(hit.clone());
+    e.pairing_meta = Some(PairingSnapshot::new(vec![hit]));
     level.tick(
         std::slice::from_ref(&e),
         &riding,
@@ -95,7 +118,17 @@ fn late_pairing_does_not_duplicate_or_spend_the_next_arrow_update() {
         |_, _| Some(0),
     );
     assert_eq!(level.tick, 2);
-    assert_eq!(level.states.get(37).unwrap().seen, level.tick);
+    assert_eq!(
+        level
+            .standalone_order
+            .as_ref()
+            .unwrap()
+            .get(37)
+            .unwrap()
+            .aux
+            .seen,
+        level.tick
+    );
     assert!(
         !viewers[0]
             .out

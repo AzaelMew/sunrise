@@ -118,7 +118,7 @@ impl ClientGame<'_> {
                 if velocity.is_finite() {
                     player.velocity = velocity;
                 }
-                player.needs_sync = true;
+                player.request_sync(sunrise_sim::store::entity_store::SyncBits::NEEDS);
             }
         }
     }
@@ -237,10 +237,14 @@ impl ClientGame<'_> {
             NetworkPositionSource::Entity { id, y_offset } => {
                 let id = u32::try_from(*id).ok()?;
                 let key = self.client.replicas.key_by_wire_i32(id as i32)?;
-                if lp.common.lv.bodies.mobs.get(key).is_none_or(|m| m.removed) {
+                if !lp.common.lv.bodies.mobs.contains(key) {
                     return None;
                 }
-                let p = self.client.replica_store.view().base(key)?.position();
+                let base = self.client.replica_store.view().base(key)?;
+                if base.is_removed() {
+                    return None;
+                }
+                let p = base.position();
                 Some([p.x, p.y + f64::from(*y_offset), p.z])
             }
         }

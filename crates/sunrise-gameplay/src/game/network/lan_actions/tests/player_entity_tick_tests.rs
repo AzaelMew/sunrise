@@ -10,7 +10,7 @@ use sunrise_sim::{
     lan::{PlayerBodies as _, menu::Slots},
     mobs::{Mob, MobSyncedWork},
     store::{
-        base::{DEFAULT_MAX_AIR, EntityBase},
+        base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
         cold::ColdBase,
         occupant::ServerOccupant,
     },
@@ -225,18 +225,18 @@ fn a_player_riding_a_pig_is_told_its_own_tick_as_the_pig_is() {
                 crate::game::native_guest_turn_tests::admit_fixture_guests(game, lp, &[12]);
                 let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
                 let at = guest_position(game, 0);
-                let mut pig = Mob::new(kind, 0.0);
-                pig.ground.on_ground = true;
+                let pig = Mob::new(kind, 0.0);
                 let mut synced = MobSyncedWork::for_mob(&pig, Some(world_variants!(game)));
                 synced.set_no_ai(true);
                 synced.set_no_gravity(true);
-                let base = EntityBase::new(
+                let mut base = EntityBase::new(
                     mod_api::EntityId::new(90).unwrap(),
                     pig.kind.type_key,
                     [0, 0, 0, 90],
                     Vec3::new(at[0] + 1.0, at[1], at[2]),
                     DEFAULT_MAX_AIR,
                 );
+                base.flags.set(BaseFlags::ON_GROUND, true);
                 let pig_key =
                     game.admit_new_mob_with_synced(lp, base, ColdBase::new(), pig, &synced);
                 let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;

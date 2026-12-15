@@ -217,12 +217,13 @@ pub(crate) mod arrow_hit_sound_tests {
                     )
                     .unwrap();
                 if case.silent {
-                    lp.common.lv.persist.raw.insert(
+                    game.replace_persist_raw(
+                        lp,
                         arrow_id,
-                        sunrise_core::nbt::Tag::compound([(
+                        Some(sunrise_core::nbt::Tag::compound([(
                             "Silent",
                             sunrise_core::nbt::Tag::Byte(1),
-                        )]),
+                        )])),
                     );
                 }
                 let arrow = lp.common.lv.bodies.projectiles.get(key).unwrap().clone();

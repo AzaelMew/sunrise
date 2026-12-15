@@ -7,7 +7,7 @@ use sunrise_client::mobs::{Mob, MobEvent, Species, bee};
 use sunrise_core::geometry::trig::Mth;
 use sunrise_core::random::RandomSource;
 use sunrise_sim::mobs::MobSyncedRef;
-use sunrise_sim::store::base::EntityBase;
+use sunrise_sim::store::base::{BaseFlags, EntityBase};
 
 /// `Enderman.aiStep`, `Endermite.aiStep` and `Blaze.aiStep` on a client:
 /// two portal particles a tick around endermen and endermites; two large
@@ -80,12 +80,15 @@ fn dolphin_trail(
     synced: MobSyncedRef<'_>,
     out: &mut Vec<MobEvent>,
 ) {
-    if synced.no_ai() || !m.fluids.in_water || base.velocity.length_squared() <= 0.03 {
+    if synced.no_ai()
+        || !base.flags.contains(BaseFlags::IN_WATER)
+        || base.velocity.length_squared() <= 0.03
+    {
         return;
     }
     // Entity.getViewVector(0).
     let view = m.view_vector();
-    let yaw = m.yaw * (PI / 180.0);
+    let yaw = base.yaw * (PI / 180.0);
     let (c, s) = (f64::from(yaw.mcos() * 0.3), f64::from(yaw.msin() * 0.3));
     let back = f64::from(1.2 - m.random.next_float() * 0.7);
     let p = base.position();
@@ -116,13 +119,14 @@ pub fn client_particles(
         Species::Phantom => {
             // The wings flap every phantom in a different phase
             // (`getUniqueFlapTickOffset`).
-            let flap = ((base.id.get().wrapping_mul(3).wrapping_add(m.age)) as i32 as f32
+            let flap = ((base.id.get().wrapping_mul(3).wrapping_add(base.tick_count)) as i32
+                as f32
                 * 7.448451
                 * (PI / 180.0)
                 + PI)
                 .mcos();
             let width = m.width() * 1.48;
-            let yaw = m.yaw * (PI / 180.0);
+            let yaw = base.yaw * (PI / 180.0);
             let (c, s) = (yaw.mcos() * width, yaw.msin() * width);
             let h = (0.3 + flap * 0.45) * m.height() * 2.5;
             let p = base.position();
@@ -184,8 +188,7 @@ mod tests {
         let k = std::sync::Arc::make_mut(&mut kind);
         k.id = "minecraft:dolphin".into();
         k.species = Species::Dolphin;
-        let mut m = Mob::new(kind, 0.0);
-        m.fluids.in_water = true;
+        let m = Mob::new(kind, 0.0);
         let mut base = EntityBase::new(
             EntityId::new(1).unwrap(),
             m.kind.type_key,
@@ -194,6 +197,7 @@ mod tests {
             DEFAULT_MAX_AIR,
         );
         base.velocity = Vec3::new(0.0, 0.0, 0.2);
+        base.flags.set(BaseFlags::IN_WATER, true);
         let synced = MobSyncedWork::for_mob(&m, None);
         (m, base, synced)
     }
@@ -232,8 +236,8 @@ mod tests {
     /// No trail out of water, at a squared speed of 0.03 or less, or with NoAI.
     #[test]
     fn a_slow_dry_or_no_ai_dolphin_leaves_no_trail() {
-        let (mut m, base, synced) = dolphin();
-        m.fluids.in_water = false;
+        let (mut m, mut base, synced) = dolphin();
+        base.flags.set(BaseFlags::IN_WATER, false);
         assert!(trail(&mut m, &base, &synced).is_empty());
         let (mut m, mut base, synced) = dolphin();
         base.velocity = Vec3::new(0.0, 0.0, 0.17);

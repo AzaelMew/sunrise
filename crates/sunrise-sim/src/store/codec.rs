@@ -453,6 +453,42 @@ pub fn write_unknown_top_level(unknown: &[(String, Tag)], out: &mut Compound) {
     }
 }
 
+/// Borrowed view of preserved unknown NBT on an entity row: a complete raw image or filtered entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnknownNbtView<'a> {
+    Raw(&'a Tag),
+    Filtered(&'a [(String, Tag)]),
+}
+
+/// Emits genuine unknown top-level keys from a raw compound in original order, preserving non-UTF8 keys and skipping base and family-owned keys.
+pub fn write_unknown_from_raw(raw: &Tag, family_known_keys: &[&str], out: &mut Compound) {
+    let Tag::Compound(fields) = raw else {
+        return;
+    };
+    for (key, value) in fields.iter() {
+        if key.to_string().ok().is_some_and(|name| {
+            BASE_KNOWN_KEYS.contains(&name.as_str()) || family_known_keys.contains(&name.as_str())
+        }) {
+            continue;
+        }
+        if !out.contains_key(key) {
+            out.insert(key.clone(), clone_tag(value));
+        }
+    }
+}
+
+/// Emits preserved unknown top-level entries from either a raw image or filtered entries without overwriting keys already in `out`.
+pub fn write_unknown_overlay(
+    unknown: UnknownNbtView<'_>,
+    family_known_keys: &[&str],
+    out: &mut Compound,
+) {
+    match unknown {
+        UnknownNbtView::Raw(raw) => write_unknown_from_raw(raw, family_known_keys, out),
+        UnknownNbtView::Filtered(entries) => write_unknown_top_level(entries, out),
+    }
+}
+
 fn read_tag_list(tag: &Compound) -> Vec<JavaString> {
     match tag.get_str("Tags") {
         Some(Tag::List(items)) => items
@@ -490,12 +526,16 @@ pub fn write_tags(cold: &ColdBase, out: &mut Compound) {
 /// The base fields of a store body (`EntityBase` and its `ColdBase`) in `saveWithoutId` order with `Entity.load` clamps.
 pub struct EntityBaseCodec;
 
-impl BaseCodec for EntityBaseCodec {
-    type Body = (EntityBase, ColdBase);
-    type Error = ();
-
-    fn write_base(&self, body: &Self::Body, out: &mut Compound) {
-        let (base, cold) = body;
+impl EntityBaseCodec {
+    /// Writes `base`, `cold` tags, and the typed unknown-NBT overlay (`Raw` or `Filtered`) in `saveWithoutId` order.
+    pub fn write_base_with_unknown(
+        &self,
+        base: &EntityBase,
+        cold: &ColdBase,
+        unknown: UnknownNbtView<'_>,
+        family_known_keys: &[&str],
+        out: &mut Compound,
+    ) {
         let position = base.position();
         out.insert("Pos".into(), doubles(&[position.x, position.y, position.z]));
         let motion = base.velocity;
@@ -539,7 +579,23 @@ impl BaseCodec for EntityBaseCodec {
             out.insert("HasVisualFire".into(), flag(true));
         }
         write_tags(cold, out);
-        write_unknown_top_level(&cold.unknown_nbt, out);
+        write_unknown_overlay(unknown, family_known_keys, out);
+    }
+}
+
+impl BaseCodec for EntityBaseCodec {
+    type Body = (EntityBase, ColdBase);
+    type Error = ();
+
+    fn write_base(&self, body: &Self::Body, out: &mut Compound) {
+        let (base, cold) = body;
+        self.write_base_with_unknown(
+            base,
+            cold,
+            UnknownNbtView::Filtered(&cold.unknown_nbt),
+            &[],
+            out,
+        );
     }
 
     fn read_base(&self, tag: &Compound, body: &mut Self::Body) -> Result<(), ()> {
@@ -717,5 +773,99 @@ mod tests {
         let mut fresh = Compound::new();
         write_unknown_top_level(&unknown, &mut fresh);
         assert_eq!(fresh.get_str("mod:extra"), Some(&Tag::Int(2)));
+    }
+
+    #[test]
+    fn unknown_from_raw_preserves_non_utf8_order_and_skips_known_keys() {
+        let non_utf8 = JavaString(vec![0xD800, u16::from(b'k')]);
+        assert!(non_utf8.to_string().is_err());
+
+        let mut raw_fields = Compound::new();
+        raw_fields.insert("CustomName".into(), Tag::String("deleted".into()));
+        raw_fields.insert("Item".into(), Tag::Int(7));
+        raw_fields.insert("mod:existing".into(), Tag::Int(1));
+        raw_fields.insert("mod:BB".into(), Tag::Int(2));
+        raw_fields.insert("mod:Aa".into(), Tag::Int(3));
+        raw_fields.insert(non_utf8.clone(), Tag::Int(4));
+        raw_fields.insert("".into(), Tag::Int(5));
+        let raw = Tag::Compound(raw_fields);
+
+        let mut out = Compound::new();
+        out.insert("mod:existing".into(), Tag::Int(99));
+        write_unknown_overlay(UnknownNbtView::Raw(&raw), &["Item"], &mut out);
+
+        assert_eq!(out.get_str("CustomName"), None);
+        assert_eq!(out.get_str("Item"), None);
+        assert_eq!(out.get_str("mod:existing"), Some(&Tag::Int(99)));
+        assert_eq!(out.get(&non_utf8), Some(&Tag::Int(4)));
+        assert_eq!(out.get_str(""), Some(&Tag::Int(5)));
+        let bucket_order: Vec<&JavaString> = out
+            .keys()
+            .filter(|k| **k == JavaString::from("mod:BB") || **k == JavaString::from("mod:Aa"))
+            .collect();
+        assert_eq!(
+            bucket_order,
+            [&JavaString::from("mod:BB"), &JavaString::from("mod:Aa")]
+        );
+
+        let mut rev_fields = Compound::new();
+        rev_fields.insert("mod:Aa".into(), Tag::Int(1));
+        rev_fields.insert("mod:BB".into(), Tag::Int(2));
+        let mut rev_out = Compound::new();
+        write_unknown_from_raw(&Tag::Compound(rev_fields), &[], &mut rev_out);
+        let rev_keys: Vec<&JavaString> = rev_out.keys().collect();
+        assert_eq!(
+            rev_keys,
+            [&JavaString::from("mod:Aa"), &JavaString::from("mod:BB")]
+        );
+
+        let mut non_compound_out = Compound::new();
+        write_unknown_from_raw(&Tag::Int(123), &[], &mut non_compound_out);
+        write_unknown_overlay(UnknownNbtView::Raw(&Tag::End), &[], &mut non_compound_out);
+        assert!(non_compound_out.is_empty());
+    }
+
+    #[test]
+    fn write_base_with_unknown_uses_raw_view_without_serializing_wrapper() {
+        let base = EntityBase::new(
+            mod_api::EntityId::new(1).unwrap(),
+            mod_api::__private::entity_types::PIG,
+            [1, 2, 3, 4],
+            Vec3::ZERO,
+            crate::store::base::DEFAULT_MAX_AIR,
+        );
+        let non_utf8 = JavaString(vec![0xD800, u16::from(b'x')]);
+        let mut raw_fields = Compound::new();
+        raw_fields.insert("CustomName".into(), Tag::String("deleted".into()));
+        raw_fields.insert("Item".into(), Tag::Int(10));
+        raw_fields.insert("mod:extra".into(), Tag::Int(20));
+        raw_fields.insert(non_utf8.clone(), Tag::Int(30));
+
+        let mut cold = ColdBase::new();
+        cold.unknown_nbt
+            .push((String::new(), Tag::Compound(raw_fields)));
+        let raw = &cold.unknown_nbt[0].1;
+
+        let mut out = Compound::new();
+        EntityBaseCodec.write_base_with_unknown(
+            &base,
+            &cold,
+            UnknownNbtView::Raw(raw),
+            &["Item"],
+            &mut out,
+        );
+        assert_eq!(out.get_str(""), None);
+        assert_eq!(out.get_str("CustomName"), None);
+        assert_eq!(out.get_str("Item"), None);
+        assert_eq!(out.get_str("mod:extra"), Some(&Tag::Int(20)));
+        assert_eq!(out.get(&non_utf8), Some(&Tag::Int(30)));
+
+        let mut filtered_cold = ColdBase::new();
+        filtered_cold
+            .unknown_nbt
+            .push(("mod:kept".to_owned(), Tag::Int(7)));
+        let mut filtered_out = Compound::new();
+        EntityBaseCodec.write_base(&(base, filtered_cold), &mut filtered_out);
+        assert_eq!(filtered_out.get_str("mod:kept"), Some(&Tag::Int(7)));
     }
 }

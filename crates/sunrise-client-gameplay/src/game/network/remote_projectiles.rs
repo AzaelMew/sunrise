@@ -18,7 +18,7 @@ use sunrise_world::registry::BlockStateId;
 #[cfg(feature = "client")]
 use super::remote_objects::{Placement, Slot};
 #[cfg(feature = "client")]
-use super::replicas::{ClientRetire, LivePose};
+use super::replicas::{ClientRetire, LivePose, ReplicaColumn, ReplicaId};
 #[cfg(feature = "client")]
 use mod_api::{__private::entity_types as vt, EntityId};
 #[cfg(feature = "client")]
@@ -331,14 +331,14 @@ impl crate::game::ClientGame<'_> {
         let key = self.projectile_key(target)?;
         let m = lp.common.lv.bodies.mobs.get(key)?;
         let synced = sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key)?;
-        let (at, velocity) = {
+        let (at, velocity, yaw, pitch) = {
             let base = self.client.replica_store.view().base(key)?;
-            (base.position(), base.velocity)
+            (base.position(), base.velocity, base.yaw, base.pitch)
         };
         if !synced.fall_flying() {
             return Some((at, velocity));
         }
-        let look = sunrise_world::view_direction::view_vector(m.head_pitch, m.yaw);
+        let look = sunrise_world::view_direction::view_vector(pitch, yaw);
         let boosted = Vec3::new(
             velocity.x + look.x * 0.1 + (look.x * 1.5 - velocity.x) * 0.5,
             velocity.y + look.y * 0.1 + (look.y * 1.5 - velocity.y) * 0.5,
@@ -1465,6 +1465,20 @@ impl crate::game::ClientGame<'_> {
                 .add(&smoke, [p.x, p.y + 0.5, p.z], [0.0; 3]);
         }
     }
+    fn finish_projectile_placement(
+        &mut self,
+        replica: ReplicaId,
+        key: EntityKey,
+        col: ReplicaColumn,
+    ) -> bool {
+        match self.client.replicas.finish_placement_for(replica, key, col) {
+            Ok(()) => true,
+            Err(err) => {
+                log::warn!("Sunrise: remote projectile placement failed for {col:?}: {err}");
+                false
+            }
+        }
+    }
     /// `recreateFromPacket` for these types on `slot`'s replica; `NotFamily` when `kind` isn't one of them.
     pub(in crate::game::client_side) fn place_remote_projectile(
         &mut self,
@@ -1483,7 +1497,7 @@ impl crate::game::ClientGame<'_> {
         let (yaw, pitch) = rotation;
         match kind {
             "minecraft:evoker_fangs" => {
-                let key = self.slot_replica(
+                let Some((replica, key)) = self.slot_replica(
                     lp,
                     slot,
                     id,
@@ -1491,8 +1505,18 @@ impl crate::game::ClientGame<'_> {
                     at,
                     [yaw, 0.0],
                     fangs_bounds(at),
-                );
+                ) else {
+                    return Placement::Refused;
+                };
                 lp.common.lv.bodies.fangs.insert(key, Fangs::new(0, 0));
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Fangs),
+                ) {
+                    lp.common.lv.bodies.fangs.remove(key);
+                    return Placement::Refused;
+                }
             }
             "minecraft:tnt" => {
                 let tnt = sunrise_gameplay_common::game::tnt_common::PrimedTnt {
@@ -1513,10 +1537,18 @@ impl crate::game::ClientGame<'_> {
                     used_portal: false,
                     block_state: None,
                 };
-                let key =
-                    self.slot_replica(lp, slot, id, vt::TNT, at, [yaw, pitch], tnt.bounds_at(at));
-                self.set_replica_velocity(key, velocity);
+                let Some((replica, key)) =
+                    self.slot_replica(lp, slot, id, vt::TNT, at, [yaw, pitch], tnt.bounds_at(at))
+                else {
+                    return Placement::Refused;
+                };
                 lp.common.lv.bodies.tnts.insert(key, tnt);
+                if !self.finish_projectile_placement(replica, key, ReplicaColumn::Body(Family::Tnt))
+                {
+                    lp.common.lv.bodies.tnts.remove(key);
+                    return Placement::Refused;
+                }
+                self.set_replica_velocity(key, velocity);
             }
             // FallingBlockEntity.recreateFromPacket: the block state is the data.
             "minecraft:falling_block" => {
@@ -1535,21 +1567,33 @@ impl crate::game::ClientGame<'_> {
                     fall_distance: 0.0,
                     ground: Default::default(),
                     fire_ticks: 0,
-                    sync_velocity: false,
+                    sync_delta: Default::default(),
                     stuck: Vec3::ZERO,
                     damage: Default::default(),
                     saved: None,
                 };
                 let bounds = sunrise_sim::falling_block::bounds(at);
-                let key = self.slot_replica(lp, slot, id, vt::FALLING_BLOCK, at, [0.0; 2], bounds);
-                self.set_replica_velocity(key, velocity);
+                let Some((replica, key)) =
+                    self.slot_replica(lp, slot, id, vt::FALLING_BLOCK, at, [0.0; 2], bounds)
+                else {
+                    return Placement::Refused;
+                };
                 lp.common.lv.bodies.falling.insert(key, falling);
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Falling),
+                ) {
+                    lp.common.lv.bodies.falling.remove(key);
+                    return Placement::Refused;
+                }
+                self.set_replica_velocity(key, velocity);
             }
             "minecraft:trident" => {
                 let mut t = ThrownTrident::remote(at, yaw, pitch);
                 // Projectile.getAddEntityPacket: the owner's id is the data.
                 t.owner = data as u32;
-                let key = self.slot_replica(
+                let Some((replica, key)) = self.slot_replica(
                     lp,
                     slot,
                     id,
@@ -1557,32 +1601,77 @@ impl crate::game::ClientGame<'_> {
                     at,
                     [yaw, pitch],
                     trident_bounds(at),
-                );
-                self.set_replica_velocity(key, velocity);
+                ) else {
+                    return Placement::Refused;
+                };
                 lp.common.lv.bodies.tridents.insert(key, t);
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Trident),
+                ) {
+                    lp.common.lv.bodies.tridents.remove(key);
+                    return Placement::Refused;
+                }
+                self.set_replica_velocity(key, velocity);
             }
             "minecraft:firework_rocket" => {
                 let rocket = Rocket::remote(at);
                 let bounds = Rocket::bounds_at(at);
-                let key =
-                    self.slot_replica(lp, slot, id, vt::FIREWORK_ROCKET, at, [0.0; 2], bounds);
-                self.set_replica_velocity(key, velocity);
+                let Some((replica, key)) =
+                    self.slot_replica(lp, slot, id, vt::FIREWORK_ROCKET, at, [0.0; 2], bounds)
+                else {
+                    return Placement::Refused;
+                };
                 lp.common.lv.bodies.rockets.insert(key, rocket);
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Rocket),
+                ) {
+                    lp.common.lv.bodies.rockets.remove(key);
+                    return Placement::Refused;
+                }
+                self.set_replica_velocity(key, velocity);
             }
-            "minecraft:area_effect_cloud" => self.client.remote_clouds.push(RemoteCloud {
-                id,
-                at: position,
-                radius: 3.0,
-                waiting: false,
-                particle: default_cloud_particle(),
-                random: sunrise_level::random_source::entity(),
-            }),
+            "minecraft:area_effect_cloud" => {
+                let uuid = sunrise_sim::lan::playerdata::uuid_ints(packet.uuid);
+                let Some((replica, key)) = self.constructing_slot_replica(
+                    lp,
+                    slot,
+                    id,
+                    uuid,
+                    vt::AREA_EFFECT_CLOUD,
+                    at,
+                    [yaw, pitch],
+                ) else {
+                    return Placement::Refused;
+                };
+                self.client.remote_clouds.push(RemoteCloud {
+                    id,
+                    at: position,
+                    radius: 3.0,
+                    waiting: false,
+                    particle: default_cloud_particle(),
+                    random: sunrise_level::random_source::entity(),
+                });
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Cloud),
+                ) {
+                    self.client.remote_clouds.pop();
+                    return Placement::Refused;
+                }
+            }
             // EyeOfEnder's item stays the default ender eye until its DATA_ITEM_STACK arrives.
             "minecraft:eye_of_ender" => {
                 let bounds = crate::game::client_side::end_client::eye_bounds(at);
-                let key =
-                    self.slot_replica(lp, slot, id, vt::EYE_OF_ENDER, at, [yaw, pitch], bounds);
-                self.set_replica_velocity(key, velocity);
+                let Some((replica, key)) =
+                    self.slot_replica(lp, slot, id, vt::EYE_OF_ENDER, at, [yaw, pitch], bounds)
+                else {
+                    return Placement::Refused;
+                };
                 lp.common.lv.bodies.eyes.insert(
                     key,
                     EyeOfEnder {
@@ -1593,6 +1682,15 @@ impl crate::game::ClientGame<'_> {
                         item: ItemStack::new("minecraft:ender_eye", 1).into(),
                     },
                 );
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::EyeOfEnder),
+                ) {
+                    lp.common.lv.bodies.eyes.remove(key);
+                    return Placement::Refused;
+                }
+                self.set_replica_velocity(key, velocity);
             }
             // FishingHook.recreateFromPacket: the owner's id is the data.
             "minecraft:fishing_bobber" => {
@@ -1612,19 +1710,26 @@ impl crate::game::ClientGame<'_> {
                 let crystal =
                     sunrise_gameplay_common::game::dragon_common::Crystal::new(id, at, true, time);
                 let bounds = crystal.bounds();
-                let key = self.slot_replica(lp, slot, id, vt::END_CRYSTAL, at, [0.0; 2], bounds);
+                let Some((replica, key)) =
+                    self.slot_replica(lp, slot, id, vt::END_CRYSTAL, at, [0.0; 2], bounds)
+                else {
+                    return Placement::Refused;
+                };
                 lp.common.lv.bodies.crystals.insert(key, crystal);
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Crystal),
+                ) {
+                    lp.common.lv.bodies.crystals.remove(key);
+                    return Placement::Refused;
+                }
             }
             _ => {
                 let Some(k) = thrown_item_kind(kind).or_else(|| projectile_kind(kind)) else {
                     return Placement::NotFamily;
                 };
-                if k == ProjectileKind::LlamaSpit {
-                    self.client
-                        .particles
-                        .0
-                        .llama_spit_burst(position, [velocity.x, velocity.y, velocity.z]);
-                }
+                let is_llama_spit = k == ProjectileKind::LlamaSpit;
                 // Projectile.getAddEntityPacket: the owner's id is the data; an arrow's own scene keeps none.
                 let arrow = matches!(
                     k,
@@ -1648,10 +1753,27 @@ impl crate::game::ClientGame<'_> {
                     a.spawn_rot = Some((p.pitch, p.yaw));
                 }
                 let bounds = p.bounds_at(at);
-                let key =
-                    self.slot_replica(lp, slot, id, p.kind.type_key(), at, [yaw, pitch], bounds);
-                self.set_replica_velocity(key, velocity);
+                let Some((replica, key)) =
+                    self.slot_replica(lp, slot, id, p.kind.type_key(), at, [yaw, pitch], bounds)
+                else {
+                    return Placement::Refused;
+                };
                 lp.common.lv.bodies.projectiles.insert(key, p);
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Projectile),
+                ) {
+                    lp.common.lv.bodies.projectiles.remove(key);
+                    return Placement::Refused;
+                }
+                self.set_replica_velocity(key, velocity);
+                if is_llama_spit {
+                    self.client
+                        .particles
+                        .0
+                        .llama_spit_burst(position, [velocity.x, velocity.y, velocity.z]);
+                }
             }
         }
         Placement::Placed
@@ -2080,6 +2202,10 @@ mod firework_attach_high_bit_tests {
                     sunrise_gameplay_common::game::fireworks::Rocket::bounds_at(Vec3::ZERO),
                 );
                 lp.common.lv.bodies.rockets.insert(key, rocket);
+                game.client
+                    .replicas
+                    .finish_placement(key, ReplicaColumn::Body(Family::Rocket))
+                    .unwrap();
 
                 set_attachment(game, lp, 0);
                 assert_eq!(attached(game, lp), None, "0 clears the attachment");

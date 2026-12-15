@@ -389,6 +389,7 @@ impl crate::game::ClientGame<'_> {
     ) {
         use sunrise_level::particle_options::{ParticleOptions, ParticleType};
         use sunrise_sim::mobs::guardian;
+        use sunrise_sim::store::base::BaseFlags;
         let mut swimming = Vec::new();
         let mut beams = Vec::new();
         for (key, m) in lp.common.lv.bodies.mobs.iter() {
@@ -405,7 +406,7 @@ impl crate::game::ClientGame<'_> {
             }
             let p = base.position();
             let at = [p.x, p.y, p.z];
-            if m.extra.flag2 && m.fluids.in_water {
+            if m.extra.flag2 && base.flags.contains(BaseFlags::IN_WATER) {
                 let (width, height, _) = m.dims();
                 swimming.push((at, width, height, m.view_vector()));
             }

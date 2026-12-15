@@ -17,7 +17,7 @@ use sunrise_gameplay::game::server_side::{ServerAt, ServerTurn, entity_io::admit
 use sunrise_gameplay_common::game::GameGameExt1;
 use sunrise_level::chunk::Chunk;
 use sunrise_sim::store::{
-    base::{DEFAULT_MAX_AIR, EntityBase},
+    base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
     cold::ColdBase,
     entity_store::FamilyBody,
     key::EntityKey,
@@ -138,14 +138,14 @@ fn mob(
     let kind = game.res.mob_types().get(kind).unwrap().clone();
     let mut mob = Mob::new(kind, 0.0);
     mob.persistent = true;
-    mob.ground.on_ground = true;
-    let base = EntityBase::new(
+    let mut base = EntityBase::new(
         EntityId::new(id).unwrap(),
         mob.kind.type_key,
         [0, 0, 0, id as i32],
         at,
         DEFAULT_MAX_AIR,
     );
+    base.flags.set(BaseFlags::ON_GROUND, true);
     let mut synced = MobSyncedWork::for_mob(&mob, None);
     synced.set_no_ai(true);
     synced.set_health(health);
@@ -304,7 +304,15 @@ fn kill(
                     game.tick_creature_entities(lp).unwrap();
                 }
                 assert!(game.entity(lp, 41).is_none());
-                assert!(!game.server.last_hurt_by_player.contains_key(&41));
+                assert!(
+                    sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                        &lp.common.lv.store,
+                        41,
+                    )
+                    .and_then(|k| lp.common.lv.bodies.living(k))
+                    .and_then(|c| c.credit)
+                    .is_none()
+                );
                 assert_eq!(mob_kills(game, lp), expected_kills);
             });
             })
@@ -397,7 +405,15 @@ fn a_player_hit_expires_on_a_living_mob_after_the_last_memory_tick() {
                         .map(|killer| killer.id()),
                     Some(EntityId::new(11).unwrap())
                 );
-                assert!(game.server.last_hurt_by_player.contains_key(&41));
+                assert!(
+                    sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                        &lp.common.lv.store,
+                        41,
+                    )
+                    .and_then(|k| lp.common.lv.bodies.living(k))
+                    .and_then(|c| c.credit)
+                    .is_some()
+                );
                 game.tick_creature_entities(lp).unwrap();
                 assert_eq!(
                     living.alive(&sunrise_gameplay::game::server_side::ServerAtRef {
@@ -413,7 +429,15 @@ fn a_player_hit_expires_on_a_living_mob_after_the_last_memory_tick() {
                     }),
                     None
                 );
-                assert!(!game.server.last_hurt_by_player.contains_key(&41));
+                assert!(
+                    sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                        &lp.common.lv.store,
+                        41,
+                    )
+                    .and_then(|k| lp.common.lv.bodies.living(k))
+                    .and_then(|c| c.credit)
+                    .is_none()
+                );
             });
         });
     });
@@ -827,8 +851,9 @@ fn a_mod_damage_type_names_the_death_message_and_is_what_living_damage_hears() {
             let health = first_mob_health(lp);
             assert!(health < 20.0, "{health}");
             let synced = lent_synced(lp, first_mob(lp).0);
+            let tick_count = lp.common.lv.store.base(first_mob(lp).0).unwrap().tick_count;
             let death = game
-                .mob_death_message(lp, &zombie, synced.read(), None)
+                .mob_death_message(lp, &zombie, synced.read(), tick_count, None)
                 .component();
             assert_eq!(death["translate"], "death.attack.fuelTank");
         });

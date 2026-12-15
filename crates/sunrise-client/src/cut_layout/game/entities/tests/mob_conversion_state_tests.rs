@@ -101,7 +101,8 @@ fn a_struck_pig_leaves_a_zombified_piglin_that_keeps_its_state() {
                 .bodies
                 .mobs
                 .iter()
-                .all(|(_, m)| m.species() != Species::Pig || m.removed),
+                .all(|(key, m)| m.species() != Species::Pig
+                    || lp.common.lv.store.base(key).is_none_or(|b| b.is_removed())),
             "the pig is gone"
         );
         let (zombified_key, zombified) = lp
@@ -283,7 +284,7 @@ fn a_zombifying_piglin_leaves_a_nauseous_zombified_piglin() {
             .expect("the piglin was summoned");
         let from = lp.common.lv.bodies.mobs.get(key).unwrap().clone();
         let from_base = Box::new(*lp.common.lv.store.base(key).unwrap());
-        let from_synced = Box::new(
+        let mut from_synced = Box::new(
             sunrise_sim::mobs::MobSyncedWork::lend(
                 lp.common.lv.store.base(key).unwrap(),
                 lp.common.lv.store.cold(key).unwrap(),
@@ -291,7 +292,7 @@ fn a_zombifying_piglin_leaves_a_nauseous_zombified_piglin() {
             )
             .unwrap(),
         );
-        lp.common.lv.bodies.mobs.get_mut(key).unwrap().removed = true;
+        from_synced.mark_removed(sunrise_sim::store::base::RemovalReason::Discarded);
         game.handle_mob_events(
             lp,
             vec![MobEvent::Convert {

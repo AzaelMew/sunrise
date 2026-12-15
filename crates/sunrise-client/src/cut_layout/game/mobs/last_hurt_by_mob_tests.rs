@@ -216,7 +216,7 @@ fn the_saved_hurt_by_mob_follows_the_live_record_only() {
             .last_hurt_by_ref = None;
         assert_eq!(fields(game, lp, echo), (None, None), "stale raw copy");
         // A live record of a resident mob: both keys, at 100 ticks still.
-        let age = lp.common.lv.bodies.mobs.get(victim).unwrap().age as i32;
+        let age = lp.common.lv.store.base(victim).unwrap().tick_count as i32;
         let ai = &mut lp.common.lv.bodies.mobs.get_mut(victim).unwrap().ai;
         ai.last_hurt_by = Some(Who::Mob(a));
         ai.last_hurt_by_time = age - 100;
@@ -357,7 +357,7 @@ fn a_saved_hurt_timestamp_uses_java_integer_wrapping() {
     let mut game = game(&mut resources);
     game.with_turn(|game, lp| {
         let echo = index(game, lp, ECHO);
-        let age = lp.common.lv.bodies.mobs.get(echo).unwrap().age as i32;
+        let age = lp.common.lv.store.base(echo).unwrap().tick_count as i32;
         lp.common
             .lv
             .bodies

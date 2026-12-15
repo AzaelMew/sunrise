@@ -323,8 +323,7 @@ fn rider_pick_rejects_shared_passengers_unless_their_part_allows_them() {
 
                     // Put the root vehicle's box around the camera. Inside hits are
                     // pickable without asking any part; remove the later passenger.
-                    let mob = lp.common.lv.bodies.mobs.iter().next().unwrap().0;
-                    lp.common.lv.bodies.mobs.get_mut(mob).unwrap().removed = true;
+                    game.remove_entity(lp, 31);
                     let boat = game.client.replicas.key_by_wire_i32(32).unwrap();
                     let mut edit = game.client.replica_store.edit();
                     let _ = edit.set_position(

@@ -199,7 +199,8 @@ fn breeding_announces_the_orb_before_the_lower_id_child() {
                         Vec3::ZERO,
                     ));
                 let feeder = sunrise_sim::lan::playerdata::uuid_ints(game.native_acting_id(lp));
-                game.server.love_cause.insert(fox_base + 1, None);
+                let fox_key = entity_key(lp, fox_base + 1).unwrap();
+                lp.common.lv.bodies.ensure_living_mut(fox_key).love = Some(None);
                 let fox_child = game.breed(
                     lp,
                     fox_base + 1,

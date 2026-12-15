@@ -394,7 +394,6 @@ pub(crate) mod tests {
                                 mob.ai.mov.set_wanted(1.5, 64.125, 1.5, 0.6);
                             }
                         }
-                        mob.fall_distance = 6.0;
                         let mut base = EntityBase::new(
                             EntityId::new(LANDING).unwrap(),
                             mob.kind.type_key,
@@ -403,6 +402,7 @@ pub(crate) mod tests {
                             DEFAULT_MAX_AIR,
                         );
                         base.velocity.y = -0.5;
+                        base.fall_distance = 6.0;
                         let synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&mob, None);
                         let health = synced.health();
                         game.admit_new_mob_with_synced(lp, base, ColdBase::new(), mob, &synced);
@@ -896,7 +896,6 @@ pub(crate) mod tests {
                             let mut mob = sunrise_sim::mobs::Mob::new(kind, 0.0);
                             mob.ai.goals = Default::default();
                             mob.ai.targets = Default::default();
-                            mob.fall_distance = 6.0;
                             let mut base = EntityBase::new(
                                 EntityId::new(LANDING).unwrap(),
                                 mob.kind.type_key,
@@ -905,6 +904,7 @@ pub(crate) mod tests {
                                 DEFAULT_MAX_AIR,
                             );
                             base.velocity.y = -0.5;
+                            base.fall_distance = 6.0;
                             let synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&mob, None);
                             let initial_health = synced.health();
                             game.admit_new_mob_with_synced(lp, base, ColdBase::new(), mob, &synced);

@@ -1,5 +1,6 @@
 use super::billboard_axes;
 use crate::game::client_side::remote_objects::{Placement, Slot};
+use crate::game::client_side::replicas::ReplicaColumn;
 use mod_api::__private::entity_types as vt;
 use sunrise_client::{gizmos::Line, mesher::Vertex};
 use sunrise_core::geometry::{Vec3, trig};
@@ -9,7 +10,8 @@ use sunrise_gameplay_common::game::fishing_common::{
 use sunrise_protocol::entity_data::Value;
 use sunrise_sim::pose::Pose;
 use sunrise_sim::store::{
-    classes_generated::FishingHookC, key::EntityKey, occupant::ClientOccupant, owner::EntityOwner,
+    classes_generated::FishingHookC, family::Family, key::EntityKey, occupant::ClientOccupant,
+    owner::EntityOwner,
 };
 use sunrise_world::stepped_interpolation::PosRot;
 
@@ -421,10 +423,15 @@ impl crate::game::ClientGame<'_> {
         if !own && !self.is_loaded_player(owner) {
             return Placement::Refused;
         }
+        if let Slot::Added(replica, key) = slot
+            && !self.is_constructing_replica(replica, key)
+        {
+            return Placement::Refused;
+        }
         if own && let Some((_, old)) = self.own_hook_entry(lp) {
             self.retire_replica(lp, old as i32);
         }
-        let key = self.slot_replica_with_uuid(
+        let Some((replica, key)) = self.slot_replica_with_uuid(
             lp,
             slot,
             id,
@@ -433,13 +440,24 @@ impl crate::game::ClientGame<'_> {
             at,
             [0.0, 0.0],
             bounds(at),
-        );
-        self.set_hook_velocity(key, velocity);
+        ) else {
+            return Placement::Refused;
+        };
         let mut hook = Hook::remote(at);
         if own {
             hook.owner_ref = self.client_own_profile_uuid().map(EntityOwner::new);
         }
         lp.common.lv.bodies.hooks.insert(key, hook);
+        if let Err(err) = self.client.replicas.finish_placement_for(
+            replica,
+            key,
+            ReplicaColumn::Body(Family::Hook),
+        ) {
+            log::warn!("Sunrise: remote hook placement failed: {err}");
+            lp.common.lv.bodies.hooks.remove(key);
+            return Placement::Refused;
+        }
+        self.set_hook_velocity(key, velocity);
         if !own {
             self.client
                 .replicas

@@ -1632,7 +1632,7 @@ fn humanoid_arm_pose_mod_reads_mob_state_and_changes_the_model() {
             read.mob,
             read.base,
             read.synced,
-            &anim::state(read.mob, read.synced, None, false, 0.0),
+            &anim::state(read.mob, read.base, read.synced, None, false, 0.0),
             &mut poses,
             &HashMap::new(),
         );
@@ -1709,11 +1709,16 @@ fn humanoid_arm_pose_mod_reads_mob_state_and_changes_the_model() {
             .unwrap();
             work.set_main_hand_left(true);
             work.set_using_off_hand(true);
+            let base = *game.client.replica_store.view().base(keys[0]).unwrap();
             let mut edit = game.client.replica_store.edit();
             let mut synced = edit
                 .synced(sunrise_sim::store::occupant::ClientOccupant(keys[0]))
                 .unwrap();
-            work.write_back(lp.common.lv.bodies.mobs.get(keys[0]).unwrap(), &mut synced);
+            work.write_back(
+                lp.common.lv.bodies.mobs.get(keys[0]).unwrap(),
+                &base,
+                &mut synced,
+            );
             edit.commit();
             let baseline: Vec<_> = {
                 let models = game.client_res().client_mob_models();

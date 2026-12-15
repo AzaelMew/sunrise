@@ -160,7 +160,7 @@ fn h149_actual_registered_local_commands_preserve_exact_saved_positions() {
             assert_eq!(before.get("UUID"), Some(&Tag::IntArray(uuid.to_vec())));
             assert_eq!(before.get("Health"), Some(&Tag::Float(10f32.to_bits())));
             // Discard retained raw input: only actual modeled position may prove this.
-            lp.common.lv.persist.raw.remove(&id);
+            game.replace_persist_raw(lp, id, None);
             assert!(game.run_command(lp, "scoreboard players set #r h149 91"));
             assert!(game.run_command(lp, "scoreboard players set #s h149 17"));
             assert!(

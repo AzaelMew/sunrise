@@ -154,139 +154,184 @@ pub enum ServerClash {
     Uuid(ServerOccupant),
     /// The alias names a dragon row that is not present with that level and occupant.
     DragonAbsent,
+    /// The directory binding names a player body that is not registered in the shard store.
+    PlayerAbsent,
+    Routed {
+        id: EntityId,
+        level: LevelInstance,
+    },
+    DuplicateId(EntityId),
+    TooManyParts,
 }
 
-/// The server-wide wire-id lookup: one id space across levels, each id bound to its exact level instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RouteClash {
+    pub id: EntityId,
+    pub level: LevelInstance,
+}
+
+pub(super) struct RouteReservation<'a> {
+    dir: &'a mut ServerDirectory,
+    level: LevelInstance,
+    ids: Vec<EntityId>,
+    committed: bool,
+}
+
+impl RouteReservation<'_> {
+    fn insert_one(&mut self, id: EntityId) -> Result<(), RouteClash> {
+        if let Some(&held) = self.dir.routes.get(&id) {
+            return Err(RouteClash { id, level: held });
+        }
+        self.dir.routes.insert(id, self.level);
+        self.ids.push(id);
+        Ok(())
+    }
+
+    pub(super) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RouteReservation<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for &id in &self.ids {
+            self.dir.remove_route_exact(id, self.level);
+        }
+    }
+}
+
+/// The server-wide wire-id router: maps every live entity, player or dragon-part id to its exact level instance.
 #[derive(Clone, Debug, Default)]
 pub struct ServerDirectory {
-    by_id: FxHashMap<EntityId, DirectoryEntry>,
-    parts: FxHashMap<EntityId, PartAlias>,
-    by_uuid: FxHashMap<(LevelInstance, u128), ServerOccupant>,
+    routes: FxHashMap<EntityId, LevelInstance>, // LOOKUP
 }
 
 impl ServerDirectory {
-    pub fn entry(&self, id: EntityId) -> Option<DirectoryEntry> {
-        self.by_id.get(&id).copied()
+    pub fn route(&self, id: EntityId) -> Option<LevelInstance> {
+        self.routes.get(&id).copied()
     }
 
-    pub fn part(&self, id: EntityId) -> Option<PartAlias> {
-        self.parts.get(&id).copied()
-    }
-
-    /// What `id` names now, in whichever level holds it.
-    pub fn resolve(&self, id: EntityId) -> Option<ServerTarget> {
-        if let Some(&entry) = self.by_id.get(&id) {
-            return Some(ServerTarget::Entity(entry));
-        }
-        self.parts.get(&id).map(|&alias| ServerTarget::Part(alias))
-    }
-
-    /// What `id` names only while it is held by `level`: a closed or reopened instance misses.
-    pub fn resolve_in(&self, level: LevelInstance, id: EntityId) -> Option<ServerTarget> {
-        self.resolve(id).filter(|target| match target {
-            ServerTarget::Entity(entry) => entry.level == level,
-            ServerTarget::Part(alias) => alias.level == level,
-        })
-    }
-
-    pub fn by_uuid(&self, level: LevelInstance, uuid: u128) -> Option<ServerOccupant> {
-        self.by_uuid.get(&(level, uuid)).copied()
-    }
-
-    /// Entity rows only; part aliases are counted by `part_len`.
     pub fn len(&self) -> usize {
-        self.by_id.len()
-    }
-
-    pub fn part_len(&self) -> usize {
-        self.parts.len()
+        self.routes.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_id.is_empty() && self.parts.is_empty()
+        self.routes.is_empty()
     }
 
-    /// Inserts the id row and the level's UUID row or neither: a clash leaves the directory untouched.
-    pub fn insert(&mut self, level: LevelInstance, row: DirectoryRow) -> Result<(), ServerClash> {
-        if let Some(&held) = self.by_id.get(&row.id) {
-            return Err(ServerClash::Id(held));
-        }
-        if let Some(&held) = self.parts.get(&row.id) {
-            return Err(ServerClash::Part(held));
-        }
-        if let Some(&held) = self.by_uuid.get(&(level, row.uuid)) {
-            return Err(ServerClash::Uuid(held));
-        }
-        self.by_id.insert(
-            row.id,
-            DirectoryEntry {
-                level,
-                occupant: row.at,
-            },
-        );
-        self.by_uuid.insert((level, row.uuid), row.at);
-        Ok(())
-    }
-
-    /// Binds a part's wire id to a dragon row that must already be present under the same level and occupant.
-    pub fn insert_part(&mut self, part_id: EntityId, alias: PartAlias) -> Result<(), ServerClash> {
-        if let Some(&held) = self.by_id.get(&part_id) {
-            return Err(ServerClash::Id(held));
-        }
-        if let Some(&held) = self.parts.get(&part_id) {
-            return Err(ServerClash::Part(held));
-        }
-        let dragon = DirectoryEntry {
-            level: alias.level,
-            occupant: alias.dragon_occupant,
-        };
-        if self.by_id.get(&alias.dragon) != Some(&dragon) {
-            return Err(ServerClash::DragonAbsent);
-        }
-        self.parts.insert(part_id, alias);
-        Ok(())
-    }
-
-    /// Removes the rows only if all still name `level` and `row.at` and no part alias names the row.
-    pub fn remove_exact(&mut self, level: LevelInstance, row: DirectoryRow) -> bool {
-        let entry = DirectoryEntry {
-            level,
-            occupant: row.at,
-        };
-        let holds = self.by_id.get(&row.id) == Some(&entry)
-            && self.by_uuid.get(&(level, row.uuid)) == Some(&row.at)
-            && !self.parts.values().any(|alias| alias.dragon == row.id);
-        if holds {
-            self.by_id.remove(&row.id);
-            self.by_uuid.remove(&(level, row.uuid));
-        }
-        holds
-    }
-
-    /// Removes the alias only if `part_id` still names exactly `alias`.
-    pub fn remove_part_exact(&mut self, part_id: EntityId, alias: PartAlias) -> bool {
-        let holds = self.parts.get(&part_id) == Some(&alias);
-        if holds {
-            self.parts.remove(&part_id);
-        }
-        holds
-    }
-
-    /// Re-inserts a row a retirement removed; refuses when anything holds either key now.
-    pub fn restore(&mut self, level: LevelInstance, row: DirectoryRow) -> Result<(), ServerClash> {
-        self.insert(level, row)
-    }
-
-    /// Drops every row, alias and UUID of a closed level instance and returns how many ids went.
+    /// Drops every route of a closed level instance and returns how many ids went.
     pub fn retire_level(&mut self, level: LevelInstance) -> usize {
-        let before = self.by_id.len() + self.parts.len();
-        self.by_id.retain(|_, entry| entry.level != level);
-        self.parts.retain(|_, alias| alias.level != level);
-        self.by_uuid.retain(|&(held, _), _| held != level);
-        before - self.by_id.len() - self.parts.len()
+        let before = self.routes.len();
+        self.routes.retain(|_, held| *held != level);
+        before - self.routes.len()
     }
 
-    pub fn rows(&self) -> impl Iterator<Item = (EntityId, DirectoryEntry)> + '_ {
-        self.by_id.iter().map(|(&id, &entry)| (id, entry))
+    pub fn routes(&self) -> impl Iterator<Item = (EntityId, LevelInstance)> + '_ {
+        self.routes.iter().map(|(&id, &level)| (id, level))
+    }
+
+    pub(super) fn reserve_group(
+        &mut self,
+        level: LevelInstance,
+        id: EntityId,
+        parts: &[EntityId],
+    ) -> Result<RouteReservation<'_>, RouteClash> {
+        let mut reservation = RouteReservation {
+            dir: self,
+            level,
+            ids: Vec::with_capacity(1 + parts.len()),
+            committed: false,
+        };
+        reservation.insert_one(id)?;
+        for &part_id in parts {
+            reservation.insert_one(part_id)?;
+        }
+        Ok(reservation)
+    }
+
+    pub(super) fn insert_route(
+        &mut self,
+        id: EntityId,
+        level: LevelInstance,
+    ) -> Result<(), RouteClash> {
+        if let Some(&held) = self.routes.get(&id) {
+            return Err(RouteClash { id, level: held });
+        }
+        self.routes.insert(id, level);
+        Ok(())
+    }
+
+    pub(super) fn remove_route_exact(&mut self, id: EntityId, level: LevelInstance) -> bool {
+        if self.routes.get(&id) == Some(&level) {
+            self.routes.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eid(raw: u32) -> EntityId {
+        EntityId::new(raw).expect("nonzero test entity id")
+    }
+
+    fn lvl(raw: u64) -> LevelInstance {
+        LevelInstance::new(raw).expect("nonzero test level instance")
+    }
+
+    #[test]
+    fn route_reservation_releases_partial_inserts_on_clash_and_drop() {
+        let mut dir = ServerDirectory::default();
+        let a = lvl(1);
+        let b = lvl(2);
+        assert!(dir.is_empty());
+
+        dir.insert_route(eid(10), b).expect("route free");
+        assert_eq!(
+            dir.reserve_group(a, eid(1), &[eid(2), eid(10), eid(3)])
+                .err(),
+            Some(RouteClash {
+                id: eid(10),
+                level: b,
+            })
+        );
+        assert_eq!(dir.route(eid(1)), None);
+        assert_eq!(dir.route(eid(2)), None);
+        assert_eq!(dir.route(eid(10)), Some(b));
+
+        assert_eq!(
+            dir.reserve_group(a, eid(1), &[eid(2), eid(1)]).err(),
+            Some(RouteClash {
+                id: eid(1),
+                level: a,
+            })
+        );
+        assert_eq!(dir.route(eid(1)), None);
+        assert_eq!(dir.route(eid(2)), None);
+
+        {
+            let _guard = dir.reserve_group(a, eid(1), &[eid(2), eid(3)]).unwrap();
+        }
+        assert_eq!(dir.route(eid(1)), None);
+        assert_eq!(dir.route(eid(2)), None);
+        assert_eq!(dir.route(eid(3)), None);
+        assert_eq!(dir.len(), 1);
+
+        dir.reserve_group(a, eid(1), &[eid(2), eid(3)])
+            .unwrap()
+            .commit();
+        assert_eq!(dir.len(), 4);
+        assert!(!dir.remove_route_exact(eid(1), b));
+        assert!(dir.remove_route_exact(eid(1), a));
+        assert_eq!(dir.retire_level(a), 2);
+        assert_eq!(dir.len(), 1);
+        assert_eq!(dir.route(eid(10)), Some(b));
     }
 }

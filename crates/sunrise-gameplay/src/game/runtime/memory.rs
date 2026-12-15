@@ -148,7 +148,12 @@ impl ServerGame<'_> {
         ];
         let mut by_type: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // LOOKUP
         let mut level = |lv: &sunrise_gameplay_common::game::CommonLevel, loose: [usize; 5]| {
-            for (key, m) in lv.bodies.mobs.iter().filter(|(_, m)| !m.removed) {
+            for (key, m) in lv
+                .bodies
+                .mobs
+                .iter()
+                .filter(|(key, _)| lv.store.base(*key).is_some_and(|base| !base.is_removed()))
+            {
                 let custom_name =
                     mob_synced_ref(&lv.store, key).and_then(|synced| synced.custom_name());
                 let bytes = size_of::<sunrise_sim::mobs::Mob>()

@@ -56,7 +56,7 @@ impl Goal for ResetUniversalAnger {
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         self.timestamp = m.ai.last_hurt_by_time;
         // setLastHurtByMob(null) also stamps the time.
-        m.ai.forget_hurt_by(m.age as i32);
+        m.ai.forget_hurt_by(cx.base.tick_count as i32);
         m.set_ai_target(cx.base, cx.synced.read(), cx.w, None);
         m.extra.angry_at = None;
         // `TimeUtil.rangeOfSeconds(20, 39)`.
@@ -1036,7 +1036,7 @@ mod tests {
                         base,
                         synced,
                     } = &mut t;
-                    golem.age = 50;
+                    base.tick_count = 50;
                     golem.ai.target = Some(Who::Mob(2));
                     golem.extra.anger = 5;
                     golem.ai.last_hurt_by = Some(Who::Player);

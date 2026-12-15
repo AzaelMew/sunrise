@@ -115,12 +115,15 @@ fn redirect_to_another_guest_switches_view_and_tags_subsequent_events() {
                 );
                 let actor_synced = MobSyncedWork::for_mob(&actor, None);
                 let other_synced = MobSyncedWork::for_mob(&other, None);
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .mob_players
-                    .insert(9002, 12);
+                let other_key = game.admit_new_mob(
+                    lp,
+                    other_base,
+                    sunrise_sim::store::cold::ColdBase::new(),
+                    other.clone(),
+                );
+                let other_base = *lp.common.lv.store.base(other_key).unwrap();
+                lp.common.lv.bodies.ensure_living_mut(other_key).selected =
+                    game.server.lan.as_ref().unwrap().hub.conn_incarnation(12);
                 let at = sunrise_gameplay::game::server_side::ServerAtRef {
                     g: &*game,
                     lp: &*lp,

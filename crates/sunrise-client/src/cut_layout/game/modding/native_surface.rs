@@ -75,7 +75,7 @@ mod tests {
             lifespan: ItemEntity::LIFETIME,
             pickup_delay: 0,
             bob_offset: 0.0,
-            needs_sync: false,
+            sync_delta: sunrise_sim::store::entity_store::SyncBits::EMPTY,
             stuck: Vec3::ZERO,
             was_touching_water: false,
             no_gravity: false,

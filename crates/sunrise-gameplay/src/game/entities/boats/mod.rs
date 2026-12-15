@@ -16,6 +16,9 @@ use sunrise_gameplay_common::game::boats_common::{
     BUBBLE_DOWN_EVENT, BUBBLE_TIME, BUBBLE_UP_EVENT, Boat, WIDTH, reached_cells,
 };
 use sunrise_gameplay_common::game::powder_snow::extinguish_pitch;
+use sunrise_gameplay_common::game::resident_memory::{
+    is_destroying_vehicle, is_preparing_vehicle_removal, is_removal_pending,
+};
 use sunrise_gameplay_common::game::resident_state::LevelBodies;
 use sunrise_items::{blocks::Fluid, items::ItemStack};
 use sunrise_sim::entities::Movement;
@@ -1335,7 +1338,7 @@ impl crate::game::ServerGame<'_> {
         id: u32,
     ) -> bool {
         matches!(
-            lp.common.lv.persist.raw.get(&id),
+            self.common.persist_raw(&lp.common, id),
             Some(sunrise_core::nbt::Tag::Compound(map)) if map.contains_key(&"LootTable".into())
         )
     }
@@ -1369,13 +1372,9 @@ impl crate::game::ServerGame<'_> {
     ) -> Option<bool> {
         let id = lp.common.lv.store.base(key)?.id.get();
         let target = super::commands::Target::Boat(id);
-        if lp.common.lv.persist.destroying_vehicles.contains(&target)
-            || lp
-                .common
-                .lv
-                .persist
-                .preparing_vehicle_removals
-                .contains(&target)
+        let (store, persist) = (&lp.common.lv.store, &lp.common.lv.persist);
+        if is_destroying_vehicle(store, persist, &target)
+            || is_preparing_vehicle_removal(store, persist, &target)
         {
             return Some(true);
         }
@@ -1385,7 +1384,9 @@ impl crate::game::ServerGame<'_> {
             return None;
         }
         // A hook may have removed the boat.
-        if lp.common.lv.persist.removals.contains(&target) || boat_row(lp, key).is_none() {
+        if is_removal_pending(&lp.common.lv.store, &lp.common.lv.persist, &target)
+            || boat_row(lp, key).is_none()
+        {
             return Some(true);
         }
         self.journal_boat(lp, key);

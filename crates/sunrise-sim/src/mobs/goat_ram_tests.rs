@@ -35,7 +35,7 @@ struct Hurt {
 fn hit(victim: &mut TestMob, w: &MobWorld, amount: f32, source: Damage) -> Hurt {
     // `HurtByTargetGoal.canUse` refuses a hurt stamped at the goal's own
     // timestamp (0), and a hit records `age` as its time.
-    victim.age = 100;
+    victim.base.tick_count = 100;
     let before = victim.synced.health();
     let mut test_level = TestLevel::new(0);
     let mut level = test_level.level();

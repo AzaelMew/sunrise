@@ -150,7 +150,7 @@ mod tests {
 
     use sunrise_sim::mobs::{Mob, MobType};
     use sunrise_sim::store::{
-        base::{DEFAULT_MAX_AIR, EntityBase},
+        base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
         cold::ColdBase,
         key::EntityKey,
     };
@@ -201,6 +201,14 @@ mod tests {
     fn mob_of_mut(lp: &mut ServerTurn, id: u32) -> &mut Mob {
         let key = entity_key(lp, id).unwrap();
         lp.common.lv.bodies.mobs.get_mut(key).unwrap()
+    }
+
+    fn base_of(lp: &ServerTurn, id: u32) -> &EntityBase {
+        lp.common
+            .lv
+            .store
+            .base(entity_key(lp, id).unwrap())
+            .unwrap()
     }
 
     fn health_of(lp: &ServerTurn, id: u32) -> f32 {
@@ -331,10 +339,11 @@ mod tests {
                 );
                 let dead_key = entity_key(lp, 300001).unwrap();
                 let dead_synced = lend_synced(lp, dead_key);
+                let dead_tick = lp.common.lv.store.base(dead_key).unwrap().tick_count;
                 let dead = lp.common.lv.bodies.mobs.remove(dead_key).unwrap();
                 assert_eq!(dead_synced.health(), 0.0);
                 assert_eq!(
-                    game.mob_death_message(lp, &dead, dead_synced.read(), None)
+                    game.mob_death_message(lp, &dead, dead_synced.read(), dead_tick, None)
                         .component()["translate"],
                     "death.attack.testmod.matter_cannon"
                 );
@@ -505,10 +514,11 @@ mod tests {
                     );
                     let dead_key = entity_key(lp, 300001).unwrap();
                     let dead_synced = lend_synced(lp, dead_key);
+                    let dead_tick = lp.common.lv.store.base(dead_key).unwrap().tick_count;
                     let dead = lp.common.lv.bodies.mobs.remove(dead_key).unwrap();
                     assert_eq!(dead_synced.health(), 0.0);
                     assert_eq!(
-                        game.mob_death_message(lp, &dead, dead_synced.read(), None)
+                        game.mob_death_message(lp, &dead, dead_synced.read(), dead_tick, None)
                             .component()["translate"],
                         "death.attack.dragonBreath"
                     );
@@ -721,7 +731,7 @@ mod tests {
                 assert_eq!(game.entity_permanently_invulnerable(lp, mob), Some(false));
                 assert!(game.entity_set_invulnerable(lp, mob, true));
                 assert_eq!(game.entity_permanently_invulnerable(lp, mob), Some(true));
-                assert!(mob_of(lp, 12).invulnerable_flag);
+                assert!(base_of(lp, 12).flags.contains(BaseFlags::INVULNERABLE));
                 assert_eq!(game.entity_damage_cooldown_time(lp, mob), Some(0));
                 assert!(game.entity_set_damage_cooldown_time(lp, mob, 20));
                 assert_eq!(mob_of(lp, 12).invulnerable, 20);
@@ -735,7 +745,7 @@ mod tests {
                 assert!(!game.entity_set_invulnerable(lp, stale, false));
                 assert_eq!(game.entity_damage_cooldown_time(lp, stale), None);
                 assert!(!game.entity_set_damage_cooldown_time(lp, stale, 0));
-                assert!(mob_of(lp, 12).invulnerable_flag);
+                assert!(base_of(lp, 12).flags.contains(BaseFlags::INVULNERABLE));
             });
         });
     }
@@ -784,16 +794,19 @@ mod tests {
                 assert_eq!(game.entity_permanently_invulnerable(lp, stand), Some(false));
                 assert!(game.entity_set_invulnerable(lp, stand, true));
                 assert_eq!(game.entity_permanently_invulnerable(lp, stand), Some(true));
-                let raw = lp.common.lv.persist.raw.get(&14).cloned().unwrap();
-                assert!(sunrise_sim::entity_nbt::flag(&raw, "Invulnerable"));
+                let raw = game.entity_nbt(lp, stand).unwrap();
+                assert_eq!(
+                    raw.get_str("Invulnerable"),
+                    Some(&sunrise_core::nbt::Tag::Byte(1))
+                );
                 // The timer tag rides along the same compound.
                 assert!(game.entity_set_invulnerable_time(lp, stand, 12));
                 assert_eq!(game.entity_invulnerable_time(lp, stand), Some(12));
-                let raw = lp.common.lv.persist.raw.get(&14).cloned().unwrap();
-                assert!(matches!(
-                    raw.get("invulnerable_time"),
-                    Some(sunrise_core::nbt::Tag::Int(12))
-                ));
+                let raw = game.entity_nbt(lp, stand).unwrap();
+                assert_eq!(
+                    raw.get_str("invulnerable_time"),
+                    Some(&sunrise_core::nbt::Tag::Int(12))
+                );
             });
         });
     }
@@ -889,7 +902,8 @@ mod tests {
                     .unwrap()
                     .clone();
                 admit_mob(game, lp, 30, zombie, Vec3::new(0.5, 64.0, 0.5));
-                mob_of_mut(lp, 30).invulnerable_flag = true;
+                let zombie30 = game.entity(lp, 30).unwrap();
+                assert!(game.entity_set_invulnerable(lp, zombie30, true));
                 mob_of_mut(lp, 30).invulnerable_time = 9;
                 let zombie_key = entity_key(lp, 30).unwrap();
                 let tag = sunrise_sim::entity_nbt::mob_to_nbt(
@@ -901,10 +915,10 @@ mod tests {
                     |_| None,
                     &Default::default(),
                 );
-                let (_, back, _) =
+                let (back_base, back, _) =
                     sunrise_sim::entity_nbt::mob_from_nbt(&tag, game.res.mob_types(), 30, None)
                         .unwrap();
-                assert!(back.invulnerable_flag);
+                assert!(back_base.flags.contains(BaseFlags::INVULNERABLE));
                 assert_eq!(back.invulnerable_time, 9);
             });
         });

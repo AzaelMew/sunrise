@@ -525,14 +525,19 @@ impl crate::game::ServerGame<'_> {
                                     })
                                     .is_some();
                                 if ran
-                                    && let Some(host) = self.server.lan.as_mut()
-                                    && host
-                                        .hub
-                                        .guest(conn)
-                                        .is_some_and(|guest| guest.participates_online())
-                                    && Self::live_key(lp, hit.0).is_some()
+                                    && let Some(selected) = self
+                                        .server
+                                        .lan
+                                        .as_ref()
+                                        .filter(|host| {
+                                            host.hub
+                                                .guest(conn)
+                                                .is_some_and(|guest| guest.participates_online())
+                                        })
+                                        .and_then(|host| host.hub.conn_incarnation(conn))
+                                    && let Some(hit_key) = Self::live_key(lp, hit.0)
                                 {
-                                    host.mob_players.insert(hit.0, conn);
+                                    self.edit_living(lp, hit_key, |c| c.selected = Some(selected));
                                 }
                                 if !ran {
                                     self.rocket_hurt_mobs(lp, &hits, id, owner, at);
@@ -732,13 +737,13 @@ impl crate::game::ServerGame<'_> {
             // The hit's causing entity, lent to its listeners beside the victim.
             let causing = self.causer_id(lp, attacker);
             let decision = crate::game::entity_server::causer_decision!(lp; self, causing);
-            let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
             if let Some(key) = Self::live_key(lp, id)
                 && let Some(before) =
                     sunrise_sim::mobs::mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, key)
                         .map(|r| r.synced.health())
             {
                 let hit_dim = lp.common.lv.dim();
+                let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
                 let mut synced =
                     crate::game::server_side::creatures_server::borrowed_tick::lend_mob_synced(
                         &lp.common.lv.store,
@@ -988,8 +993,7 @@ impl crate::game::ServerGame<'_> {
             .common
             .lv
             .persist
-            .removals
-            .contains(&super::commands::Target::Rocket(id))
+            .contains_removal(&super::commands::Target::Rocket(id))
             || lp
                 .common
                 .lv

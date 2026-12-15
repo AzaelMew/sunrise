@@ -110,7 +110,7 @@ impl crate::game::ServerGame<'_> {
         kind: EntityTypeKey,
         uuid: [i32; 4],
         random: Option<EntityRandom>,
-        known: &[&str],
+        known: Option<&[&str]>,
     ) -> Option<(EntityBase, ColdBase)> {
         let Tag::Compound(compound) = tag else {
             return None;
@@ -120,7 +120,9 @@ impl crate::game::ServerGame<'_> {
             random.map_or_else(ColdBase::new, ColdBase::with_random),
         );
         EntityBaseCodec.read_base(compound, &mut parts).ok()?;
-        entity_io::capture_unknown_on_load(tag, known, &mut parts.1);
+        if let Some(known) = known {
+            entity_io::capture_unknown_on_load(tag, known, &mut parts.1);
+        }
         parts.0.uuid = uuid;
         Some(parts)
     }
@@ -154,7 +156,6 @@ impl crate::game::ServerGame<'_> {
         base.id = EntityId::new(id)?;
         let mut parts = (base, ColdBase::with_random(random));
         EntityBaseCodec.read_base(&posed, &mut parts).ok()?;
-        entity_io::capture_unknown_on_load(tag, entity_nbt::MobCodec::OWNS, &mut parts.1);
         parts.0.uuid = uuid;
         Some(parts)
     }
@@ -210,10 +211,11 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         parts: (EntityBase, ColdBase),
         bounds: Aabb,
+        raw: Option<Tag>,
         insert: impl FnOnce(&mut LevelBodies, EntityKey),
     ) -> Option<EntityKey> {
         let body = FamilyBody::for_entity(parts.0.kind, false, is_thrown_projectile(parts.0.kind));
-        self.admit_loaded_with_body(lp, parts, body, bounds, insert)
+        self.admit_loaded_with_body(lp, parts, body, bounds, raw, insert)
     }
 
     /// [`Self::admit_loaded_object`] for a family body the caller already filled (a loaded mob's installed synced slots).
@@ -223,12 +225,22 @@ impl crate::game::ServerGame<'_> {
         (base, cold): (EntityBase, ColdBase),
         body: FamilyBody,
         bounds: Aabb,
+        raw: Option<Tag>,
         insert: impl FnOnce(&mut LevelBodies, EntityKey),
     ) -> Option<EntityKey> {
         let id = base.id.get();
-        let Some(key) =
-            entity_io::admit_loaded_body(self, lp, base, cold, bounds, body, &[], true, insert)
-        else {
+        let Some(key) = entity_io::admit_loaded_body_with_raw(
+            self,
+            lp,
+            base,
+            cold,
+            bounds,
+            body,
+            &[],
+            true,
+            raw,
+            insert,
+        ) else {
             self.forget_entity(lp, id);
             return None;
         };
@@ -256,25 +268,18 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         let uuid = uuid.unwrap_or(fresh);
-        let Some(parts) = Self::loaded_parts(
-            &tag,
-            id,
-            vt::ITEM,
-            uuid,
-            Some(own),
-            entity_nbt::ItemEntityCodec::OWNS,
-        ) else {
+        let Some(parts) = Self::loaded_parts(&tag, id, vt::ITEM, uuid, Some(own), None) else {
             return;
         };
         let bounds = box_at(parts.0.position(), 0.25, 0.25);
-        self.remember_loaded_entity_before_bound_install(
+        let raw = self.prepare_remembered_before_bound_install(
             lp,
             id,
             Some(uuid),
             tag,
             &mut item.attachment_lifetime,
         );
-        self.admit_loaded_object(lp, parts, bounds, |bodies, key| {
+        self.admit_loaded_object(lp, parts, bounds, Some(raw), |bodies, key| {
             bodies.items.insert(key, item);
         });
     }
@@ -292,13 +297,15 @@ impl crate::game::ServerGame<'_> {
         advance_entity_id_counter(&mut self.server.next_entity);
         let id = self.server.next_entity;
         let orb_uuid = with_constructor_uuid(uuid).unwrap_or_default();
+        let raw = remembered_tags_raw(&tag, entity_nbt::ExperienceOrbCodec::OWNS);
         let Some(parts) = Self::loaded_parts(
             &tag,
             id,
             vt::EXPERIENCE_ORB,
             orb_uuid,
             None,
-            entity_nbt::ExperienceOrbCodec::OWNS,
+            raw.is_none()
+                .then_some(entity_nbt::ExperienceOrbCodec::OWNS),
         ) else {
             return;
         };
@@ -307,14 +314,9 @@ impl crate::game::ServerGame<'_> {
         self.bind_saved_entity_attachments(lp, id, &mut orb.attachment_lifetime);
         // An orb that came through a portal keeps its cooldown.
         self.restore_portal_cooldown(lp, id, &tag);
-        if self
-            .admit_loaded_object(lp, parts, bounds, |bodies, key| {
-                bodies.orbs.insert(key, orb);
-            })
-            .is_some()
-        {
-            self.remember_tags(lp, id, &tag);
-        }
+        self.admit_loaded_object(lp, parts, bounds, raw, |bodies, key| {
+            bodies.orbs.insert(key, orb);
+        });
     }
 
     /// The part of `Projectile.setOwner` and spawn bookkeeping a projectile gets on admission.
@@ -336,13 +338,14 @@ impl crate::game::ServerGame<'_> {
         self.restore_portal_cooldown(lp, id, tag);
         let mut random = random_source::fresh_entity_random();
         let own_uuid = uuid.unwrap_or_else(|| sunrise_sim::save::insecure_uuid(&mut random));
+        let raw = remembered_tags_raw(tag, entity_nbt::PROJECTILE_OWNS);
         let Some(parts) = Self::loaded_parts(
             tag,
             id,
             kind,
             own_uuid,
             Some(random),
-            entity_nbt::PROJECTILE_OWNS,
+            raw.is_none().then_some(entity_nbt::PROJECTILE_OWNS),
         ) else {
             return;
         };
@@ -369,14 +372,9 @@ impl crate::game::ServerGame<'_> {
             a.spawn_velocity = Some(parts.0.velocity);
             a.spawn_rot = Some((p.pitch, p.yaw));
         }
-        if self
-            .admit_loaded_object(lp, parts, bounds, |bodies, key| {
-                bodies.projectiles.insert(key, p);
-            })
-            .is_some()
-        {
-            self.remember_tags(lp, id, tag);
-        }
+        self.admit_loaded_object(lp, parts, bounds, raw, |bodies, key| {
+            bodies.projectiles.insert(key, p);
+        });
     }
 
     pub fn load_arrow(
@@ -465,7 +463,7 @@ impl crate::game::ServerGame<'_> {
                 vt::FALLING_BLOCK,
                 uuid,
                 None,
-                entity_nbt::FallingBlockCodec::OWNS,
+                Some(entity_nbt::FallingBlockCodec::OWNS),
             ) else {
                 self.forget_entity(lp, id);
                 return;
@@ -494,7 +492,7 @@ impl crate::game::ServerGame<'_> {
                     entity_nbt::flag(&tag, "OnGround"),
                 ),
                 fire_ticks: crate::game::boats::saved_fire(&tag),
-                sync_velocity: false,
+                sync_delta: sunrise_sim::store::entity_store::SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 damage: sunrise_sim::falling_block::Damage::from_nbt(
                     &tag,
@@ -502,7 +500,7 @@ impl crate::game::ServerGame<'_> {
                 ),
                 saved: Some(Box::new((uuid, tag.clone()))),
             };
-            self.admit_loaded_object(lp, parts, bounds, |bodies, key| {
+            self.admit_loaded_object(lp, parts, bounds, None, |bodies, key| {
                 bodies.falling.insert(key, body);
             });
         }
@@ -522,27 +520,22 @@ impl crate::game::ServerGame<'_> {
             );
             let id = self.take_entity_id();
             let uuid = with_constructor_uuid(uuid).unwrap_or_default();
-            let Some(mut parts) = Self::loaded_parts(
-                &tag,
-                id,
-                vt::TRIDENT,
-                uuid,
-                None,
-                entity_nbt::TridentCodec::OWNS,
-            ) else {
+            let Some(mut parts) = Self::loaded_parts(&tag, id, vt::TRIDENT, uuid, None, None)
+            else {
                 return;
             };
             let bounds = box_at(parts.0.position(), 0.5, 0.5);
             if let Some(random) = parts.1.random.as_mut() {
                 self.resolve_trident_loyalty(lp, &mut t, random);
             }
+            let raw = sanitize_remembered_raw(tag.clone());
             if self
-                .admit_loaded_object(lp, parts, bounds, |bodies, key| {
+                .admit_loaded_object(lp, parts, bounds, Some(raw), |bodies, key| {
                     bodies.tridents.insert(key, t);
                 })
                 .is_some()
             {
-                self.remember(lp, id, Some(uuid), tag);
+                self.remember_sidecars(lp, id, Some(uuid), &tag);
             }
         }
     }
@@ -558,27 +551,22 @@ impl crate::game::ServerGame<'_> {
             let id = self.take_entity_id();
             let rocket = sunrise_gameplay_common::game::fireworks::Rocket::from_nbt(r);
             let uuid = with_constructor_uuid(uuid).unwrap_or_default();
-            let Some(parts) = Self::loaded_parts(
-                &tag,
-                id,
-                vt::FIREWORK_ROCKET,
-                uuid,
-                None,
-                entity_nbt::FireworkRocketCodec::OWNS,
-            ) else {
+            let Some(parts) = Self::loaded_parts(&tag, id, vt::FIREWORK_ROCKET, uuid, None, None)
+            else {
                 return;
             };
             let bounds =
                 sunrise_gameplay_common::game::fireworks::Rocket::bounds_at(parts.0.position());
             // One that came through a portal keeps its cooldown.
             self.restore_portal_cooldown(lp, id, &tag);
+            let raw = sanitize_remembered_raw(tag.clone());
             if self
-                .admit_loaded_object(lp, parts, bounds, |bodies, key| {
+                .admit_loaded_object(lp, parts, bounds, Some(raw), |bodies, key| {
                     bodies.rockets.insert(key, rocket);
                 })
                 .is_some()
             {
-                self.remember(lp, id, Some(uuid), tag);
+                self.remember_sidecars(lp, id, Some(uuid), &tag);
             }
         }
     }
@@ -607,9 +595,7 @@ impl crate::game::ServerGame<'_> {
         if let Some(position) = entity_nbt::position(&tag) {
             let id = commit_next_entity_id(&mut self.server.next_entity);
             let uuid = with_constructor_uuid(uuid).unwrap_or_default();
-            let Some(parts) =
-                Self::loaded_parts(&tag, id, vt::TNT, uuid, None, entity_nbt::TntCodec::OWNS)
-            else {
+            let Some(parts) = Self::loaded_parts(&tag, id, vt::TNT, uuid, None, None) else {
                 return;
             };
             // getShortOr: floating values floor to int before short narrowing.
@@ -639,14 +625,15 @@ impl crate::game::ServerGame<'_> {
                 block_state,
             };
             let bounds = body.bounds_at(parts.0.position());
+            let raw = sanitize_remembered_raw(tag.clone());
             if self
-                .admit_loaded_object(lp, parts, bounds, |bodies, key| {
+                .admit_loaded_object(lp, parts, bounds, Some(raw), |bodies, key| {
                     bodies.tnts.insert(key, body);
                 })
                 .is_some()
             {
                 // `Entity.load`: the `PortalCooldown` of one that just came through.
-                self.remember(lp, id, Some(uuid), tag);
+                self.remember_sidecars(lp, id, Some(uuid), &tag);
                 self.load_passengers(lp, id, riders);
             }
         }
@@ -689,18 +676,16 @@ impl crate::game::ServerGame<'_> {
         // AbstractBoat.readAdditionalSaveData: the lead's holder.
         b.leash_pending = sunrise_sim::mobs::leash::pending_from_nbt(tag.get("leash"));
         let uuid = with_constructor_uuid(uuid).unwrap_or_default();
-        let parts = Self::loaded_parts(
-            &tag,
-            id,
-            kind_key(k)?,
-            uuid,
-            None,
-            entity_nbt::BoatCodec::OWNS,
-        )?;
+        let parts = Self::loaded_parts(&tag, id, kind_key(k)?, uuid, None, None)?;
         let bounds = b.bounds_at(parts.0.position());
-        self.remember(lp, id, Some(uuid), tag);
-        self.bind_saved_entity_attachments(lp, id, &mut b.attachment_lifetime);
-        self.admit_loaded_object(lp, parts, bounds, |bodies, key| {
+        let raw = self.prepare_remembered_before_bound_install(
+            lp,
+            id,
+            Some(uuid),
+            tag,
+            &mut b.attachment_lifetime,
+        );
+        self.admit_loaded_object(lp, parts, bounds, Some(raw), |bodies, key| {
             bodies.boats.insert(key, b);
         })?;
         self.load_passengers(lp, id, riders);
@@ -728,18 +713,16 @@ impl crate::game::ServerGame<'_> {
         });
         commit_decoded_entity_id(&mut self.server.next_entity, id);
         let uuid = with_constructor_uuid(uuid).unwrap_or_default();
-        let parts = Self::loaded_parts(
-            &tag,
-            id,
-            kind_key(k)?,
-            uuid,
-            None,
-            entity_nbt::MinecartCodec::OWNS,
-        )?;
+        let parts = Self::loaded_parts(&tag, id, kind_key(k)?, uuid, None, None)?;
         let bounds = c.bounds_at(parts.0.position());
-        self.remember(lp, id, Some(uuid), tag);
-        self.bind_saved_entity_attachments(lp, id, &mut c.attachment_lifetime);
-        self.admit_loaded_object(lp, parts, bounds, |bodies, key| {
+        let raw = self.prepare_remembered_before_bound_install(
+            lp,
+            id,
+            Some(uuid),
+            tag,
+            &mut c.attachment_lifetime,
+        );
+        self.admit_loaded_object(lp, parts, bounds, Some(raw), |bodies, key| {
             bodies.carts.insert(key, c);
         })?;
         self.load_passengers(lp, id, riders);
@@ -842,7 +825,7 @@ impl crate::game::ServerGame<'_> {
         self.resolve_loaded_profession(&base, &mut m);
         entity_nbt::read_mob_variants(&m, &mut synced, &tag, self.world_variants());
         if sunrise_sim::mobs::camel::is_camel(m.species()) {
-            sunrise_sim::mobs::camel::finish_load(&mut m, self.level_data.game_time);
+            sunrise_sim::mobs::camel::finish_load(&mut m, &base, self.level_data.game_time);
         }
         // `NeutralMob.readPersistentAngerSaveData`: the anger runs until its
         // end time, and the mob is angry at the target again, through
@@ -894,17 +877,30 @@ impl crate::game::ServerGame<'_> {
         };
         sunrise_sim::mobs::armor::prepare(&m, self.common.motion.attributes());
         let bounds = m.bounds_at(base.position());
-        if synced.health() <= 0.0 {
-            // A saved dying body has already passed die; loading only resumes tickDeath.
-            self.server.died.insert(id);
-        }
-        self.remember(lp, id, Some(uuid), tag);
-        self.bind_saved_entity_attachments(lp, id, &mut m.attachment_lifetime);
+        let already_died = synced.health() <= 0.0;
+        let raw = self.prepare_remembered_before_bound_install(
+            lp,
+            id,
+            Some(uuid),
+            tag,
+            &mut m.attachment_lifetime,
+        );
         let mut body = FamilyBody::for_entity(base.kind, true, false);
         synced.install(&m, &mut base, &mut cold, &mut body);
-        let key = self.admit_loaded_with_body(lp, (base, cold), body, bounds, |bodies, key| {
-            bodies.mobs.insert(key, m);
-        })?;
+        let key = self.admit_loaded_with_body(
+            lp,
+            (base, cold),
+            body,
+            bounds,
+            Some(raw),
+            |bodies, key| {
+                bodies.mobs.insert(key, m);
+                if already_died {
+                    // A saved dying body has already passed die; loading only resumes tickDeath.
+                    bodies.ensure_living_mut(key).died = true;
+                }
+            },
+        )?;
         self.flush_resident_mob_parts(lp, id);
         // The parts' listeners may write the mob, so its slots publish again after them.
         self.sync_and_drain_mob(lp, key);
@@ -990,7 +986,8 @@ impl crate::game::ServerGame<'_> {
                     .bodies
                     .mobs
                     .get(key)
-                    .is_some_and(|mob| !mob.removed)
+                    .zip(lp.common.lv.store.base(key))
+                    .is_some_and(|(_, base)| !base.is_removed())
             })
             .collect()
     }
@@ -1040,9 +1037,10 @@ impl crate::game::ServerGame<'_> {
             // The settle stays on the live mob so later saves keep the end absolute (#13076).
             let game_time = self.level_data.game_time;
             let lv = &mut lp.common.lv;
+            let base = lv.store.base(object).expect("mob base");
             let synced = mob_synced_ref(&lv.store, object).expect("mob object synced slots");
             let mob = lv.bodies.mobs.get_mut(object).expect("mob object slot");
-            sunrise_sim::mobs::settle_anger_end(mob, synced, game_time);
+            sunrise_sim::mobs::settle_anger_end(mob, base, synced, game_time);
         } else {
             self.mob_at_mut(lp, object).extra.anger_end = if anger > 0 {
                 self.level_data.game_time + i64::from(anger)
@@ -1067,12 +1065,16 @@ impl crate::game::ServerGame<'_> {
         let mut retained = lp
             .common
             .lv
-            .persist
-            .raw
-            .get(&id)
+            .store
+            .raw(object)
             .cloned()
             .unwrap_or_else(|| Tag::Compound(Default::default()));
-        self.put_last_hurt_by_mob(lp, self.mob_at(lp, object), &mut retained);
+        self.put_last_hurt_by_mob(
+            lp,
+            self.mob_at(lp, object),
+            lp.common.lv.store.base(object).expect("mob base"),
+            &mut retained,
+        );
         self.save_portal_cooldown(lp, id, &mut retained);
         self.write_leash(lp, &mut retained, id);
         // Keep the mod's AI pause after attachment projection but before the

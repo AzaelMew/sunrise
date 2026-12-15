@@ -128,15 +128,17 @@ pub fn bind_local_player(
         .players
         .header(key)
         .and_then(|header| mod_api::EntityId::from_wire(header.identity.entity_id));
+    let installed = lp.common.lv.store.instance();
     if let (Some(prev), Some(prev_id)) = (game.server.levels.0.player_homes().home(key), prev_id) {
-        game.server.levels.0.directory_mut().remove_exact(
-            prev.level,
-            sunrise_sim::store::owner::DirectoryRow {
-                id: prev_id,
-                uuid: prev.uuid,
-                at: sunrise_sim::store::occupant::ServerOccupant::Player(prev.body),
-            },
-        );
+        if prev.level == installed {
+            game.edit_server(lp)
+                .unbind_player_directory(prev.body, prev_id, prev.uuid);
+        } else {
+            game.server
+                .levels
+                .0
+                .unbind_parked_player_directory(prev.level, prev.body, prev_id, prev.uuid);
+        }
     }
     if game.server.players.actor().is_none() {
         use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2 as _;
@@ -178,17 +180,11 @@ pub fn bind_local_player(
             ),
         },
     );
-    game.server
-        .levels
-        .0
-        .directory_mut()
-        .insert(
-            level,
-            sunrise_sim::store::owner::DirectoryRow {
-                id: mod_api::EntityId::new(id).expect("fixture entity ID is nonzero"),
-                uuid,
-                at: sunrise_sim::store::occupant::ServerOccupant::Player(body),
-            },
+    game.edit_server(lp)
+        .bind_player_directory(
+            body,
+            mod_api::EntityId::new(id).expect("fixture entity ID is nonzero"),
+            uuid,
         )
         .expect("the fixture body's wire id is free");
 }

@@ -116,8 +116,15 @@ fn click(
     let there = mod_api::EntityId::new(id)
         .and_then(|id| lp.common.lv.store.by_id(id))
         .and_then(ServerOccupant::entity_key)
-        .and_then(|key| lp.common.lv.bodies.mobs.get(key))
-        .is_some_and(|m| !m.removed);
+        .is_some_and(|key| {
+            lp.common.lv.bodies.mobs.contains(key)
+                && lp
+                    .common
+                    .lv
+                    .store
+                    .base(key)
+                    .is_some_and(|b| !b.is_removed())
+        });
     let held = lp
         .common
         .pl
@@ -179,7 +186,7 @@ fn no_pickup_without_an_empty_bucket_or_of_a_baby_or_primed_cube() {
     }
     fn primed(m: &mut Mob, synced: &mut MobSyncedWork) {
         m.extra.set_body(Some("minecraft:tnt".into()));
-        let base = EntityBase::new(
+        let mut base = EntityBase::new(
             mod_api::EntityId::new(42).unwrap(),
             m.kind.type_key,
             [0, 0, 0, 42],
@@ -188,7 +195,7 @@ fn no_pickup_without_an_empty_bucket_or_of_a_baby_or_primed_cube() {
         );
         assert!(sunrise_sim::mobs::sulfur_cube::prime(
             m,
-            &base,
+            &mut base,
             synced.read(),
             false
         ));

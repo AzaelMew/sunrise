@@ -1,5 +1,5 @@
 //! Server text displays: metadata, interpolation, billboard transforms and world text.
-use super::replicas::{DisplayLatches, LivePose};
+use super::replicas::{DisplayLatches, LivePose, ReplicaColumn, ReplicaId};
 use crate::game::ClientGame;
 use sunrise_assets::item_model::DisplayContext;
 use sunrise_client::{
@@ -708,13 +708,46 @@ impl ClientGame<'_> {
 
     /// Joins a display's render state and its zero-length teleport handler to the replica under `key`.
     pub fn admit_display(&mut self, key: EntityKey, shows: Shows) {
+        let Some(replica) = self
+            .client
+            .replicas
+            .wire_of_key(key)
+            .and_then(|wire| self.client.replicas.mint_by_wire(wire))
+        else {
+            return;
+        };
+        let _ = self.admit_display_for(replica, key, shows);
+    }
+
+    /// Validates an exact constructing display replica, installs its render state, and finishes `Display` placement.
+    pub(in crate::game) fn admit_display_for(
+        &mut self,
+        replica: ReplicaId,
+        key: EntityKey,
+        shows: Shows,
+    ) -> bool {
+        if self.client.replicas.resolve_exact(replica) != Some(key)
+            || !self.client.replicas.is_constructing(key)
+        {
+            return false;
+        }
         self.client
             .display_render
             .0
             .insert(key, DisplayRender::new(shows));
+        if let Err(err) =
+            self.client
+                .replicas
+                .finish_placement_for(replica, key, ReplicaColumn::Display)
+        {
+            log::warn!("Sunrise: finish_placement_for(Display) failed: {err}");
+            self.client.display_render.0.remove(key);
+            return false;
+        }
         if let Some(pose) = self.client.replicas.live_pose_mut(key) {
             pose.linear = Some(LinearInterpolation::new(0));
         }
+        true
     }
 
     /// Drops display `id`'s render state; the replica itself retires through `retire_replica`.

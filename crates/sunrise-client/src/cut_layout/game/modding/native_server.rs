@@ -1574,13 +1574,13 @@ pub(crate) mod fake_action_tests {
                     None
                 );
                 assert!(
-                    !game
-                        .server
-                        .lan
-                        .as_ref()
-                        .unwrap()
-                        .mob_players
-                        .contains_key(&5000)
+                    sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                        &lp.common.lv.store,
+                        5000,
+                    )
+                    .and_then(|key| lp.common.lv.bodies.living(key))
+                    .and_then(|cold| cold.selected)
+                    .is_none()
                 );
             });
         });

@@ -275,7 +275,7 @@ impl crate::game::ClientGame<'_> {
         }
         let wanted = if mover == MoverType::Piston {
             self.common
-                .limit_listed_piston(&mut lp.common, uid, delta)
+                .limit_listed_piston(&mut lp.common, key, delta)
                 .unwrap_or(Vec3::ZERO)
         } else {
             delta

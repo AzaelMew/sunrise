@@ -81,16 +81,16 @@ pub(crate) mod off_level_tests {
                     DEFAULT_MAX_AIR,
                 );
                 let parent = Mob::new(pig.clone(), 0.0);
-                let child_base = EntityBase::new(
+                let mut child_base = EntityBase::new(
                     mod_api::EntityId::new(73).unwrap(),
                     pig.type_key,
                     [0, 0, 0, 73],
                     Vec3::new(1.0, 80.0, 0.5),
                     DEFAULT_MAX_AIR,
                 );
-                let mut child = Mob::new(pig, 0.0);
-                child.age = 19;
-                child.fire_ticks = 20;
+                let child = Mob::new(pig, 0.0);
+                child_base.tick_count = 19;
+                child_base.fire_ticks = 20;
                 game.admit_new_mob(lp, parent_base, ColdBase::new(), parent);
                 let child_key = game.admit_new_mob(lp, child_base, ColdBase::new(), child);
                 game.with_mob_synced(lp, child_key, |w| {
@@ -99,12 +99,12 @@ pub(crate) mod off_level_tests {
                 .unwrap();
                 assert!(game.try_mount_mob(lp, 73, 72));
                 game.tick_creature_entities(lp).unwrap();
-                let child = game.mob_object(lp, 73).unwrap();
-                assert_eq!(child.age, 19);
+                let child = lp.common.lv.store.base(child_key).unwrap();
+                assert_eq!(child.tick_count, 19);
                 assert_eq!(child.fire_ticks, 20);
                 game.dismount_mob(lp, 73);
                 game.tick_creature_entities(lp).unwrap();
-                assert_eq!(game.mob_object(lp, 73).unwrap().age, 20);
+                assert_eq!(lp.common.lv.store.base(child_key).unwrap().tick_count, 20);
             });
         });
     }

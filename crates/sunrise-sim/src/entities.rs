@@ -10,6 +10,7 @@ use crate::{
     collisions::{EntityCollisions, SceneCollisions},
     items::{ItemStack, Items},
     motion::block_friction,
+    store::entity_store::SyncBits,
     world::World,
 };
 use sunrise_core::{
@@ -198,9 +199,8 @@ pub struct ItemEntity {
     /// `ItemEntity.setItem` replaces the stack even when its contents are equal.
     /// Pickup captures this revision to distinguish that replacement from its original.
     pub stack_revision: u64,
-    /// `Entity.needsSync` / `syncPosition`: immediate `ServerEntity.sendChanges`
-    /// after a bounce or velocity jump (`> 0.1` in `ItemEntity.tick`).
-    pub needs_sync: bool,
+    /// Immediate `ServerEntity.sendChanges` delta after a bounce or velocity jump.
+    pub sync_delta: SyncBits,
     /// `Entity.stuckSpeedMultiplier`: set after a move by the cobweb or powder snow
     /// the item is in, scales (and stops) the next one.
     pub stuck: Vec3,
@@ -775,6 +775,15 @@ impl ItemEntity {
     pub const INFINITE_PICKUP_DELAY: i32 = i16::MAX as i32;
     /// `ItemEntity.INFINITE_LIFETIME`: age that never increments (`setUnlimitedLifetime`).
     pub const INFINITE_LIFETIME: i32 = i16::MIN as i32;
+    pub fn sync_delta(&self) -> SyncBits {
+        self.sync_delta
+    }
+    pub fn request_sync(&mut self, bits: SyncBits) {
+        self.sync_delta.insert(bits);
+    }
+    pub fn take_sync_delta(&mut self) -> SyncBits {
+        std::mem::replace(&mut self.sync_delta, SyncBits::EMPTY)
+    }
     /// `Entity.getLightProbePosition(partialTick)` for a dropped item: the eye
     /// position (`getEyePosition`) over the position drawn this frame
     /// (`getPosition(partialTick)`), not this tick's own.
@@ -944,7 +953,7 @@ impl ItemEntity {
             }
         }
         if vel.subtract(step.old_velocity).length_squared() > 0.01 {
-            self.needs_sync = true;
+            self.sync_delta.insert(SyncBits::NEEDS);
         }
         if self.age != i16::MIN as i32 {
             self.age = self.age.wrapping_add(1);
@@ -1021,7 +1030,7 @@ impl ItemEntity {
         *vel = sunrise_world::piston_push::bounce_velocity(movement, *vel);
         self.ground.on_ground = false;
         self.ground.clear_support();
-        self.needs_sync = true;
+        self.sync_delta.insert(SyncBits::NEEDS);
     }
     /// `HoneyBlock.isSlidingDown` then `doSlideMovement`. `getOldDeltaY` /
     /// `getNewDeltaY` wrap the stored velocity the same way they do for every
@@ -3143,7 +3152,7 @@ mod fire_environment_tests {
                     lifespan: ItemEntity::LIFETIME,
                     pickup_delay: 0,
                     bob_offset: 0.0,
-                    needs_sync: false,
+                    sync_delta: SyncBits::EMPTY,
                     stuck: Vec3::ZERO,
                     was_touching_water: false,
                 },
@@ -3340,7 +3349,7 @@ mod destroyed_bundle_environment_tests {
                 lifespan: ItemEntity::LIFETIME,
                 pickup_delay: 0,
                 bob_offset: 0.0,
-                needs_sync: false,
+                sync_delta: SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
             },
@@ -3394,7 +3403,7 @@ mod destroyed_bundle_environment_tests {
                 lifespan: ItemEntity::LIFETIME,
                 pickup_delay: 0,
                 bob_offset: 0.0,
-                needs_sync: false,
+                sync_delta: SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
             },
@@ -3724,7 +3733,7 @@ mod merge_tests {
                 lifespan: ItemEntity::LIFETIME,
                 pickup_delay: 0,
                 bob_offset: 0.0,
-                needs_sync: false,
+                sync_delta: SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
             },
@@ -4260,7 +4269,7 @@ mod honey_slide_tests {
                 lifespan: ItemEntity::LIFETIME,
                 pickup_delay: 0,
                 bob_offset: 0.0,
-                needs_sync: false,
+                sync_delta: SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
             },
@@ -4365,7 +4374,7 @@ mod slime_bounce_tests {
                 lifespan: ItemEntity::LIFETIME,
                 pickup_delay: 0,
                 bob_offset: 0.0,
-                needs_sync: false,
+                sync_delta: SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
             },
@@ -4383,12 +4392,12 @@ mod slime_bounce_tests {
         item.piston_slime_bounce(Direction::Up);
         assert_eq!(item.vel, Vec3::new(0.0, 1.0, 0.0));
         assert!(!item.ground.on_ground);
-        assert!(item.needs_sync);
-        item.needs_sync = false;
+        assert!(item.sync_delta.contains(SyncBits::NEEDS));
+        let _ = item.take_sync_delta();
         item.piston_slime_bounce(Direction::East);
         assert_eq!(item.vel, Vec3::new(1.0, 1.0, 0.0));
         assert!(!item.ground.on_ground);
-        assert!(item.needs_sync);
+        assert!(item.sync_delta.contains(SyncBits::NEEDS));
     }
 
     #[test]
@@ -4480,12 +4489,11 @@ mod slime_bounce_tests {
         assert_eq!(falling.pos.y, 4.0);
         assert!(falling.vel.y > 0.0);
         assert!(falling.ground.on_ground);
-        assert!(falling.needs_sync);
+        assert!(falling.sync_delta.contains(SyncBits::NEEDS));
 
-        // An idle tick where velocity only steps by -0.04 (0.04^2 = 0.0016 <= 0.01)
-        // does not set needs_sync.
+        // An idle tick where velocity only steps by -0.04 (0.04^2 = 0.0016 <= 0.01) does not set sync_delta.
         falling.vel = Vec3::ZERO;
-        falling.needs_sync = false;
+        let _ = falling.take_sync_delta();
         falling.tick(
             &world,
             assets.registry,
@@ -4497,7 +4505,7 @@ mod slime_bounce_tests {
             None,
             Some(&motion.blocks),
         );
-        assert!(!falling.needs_sync);
+        assert!(!falling.sync_delta.contains(SyncBits::NEEDS));
     }
 }
 
@@ -5283,7 +5291,7 @@ mod item_destroyed_tests {
                 lifespan: ItemEntity::LIFETIME,
                 pickup_delay: 0,
                 bob_offset: 0.0,
-                needs_sync: false,
+                sync_delta: SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
             },
@@ -5563,7 +5571,7 @@ mod dropped_item_light_tests {
                 lifespan: ItemEntity::LIFETIME,
                 pickup_delay: 0,
                 bob_offset: 0.0,
-                needs_sync: false,
+                sync_delta: SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 was_touching_water: false,
             },

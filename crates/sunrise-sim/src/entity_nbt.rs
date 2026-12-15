@@ -14,7 +14,10 @@ use crate::{
         doubles, float, floats, item_from_nbt, item_to_nbt, number, put, read_doubles, text,
         uuid_from_tag, uuid_tag,
     },
-    store::{base::EntityBase, synced::types::SlotComponent},
+    store::{
+        base::{BaseFlags, EntityBase},
+        synced::types::SlotComponent,
+    },
 };
 use std::{collections::HashMap, sync::Arc};
 use sunrise_core::{geometry::Vec3, nbt::JavaString};
@@ -2163,11 +2166,15 @@ mod tests {
             (Some(0), 1),
             (Some(-1), 1),
         ] {
-            let (base, mut mob, synced, raw) = fused_creeper(fuse);
+            let (base, mut mob, mut synced, raw) = fused_creeper(fuse);
             let mut events = Vec::new();
             for tick in 1..=boundary {
-                crate::mobs::hostile::creeper_tick(&mut mob, &base, synced.read(), &mut events);
-                assert_eq!(mob.removed, tick == boundary, "Fuse={fuse:?}, tick={tick}");
+                crate::mobs::hostile::creeper_tick(&mut mob, &base, &mut synced, &mut events);
+                assert_eq!(
+                    synced.pending_removal().is_some(),
+                    tick == boundary,
+                    "Fuse={fuse:?}, tick={tick}"
+                );
             }
             assert_eq!(
                 events
@@ -2195,7 +2202,7 @@ mod tests {
     /// and `addAdditionalSaveData` writes the value back as a byte.
     #[test]
     fn creeper_explosion_radius_nbt_sizes_the_blast_and_saves() {
-        let blast = |mob: &mut Mob, base: &EntityBase, synced: MobSyncedRef<'_>| -> f32 {
+        let blast = |mob: &mut Mob, base: &EntityBase, synced: &mut MobSyncedWork| -> f32 {
             let mut events = Vec::new();
             mob.max_swell = 1;
             crate::mobs::hostile::creeper_tick(mob, base, synced, &mut events);
@@ -2225,7 +2232,7 @@ mod tests {
                 c.insert("powered".into(), Tag::Byte(i8::from(powered)));
             }
             let types = [("minecraft:creeper".into(), template.kind.clone())].into();
-            let (base, mut mob, synced) = mob_from_nbt(&tag, &types, 1, None).unwrap();
+            let (base, mut mob, mut synced) = mob_from_nbt(&tag, &types, 1, None).unwrap();
             let saved = mob_to_nbt(
                 &mob,
                 &base,
@@ -2241,7 +2248,7 @@ mod tests {
                 "{radius:?} powered={powered}"
             );
             assert_eq!(
-                blast(&mut mob, &base, synced.read()),
+                blast(&mut mob, &base, &mut synced),
                 expected,
                 "{radius:?} powered={powered}"
             );
@@ -4316,7 +4323,7 @@ pub const TROPICAL_PATTERNS: [&str; 12] = [
 ];
 /// `Bucketable.saveDefaultDataToBucketTag`, with the age an axolotl and a
 /// tadpole add (`saveToBucketTag`).
-pub fn bucket_data(m: &Mob, synced: MobSyncedRef<'_>) -> Tag {
+pub fn bucket_data(m: &Mob, base: &EntityBase, synced: MobSyncedRef<'_>) -> Tag {
     let mut data = Tag::compound([("Health", Tag::Float(synced.health().to_bits()))]);
     if matches!(
         m.species(),
@@ -4334,7 +4341,7 @@ pub fn bucket_data(m: &Mob, synced: MobSyncedRef<'_>) -> Tag {
         ("Silent", synced.silent()),
         ("NoGravity", synced.no_gravity()),
         ("Glowing", m.has_glowing_tag),
-        ("Invulnerable", m.invulnerable_flag),
+        ("Invulnerable", base.flags.contains(BaseFlags::INVULNERABLE)),
         ("PersistenceRequired", m.persistent),
     ] {
         if on {
@@ -4355,13 +4362,20 @@ pub fn bucket_data(m: &Mob, synced: MobSyncedRef<'_>) -> Tag {
     }
     data
 }
-pub fn bucket_components(m: &Mob, synced: MobSyncedRef<'_>) -> crate::item_data::StackData {
+pub fn bucket_components(
+    m: &Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+) -> crate::item_data::StackData {
     let mut data = crate::item_data::StackData::default();
     data.custom_name = synced
         .custom_name()
         .and_then(decode_custom_name_text)
         .map(|name| Tag::String(name.plain().as_str().into()));
-    data.set_other("minecraft:bucket_entity_data", Some(bucket_data(m, synced)));
+    data.set_other(
+        "minecraft:bucket_entity_data",
+        Some(bucket_data(m, base, synced)),
+    );
     // SulfurCube.saveToBucketTag: the body block, when it has one.
     if m.species() == crate::mobs::Species::SulfurCube
         && let Some(body) = m.extra.body_stack()
@@ -4408,7 +4422,7 @@ pub fn bucket_components(m: &Mob, synced: MobSyncedRef<'_>) -> crate::item_data:
 /// these after `finalizeSpawn`, so a component wins over the biome variant.
 pub fn apply_item_components(
     m: &mut Mob,
-    base: &EntityBase,
+    base: &mut EntityBase,
     synced: &mut MobSyncedWork,
     stack: &crate::items::ItemStack,
 ) {
@@ -4451,7 +4465,7 @@ pub fn apply_item_components(
             m.has_glowing_tag = v;
         }
         if let Some(v) = on("Invulnerable") {
-            m.invulnerable_flag = v;
+            base.flags.set(BaseFlags::INVULNERABLE, v);
         }
         m.persistent |= flag(data, "PersistenceRequired");
         if m.species() == crate::mobs::Species::Axolotl {

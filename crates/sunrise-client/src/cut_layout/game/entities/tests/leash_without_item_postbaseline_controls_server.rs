@@ -62,7 +62,7 @@ fn holder_detach_still_dispatches_the_actual_interaction_criterion() {
     let id = game.mob_by_uuid(lp, [9, 9, 9, 8]).unwrap();
     let key = entity_key(lp, id).unwrap();
     assert!(game.run_command(lp, "item replace entity @s hotbar.0 with lead 4"));
-    lp.common.lv.persist.raw.remove(&id);
+    game.replace_persist_raw(lp, id, None);
     let target = || {
         Some(InteractTarget {
             id: id as i32,

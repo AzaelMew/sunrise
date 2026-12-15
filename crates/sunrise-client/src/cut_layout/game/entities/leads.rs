@@ -174,7 +174,9 @@ pub(crate) mod attach_tests {
                 lp.common.pl.inventory[lp.common.pl.selected].is_none(),
                 "the lead is spent"
             );
-            lp.common.lv.bodies.mobs.get_mut(key).unwrap().age = 101;
+            let mut aged = *lp.common.lv.store.base(key).unwrap();
+            aged.tick_count = 101;
+            game.commit_base(lp, key, &aged);
             game.tick_leads(lp);
             assert_eq!(
                 lp.common.lv.bodies.mobs.get(key).unwrap().extra.leash,

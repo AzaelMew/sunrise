@@ -656,11 +656,7 @@ mod tests {
                 fixture_resident_column(&mut lp.common.lv.world, (0, 0));
                 let text = push(game, lp, 21, "minecraft:text_display");
                 // No display fields in the raw record. An unrelated key still survives a save.
-                lp.common
-                    .lv
-                    .persist
-                    .raw
-                    .insert(21, Tag::compound([("keep", Tag::Int(7))]));
+                game.replace_persist_raw(lp, 21, Some(Tag::compound([("keep", Tag::Int(7))])));
                 assert!(
                     text.set_text(
                         &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
@@ -695,7 +691,14 @@ mod tests {
                     }),
                     Some(2.5)
                 );
-                assert!(lp.common.lv.persist.raw[&21].get("text").is_none());
+                assert!(
+                    lp.common
+                        .lv
+                        .store
+                        .raw(key_of(lp, 21))
+                        .and_then(|raw| raw.get("text"))
+                        .is_none()
+                );
                 let metadata = spawn_metadata(lp, 21);
                 let o = other(lp, 21);
                 assert!(metadata.contains(&(15, serializer::BYTE, Value::Byte(1))));

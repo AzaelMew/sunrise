@@ -3,6 +3,9 @@
 //! `native_may_leave` first, and does nothing when a mod says no.
 use super::commands::{Target, entity_key_of};
 use crate::game::native_hooks::mob_kind;
+use sunrise_gameplay_common::game::resident_memory::{
+    enter_preparing_vehicle_removal, leave_preparing_vehicle_removal,
+};
 use sunrise_gameplay_common::game::transactions::entities::EntityRemovalGameExt as _;
 
 impl crate::game::ServerGame<'_> {
@@ -35,21 +38,16 @@ impl crate::game::ServerGame<'_> {
         effects: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn),
     ) -> Option<()> {
         if self.target_removed(lp, &target)
-            || !lp
-                .common
-                .lv
-                .persist
-                .preparing_vehicle_removals
-                .insert(target)
+            || !self.with_store_and_persist(lp, |edit, persist| {
+                enter_preparing_vehicle_removal(edit, persist, target)
+            })
         {
             return None;
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| effects(self, lp)));
-        lp.common
-            .lv
-            .persist
-            .preparing_vehicle_removals
-            .remove(&target);
+        self.with_store_and_persist(lp, |edit, persist| {
+            leave_preparing_vehicle_removal(edit, persist, &target);
+        });
         if let Err(payload) = result {
             std::panic::resume_unwind(payload);
         }
@@ -77,24 +75,60 @@ impl crate::game::ServerGame<'_> {
     ) -> Option<R> {
         let id = self.network_entity_id(lp, target)? as u32;
         let y = self.target_position(lp, target)?[1];
-        if lp
-            .common
-            .lv
-            .persist
-            .preparing_vehicle_removals
-            .contains(&target)
-            || !lp.common.lv.persist.destroying_vehicles.insert(target)
-        {
+        let entered = !sunrise_gameplay_common::game::resident_memory::is_preparing_vehicle_removal(
+            &lp.common.lv.store,
+            &lp.common.lv.persist,
+            &target,
+        ) && {
+            self.ensure_host_store_scope(lp);
+            let pin = self
+                .server
+                .levels
+                .0
+                .pin_lifetime(lp.common.lv.store.lifetime())
+                .expect("installed level lifetime is open");
+            let lv = &mut lp.common.lv;
+            let mut edit = lv
+                .store
+                .edit_server_direct(self.server.levels.0.directory_mut(), pin);
+            sunrise_gameplay_common::game::resident_memory::enter_destroying_vehicle(
+                &mut edit,
+                &mut lv.persist,
+                target,
+            )
+        };
+        if !entered {
             return None;
         }
         self.retire_vehicle_registration(lp, target);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if !lp.common.lv.persist.notified_vehicle_removals.remove(&id) {
+            let notified = sunrise_gameplay_common::game::resident_memory::take_vehicle_notified(
+                &mut self.edit_server(lp),
+                id,
+            );
+            if !notified {
                 self.dismount_removed_passengers(lp, id, y);
             }
             action(self, lp)
         }));
-        lp.common.lv.persist.destroying_vehicles.remove(&target);
+        {
+            self.ensure_host_store_scope(lp);
+            let pin = self
+                .server
+                .levels
+                .0
+                .pin_lifetime(lp.common.lv.store.lifetime())
+                .expect("installed level lifetime is open");
+            let lv = &mut lp.common.lv;
+            let mut edit = lv
+                .store
+                .edit_server_direct(self.server.levels.0.directory_mut(), pin);
+            sunrise_gameplay_common::game::resident_memory::leave_destroying_vehicle(
+                &mut edit,
+                &mut lv.persist,
+                &target,
+            );
+        }
         match result {
             Ok(value) => Some(value),
             Err(payload) => std::panic::resume_unwind(payload),
@@ -179,13 +213,7 @@ impl crate::game::ServerGame<'_> {
         let notification = (entity, vehicle, mounting);
         // A callback can discard the vehicle before this edge is unlinked.
         // Its cleanup must not dispatch the identical in-flight request again.
-        if !lp
-            .common
-            .lv
-            .persist
-            .mount_notifications
-            .insert(notification)
-        {
+        if !lp.common.lv.persist.enter_mount_notification(notification) {
             return false;
         }
         let kind = match rider {
@@ -206,11 +234,7 @@ impl crate::game::ServerGame<'_> {
                 canceled: &mut canceled,
             },
         );
-        lp.common
-            .lv
-            .persist
-            .mount_notifications
-            .remove(&notification);
+        lp.common.lv.persist.leave_mount_notification(notification);
         !canceled
     }
 

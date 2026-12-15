@@ -106,6 +106,10 @@ impl crate::game::ServerGame<'_> {
             return false;
         }
         mark_item_hurt(item, amount);
+        if let Some(key) = item_entity_key(lp, id) {
+            self.edit_server(lp)
+                .request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
+        }
         self.post_item_damage(lp, at, causing);
         if item.health <= 0 {
             if mod_api::__private::item_listens(mod_api::HookId::ItemDestroyed, &item.stack.item) {
@@ -196,7 +200,7 @@ fn mark_item_hurt(item: &mut ItemEntity, amount: f32) {
     // Java subtracts in float before truncating to int, including fractions
     // and accepted zero-damage hits.
     item.health = (item.health as f32 - amount) as i32;
-    item.needs_sync = true;
+    item.request_sync(sunrise_sim::store::entity_store::SyncBits::NEEDS);
 }
 
 use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2 as _;

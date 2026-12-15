@@ -48,7 +48,9 @@ fn zombie(id: u32, invulnerable: bool) -> Seen {
     let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
     kind.species = Species::Zombie;
     let mut m = TestMob::new(id, Arc::new(kind), Vec3::new(2.5, 64.0, 0.5), 0.0);
-    m.invulnerable_flag = invulnerable;
+    m.base
+        .flags
+        .set(crate::store::base::BaseFlags::INVULNERABLE, invulnerable);
     m.seen(
         &crate::mobs::EmptyRides,
         None,

@@ -30,8 +30,7 @@ fn quadruped_fixture() -> (Mob, ClientMobVisuals) {
         layers: Default::default(),
         texture: String::new(),
     };
-    let mut cow = Mob::new(std::sync::Arc::new(kind), 0.0);
-    cow.age = 37;
+    let cow = Mob::new(std::sync::Arc::new(kind), 0.0);
     (cow, visuals)
 }
 
@@ -40,9 +39,10 @@ fn frame_model_lends_the_drawn_pose_without_changing_geometry() {
     use std::f32::consts::FRAC_PI_2;
 
     let (mut cow, cow_visuals) = quadruped_fixture();
-    let base = origin_base(&cow, 2);
+    let mut base = origin_base(&cow, 2);
+    base.tick_count = 37;
     let synced = crate::mobs::MobSyncedWork::for_mob(&cow, None);
-    cow.head_pitch = 90.0;
+    base.pitch = 90.0;
     cow.previous_head_pitch = 90.0;
     let mut models = ClientMobModels::default();
     models.insert(cow.kind.id.clone(), cow_visuals);
@@ -201,7 +201,8 @@ fn pre_lends_the_bind_pose_and_edits_more_than_eight_parts_for_one_draw() {
     use std::f32::consts::FRAC_PI_2;
 
     let (mut cow, mut cow_visuals) = quadruped_fixture();
-    let base = origin_base(&cow, 2);
+    let mut base = origin_base(&cow, 2);
+    base.tick_count = 37;
     let synced = crate::mobs::MobSyncedWork::for_mob(&cow, None);
     let mut head = pose_test_cube(0.0);
     head["children"] = serde_json::json!({"jaw": pose_test_cube(0.0)});
@@ -218,7 +219,7 @@ fn pre_lends_the_bind_pose_and_edits_more_than_eight_parts_for_one_draw() {
         "root",
         &serde_json::json!({"children": children}),
     ));
-    cow.head_pitch = 90.0;
+    base.pitch = 90.0;
     cow.previous_head_pitch = 90.0;
     let mut models = ClientMobModels::default();
     models.insert(cow.kind.id.clone(), cow_visuals);
@@ -553,7 +554,7 @@ fn equipment_model_override_draws_with_body_poses_and_inventory_does_not_dispatc
         Some([0.0, 0.0, 1.0, 1.0])
     };
     assert!(
-        !drawn_textures(&mob, synced.read(), &source)
+        !drawn_textures(&mob, &base, synced.read(), &source)
             .iter()
             .any(|name| name == "test:equipment")
     );

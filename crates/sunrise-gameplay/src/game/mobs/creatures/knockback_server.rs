@@ -46,7 +46,10 @@ impl crate::game::ServerGame<'_> {
             None,
             attack,
         );
-        let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
+        let mut credit = plan.lend(
+            sunrise_sim::store::key::EntityKey::from_parts(0, 0),
+            &mut lp.common.lv.bodies.living,
+        );
         if let Some(p) = lp.common.pl.player.as_mut() {
             crate::game::entity_server::damage_level_of!(
                 lp; self, attack, &mut credit, None => level

@@ -536,7 +536,8 @@ impl HurtWorld for Environment<'_> {
     }
     #[inline]
     fn mark_hurt(&mut self, _: &mut State) -> io::Result<()> {
-        *self.sync_velocity = true;
+        self.sync
+            .insert(crate::store::entity_store::SyncBits::VELOCITY);
         Ok(())
     }
     /// The caller applies it: these sources carry no entity or position.

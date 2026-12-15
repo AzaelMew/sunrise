@@ -369,7 +369,7 @@ impl GoalSelector {
                 ..paused
             }));
         }
-        if m.removed {
+        if cx.base.is_removed() || cx.synced.pending_removal().is_some() {
             return None;
         }
         // An owning-host listener can remove or shift the running goal. Only

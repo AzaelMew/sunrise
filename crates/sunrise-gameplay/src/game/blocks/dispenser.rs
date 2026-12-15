@@ -1042,14 +1042,14 @@ impl crate::game::ServerGame<'_> {
         let lv = &mut lp.common.lv;
         let mut written = None;
         if let Some(key) = key
-            && let (Some(m), Some(base), Some(mut synced)) = (
+            && let (Some(m), Some(mut base), Some(mut synced)) = (
                 lv.bodies.mobs.get_mut(key),
-                lv.store.base(key),
+                lv.store.base(key).copied(),
                 lend_mob_synced(&lv.store, key),
             )
         {
             m.persistent = false;
-            sunrise_sim::entity_nbt::apply_item_components(m, base, &mut synced, stack);
+            sunrise_sim::entity_nbt::apply_item_components(m, &mut base, &mut synced, stack);
             sunrise_sim::entity_nbt::apply_item_variant_components(m, &mut synced, stack, variants);
             match m.species() {
                 Species::Cod
@@ -1076,10 +1076,10 @@ impl crate::game::ServerGame<'_> {
                 }
                 _ => {}
             }
-            written = Some((key, synced));
+            written = Some((key, base, synced));
         }
-        if let Some((key, synced)) = written {
-            self.write_back_mob(lp, key, Some(&synced));
+        if let Some((key, base, synced)) = written {
+            self.settle_mob_row(lp, key, Some(&base), Some(&synced));
         }
         self.mob_ambient(lp, id)
     }
@@ -1109,9 +1109,9 @@ impl crate::game::ServerGame<'_> {
         let lv = &mut lp.common.lv;
         let mut written = None;
         if let Some(key) = key
-            && let (Some(m), Some(base), Some(mut synced)) = (
+            && let (Some(m), Some(mut base), Some(mut synced)) = (
                 lv.bodies.mobs.get_mut(key),
-                lv.store.base(key),
+                lv.store.base(key).copied(),
                 lend_mob_synced(&lv.store, key),
             )
         {
@@ -1119,17 +1119,17 @@ impl crate::game::ServerGame<'_> {
             // `setPersistenceRequired`, as a spawn egg used by hand doesn't;
             // only the elder guardian's and copper golem's constructors do.
             m.persistent = matches!(m.species(), Species::ElderGuardian | Species::CopperGolem);
-            sunrise_sim::entity_nbt::apply_item_components(m, base, &mut synced, &stack);
+            sunrise_sim::entity_nbt::apply_item_components(m, &mut base, &mut synced, &stack);
             sunrise_sim::entity_nbt::apply_item_variant_components(
                 m,
                 &mut synced,
                 &stack,
                 variants,
             );
-            written = Some((key, synced));
+            written = Some((key, base, synced));
         }
-        if let Some((key, synced)) = written {
-            self.write_back_mob(lp, key, Some(&synced));
+        if let Some((key, base, synced)) = written {
+            self.settle_mob_row(lp, key, Some(&base), Some(&synced));
         }
         // EntityType.updateCustomEntityTag: a configured egg
         // (`/give @s pig_spawn_egg[minecraft:entity_data={…}]`) spawns the mob
@@ -1601,15 +1601,16 @@ impl crate::game::ServerGame<'_> {
                 .ui
                 .rules
                 .bool_at(sunrise_game_data::gamerules::vanilla::TNT_EXPLODES)
-                && let (Some(m), Some(base), Some(synced)) = (
+                && let (Some(m), Some(mut base), Some(synced)) = (
                     lv.bodies.mobs.get_mut(key),
-                    lv.store.base(key),
+                    lv.store.base(key).copied(),
                     mob_synced_ref(&lv.store, key),
                 )
-                && sulfur_cube::prime(m, base, synced, false)
+                && sulfur_cube::prime(m, &mut base, synced, false)
             {
                 // primeTime's sound and PRIME_FUSE, which the priming queued.
                 let events = std::mem::take(&mut m.outbox);
+                self.commit_base(lp, key, &base);
                 self.handle_mob_events(lp, events)?;
             }
             return Ok((self.hurt_and_break(lp, stack, 1), CLICK));

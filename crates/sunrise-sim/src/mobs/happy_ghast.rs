@@ -300,31 +300,31 @@ fn traversal_possible(
 /// `HappyGhast.HappyGhastLookControl`: square to the world on a still
 /// timeout, face what it looks at, else face its motion
 /// (`Ghast.faceMovementDirection`).
-pub fn look_control(m: &mut Mob, base: &EntityBase) {
+pub fn look_control(m: &mut Mob, base: &mut EntityBase) {
     use sunrise_core::geometry::trig;
     let to_deg = 180.0_f32 / std::f32::consts::PI;
     if on_still_timeout(m) {
         // Mth.wrapDegrees90
-        let mut close = m.yaw % 90.0;
+        let mut close = base.yaw % 90.0;
         if close >= 45.0 {
             close -= 90.0;
         }
         if close < -45.0 {
             close += 90.0;
         }
-        m.yaw -= close;
-        m.head_yaw = m.yaw;
+        base.yaw -= close;
+        m.head_yaw = base.yaw;
     } else if m.ai.look.cooldown > 0 {
         m.ai.look.cooldown -= 1;
         let [wx, _, wz] = m.ai.look.wanted;
         let at = base.position();
-        m.yaw = -(trig::atan2(wx - at.x, wz - at.z) as f32) * to_deg;
-        m.body_yaw = m.yaw;
+        base.yaw = -(trig::atan2(wx - at.x, wz - at.z) as f32) * to_deg;
+        m.body_yaw = base.yaw;
         m.head_yaw = m.body_yaw;
     } else if m.ai.target.is_none() {
         let v = base.velocity;
-        m.yaw = -(trig::atan2(v.x, v.z) as f32) * to_deg;
-        m.body_yaw = m.yaw;
+        base.yaw = -(trig::atan2(v.x, v.z) as f32) * to_deg;
+        m.body_yaw = base.yaw;
     }
 }
 /// `HappyGhast.tick`'s still timeout: it runs out (after the first three
@@ -334,7 +334,7 @@ pub fn still_tick(m: &mut Mob, base: &EntityBase, w: &MobWorld) {
         m.extra.counter = 0;
         return;
     }
-    if m.extra.counter > 0 && m.age > 60 {
+    if m.extra.counter > 0 && base.tick_count > 60 {
         m.extra.counter -= 1;
     }
     if player_above(m, base, w) {
@@ -566,14 +566,14 @@ impl Goal for FloatAround {
     }
 }
 /// What a rider asks (`getRiddenInput`, `tickRidden`).
-pub fn ridden(m: &mut Mob) {
+pub fn ridden(m: &mut Mob, base: &mut EntityBase) {
     let Some(r) = m.rider else { return };
     // tickRidden: turn 8% of the way toward the rider's yaw; pitch half of theirs.
-    let diff = super::living::wrap(r.yaw - m.yaw);
-    m.yaw += diff * 0.08;
-    m.head_pitch = r.pitch * 0.5;
-    m.body_yaw = m.yaw;
-    m.head_yaw = m.yaw;
+    let diff = super::living::wrap(r.yaw - base.yaw);
+    base.yaw += diff * 0.08;
+    base.pitch = r.pitch * 0.5;
+    m.body_yaw = base.yaw;
+    m.head_yaw = base.yaw;
     m.ai.nav.stop();
     let (mut forward, mut up) = (0.0, 0.0);
     if r.forward != 0.0 {
@@ -647,7 +647,7 @@ pub fn ai_step(m: &mut Mob, base: &mut EntityBase, synced: &mut MobSyncedWork, w
         let wet = w.in_clouds(base.position().y, f64::from(m.height()))
             || w.precipitation_at(x, y, z).is_some();
         let interval = if wet { 20 } else { 600 };
-        if m.age.is_multiple_of(interval) {
+        if base.tick_count.is_multiple_of(interval) {
             m.heal(base, synced, w.loop_context, &|| w.side.hit_reads(), 1.0);
         }
     }
@@ -743,14 +743,14 @@ mod tests {
             ..Default::default()
         });
 
-        ridden(&mut m);
+        ridden(&mut m.mob, &mut m.base);
         assert_eq!(m.ai.zza, 3.9 * 0.05_f32);
         assert_eq!(travel_speed(&m), 0.05_f32 * 5.0 / 3.0);
         assert_eq!(travel_speed(&m), AIR_SPEED);
 
         finalize::set_base(&mut m, finalize::Attr::FlyingSpeed, 0.17);
 
-        ridden(&mut m);
+        ridden(&mut m.mob, &mut m.base);
         assert_eq!(m.ai.zza, 3.9 * 0.17_f32);
         assert_eq!(travel_speed(&m), 0.17_f32 * 5.0 / 3.0);
         assert_eq!(flying_speed(&m), 0.17);
@@ -884,7 +884,7 @@ mod cloud_heal_tests {
 
     /// The health after one `aiStep` on tick `tick`.
     fn health_after(m: &mut crate::mobs::TestMob, w: &MobWorld, tick: u32) -> f32 {
-        m.age = tick;
+        m.base.tick_count = tick;
         ai_step(&mut m.mob, &mut m.base, &mut m.synced, w);
         m.synced.health()
     }

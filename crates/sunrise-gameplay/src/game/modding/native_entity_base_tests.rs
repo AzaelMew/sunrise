@@ -102,7 +102,7 @@ fn a_boat_keeps_its_base_state() {
             game.admit_new_boat(lp, base, ColdBase::new(), Boat::new("oak".into(), at, 0.0));
             let entity = game.entity(lp, 31).unwrap();
             write_and_read_back(game, lp, entity);
-            let raw = lp.common.lv.persist.raw.get(&31).unwrap();
+            let raw = game.common.persist_raw(&lp.common, 31).unwrap();
             assert_eq!(raw.get("Silent"), Some(&Tag::Byte(1)));
             assert_eq!(raw.get("Glowing"), Some(&Tag::Byte(1)));
         });
@@ -125,7 +125,7 @@ fn a_minecart_keeps_its_base_state() {
             );
             let entity = game.entity(lp, 32).unwrap();
             write_and_read_back(game, lp, entity);
-            let raw = lp.common.lv.persist.raw.get(&32).unwrap();
+            let raw = game.common.persist_raw(&lp.common, 32).unwrap();
             assert_eq!(raw.get("Glowing"), Some(&Tag::Byte(1)));
             assert_eq!(raw.get("Invulnerable"), Some(&Tag::Byte(1)));
         });
@@ -178,7 +178,7 @@ fn a_marker_keeps_its_base_state_in_its_saved_tags() {
             });
             let entity = game.entity(lp, 33).unwrap();
             write_and_read_back(game, lp, entity);
-            let raw = lp.common.lv.persist.raw.get(&33).unwrap();
+            let raw = game.common.persist_raw(&lp.common, 33).unwrap();
             assert_eq!(raw.get("Silent"), Some(&Tag::Byte(1)));
             assert_eq!(raw.get("NoGravity"), None);
         });
@@ -203,7 +203,7 @@ fn a_fishing_hook_keeps_its_base_state_in_memory() {
             write_and_read_back(game, lp, entity);
             assert_eq!(entity.fire_immune(&game.at_ref(lp)), Some(false));
             // A bobber is never saved: nothing lands in a saved compound.
-            assert!(!lp.common.lv.persist.raw.contains_key(&id));
+            assert!(game.common.persist_raw(&lp.common, id).is_none());
         });
     });
 }

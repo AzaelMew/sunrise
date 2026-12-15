@@ -131,7 +131,7 @@ impl crate::game::ServerGame<'_> {
     ) -> Option<EntityRef> {
         let epoch = self.common.native_lifecycle.epoch()?;
         let id = EntityId::new(wire)?;
-        let inc = match self.server.levels.0.directory().resolve(id) {
+        let inc = match (crate::game::server_side::ServerAtRef { g: self, lp }).target(id) {
             Some(ServerTarget::Entity(entry)) => match entry.occupant {
                 ServerOccupant::Entity(_) => server_occupant_incarnation(entry.occupant),
                 ServerOccupant::Player(body) => self
@@ -232,7 +232,7 @@ impl crate::game::ServerGame<'_> {
     /// Discard state belonging to an already removed connectionless guest.
     pub(in crate::game) fn cleanup_fake_player(
         &mut self,
-        host: &mut super::lan::LanHost,
+        _host: &mut super::lan::LanHost,
         guest: &Guest,
     ) {
         debug_assert!(
@@ -243,7 +243,6 @@ impl crate::game::ServerGame<'_> {
             Ok(()) | Err(Retire::Gone) => {}
             Err(Retire::Busy) => debug_assert!(false, "a fake's action is open at its cleanup"),
         }
-        host.mob_players.retain(|_, conn| *conn != guest.conn);
     }
     pub(in crate::game) fn fake_action_actor(
         &self,

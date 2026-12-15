@@ -185,7 +185,7 @@ impl UnspawnedMobWrite for PendingMob {
 
     #[inline]
     fn set_invulnerable(&mut self, invulnerable: bool) -> Result<(), UnspawnedMobError> {
-        native_unspawned_mob::write_mob_set_invulnerable(&mut self.mob, invulnerable)
+        native_unspawned_mob::write_mob_set_invulnerable(&mut self.base, invulnerable)
     }
 
     #[inline]
@@ -212,7 +212,7 @@ impl UnspawnedMobWrite for PendingMob {
 
     #[inline]
     fn set_fire_ticks(&mut self, ticks: i32) -> Result<(), UnspawnedMobError> {
-        native_unspawned_mob::write_mob_set_fire_ticks(&mut self.mob, ticks)
+        native_unspawned_mob::write_mob_set_fire_ticks(&mut self.base, ticks)
     }
 }
 
@@ -233,7 +233,6 @@ impl PendingChildWrite for PendingMob {
         if !yaw.is_finite() {
             return Err(UnspawnedMobError::Invalid);
         }
-        self.mob.yaw = yaw;
         self.base.yaw = yaw;
         self.mob.previous_yaw = yaw;
         self.mob.body_yaw = yaw;
@@ -517,7 +516,7 @@ fn valid_child(
         && resources.mob_types().contains_key(&mob.kind.id)
         && super::native_mobs::spawnable([position.x, position.y, position.z])
         && [
-            mob.yaw,
+            child.base.yaw,
             mob.previous_yaw,
             mob.body_yaw,
             mob.previous_body_yaw,

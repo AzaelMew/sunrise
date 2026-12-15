@@ -1,6 +1,6 @@
 //! Direct move-control wishes, independent of navigation and terrain availability.
 use super::commands::Target;
-use super::native_mob_refs::{mob_body, mob_body_mut};
+use super::native_mob_refs::{mob_row, mob_row_mut};
 use mod_api::{MobRef, WantedPositionError};
 
 impl crate::game::ServerGame<'_> {
@@ -20,7 +20,7 @@ impl crate::game::ServerGame<'_> {
         let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return Ok(false);
         };
-        let Some(mob) = mob_body_mut(lp, id).filter(|m| !m.removed) else {
+        let Some((mob, _)) = mob_row_mut(lp, id).filter(|(_, b)| !b.is_removed()) else {
             return Ok(false);
         };
         mob.ai.mov.set_wanted(at[0], at[1], at[2], speed);
@@ -35,7 +35,14 @@ impl crate::game::ServerGame<'_> {
         let Target::Mob(id) = self.native_entity_target(lp, mob.entity())? else {
             return None;
         };
-        Some(mob_body(lp, id).filter(|m| !m.removed)?.ai.mov.wanted)
+        Some(
+            mob_row(lp, id)
+                .filter(|(_, b)| !b.is_removed())?
+                .0
+                .ai
+                .mov
+                .wanted,
+        )
     }
 
     pub(in crate::game) fn mob_speed_modifier(
@@ -47,8 +54,9 @@ impl crate::game::ServerGame<'_> {
             return None;
         };
         Some(
-            mob_body(lp, id)
-                .filter(|m| !m.removed)?
+            mob_row(lp, id)
+                .filter(|(_, b)| !b.is_removed())?
+                .0
                 .ai
                 .mov
                 .speed_modifier,

@@ -64,8 +64,11 @@ fn a_walk_target_stands_a_sitting_camel_up_and_then_it_walks() {
         }
         // Sit it down and let the 40-tick kneel finish.
         sit_down(&mut m.mob, &m.base, &mut events);
-        m.age += 40;
-        assert!(sitting(&m) && !in_transition(&m), "a settled sitting camel");
+        m.base.tick_count += 40;
+        assert!(
+            sitting(&m) && !in_transition(&m, &m.base),
+            "a settled sitting camel"
+        );
         events.clear();
         let before = m.base.position().x;
         // The tempt goal starts on a selector tick, then its next tick asks
@@ -80,7 +83,7 @@ fn a_walk_target_stands_a_sitting_camel_up_and_then_it_walks() {
             .iter()
             .any(|e| matches!(e, MobEvent::Sound("entity.camel.stand", _, _, _)));
         // The stand-up's 52 ticks hold it where it is...
-        while pose_time(&m) < 51 {
+        while pose_time(&m, &m.base) < 51 {
             crate::mobs::ai::tick(&mut m.turn(), &world, &mut lr.level(), &mut events);
         }
         let held = (m.base.position().x - before).abs();
@@ -119,12 +122,12 @@ fn pressing_forward_during_the_kneel_waits_for_the_transition() {
     let ran = with_test_world(&[], |_, types| {
         let kind = Arc::new(types.types["minecraft:camel"].clone());
         let mut m = TestMob::new(1, kind, Vec3::ZERO, 0.0);
-        m.age = 100;
+        m.base.tick_count = 100;
         let mut events = Vec::new();
         sit_down(&mut m.mob, &m.base, &mut events);
         m.rider = Some(forward_rider());
         // 10 ticks into the 40-tick kneel.
-        m.age += 10;
+        m.base.tick_count += 10;
         crate::mobs::equine::ridden_step(
             &mut m.mob,
             &mut m.base,
@@ -133,7 +136,7 @@ fn pressing_forward_during_the_kneel_waits_for_the_transition() {
         );
         let during_kneel = sitting(&m);
         // The kneel ends at 40: now the forward key stands it up.
-        m.age += 30;
+        m.base.tick_count += 30;
         crate::mobs::equine::ridden_step(
             &mut m.mob,
             &mut m.base,
@@ -178,10 +181,13 @@ fn a_sitting_baby_camel_does_not_follow_its_parent() {
         let mut events = Vec::new();
         // Sit it before it ever follows the parent, and let the kneel finish.
         sit_down(&mut m.mob, &m.base, &mut events);
-        m.age += 40;
+        m.base.tick_count += 40;
         // A camel that sat after 20 idle seconds has no stroll to take.
         m.ai.no_action_time = 100;
-        assert!(sitting(&m) && !in_transition(&m), "a settled sitting camel");
+        assert!(
+            sitting(&m) && !in_transition(&m, &m.base),
+            "a settled sitting camel"
+        );
         let mut stood = false;
         for _ in 0..20 {
             crate::mobs::ai::tick(&mut m.turn(), w, &mut lr.level(), &mut events);

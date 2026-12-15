@@ -158,7 +158,7 @@ impl ServerGame<'_> {
         let at = mount_base.position();
         let limit = mount.bounds(mount_base).max_position().y + 0.75;
         for turn in [turn, -turn] {
-            let radians = f64::from((mount.yaw + turn) * 0.017_453_292);
+            let radians = f64::from((mount_base.yaw + turn) * 0.017_453_292);
             let (dx, dz) = (-trig::sin(radians), trig::cos(radians));
             let scale = f64::from(dx.abs().max(dz.abs()));
             let x = at.x + f64::from(dx) * reach / scale;
@@ -204,10 +204,11 @@ impl ServerGame<'_> {
         };
         let (position, yaw, width, vehicle_box) = (
             vehicle_base.position(),
-            vehicle.yaw,
+            vehicle_base.yaw,
             vehicle.width(),
             vehicle.bounds(vehicle_base),
         );
+        let vehicle_base = *vehicle_base;
         let children = self.seated_passengers(lp, root);
         for (seat, &(_, id, player)) in children.iter().enumerate() {
             if player {
@@ -218,6 +219,7 @@ impl ServerGame<'_> {
             };
             let attachment = sunrise_gameplay_common::game::CommonGame::mob_passenger_attachment(
                 self.mob_object(lp, root).unwrap(),
+                &vehicle_base,
                 sunrise_sim::mobs::drops::is_animal(m.species()),
                 seat,
                 children.len(),
@@ -309,7 +311,7 @@ impl ServerGame<'_> {
         let Some(to) = levels.lifetime_of_key(destination.key) else {
             return Err("the destination level has no open storage".into());
         };
-        match levels.directory().resolve(entity) {
+        match (crate::game::server_side::ServerAtRef { g: self, lp }).target(entity) {
             Some(ServerTarget::Entity(entry)) if entry.level != to.instance => {}
             _ => return Ok(Some(false)),
         }
@@ -543,11 +545,9 @@ impl ServerGame<'_> {
                 transition.position_for(from),
             );
             t.base.velocity = transition.velocity_for(t.base.velocity);
-            if let Some([yaw, pitch]) = transition.rotation_for([t.mob.yaw, t.mob.head_pitch]) {
-                t.mob.yaw = yaw;
+            if let Some([yaw, pitch]) = transition.rotation_for([t.base.yaw, t.base.pitch]) {
                 t.mob.body_yaw = yaw;
                 t.mob.head_yaw = yaw;
-                t.mob.head_pitch = pitch;
                 t.mob.previous_yaw = yaw;
                 t.mob.previous_head_pitch = pitch;
                 t.base.yaw = yaw;
@@ -877,20 +877,21 @@ impl ServerGame<'_> {
             }
             Target::Mob(id) => {
                 if let Some(key) = entity_key(lp, id)
+                    && let Some((base_yaw, base_pitch)) =
+                        lp.common.lv.store.base(key).map(|b| (b.yaw, b.pitch))
                     && let Some(m) = lp.common.lv.bodies.mobs.get_mut(key)
                 {
-                    if yaw.is_finite() {
-                        m.yaw = yaw;
+                    let new_yaw = if yaw.is_finite() {
                         m.body_yaw = yaw;
                         m.head_yaw = yaw;
-                    }
-                    if let Some(pitch) = pitch {
-                        m.head_pitch = pitch;
-                    }
-                    m.previous_yaw = m.yaw;
-                    m.previous_head_pitch = m.head_pitch;
-                    let (yaw, pitch) = (m.yaw, m.head_pitch);
-                    self.write_base_rotation(lp, key, yaw, pitch);
+                        yaw
+                    } else {
+                        base_yaw
+                    };
+                    let new_pitch = pitch.unwrap_or(base_pitch);
+                    m.previous_yaw = new_yaw;
+                    m.previous_head_pitch = new_pitch;
+                    self.write_base_rotation(lp, key, new_yaw, new_pitch);
                 }
             }
             Target::Other(id) => {

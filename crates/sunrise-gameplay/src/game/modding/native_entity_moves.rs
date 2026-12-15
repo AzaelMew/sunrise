@@ -4,7 +4,7 @@
 //! entity as `/tp` and `/rotate` do, so clients see it as they see those.
 //! Reads return `None`, writes false, for a stale handle or on a client.
 use super::actors::ActorRef;
-use super::native_mob_refs::{mob_body, mob_body_mut};
+use super::native_mob_refs::mob_body;
 use super::transfer::{TransferCause, TransferIntent};
 use super::{
     Dim,
@@ -488,11 +488,8 @@ impl crate::game::ServerGame<'_> {
                 {
                     return false;
                 }
-                if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
-                    m.yaw = yaw;
-                    m.head_pitch = pitch;
-                    m.needs_sync = true;
-                }
+                self.edit_server(lp)
+                    .request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
                 true
             }
             Target::Other(id) => {
@@ -606,9 +603,6 @@ impl crate::game::ServerGame<'_> {
                 let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
                     return Ok(false);
                 };
-                if set_yaw {
-                    m.yaw = yaw;
-                }
                 m.body_yaw = yaw;
                 true
             }
@@ -652,14 +646,18 @@ impl crate::game::ServerGame<'_> {
             return false;
         }
         match self.native_entity_target(lp, entity) {
-            Some(Target::Mob(id)) => match mob_body_mut(lp, id) {
-                Some(m) => {
-                    m.head_yaw = yaw;
-                    m.needs_sync = true;
-                    true
-                }
-                None => false,
-            },
+            Some(Target::Mob(id)) => {
+                let Some(key) = entity_key_of(&lp.common.lv.store, id) else {
+                    return false;
+                };
+                let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
+                    return false;
+                };
+                m.head_yaw = yaw;
+                self.edit_server(lp)
+                    .request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
+                true
+            }
             Some(t @ (Target::Player | Target::Guest(_))) => {
                 let conn = match t {
                     Target::Player => self.server.players.actor_conn(),
@@ -718,7 +716,7 @@ impl crate::game::ServerGame<'_> {
         let [x, y, z] = delta;
         let add = Vec3::new(x, y, z);
         if matches!(target, Target::Player | Target::Guest(_)) {
-            let (conn, motion) = self
+            let (_, motion) = self
                 .player_motion_mut(lp, target)
                 .ok_or(MoveWriteError::Unavailable)?;
             let next = motion.velocity.add_vector(add);
@@ -726,16 +724,10 @@ impl crate::game::ServerGame<'_> {
                 return Err(MoveWriteError::NotFinite);
             }
             motion.velocity = next;
-            self.server
-                .lan
-                .as_mut()
-                .ok_or(MoveWriteError::Unavailable)?
-                .hub
-                .update_guest(conn, |g| g.needs_sync = true)
-                .ok_or(MoveWriteError::Unavailable)?;
+            motion.request_sync(sunrise_sim::store::entity_store::SyncBits::NEEDS);
             return Ok(());
         }
-        let (key, family) = self
+        let (key, _family) = self
             .walked_entity(lp, entity)
             .ok_or(MoveWriteError::Unavailable)?;
         let velocity = lp
@@ -751,26 +743,8 @@ impl crate::game::ServerGame<'_> {
         }
         self.edit_actor(lp, key, |actor| actor.set_velocity(next))
             .ok_or(MoveWriteError::Unavailable)?;
-        let bodies = &mut lp.common.lv.bodies;
-        match family {
-            Family::Mob => {
-                if let Some(m) = bodies.mobs.get_mut(key) {
-                    m.needs_sync = true;
-                }
-            }
-            Family::Item => {
-                if let Some(i) = bodies.items.get_mut(key) {
-                    i.needs_sync = true;
-                }
-            }
-            _ => {
-                lp.common
-                    .lv
-                    .persist
-                    .needs_sync_entities
-                    .insert(entity.id().get());
-            }
-        }
+        self.edit_server(lp)
+            .request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
         Ok(())
     }
 
@@ -784,23 +758,16 @@ impl crate::game::ServerGame<'_> {
     ) -> Result<(), MoveWriteError> {
         let target = self.server_entity_target_for_move_write(lp, entity)?;
         if matches!(target, Target::Player | Target::Guest(_)) {
-            let (conn, _) = self
+            let (_, motion) = self
                 .player_motion_mut(lp, target)
                 .ok_or(MoveWriteError::Unavailable)?;
-            self.server
-                .lan
-                .as_mut()
-                .ok_or(MoveWriteError::Unavailable)?
-                .hub
-                .update_guest(conn, |g| g.sync_velocity = true)
-                .ok_or(MoveWriteError::Unavailable)?;
+            motion.request_sync(sunrise_sim::store::entity_store::SyncBits::VELOCITY);
             return Ok(());
         }
-        lp.common
-            .lv
-            .persist
-            .sync_velocity_entities
-            .insert(entity.id().get());
+        if let Some(key) = entity_key_of(&lp.common.lv.store, entity.id().get()) {
+            self.edit_server(lp)
+                .request_sync(key, sunrise_sim::store::entity_store::SyncBits::VELOCITY);
+        }
         Ok(())
     }
     /// Update the resolved player's body, in place for its own turn or in its guest record.
@@ -1213,7 +1180,6 @@ pub(in crate::game) mod tests {
                     reached: true,
                 });
                 mob.extra.passenger = true;
-                mob.fall_distance = 5.0;
                 let mob_id = game.take_entity_id();
                 let mut base = EntityBase::new(
                     mod_api::EntityId::new(mob_id).unwrap(),
@@ -1223,6 +1189,7 @@ pub(in crate::game) mod tests {
                     DEFAULT_MAX_AIR,
                 );
                 base.velocity.y = -2.0;
+                base.fall_distance = 5.0;
                 fixture_resident_column(&mut lp.common.lv.world, (0, 0));
                 let mob_key = game.admit_new_mob(lp, base, ColdBase::new(), mob);
                 let vehicle_mob = Mob::new(
@@ -1260,8 +1227,9 @@ pub(in crate::game) mod tests {
                 assert!(mob.ai.nav.path.is_none());
                 assert!(!mob.extra.passenger);
                 assert_eq!(game.seated_passenger_vehicle(lp, mob_id), None);
-                assert_eq!(mob.fall_distance, 5.0);
-                assert_eq!(lp.common.lv.store.base(mob_key).unwrap().velocity.y, 0.0);
+                let base = lp.common.lv.store.base(mob_key).unwrap();
+                assert_eq!(base.fall_distance, 5.0);
+                assert_eq!(base.velocity.y, 0.0);
                 assert_eq!(entity.position(&game.at_ref(lp)), Some([5.0, 70.0, -3.0]));
                 assert_eq!(entity.rotation(&game.at_ref(lp)), Some([90.0, 90.0]));
                 assert_eq!(entity.head_yaw(&game.at_ref(lp)), Some(90.0));

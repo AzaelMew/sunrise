@@ -107,7 +107,7 @@ impl GoalCx<'_, '_> {
             // When the tick has a live view, it is authoritative. Falling
             // back to an older snapshot here would resurrect a stale handle.
             return match mobs.find(id) {
-                Some(read) if read.mob.removed => Some(Resolved::Unavailable),
+                Some(read) if read.is_removed() => Some(Resolved::Unavailable),
                 Some(read) => Some(Resolved::Live(read)),
                 None => None,
             };
@@ -256,8 +256,8 @@ impl GoalCx<'_, '_> {
         match self.resolve(entity)? {
             // `getYRot` and `getXRot`: the snapshot carries no pitch and a
             // player's view no pitch either, so only the mob in hand answers.
-            Resolved::Own => Some([self.m.yaw, self.m.head_pitch]),
-            Resolved::Live(read) => Some([read.mob.yaw, read.mob.head_pitch]),
+            Resolved::Own => Some([self.base.yaw, self.base.pitch]),
+            Resolved::Live(read) => Some([read.yaw(), read.pitch()]),
             _ => None,
         }
     }
@@ -274,7 +274,7 @@ impl GoalCx<'_, '_> {
 
     fn r_entity_body_yaw(&self, entity: EntityRef) -> Option<f32> {
         match self.resolve(entity)? {
-            Resolved::Own if !self.m.removed => Some(self.m.body_yaw),
+            Resolved::Own if !self.own().is_removed() => Some(self.m.body_yaw),
             Resolved::Live(read) => Some(read.mob.body_yaw),
             Resolved::Player | Resolved::Dragon(_) => entity.body_yaw(self.host),
             _ => None,
@@ -477,7 +477,7 @@ impl GoalCxBackend for GoalCx<'_, '_> {
                             id: self.base.id.get(),
                             species: self.m.species(),
                             alive: self.synced.alive(),
-                            invulnerable: self.m.invulnerable_flag,
+                            invulnerable: self.own().invulnerable(),
                             baby: self.m.is_baby(),
                         },
                     ) {
@@ -532,7 +532,7 @@ impl GoalCxBackend for GoalCx<'_, '_> {
                             id: read.base.id.get(),
                             species: read.mob.species(),
                             alive: read.synced.alive(),
-                            invulnerable: read.mob.invulnerable_flag,
+                            invulnerable: read.invulnerable(),
                             baby: read.mob.is_baby(),
                         },
                     ) {
@@ -655,8 +655,8 @@ macro_rules! impl_goal_host {
                 self.g.common.native_lifecycle.epoch()
             }
 
-            fn merchant_is_live(&self, mob: &Mob) -> bool {
-                self.g.common.is_logical_server() && !mob.removed
+            fn merchant_is_live(&self, base: &EntityBase) -> bool {
+                self.g.common.is_logical_server() && !base.is_removed()
             }
 
             fn merchant_offers_lent(
@@ -798,7 +798,7 @@ macro_rules! impl_goal_host {
             }
 
             fn mob_player_credit(&self, _mob: &Mob, base: &EntityBase) -> Option<Option<u32>> {
-                let credit = *self.g.server.last_hurt_by_player.get(&base.id.get())?;
+                let credit = self.g.living_credit(&*self.lp, base.id.get())?;
                 Some(
                     self.g
                         .resolve_player_credit(&*self.lp, credit)
@@ -841,9 +841,9 @@ macro_rules! impl_goal_host {
                             Some(id) => id,
                             None => {
                                 let host = self.g.server.lan.as_ref()?;
-                                let conn = host.mob_players.get(&base.id.get())?;
+                                let inc = self.lp.common.lv.bodies.living(base.key())?.selected?;
                                 sunrise_gameplay_common::game::entity_ids::entity_id_bits(
-                                    host.hub.guest(*conn)?.entity_id,
+                                    host.hub.guests.by_incarnation(inc)?.entity_id,
                                 )
                             }
                         };
@@ -864,7 +864,7 @@ macro_rules! impl_goal_host {
                         } else {
                             world.live_mobs?.find(id)?
                         };
-                        if other.mob.removed {
+                        if other.is_removed() {
                             return None;
                         }
                         let valid = mob.mob.valid_target(
@@ -874,7 +874,7 @@ macro_rules! impl_goal_host {
                                 id,
                                 species: other.mob.species(),
                                 alive: other.synced.alive(),
-                                invulnerable: other.mob.invulnerable_flag,
+                                invulnerable: other.invulnerable(),
                                 baby: other.mob.is_baby(),
                             },
                         );

@@ -12,7 +12,7 @@ mod tests {
     use sunrise_sim::mobs::{Mob, Who};
     use sunrise_sim::motion::PlayerMotion;
     use sunrise_sim::store::{
-        base::{DEFAULT_MAX_AIR, EntityBase},
+        base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
         cold::ColdBase,
         key::EntityKey,
     };
@@ -55,15 +55,15 @@ mod tests {
         at: Vec3,
     ) -> MobRef {
         let kind = game.res.mob_types().get(name).unwrap().clone();
-        let mut m = Mob::new(kind, 0.0);
-        m.ground.on_ground = true;
-        let base = EntityBase::new(
+        let m = Mob::new(kind, 0.0);
+        let mut base = EntityBase::new(
             EntityId::new(id).unwrap(),
             m.kind.type_key,
             [0, 0, 0, id as i32],
             at,
             DEFAULT_MAX_AIR,
         );
+        base.flags.set(BaseFlags::ON_GROUND, true);
         game.admit_new_mob(lp, base, ColdBase::new(), m);
         game.mob(lp, game.entity(lp, id).unwrap()).unwrap()
     }

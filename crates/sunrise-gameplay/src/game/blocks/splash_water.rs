@@ -172,16 +172,19 @@ impl ServerGame<'_> {
                 };
                 // WATER_SENSITIVE_OR_ON_FIRE.
                 let sensitive = m.kind.flags.water_sensitive;
-                if base.is_removed() || !(sensitive || m.is_on_fire()) || !near(base.position()) {
+                if base.is_removed() || !(sensitive || m.is_on_fire(base)) || !near(base.position())
+                {
                     continue;
                 }
                 if hurts && sensitive {
                     let mob_id = base.id.get();
-                    let invulnerable = m.invulnerable_flag;
+                    let invulnerable = base
+                        .flags
+                        .contains(sunrise_sim::store::base::BaseFlags::INVULNERABLE);
                     let mut hurt_base = *base;
                     let plan = self.prepare_knockback_credit(lp, mob_id as i32, attacker, &attack);
-                    let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
                     let hit_dim = lp.common.lv.dim();
+                    let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
                     let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
                         continue;
                     };
@@ -225,16 +228,16 @@ impl ServerGame<'_> {
                 let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
                     continue;
                 };
+                let Some(mut base) = lp.common.lv.store.base(key).copied() else {
+                    continue;
+                };
                 if extinguishes
-                    && m.is_on_fire()
+                    && m.is_on_fire(&base)
                     && sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)
                         .is_some_and(|s| s.alive())
                 {
-                    let Some(base) = lp.common.lv.store.base(key) else {
-                        continue;
-                    };
-                    m.extinguish_fire(base);
-                    self.write_back_mob(lp, key, None);
+                    m.extinguish_fire(&mut base);
+                    self.settle_mob_row(lp, key, Some(&base), None);
                 }
             }
         }

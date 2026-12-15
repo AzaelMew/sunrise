@@ -124,7 +124,7 @@ fn installed_native_listener_intercepts_ai_setter_and_preserves_species_effects(
                         Vec3::ZERO,
                         DEFAULT_MAX_AIR,
                     );
-                    actor.age = 321;
+                    actor_base.tick_count = 321;
                     let actor_synced = mobs::MobSyncedWork::for_mob(&actor, None);
                     actor.set_target(&actor_base, actor_synced.read(), Some(Who::Mob(target_id)));
                     let flag_before = actor.extra.flag;

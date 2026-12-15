@@ -45,14 +45,23 @@ fn extinguish_fire_uses_mob_kind_immunity_and_own_random_unlike_silent_clear() {
             for (ticks, immune) in [(72, false), (0, false), (-12, false), (72, true)] {
                 let mob = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
                 Arc::make_mut(&mut mob.kind).flags.fire_immune = immune;
-                mob.fire_ticks = ticks;
                 mob.random = LegacyRandom::new(1234);
                 mob.outbox.clear();
+                assert!(entity.set_remaining_fire_ticks(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    ticks
+                ));
                 assert!(entity.extinguish_fire(
                     &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }
                 ));
+                assert_eq!(
+                    entity.fire_ticks(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(ticks.min(0))
+                );
                 let mob = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
-                assert_eq!(mob.fire_ticks, ticks.min(0));
                 if ticks > 0 && !immune {
                     assert_eq!(mob.outbox.len(), 1);
                     let MobEvent::Sound(event, at, volume, pitch) = &mob.outbox[0] else {
@@ -70,14 +79,23 @@ fn extinguish_fire_uses_mob_kind_immunity_and_own_random_unlike_silent_clear() {
             }
             let mob = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
             Arc::make_mut(&mut mob.kind).flags.fire_immune = false;
-            mob.fire_ticks = 72;
             mob.random = LegacyRandom::new(1234);
             mob.outbox.clear();
+            assert!(entity.set_remaining_fire_ticks(
+                &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                72
+            ));
             assert!(
                 entity
                     .clear_fire(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp })
             );
-            assert_eq!(lp.common.lv.bodies.mobs.get(key).unwrap().fire_ticks, 0);
+            assert_eq!(
+                entity.fire_ticks(&sunrise_gameplay::game::server_side::ServerAtRef {
+                    g: game,
+                    lp: &*lp
+                }),
+                Some(0)
+            );
             assert!(lp.common.lv.bodies.mobs.get(key).unwrap().outbox.is_empty());
             assert_eq!(
                 lp.common

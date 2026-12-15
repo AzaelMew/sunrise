@@ -54,13 +54,7 @@ impl crate::game::ServerGame<'_> {
         self.native_level_world(lp, level)?;
         let dimension = level.dimension();
         let store = &self.handle_parts(lp, level).ok()?.common.store;
-        let entity = match self
-            .server
-            .levels
-            .0
-            .directory()
-            .by_uuid(store.instance(), uuid.0)?
-        {
+        let entity = match store.by_uuid(uuid.0)? {
             ServerOccupant::Entity(key) => {
                 let id = store.base(key).filter(|base| !base.is_removed())?.id;
                 EntityRef::new(level.epoch(), id, Incarnation::ENTITY)

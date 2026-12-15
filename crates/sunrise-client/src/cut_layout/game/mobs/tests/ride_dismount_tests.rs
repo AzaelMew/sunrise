@@ -181,13 +181,11 @@ fn ghast(
         .lv
         .bodies
         .mobs
-        .iter_mut()
+        .iter()
         .find(|(_, m)| m.species() == Species::HappyGhast)
-        .map(|(key, m)| {
-            m.yaw = 0.0;
-            key
-        })
+        .map(|(key, _)| key)
         .expect("the happy ghast");
+    game.with_mob_turn(lp, key, |t| t.base.yaw = 0.0);
     lp.common.lv.store.base(key).unwrap().id.get()
 }
 
@@ -352,13 +350,11 @@ fn a_mob_on_a_ghastling_sits_at_the_scaled_seat() {
             .lv
             .bodies
             .mobs
-            .iter_mut()
+            .iter()
             .find(|(_, m)| m.species() == Species::HappyGhast)
-            .map(|(key, m)| {
-                m.yaw = 0.0;
-                key
-            })
+            .map(|(key, _)| key)
             .expect("the ghastling");
+        game.with_mob_turn(lp, key, |t| t.base.yaw = 0.0);
         let id = lp.common.lv.store.base(key).unwrap().id.get();
         assert!(mob(lp, id).is_baby());
         assert!(game.run_command(lp, &format!("ride @s mount {GHAST}")));

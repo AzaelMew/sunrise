@@ -769,7 +769,11 @@ pub(in crate::game) fn run_camera_entity_hidden_in_first_person_for_all_kinds_an
                 match kind {
                     "minecraft:creeper" => {
                         let key = game.client.replicas.key_by_wire_i32(id).unwrap();
-                        lp.common.lv.bodies.mobs.get_mut(key).unwrap().fire_ticks = 40;
+                        let mut edit = game.client.replica_store.edit();
+                        if let Some((mut live, _)) = edit.turn_view(key) {
+                            live.set_fire_ticks(40);
+                        }
+                        edit.commit();
                     }
                     "minecraft:item" => {
                         game.handle_packet(
@@ -2210,11 +2214,12 @@ pub(in crate::game) fn run_review_followup_camera_parity_26_3() {
                 )
                 .unwrap();
                 work.set_health(20.0);
+                let base = *game.client.replica_store.base(k).unwrap();
                 let mut edit = game.client.replica_store.edit();
                 let mut synced = edit
                     .synced(sunrise_sim::store::occupant::ClientOccupant(k))
                     .unwrap();
-                work.write_back(lp.common.lv.bodies.mobs.get(k).unwrap(), &mut synced);
+                work.write_back(lp.common.lv.bodies.mobs.get(k).unwrap(), &base, &mut synced);
             }
             for val in [10.0, 20.0] {
                 game.handle_packet(
@@ -2255,11 +2260,12 @@ pub(in crate::game) fn run_review_followup_camera_parity_26_3() {
                 )
                 .unwrap();
                 work.set_health(20.0);
+                let base = *game.client.replica_store.base(k).unwrap();
                 let mut edit = game.client.replica_store.edit();
                 let mut synced = edit
                     .synced(sunrise_sim::store::occupant::ClientOccupant(k))
                     .unwrap();
-                work.write_back(lp.common.lv.bodies.mobs.get(k).unwrap(), &mut synced);
+                work.write_back(lp.common.lv.bodies.mobs.get(k).unwrap(), &base, &mut synced);
             }
             game.handle_packet(
                 lp,

@@ -19,7 +19,7 @@ fn a_stand_and_a_mob_narrow_a_loaded_fire_to_a_short() {
         ]);
         assert_eq!(fire_ticks_from_nbt(&input), expected);
         assert_eq!(
-            mob_from_nbt(&input, &types, 1, None).unwrap().1.fire_ticks,
+            mob_from_nbt(&input, &types, 1, None).unwrap().0.fire_ticks,
             expected
         );
     }

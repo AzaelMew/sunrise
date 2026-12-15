@@ -353,6 +353,15 @@ mod tests {
                     bounds,
                 );
                 lp.common.lv.bodies.items.insert(key, item);
+                game.client
+                    .replicas
+                    .finish_placement(
+                        key,
+                        sunrise_client_gameplay::game::client_side::replicas::ReplicaColumn::Body(
+                            sunrise_sim::store::family::Family::Item,
+                        ),
+                    )
+                    .unwrap();
             }
             game.handle_packet(
                 lp,

@@ -650,7 +650,7 @@ mod tests {
     };
     use sunrise_core::position::ChunkPos;
     use sunrise_core::prepared_test_support::{SERVER_INPUTS, WORLDGEN_INPUTS};
-    use sunrise_gameplay_common::game::commands_common::entity_uuid_of;
+    use sunrise_gameplay_common::game::commands_common::{entity_key_of, entity_uuid_of};
     use sunrise_level::random_source;
     use sunrise_sim::save::insecure_uuid;
     use sunrise_world::worldgen::structure::{Mirror, Rotation};
@@ -737,7 +737,9 @@ mod tests {
                 for (offset, (label, uuid)) in EXPECTED.into_iter().zip(uuids).enumerate() {
                     let id = before + offset as u32 + 1;
                     assert_eq!(
-                        lp.common.lv.persist.raw[&id].get("Tags"),
+                        entity_key_of(&lp.common.lv.store, id)
+                            .and_then(|key| lp.common.lv.store.raw(key))
+                            .and_then(|raw| raw.get("Tags")),
                         Some(&labels(label))
                     );
                     assert_eq!(

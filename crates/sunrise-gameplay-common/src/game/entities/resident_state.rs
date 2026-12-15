@@ -8,6 +8,64 @@ use sunrise_sim::store::{
     key::EntityKey,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LanAnim {
+    pub epoch: u64,
+    pub hurt: i32,
+    pub dead: bool,
+    pub swing: Option<i32>,
+}
+
+#[derive(Clone, Default)]
+pub struct LivingCold {
+    pub credit: Option<crate::game::combat_common::PlayerCredit>,
+    pub lead_killer: Option<(u128, crate::game::Dim)>,
+    pub love: Option<Option<u32>>,
+    pub died: bool,
+    pub ticked_pass: u64,
+    pub previous: Option<LanAnim>,
+    pub selected: Option<sunrise_sim::lan::track::lifecycle::ConnIncarnation>,
+    pub stab: Option<(i64, usize)>,
+}
+
+struct DebugPlayerCredit(crate::game::combat_common::PlayerCredit);
+
+impl std::fmt::Debug for DebugPlayerCredit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PlayerCredit").field(&self.0.0).finish()
+    }
+}
+
+impl std::fmt::Debug for LivingCold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LivingCold")
+            .field("credit", &self.credit.map(DebugPlayerCredit))
+            .field("lead_killer", &self.lead_killer)
+            .field("love", &self.love)
+            .field("died", &self.died)
+            .field("ticked_pass", &self.ticked_pass)
+            .field("previous", &self.previous)
+            .field("selected", &self.selected)
+            .field("stab", &self.stab)
+            .finish()
+    }
+}
+
+impl PartialEq for LivingCold {
+    fn eq(&self, other: &Self) -> bool {
+        self.credit.map(|c| c.0) == other.credit.map(|c| c.0)
+            && self.lead_killer == other.lead_killer
+            && self.love == other.love
+            && self.died == other.died
+            && self.ticked_pass == other.ticked_pass
+            && self.previous == other.previous
+            && self.selected == other.selected
+            && self.stab == other.stab
+    }
+}
+
+impl Eq for LivingCold {}
+
 /// Hands a callback every family row: `column: Body => Family, Target, holder name, [walked nonliving wind ride saved]`.
 #[doc(hidden)]
 #[macro_export]
@@ -130,12 +188,16 @@ macro_rules! level_bodies {
         /// One column per canonical family; the store owns identity, position and bounds.
         pub struct LevelBodies {
             $(pub $field: SlotColumn<$body>,)*
+            pub living: SlotColumn<LivingCold>,
+            pub pistons: SlotColumn<sunrise_world::piston_movement::PistonMovement>,
         }
 
         impl Default for LevelBodies {
             fn default() -> Self {
                 let mut bodies = Self {
                     $($field: SlotColumn::default(),)*
+                    living: SlotColumn::default(),
+                    pistons: SlotColumn::default(),
                 };
                 bodies.mobs.ensure_species_index();
                 bodies
@@ -145,14 +207,19 @@ macro_rules! level_bodies {
         impl LevelBodies {
             /// Drops the body `key` holds in `family`'s column; false when it held none.
             pub fn remove(&mut self, family: Family, key: EntityKey) -> bool {
-                match family {
+                let removed = match family {
                     $(Family::$family => self.$field.remove(key).is_some(),)*
-                }
+                };
+                self.living.remove(key);
+                self.pistons.remove(key);
+                removed
             }
 
             #[inline]
             pub fn needs_compact(&self) -> bool {
-                false $(|| self.$field.needs_compact())*
+                self.living.needs_compact()
+                    || self.pistons.needs_compact()
+                    $(|| self.$field.needs_compact())*
             }
 
             /// Frees vacated slots in every column once the store's barrier allows it.
@@ -166,6 +233,8 @@ macro_rules! level_bodies {
                 }
                 let mut freed = 0;
                 $(freed += self.$field.compact(barrier)?;)*
+                freed += self.living.compact(barrier)?;
+                freed += self.pistons.compact(barrier)?;
                 Ok(freed)
             }
 
@@ -230,6 +299,129 @@ macro_rules! level_bodies {
 }
 
 level_family_table!({ level_bodies }());
+
+impl LevelBodies {
+    #[inline]
+    pub fn living(&self, key: EntityKey) -> Option<&LivingCold> {
+        self.living.get(key)
+    }
+
+    #[inline]
+    pub fn living_mut(&mut self, key: EntityKey) -> Option<&mut LivingCold> {
+        self.living.get_mut(key)
+    }
+
+    pub fn ensure_living_mut(&mut self, key: EntityKey) -> &mut LivingCold {
+        if !self.living.contains(key) {
+            self.living.insert(key, LivingCold::default());
+        }
+        self.living.get_mut(key).expect("living row just inserted")
+    }
+
+    pub fn edit_living<R>(
+        &mut self,
+        key: EntityKey,
+        f: impl FnOnce(&mut LivingCold) -> R,
+    ) -> Option<R> {
+        self.living.get_mut(key).map(f)
+    }
+
+    #[inline]
+    pub fn snapshot_living(&self, key: EntityKey) -> Option<LivingCold> {
+        self.living.get(key).cloned()
+    }
+
+    pub fn restore_living(&mut self, key: EntityKey, was: Option<LivingCold>) {
+        match was {
+            Some(living) => {
+                self.living.insert(key, living);
+            }
+            None => {
+                self.living.remove(key);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn was_ticked(&self, key: EntityKey, pass: u64) -> bool {
+        self.living.get(key).is_some_and(|c| c.ticked_pass == pass)
+    }
+
+    #[inline]
+    pub fn mark_ticked(&mut self, key: EntityKey, pass: u64) {
+        self.ensure_living_mut(key).ticked_pass = pass;
+    }
+
+    pub fn reset_ticked_passes(&mut self) {
+        for (_, cold) in self.living.iter_mut() {
+            cold.ticked_pass = 0;
+        }
+    }
+
+    pub fn record_stab_contact(&mut self, key: EntityKey, game_time: i64, contact: usize) -> bool {
+        let living = self.ensure_living_mut(key);
+        if let Some((at, seen)) = living.stab
+            && at == game_time
+            && contact < seen
+        {
+            return false;
+        }
+        living.stab = Some((game_time, contact));
+        true
+    }
+
+    #[inline]
+    pub fn take_living(&mut self, key: EntityKey) -> Option<LivingCold> {
+        self.living.remove(key)
+    }
+
+    pub fn install_transferred_living(&mut self, key: EntityKey, mut living: LivingCold) {
+        living.ticked_pass = 0;
+        living.previous = None;
+        living.selected = None;
+        living.stab = None;
+        if living.credit.is_some()
+            || living.lead_killer.is_some()
+            || living.love.is_some()
+            || living.died
+        {
+            self.living.insert(key, living);
+        } else {
+            self.living.remove(key);
+        }
+    }
+
+    #[inline]
+    pub fn piston_movement(
+        &self,
+        key: EntityKey,
+    ) -> Option<&sunrise_world::piston_movement::PistonMovement> {
+        self.pistons.get(key)
+    }
+
+    pub fn piston_movement_mut(
+        &mut self,
+        key: EntityKey,
+    ) -> &mut sunrise_world::piston_movement::PistonMovement {
+        if !self.pistons.contains(key) {
+            self.pistons.insert(
+                key,
+                sunrise_world::piston_movement::PistonMovement::default(),
+            );
+        }
+        self.pistons
+            .get_mut(key)
+            .expect("piston movement row just inserted")
+    }
+
+    #[inline]
+    pub fn remove_piston_movement(
+        &mut self,
+        key: EntityKey,
+    ) -> Option<sunrise_world::piston_movement::PistonMovement> {
+        self.pistons.remove(key)
+    }
+}
 
 pub trait ResidentStateGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// `Player.drop(stack, false)`, as `ItemUtils.createFilledResult` drops what no longer fits
@@ -402,5 +594,66 @@ mod tests {
             assert!(crate::level_body!(saved, get_mut, &mut bodies, family, key, mob = mut(None::<u8>), _e => 1u8).is_none());
             assert!(bodies.attachment_lifetime_mut(family, key).is_none());
         }
+    }
+
+    #[test]
+    fn living_and_piston_columns_lifecycle_and_transfer() {
+        let mut bodies = LevelBodies::default();
+        let key = EntityKey::from_parts(2, 1);
+        assert!(bodies.living(key).is_none());
+        assert!(!bodies.was_ticked(key, 1));
+        bodies.mark_ticked(key, 3);
+        assert!(bodies.was_ticked(key, 3));
+        assert!(!bodies.was_ticked(key, 4));
+        assert!(bodies.record_stab_contact(key, 10, 2));
+        assert!(!bodies.record_stab_contact(key, 10, 1));
+        assert!(bodies.record_stab_contact(key, 10, 2));
+        assert!(bodies.record_stab_contact(key, 11, 0));
+        let snap = bodies.snapshot_living(key);
+        bodies.reset_ticked_passes();
+        assert!(!bodies.was_ticked(key, 3));
+        bodies.restore_living(key, snap);
+        assert!(bodies.was_ticked(key, 3));
+        let updated = bodies.edit_living(key, |cold| {
+            cold.credit = Some(crate::game::combat_common::PlayerCredit(7));
+            cold.previous = Some(LanAnim {
+                epoch: 1,
+                hurt: 2,
+                dead: false,
+                swing: Some(3),
+            });
+            cold.selected = sunrise_sim::lan::track::lifecycle::ConnIncarnation::from_u64(5);
+            cold.died = true;
+            cold.died
+        });
+        assert_eq!(updated, Some(true));
+        let taken = bodies.take_living(key).expect("living row present");
+        let dst = EntityKey::from_parts(0, 1);
+        bodies.install_transferred_living(dst, taken);
+        let transferred = bodies.living(dst).expect("surviving fields kept");
+        assert_eq!(transferred.credit.map(|c| c.0), Some(7));
+        assert!(transferred.died);
+        assert_eq!(transferred.ticked_pass, 0);
+        assert_eq!(transferred.previous, None);
+        assert_eq!(transferred.selected, None);
+        assert_eq!(transferred.stab, None);
+        bodies.install_transferred_living(
+            dst,
+            LivingCold {
+                ticked_pass: 9,
+                stab: Some((1, 2)),
+                ..LivingCold::default()
+            },
+        );
+        assert!(bodies.living(dst).is_none());
+        bodies.piston_movement_mut(key).game_time = 42;
+        assert_eq!(bodies.piston_movement(key).map(|p| p.game_time), Some(42));
+        assert!(!bodies.remove(Family::Mob, key));
+        assert!(bodies.living(key).is_none());
+        assert!(bodies.piston_movement(key).is_none());
+        assert!(bodies.needs_compact());
+        let barrier = StoreBarrier::new();
+        assert!(bodies.compact(&barrier).expect("barrier idle") > 0);
+        assert!(!bodies.needs_compact());
     }
 }

@@ -244,10 +244,7 @@ impl ServerGame<'_> {
     ) -> Result<PlayerView, ViewLoan> {
         use sunrise_core::geometry::border::BorderStatus;
         use sunrise_gameplay_common::game::{held_items::OFFHAND_SLOT, view_vector};
-        use sunrise_sim::{
-            first_person_sim::Hand,
-            store::{occupant::ServerOccupant, owner::DirectoryEntry},
-        };
+        use sunrise_sim::{first_person_sim::Hand, store::occupant::ServerOccupant};
 
         if self.server.players.actor_conn().is_some() || self.server.players.in_player_action() {
             return Err(ViewLoan::Other);
@@ -282,11 +279,9 @@ impl ServerGame<'_> {
             .zip(mod_api::EntityId::new(g.entity_id as u32))
             .is_some_and(|(body, id)| {
                 lp.common.lv.store.player_body(body).is_some()
-                    && self.server.levels.0.directory().entry(id)
-                        == Some(DirectoryEntry {
-                            level: lp.common.lv.store.instance(),
-                            occupant: ServerOccupant::Player(body),
-                        })
+                    && lp.common.lv.store.by_id(id) == Some(ServerOccupant::Player(body))
+                    && self.server.levels.0.directory().route(id)
+                        == Some(lp.common.lv.store.instance())
             });
         let border = p.border.as_ref().ok_or(ViewLoan::Border)?;
         let level_border = lp.common.lv.border.geometry();
@@ -502,20 +497,14 @@ impl ServerGame<'_> {
         }
     }
 
-    /// Mob events aimed at a guest, run as that guest (`guest_hit_by`).
-    pub(in crate::game) fn lan_guest_mob_events(
+    /// One mob event aimed at a guest, run as that guest (`guest_hit_by`).
+    pub(in crate::game) fn lan_guest_mob_event(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
-        events: &mut Vec<(u32, u32, MobEvent)>,
+        action: sunrise_gameplay_common::game::creatures::GuestAction,
     ) {
-        if events.is_empty() {
-            return;
-        }
-        for (conn, mob, e) in
-            sunrise_gameplay_common::game::creatures::RemainingActions::new(events)
-        {
-            self.guest_hit_by(lp, conn, |g, lp| g.guest_mob_event(lp, mob, e));
-        }
+        let (conn, mob, event) = action;
+        self.guest_hit_by(lp, conn, |g, lp| g.guest_mob_event(lp, mob, event));
     }
 
     /// One mob event, with the guest swapped in. A hit knows the mob that
@@ -706,7 +695,7 @@ impl ServerGame<'_> {
                 .pl
                 .player
                 .as_ref()
-                .filter(|p| !p.health.sync_velocity && Some(p.velocity) != before)
+                .filter(|p| !p.health.sync_velocity_pending() && Some(p.velocity) != before)
                 .map(|p| p.velocity);
             (result, pushed)
         })?;
@@ -733,7 +722,8 @@ impl ServerGame<'_> {
                 .as_mut()
                 .zip(before)
                 .and_then(|(p, before)| {
-                    std::mem::take(&mut p.health.sync_velocity)
+                    p.health
+                        .take_sync_velocity()
                         .then(|| std::mem::replace(&mut p.velocity, before))
                 });
             (result, sent)
@@ -984,7 +974,7 @@ mod tests {
 
     #[test]
     fn a_leashed_mob_sees_its_holder_even_when_another_player_is_closer() {
-        let Some(mut cow) = mob_of("minecraft:cow") else {
+        let Some((mut cow, base)) = mob_of("minecraft:cow") else {
             return;
         };
         let mut holder = view(10.0, true);
@@ -994,21 +984,29 @@ mod tests {
         cow.extra.leash = Some(sunrise_sim::mobs::leash::Holder::Player);
         cow.extra.leash_player = Some(holder.uuid);
         let guests = vec![(7, holder.clone()), (8, nearby.clone())];
-        assert_eq!(player_for(&cow, MOB, None, &guests, None), Some(7));
+        assert_eq!(player_for(&cow, &base, None, &guests, None), Some(7));
         assert_eq!(
-            player_for(&cow, MOB, Some(&holder), &vec![(8, nearby)], None),
+            player_for(&cow, &base, Some(&holder), &vec![(8, nearby)], None),
             None
         );
     }
 
     /// The mob of the prepared resources' type `kind` (None without them).
-    fn mob_of(kind: &str) -> Option<Mob> {
+    fn mob_of(kind: &str) -> Option<(Mob, sunrise_sim::store::base::EntityBase)> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/sunrise-client")
             .join(sunrise_core::VANILLA_VERSION);
         let types = sunrise_sim::mobs::MobTypes::load(&root).ok()?;
         let t = std::sync::Arc::new(types.types.get(kind)?.clone());
-        Some(Mob::new(t, 0.0))
+        let mob = Mob::new(t, 0.0);
+        let base = sunrise_sim::store::base::EntityBase::new(
+            mod_api::EntityId::new(22).unwrap(),
+            mob.kind.type_key,
+            [0; 4],
+            MOB,
+            sunrise_sim::store::base::DEFAULT_MAX_AIR,
+        );
+        Some((mob, base))
     }
 
     /// #6781: a golem a guest hit stays angry for 400+ ticks but remembers
@@ -1016,10 +1014,10 @@ mod tests {
     /// is angry at, not the bystander standing nearer.
     #[test]
     fn an_angry_golem_keeps_the_player_who_hit_it() {
-        let Some(mut golem) = mob_of("minecraft:iron_golem") else {
+        let Some((mut golem, mut base)) = mob_of("minecraft:iron_golem") else {
             return;
         };
-        golem.age = 500;
+        base.tick_count = 500;
         golem.ai.last_hurt_by = Some(Who::Player);
         golem.ai.last_hurt_by_time = 100;
         golem.ai.target = None;
@@ -1027,10 +1025,10 @@ mod tests {
         golem.extra.angry_at = Some(Who::Player);
         // The attacker (conn 7) ran off; a bystander (conn 8) is nearer.
         let guests = vec![(7, view(30.0, false)), (8, view(3.0, false))];
-        assert_eq!(player_for(&golem, MOB, None, &guests, Some(7)), Some(7));
+        assert_eq!(player_for(&golem, &base, None, &guests, Some(7)), Some(7));
         // Calm again (`stopBeingAngry`): the nearest player is seen.
         golem.extra.anger = 0;
         golem.extra.angry_at = None;
-        assert_eq!(player_for(&golem, MOB, None, &guests, Some(7)), Some(8));
+        assert_eq!(player_for(&golem, &base, None, &guests, Some(7)), Some(8));
     }
 }

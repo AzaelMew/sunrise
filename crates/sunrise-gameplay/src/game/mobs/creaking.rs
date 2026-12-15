@@ -36,12 +36,12 @@ impl HeartHost for Host<'_> {
         self.rows
             .key_of(id)
             .and_then(|key| self.rows.row(key))
-            .filter(|r| !r.mob.removed)
+            .filter(|r| !r.base.is_removed())
             .map(|r| (r.mob, r.base))
             .or_else(|| {
                 self.added
                     .iter()
-                    .find(|n| n.base.id.get() == id && !n.mob.removed)
+                    .find(|n| n.base.id.get() == id && !n.base.is_removed())
                     .map(|n| (&n.mob, &n.base))
             })
     }
@@ -49,13 +49,13 @@ impl HeartHost for Host<'_> {
         let live = self
             .rows
             .key_of(id)
-            .filter(|&key| self.rows.row(key).is_some_and(|r| !r.mob.removed));
+            .filter(|&key| self.rows.row(key).is_some_and(|r| !r.base.is_removed()));
         match live {
             Some(key) => self.rows.row_mut(key),
             None => self
                 .added
                 .iter_mut()
-                .find(|n| n.base.id.get() == id && !n.mob.removed)
+                .find(|n| n.base.id.get() == id && !n.base.is_removed())
                 .map(|n| MobTurn {
                     mob: &mut n.mob,
                     base: &mut n.base,
@@ -66,14 +66,14 @@ impl HeartHost for Host<'_> {
     fn mob_for_uuid(&self, uuid: [i32; 4]) -> Option<u32> {
         let mut found = None;
         self.rows.for_each(&mut |r| {
-            if found.is_none() && !r.mob.removed && r.base.uuid == uuid {
+            if found.is_none() && !r.base.is_removed() && r.base.uuid == uuid {
                 found = Some(r.base.id.get());
             }
         });
         found.or_else(|| {
             self.added
                 .iter()
-                .find(|n| n.base.uuid == uuid && !n.mob.removed)
+                .find(|n| n.base.uuid == uuid && !n.base.is_removed())
                 .map(|n| n.base.id.get())
         })
     }
@@ -256,14 +256,9 @@ impl crate::game::ServerGame<'_> {
             && restored
             && live_heart(self, lp)
             && let Some(base) = lp.common.lv.store.base(mob_key)
+            && !base.is_removed()
             && let Some(synced) = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, mob_key)
-            && let Some(mob) = lp
-                .common
-                .lv
-                .bodies
-                .mobs
-                .get_mut(mob_key)
-                .filter(|m| !m.removed)
+            && let Some(mob) = lp.common.lv.bodies.mobs.get_mut(mob_key)
         {
             let mut events = Vec::new();
             sunrise_sim::mobs::creaking::sway(mob, base, synced, &mut events);

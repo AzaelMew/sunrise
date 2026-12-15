@@ -67,14 +67,14 @@ impl ClientGame<'_> {
                 continue;
             };
             let at = [position.x, position.y, position.z];
-            if sniffer::state(m) == sniffer::SEARCHING && m.age.is_multiple_of(20) {
+            if sniffer::state(m) == sniffer::SEARCHING && base.tick_count.is_multiple_of(20) {
                 self.play_audio(lp, "minecraft:entity.sniffer.searching", Some(at), 1.0, 1.0);
                 continue;
             }
             if !sniffer::digging(m) {
                 continue;
             }
-            let age = m.age;
+            let age = base.tick_count;
             if let Some(ms) = m.anim.states[3].millis(age as f32)
                 && ms > 1700
                 && ms < 6000

@@ -8,6 +8,7 @@
 mod projectile_rotation_tests;
 use crate::entity_rules::EntityRules;
 use crate::mobs::Who;
+use crate::store::entity_store::SyncBits;
 use sunrise_core::{
     geometry::{Aabb, Direction, Vec3},
     position::BlockPos,
@@ -449,12 +450,8 @@ pub struct Projectile {
     /// `Entity.onGround` and retained support. Flight sets position directly;
     /// only an explicit ground write or a base move (such as a piston push) updates these.
     pub ground: sunrise_world::ground_support::GroundState,
-    /// `Entity.needsSync`: a server tells its clients about the change this
-    /// tick instead of at the next update interval.
-    pub needs_sync: bool,
-    /// `Entity.syncVelocity`, set by `markHurt`: a server sends its motion to
-    /// the clients tracking it after its next update, due or not.
-    pub sync_velocity: bool,
+    /// Pending immediate tracker sync bits (`NEEDS`, `VELOCITY`).
+    pub sync_delta: SyncBits,
     /// `WindCharge.noDeflectTicks`: a player's wind charge turns for nothing
     /// (`deflect` refuses) until it has ticked 5 times. Not saved, so a
     /// loaded one starts again at 5.
@@ -920,8 +917,7 @@ impl Projectile {
             bonus: Default::default(),
             acceleration,
             ground: Default::default(),
-            needs_sync: false,
-            sync_velocity: false,
+            sync_delta: SyncBits::EMPTY,
             no_deflect_ticks,
             bubble_surfaces: Vec::new(),
             water_splashes: Vec::new(),
@@ -942,6 +938,15 @@ impl Projectile {
                 state
             }),
         }
+    }
+    pub fn sync_delta(&self) -> SyncBits {
+        self.sync_delta
+    }
+    pub fn request_sync(&mut self, bits: SyncBits) {
+        self.sync_delta.insert(bits);
+    }
+    pub fn take_sync_delta(&mut self) -> SyncBits {
+        std::mem::replace(&mut self.sync_delta, SyncBits::EMPTY)
     }
     /// `AbstractHurtingProjectile`: the kinds with an acceleration power.
     pub fn is_hurting(&self) -> bool {
@@ -980,7 +985,7 @@ impl Projectile {
             *vel = velocity;
             self.yaw += rotation;
             self.previous_yaw += rotation;
-            self.needs_sync = true;
+            self.sync_delta.insert(SyncBits::NEEDS);
         }
         (self.owner, self.owner_ref, self.guest) = owner;
         self.owner_vehicle = None;
@@ -1305,7 +1310,7 @@ impl Projectile {
             (dir.z + random.triangle(0.0, spread)) * f64::from(speed),
         ];
         *vel = Vec3::new(v[0], v[1], v[2]);
-        self.needs_sync = true;
+        self.sync_delta.insert(SyncBits::NEEDS);
         self.update_rotation(*vel);
     }
     /// Projectile.shootFromRotation for player throws, from the projectile's own random.
@@ -1532,14 +1537,14 @@ impl Projectile {
             return false;
         };
         arrow.no_physics = no_physics;
-        self.needs_sync = true;
+        self.sync_delta.insert(SyncBits::NEEDS);
         true
     }
     /// `Entity.move(PISTON)`: the position only; `release_after_piston` follows
     /// (`AbstractArrow.move`).
     pub fn move_by_piston(&mut self, pos: &mut Vec3, movement: Vec3) {
         *pos = pos.add_vector(movement);
-        self.needs_sync = true;
+        self.sync_delta.insert(SyncBits::NEEDS);
     }
     pub fn piston_release_bounds(&self, pos: Vec3) -> Option<Aabb> {
         let arrow = self.arrow.as_ref()?;
@@ -1562,7 +1567,7 @@ impl Projectile {
             arrow.in_ground = false;
             arrow.life = 0;
             self.stuck = false;
-            self.needs_sync = true;
+            self.sync_delta.insert(SyncBits::NEEDS);
         }
     }
     /// `PistonMovingBlockEntity.moveCollidedEntities` on a slime block: the
@@ -1570,7 +1575,7 @@ impl Projectile {
     /// is what takes a stuck arrow out, with `startFalling`'s random damping.
     pub fn piston_slime_bounce(&mut self, vel: &mut Vec3, movement: Direction) {
         *vel = sunrise_world::piston_push::bounce_velocity(movement, *vel);
-        self.needs_sync = true;
+        self.sync_delta.insert(SyncBits::NEEDS);
     }
     /// `ShulkerBullet.<init>(level, owner, target, invalidStartAxis)`: a
     /// shulker's bullet at `at`, the centre of its owner's box
@@ -2918,7 +2923,7 @@ mod tests {
         assert!(!arrow.in_ground);
         assert_eq!(p.vel, expected);
         assert!(!p.stuck);
-        assert!(p.needs_sync);
+        assert!(p.sync_delta.contains(SyncBits::NEEDS));
         assert!(p.piston_release_bounds().is_none());
     }
 

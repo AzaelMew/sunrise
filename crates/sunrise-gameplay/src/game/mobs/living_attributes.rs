@@ -86,7 +86,7 @@ fn write_own_attribute(
     let done = write.apply_to_mob(m, a);
     if a == Attr::MaxHealth && synced.health() > m.attrs.max_health {
         synced.set_health(m.attrs.max_health);
-        m.needs_sync = true;
+        synced.request_sync(sunrise_sim::store::entity_store::SyncBits::NEEDS);
     }
     done
 }
@@ -166,7 +166,7 @@ impl ServerGame<'_> {
         id: u32,
     ) -> Option<&'l Mob> {
         self.mob_and_base(lp, id)
-            .filter(|(_, m, base)| !m.removed && !base.is_removed())
+            .filter(|(_, _, base)| !base.is_removed())
             .map(|(_, m, _)| m)
     }
 
@@ -220,7 +220,6 @@ impl ServerGame<'_> {
             return;
         }
         let ticking = self.entity_ticking_area(lp);
-        let ticked = &self.common.creatures.ticked;
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
@@ -231,7 +230,7 @@ impl ServerGame<'_> {
                 continue;
             };
             let id = base.id.get();
-            if m.removed || !ticked.contains(&id) {
+            if !lp.lv.was_ticked(&lv.bodies, key) {
                 continue;
             }
             send_living_equipment(
@@ -750,7 +749,7 @@ impl ServerGame<'_> {
                 && let Target::Mob(id) = t
                 && let Some((key, pos)) = self
                     .mob_and_base(lp, id)
-                    .filter(|(_, m, base)| !m.removed && !base.is_removed())
+                    .filter(|(_, _, base)| !base.is_removed())
                     .map(|(key, _, base)| (key, base.position()))
                 && let Some(m) = lp.common.lv.bodies.mobs.get_mut(key)
             {

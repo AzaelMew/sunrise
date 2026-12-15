@@ -264,7 +264,7 @@ impl ServerGame<'_> {
         }
         let lv = &lp.common.lv;
         let key = entity_key_of(&lv.store, entity)?;
-        (lv.bodies.mobs.get(key).is_some_and(|m| !m.removed)
+        (lv.bodies.mobs.contains(key) && lv.store.base(key).is_some_and(|b| !b.is_removed())
             || lv.bodies.armor_stands.contains(key))
         .then_some(7)
     }
@@ -469,9 +469,15 @@ impl ServerGame<'_> {
                 let index = slot as usize;
                 let entity_key = entity_key_of(&lp.common.lv.store, entity)
                     .ok_or(ItemPlaceEditError::NotHeld)?;
+                let live = lp
+                    .common
+                    .lv
+                    .store
+                    .base(entity_key)
+                    .is_some_and(|b| !b.is_removed());
                 let bodies = &mut lp.common.lv.bodies;
                 let (equipment, mob_gear, prepared) =
-                    if let Some(mob) = bodies.mobs.get_mut(entity_key).filter(|m| !m.removed) {
+                    if let Some(mob) = bodies.mobs.get_mut(entity_key).filter(|_| live) {
                         let prepared = prepare(finalize::equipment_slot(mob, slot))?;
                         (
                             &mut mob.extra.equipment,
@@ -1062,7 +1068,12 @@ impl ServerGame<'_> {
     ) -> Option<Option<EquipmentRead<'a>>> {
         let lv = &lp.common.lv;
         let key = entity_key_of(&lv.store, entity)?;
-        if let Some(mob) = lv.bodies.mobs.get(key).filter(|m| !m.removed) {
+        if let Some(mob) = lv
+            .bodies
+            .mobs
+            .get(key)
+            .filter(|_| lv.store.base(key).is_some_and(|b| !b.is_removed()))
+        {
             return Some(finalize::equipment_slot(mob, slot));
         }
         let stand = lv.bodies.armor_stands.get(key)?;

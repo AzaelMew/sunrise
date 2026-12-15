@@ -3,7 +3,7 @@
 #[cfg(test)]
 use super::TestMob;
 use super::{Mob, MobEvent, MobSyncedRef, MobWorld, Seen, Species, Who, world::TargetInfo};
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use sunrise_core::{
@@ -17,8 +17,8 @@ include!("goals/core.rs");
 
 impl Mob {
     /// PathfinderMob.getWalkTargetValue.
-    pub fn walk_target_value(&self, w: &MobWorld, p: [i32; 3]) -> f32 {
-        super::ai::walk_target_value(self, w, p)
+    pub fn walk_target_value(&self, base: &EntityBase, w: &MobWorld, p: [i32; 3]) -> f32 {
+        super::ai::walk_target_value(self, base, w, p)
     }
     fn random_direction(&mut self, h: i32, v: i32) -> [i32; 3] {
         let x = self.random.next_int_bound(2 * h + 1).unwrap_or(0) - h;
@@ -99,6 +99,7 @@ impl Mob {
     }
     fn pick_best(
         &mut self,
+        base: &EntityBase,
         w: &MobWorld,
         mut supplier: impl FnMut(&mut Self) -> Option<[i32; 3]>,
     ) -> Option<[f64; 3]> {
@@ -106,7 +107,7 @@ impl Mob {
         let mut best_weight = f64::NEG_INFINITY;
         for _ in 0..10 {
             if let Some(p) = supplier(self) {
-                let v = f64::from(self.walk_target_value(w, p));
+                let v = f64::from(self.walk_target_value(base, w, p));
                 if v > best_weight {
                     best_weight = v;
                     best = Some(p);
@@ -129,7 +130,7 @@ impl Mob {
         h: i32,
         v: i32,
     ) -> Option<[f64; 3]> {
-        self.pick_best(w, |m| {
+        self.pick_best(base, w, |m| {
             let d = m.random_direction(h, v);
             let p = m.toward(base, f64::from(h), d);
             m.default_check(base, w, f64::from(h), p).then_some(p)
@@ -146,7 +147,7 @@ impl Mob {
     ) -> Option<[f64; 3]> {
         let at = base.position();
         let (xd, zd) = (at.x - away[0], at.z - away[2]);
-        self.pick_best(w, |m| {
+        self.pick_best(base, w, |m| {
             let d = m.random_direction_within(
                 0.0,
                 f64::from(h),
@@ -172,7 +173,7 @@ impl Mob {
     ) -> Option<[f64; 3]> {
         let at = base.position();
         let (xd, zd) = (to[0] - at.x, to[2] - at.z);
-        self.pick_best(w, |m| {
+        self.pick_best(base, w, |m| {
             let d = m.random_direction_within(0.0, f64::from(h), v, 0, xd, zd, max_rad)?;
             let p = m.toward(base, f64::from(h), d);
             m.default_check(base, w, f64::from(h), p).then_some(p)
@@ -191,7 +192,7 @@ impl Mob {
     /// Where the mob stands and looks (`getViewVector(1)`: its head's pitch and yaw), as a
     /// hit's [`crate::health::Victim`].
     pub fn victim(&self, base: &EntityBase) -> crate::health::Victim {
-        let view = sunrise_world::view_direction::view_vector(self.head_pitch, self.head_yaw);
+        let view = sunrise_world::view_direction::view_vector(base.pitch, self.head_yaw);
         let at = base.position();
         crate::health::Victim {
             position: [at.x, at.y, at.z],
@@ -214,11 +215,11 @@ impl Mob {
     }
     /// `Entity.getLookAngle`: `calculateViewVector(xRot, yRot)`, the facing
     /// of the body (`getHeadLookAngle` is the one with the head's yaw).
-    pub fn look_angle(&self) -> [f64; 3] {
+    pub fn look_angle(&self, base: &EntityBase) -> [f64; 3] {
         use sunrise_core::geometry::trig::Mth;
         let to_rad = std::f32::consts::PI / 180.0;
-        let x = self.head_pitch * to_rad;
-        let y = -self.yaw * to_rad;
+        let x = base.pitch * to_rad;
+        let y = -base.yaw * to_rad;
         let (y_cos, y_sin, x_cos, x_sin) = (y.mcos(), y.msin(), x.mcos(), x.msin());
         [
             f64::from(y_sin * x_cos),
@@ -240,7 +241,7 @@ impl Mob {
     ) -> Option<[f64; 3]> {
         // Every caller passes `(float) (Math.PI / 2)`.
         let max_rad = f64::from(std::f32::consts::FRAC_PI_2);
-        self.pick_best(w, |m| {
+        self.pick_best(base, w, |m| {
             m.air_and_water_pos(base, w, h, v, fly_height, xd, zd, max_rad)
         })
     }
@@ -288,7 +289,7 @@ impl Mob {
     ) -> Option<[f64; 3]> {
         let at = base.position();
         let (xd, zd) = (to[0] - at.x, to[2] - at.z);
-        self.pick_best(w, |m| {
+        self.pick_best(base, w, |m| {
             let p = m.air_and_water_pos(base, w, h, v, fly_height, xd, zd, max_rad)?;
             (w.fluid(p[0], p[1], p[2]) != crate::blocks::Fluid::Water).then_some(p)
         })
@@ -309,7 +310,7 @@ impl Mob {
         hover_max: i32,
         hover_min: i32,
     ) -> Option<[f64; 3]> {
-        self.pick_best(w, |m| {
+        self.pick_best(base, w, |m| {
             let d = m.random_direction_within(0.0, f64::from(h), v, 0, xd, zd, max_rad)?;
             // LandRandomPos.generateRandomPosTowardDirection
             let p = m.toward(base, f64::from(h), d);
@@ -346,7 +347,7 @@ impl Mob {
         h: i32,
         v: i32,
     ) -> Option<[f64; 3]> {
-        self.pick_best(w, |m| {
+        self.pick_best(base, w, |m| {
             let d = m.random_direction(h, v);
             let p = m.toward(base, f64::from(h), d);
             if p[1] < w.world.bottom_y()
@@ -452,7 +453,7 @@ impl Mob {
         xd: f64,
         zd: f64,
     ) -> Option<[f64; 3]> {
-        self.pick_best(w, |m| {
+        self.pick_best(base, w, |m| {
             let d = m.random_direction_within(
                 min_h,
                 max_h,
@@ -1348,7 +1349,7 @@ pub fn hide_pos(m: &mut Mob, base: &EntityBase, w: &MobWorld) -> Option<[f64; 3]
             by + m.random.next_int_bound(6).unwrap_or(0) - 3,
             bz + m.random.next_int_bound(20).unwrap_or(0) - 10,
         ];
-        if !w.can_see_sky(p[0], p[1], p[2]) && m.walk_target_value(w, p) < 0.0 {
+        if !w.can_see_sky(p[0], p[1], p[2]) && m.walk_target_value(base, w, p) < 0.0 {
             return Some([
                 f64::from(p[0]) + 0.5,
                 f64::from(p[1]),
@@ -1382,7 +1383,7 @@ impl Goal for FleeSun {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         if m.ai.target.is_some()
             || !cx.w.is_bright_outside()
-            || m.fire_ticks <= 0
+            || cx.base.fire_ticks <= 0
             || m.extra.head_id().is_some()
         {
             return false;
@@ -1608,7 +1609,9 @@ impl Goal for TryFindWater {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if !m.ground.on_ground || m.fluids.in_water {
+        if !cx.base.flags.contains(BaseFlags::ON_GROUND)
+            || cx.base.flags.contains(BaseFlags::IN_WATER)
+        {
             return false;
         }
         let [bx, by, bz] = block_of(cx.base);

@@ -140,8 +140,7 @@ fn piglin_admire_preserves_components_on_death_and_finish() {
                     lp.common.lv.bodies.mobs.get_mut(key).unwrap().extra.age = 0;
                     let expected = stack(sword);
                     if sword {
-                        let id = lp.common.lv.store.base(key).unwrap().id.get();
-                        g.creatures.ticked.insert(id);
+                        lp.common.lv.bodies.mark_ticked(key, lp.lv.tick_pass);
                         g.spawn_item(lp, expected.clone(), [0.0, 100.0, 0.0], [0.0; 3], 0);
                         g.piglin_pickups(lp);
                     } else {
@@ -216,8 +215,7 @@ fn piglin_admire_hit_keeps_baby_gold_and_cancels_adult_barter() {
                         .unwrap()
                         .extra
                         .set_main_hand(None);
-                    let id = lp.common.lv.store.base(key).unwrap().id.get();
-                    g.creatures.ticked.insert(id);
+                    lp.common.lv.bodies.mark_ticked(key, lp.lv.tick_pass);
                     g.spawn_item(
                         lp,
                         ItemStack::new("minecraft:gold_ingot", 1),

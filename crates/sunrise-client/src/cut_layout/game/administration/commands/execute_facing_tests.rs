@@ -63,10 +63,10 @@ fn facing_wraps_and_uses_mth_atan2() {
             )),
             "{target}"
         );
-        let mob = lp.common.lv.bodies.mobs.get(entity_key(lp, pig).unwrap()).unwrap();
-        assert_eq!(mob.yaw.to_bits(), yaw, "yaw for {target}");
+        let base = lp.common.lv.store.base(entity_key(lp, pig).unwrap()).unwrap();
+        assert_eq!(base.yaw.to_bits(), yaw, "yaw for {target}");
         if let Some(pitch) = pitch {
-            assert_eq!(mob.head_pitch.to_bits(), pitch, "pitch for {target}");
+            assert_eq!(base.pitch.to_bits(), pitch, "pitch for {target}");
         }
     }})
 }

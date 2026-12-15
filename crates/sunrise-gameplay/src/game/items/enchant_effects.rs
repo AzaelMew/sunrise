@@ -429,6 +429,7 @@ impl ServerGame<'_> {
         }
         if let Some(key) = mob_key_of(lp, id as u32)
             && let Some(mob) = lp.common.lv.bodies.mobs.get(key)
+            && let Some(base) = lp.common.lv.store.base(key)
             && let Some(synced) =
                 crate::game::server_side::creatures_server::borrowed_tick::mob_synced_ref(
                     &lp.common.lv.store,
@@ -438,7 +439,7 @@ impl ServerGame<'_> {
             return Some(EnchantmentActor {
                 id,
                 kind: mob.kind.id.clone().into(),
-                motion: Some((mob.fall_distance, synced.fall_flying())),
+                motion: Some((base.fall_distance, synced.fall_flying())),
             });
         }
         let resident = self.side_server_resident_entity(lp, id as u32)?;
@@ -934,7 +935,7 @@ impl ServerGame<'_> {
                         if let Some(key) = mob_key_of(lp, id) {
                             self.with_mob_turn(lp, key, |t| {
                                 if !t.mob.fire_immune() {
-                                    t.mob.ignite_for_ticks(t.synced, ticks);
+                                    t.mob.ignite_for_ticks(t.base, t.synced, ticks);
                                 }
                             });
                         }
@@ -1948,15 +1949,16 @@ impl ServerGame<'_> {
                         &lp.common.lv.store,
                         key,
                     )?;
-                let position = lp.common.lv.store.base(key)?.position();
+                let base = lp.common.lv.store.base(key)?;
+                let position = base.position();
                 TickBody {
                     position,
                     movement: position.subtract(mob.previous),
                     width: mob.kind.width,
-                    tick: mob.age.wrapping_add(1),
+                    tick: base.tick_count.wrapping_add(1),
                     grounded: mob.ground.on_ground,
                     support: mob.ground.supporting_block,
-                    motion: (mob.fall_distance, synced.fall_flying()),
+                    motion: (base.fall_distance, synced.fall_flying()),
                 }
             }
             Target::Stand(id) => {

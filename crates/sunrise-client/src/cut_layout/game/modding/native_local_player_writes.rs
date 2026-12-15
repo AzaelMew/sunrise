@@ -177,10 +177,12 @@ mod tests {
                     game.player_model_geometry(lp, camera, 0.5, &mut Vec::new());
                     assert_eq!(*turns.lock().unwrap(), [37.5]);
                     let model = game.client.player_model.as_ref().unwrap();
+                    let (local, _) = game.client.replicas.local().unwrap();
+                    let model_yaw = game.client.replica_store.view().base(local).unwrap().yaw;
                     assert_eq!(
                         (
                             lp.common.pl.yaw,
-                            model.yaw,
+                            model_yaw,
                             model.head_yaw,
                             model.previous_body_yaw
                         ),

@@ -359,16 +359,15 @@ impl ServerGame<'_> {
         let no_items = lp.common.lv.bodies.items.is_empty();
         let mut due = Vec::new();
         {
+            let tick_pass = lp.lv.tick_pass;
             let lv = &mut lp.common.lv;
-            let store = &lv.store;
-            let ticked = &self.common.creatures.ticked;
+            let living = &lv.bodies.living;
             lv.bodies
                 .mobs
                 .for_each_species_mut(Species::Villager, |key, m| {
-                    let Some(base) = store.base(key) else {
-                        return;
-                    };
-                    if ticked.contains(&base.id.get()) && villager_brain::take_item_scan(m) {
+                    if living.get(key).is_some_and(|c| c.ticked_pass == tick_pass)
+                        && villager_brain::take_item_scan(m)
+                    {
                         if no_items {
                             villager_brain::set_wanted_item(m, None);
                         } else {
@@ -471,7 +470,7 @@ impl ServerGame<'_> {
             let mob_id = base.id.get();
             if m.species() != Species::Villager
                 || !synced.alive()
-                || !self.common.creatures.ticked.contains(&mob_id)
+                || !lp.lv.was_ticked(&lp.common.lv.bodies, key)
                 || !self.entity_grief(lp, mob_id, griefing)
             {
                 continue;
@@ -820,7 +819,7 @@ impl ServerGame<'_> {
         let Some(synced) = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key) else {
             return;
         };
-        if !synced.alive() || m.removed {
+        if !synced.alive() || base.is_removed() {
             return;
         }
         let Some(pos) = villager::ext(m).and_then(|e| e.sleeping_pos) else {
@@ -858,7 +857,7 @@ impl ServerGame<'_> {
             self.set_bed_occupied(lp, bed, false);
         }
         // The bed's hooks may have removed the villager.
-        let Some((_, base)) = mob_body(lp, key).filter(|(m, _)| !m.removed) else {
+        let Some((_, base)) = mob_body(lp, key).filter(|(_, base)| !base.is_removed()) else {
             return;
         };
         let mut base = *base;

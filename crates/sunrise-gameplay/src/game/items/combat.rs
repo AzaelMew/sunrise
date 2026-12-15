@@ -910,7 +910,8 @@ impl crate::game::ServerGame<'_> {
         ) else {
             return;
         };
-        let mut built = Some(self.mob_death_message(lp, m, lent.read(), killer));
+        let tick_count = lp.common.lv.store.base(key).map_or(0, |b| b.tick_count);
+        let mut built = Some(self.mob_death_message(lp, m, lent.read(), tick_count, killer));
         let kind = sunrise_gameplay_common::game::native_hooks::mob_kind(m);
         self.native_living_death_message(lp, id, &kind, &mut built);
         // A native mod may have changed the message, or set it to None to tell the owner nothing.
@@ -931,6 +932,7 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         m: &Mob,
         synced: sunrise_sim::mobs::MobSyncedRef<'_>,
+        tick_count: u32,
         killer: Option<Option<u32>>,
     ) -> Text {
         use sunrise_sim::mobs::{DamageKind, Who};
@@ -1007,7 +1009,7 @@ impl crate::game::ServerGame<'_> {
             player.clone()
         } else {
             m.ai.last_hurt_by
-                .filter(|_| m.age as i32 - m.ai.last_hurt_by_time <= 100)
+                .filter(|_| tick_count as i32 - m.ai.last_hurt_by_time <= 100)
                 .and_then(|w| name(self, w))
         };
         let now = self.level_data.game_time;
@@ -1151,10 +1153,11 @@ impl crate::game::ServerGame<'_> {
         mob: u32,
         target: Option<u32>,
     ) {
-        if let Some(m) = crate::game::server_side::trading::mob_key(lp, mob)
-            .and_then(|key| lp.common.lv.bodies.mobs.get_mut(key))
+        if let Some(key) = crate::game::server_side::trading::mob_key(lp, mob)
+            && let Some(tick_count) = lp.common.lv.store.base(key).map(|b| b.tick_count)
+            && let Some(m) = lp.common.lv.bodies.mobs.get_mut(key)
         {
-            m.last_hurt_mob = target.map(|id| (id, m.age as i32));
+            m.last_hurt_mob = target.map(|id| (id, tick_count as i32));
         }
     }
 
@@ -1365,19 +1368,28 @@ impl crate::game::ServerGame<'_> {
         let Some(sunrise_sim::mobs::Who::Mob(attacker)) = attacker else {
             return false;
         };
-        let ticked = &self.common.creatures.ticked;
-        if !self.common.creatures.deferred_hits
-            || !ticked.contains(&attacker)
-            || !ticked.contains(&target)
+        if !self.common.creatures.deferred_hits {
+            return false;
+        }
+        let (Some(a_key), Some(t_key)) = (
+            crate::game::server_side::trading::mob_key(lp, attacker),
+            crate::game::server_side::trading::mob_key(lp, target),
+        ) else {
+            return false;
+        };
+        if !lp.lv.was_ticked(&lp.common.lv.bodies, a_key)
+            || !lp.lv.was_ticked(&lp.common.lv.bodies, t_key)
         {
             return false;
         }
         let list = lp.common.lv.store.tick_list();
-        let at = |id: u32| {
-            let key = crate::game::server_side::trading::mob_key(lp, id)?;
-            list.index_of(ServerOccupant::Entity(key))
-        };
-        matches!((at(attacker), at(target)), (Some(a), Some(t)) if a < t)
+        matches!(
+            (
+                list.index_of(ServerOccupant::Entity(a_key)),
+                list.index_of(ServerOccupant::Entity(t_key)),
+            ),
+            (Some(a), Some(t)) if a < t
+        )
     }
 }
 

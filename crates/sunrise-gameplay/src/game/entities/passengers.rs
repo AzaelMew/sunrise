@@ -193,8 +193,9 @@ impl ServerGame<'_> {
         let at = match store_family(kind)? {
             Family::Mob => {
                 let v = bodies.mobs.get(key)?;
-                let attachment = CommonGame::mob_passenger_attachment(v, animal, place, count);
-                riders::seat(attachment, offset(v.width()), pos, v.yaw)
+                let attachment =
+                    CommonGame::mob_passenger_attachment(v, base, animal, place, count);
+                riders::seat(attachment, offset(v.width()), pos, base.yaw)
             }
             Family::Boat => bodies.boats.get(key)?.seat(
                 pos,
@@ -302,6 +303,7 @@ impl ServerGame<'_> {
         self.fill_level_players(lp, &mut players);
         players.retain(|p| p.alive && !p.spectator);
         let mut sprung = Vec::new();
+        let mut expired = Vec::new();
         let lv = &mut lp.common.lv;
         let store = &lv.store;
         lv.bodies
@@ -318,7 +320,7 @@ impl ServerGame<'_> {
                 if !m.persistent {
                     m.extra.trap_time += 1;
                     if m.extra.trap_time > TRAP_LIFETIME {
-                        m.removed = true;
+                        expired.push(key);
                         return;
                     }
                 }
@@ -331,6 +333,9 @@ impl ServerGame<'_> {
             });
         players.clear();
         self.server.level_players_scratch.set(players);
+        for key in expired {
+            self.remove_mob_row(lp, key, sunrise_sim::store::base::RemovalReason::Discarded);
+        }
         for id in sprung {
             self.spring_skeleton_trap(lp, id);
         }

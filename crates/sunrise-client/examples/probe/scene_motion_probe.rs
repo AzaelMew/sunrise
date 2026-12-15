@@ -15,6 +15,7 @@ use sunrise_client::{
 use sunrise_core::geometry::Aabb;
 use sunrise_core::geometry::Vec3;
 use sunrise_core::{position::BlockPos, random::RandomSource};
+use sunrise_sim::store::entity_store::SyncBits;
 use sunrise_world::attributes::{Modifier, Operation};
 use sunrise_world::move_gate::MoveGate;
 use sunrise_world::movement_statistics::{self, MovementStat, MovementStatisticsWorld};
@@ -142,8 +143,8 @@ fn snapshot(out: &mut impl Write, player: &PlayerMotion) -> Result<()> {
         position(player.ground.supporting_block),
         player.fall_distance.to_bits(),
         position(player.last_climbable),
-        player.needs_sync,
-        player.sync_position,
+        player.sync.contains(SyncBits::NEEDS),
+        player.sync.contains(SyncBits::POSITION),
         player.speed.to_bits(),
         player.no_jump_delay,
         player.head_yaw.to_bits(),
@@ -724,7 +725,7 @@ pub fn main() -> Result<()> {
                     .as_str()),
                 h.hurt.last_stamp,
                 h.dead,
-                h.sync_velocity,
+                h.sync.contains(SyncBits::VELOCITY),
                 h.data.is_dirty(),
                 h.data.item_dirty(h.ids.health).unwrap(),
                 h.data.item_dirty(h.ids.absorption).unwrap(),

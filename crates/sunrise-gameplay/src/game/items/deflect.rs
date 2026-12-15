@@ -247,8 +247,8 @@ impl ServerGame<'_> {
             }
             (Who::Mob(id), _) => {
                 let key = Self::live_key(lp, id)?;
-                let m = lp.common.lv.bodies.mobs.get(key)?;
-                (m.head_pitch, lp.common.lv.store.base(key)?.yaw)
+                let base = lp.common.lv.store.base(key)?;
+                (base.pitch, base.yaw)
             }
         };
         Some(sunrise_world::view_direction::view_vector(pitch, yaw))
@@ -588,7 +588,10 @@ pub(in crate::game) mod tests {
         ));
         assert_eq!(vel, Vec3::new(0.0, 1.5, 0.0));
         assert_eq!(p.owner, Some(Who::Mob(7)));
-        assert!(!p.needs_sync);
+        assert!(
+            !p.sync_delta()
+                .contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+        );
         p.no_deflect_ticks = 0;
         assert!(aim_deflect(
             &mut p,
@@ -633,7 +636,10 @@ pub(in crate::game) mod tests {
         );
         assert_eq!(p.guest, Some(3));
         assert_eq!(p.acceleration, 0.1);
-        assert!(p.needs_sync);
+        assert!(
+            p.sync_delta()
+                .contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+        );
     }
 
     /// Binds `#minecraft:redirectable_projectile` to `members` alone, as a data pack's
@@ -840,6 +846,9 @@ pub(in crate::game) mod tests {
         assert_eq!(vel, Vec3::new(0.0, 1.5, 0.0));
         assert_eq!((p.owner, p.owner_ref), (None, None));
         assert_eq!(p.acceleration, 0.1);
-        assert!(!p.needs_sync);
+        assert!(
+            !p.sync_delta()
+                .contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+        );
     }
 }

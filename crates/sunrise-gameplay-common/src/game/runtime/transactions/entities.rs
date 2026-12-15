@@ -215,12 +215,16 @@ impl crate::game::CommonGame<'_> {
         };
         match target {
             Target::Mob(id) => {
-                let entity_key = crate::game::commands_common::entity_key_of(&lp.lv.store, id);
-                if let Some(mob) = entity_key.and_then(|key| lp.lv.bodies.mobs.get_mut(key)) {
-                    if mob.removed {
-                        return true;
-                    }
-                    mob.removed = true;
+                let already = crate::game::commands_common::entity_key_of(&lp.lv.store, id)
+                    .and_then(|key| lp.lv.store.base(key))
+                    .is_some_and(|base| base.is_removed())
+                    || journal
+                        .lifetimes
+                        .removals
+                        .iter()
+                        .any(|r| matches!(r, Removal::Mob { id: r_id, .. } if *r_id == id));
+                if already {
+                    return true;
                 }
                 journal.lifetimes.removals.push(Removal::Mob { id, killed });
             }
@@ -241,13 +245,7 @@ impl crate::game::CommonGame<'_> {
             return false;
         };
         let removal = match target {
-            Target::Mob(id) => {
-                let key = crate::game::commands_common::entity_key_of(&lp.lv.store, id);
-                if let Some(mob) = key.and_then(|key| lp.lv.bodies.mobs.get_mut(key)) {
-                    mob.removed = true;
-                }
-                Removal::Mob { id, killed }
-            }
+            Target::Mob(id) => Removal::Mob { id, killed },
             _ => Removal::Other(entity),
         };
         commit.removed.push(entity.id().get());
@@ -288,9 +286,11 @@ impl crate::game::CommonGame<'_> {
 pub trait EntityRemovalGameExt<'g>: crate::game::SideGame<'g> {
     /// Whether a mod or an open transaction removed `target` in the active level.
     fn target_removed(&self, lp: &crate::game::Turn<Self::TurnSide>, target: &Target) -> bool {
-        lp.common.lv.persist.removals.contains(target)
-            || lp.common.lv.persist.destroying_vehicles.contains(target)
-            || self.removal_pending(lp, target)
+        !crate::game::resident_memory::is_target_visible(
+            &lp.common.lv.store,
+            &lp.common.lv.persist,
+            target,
+        ) || self.removal_pending(lp, target)
     }
 
     /// Whether an open transaction removes `target`, which reads as gone until it closes.

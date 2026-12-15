@@ -305,7 +305,7 @@ impl crate::game::ServerGame<'_> {
                             .filter_map(|rider| rider.entity_key())
                             .filter(|&key| {
                                 sunrise_sim::mobs::mob_read(&lp.common.lv.bodies.mobs, store, key)
-                                    .is_some_and(|r| r.synced.alive() && !r.mob.removed)
+                                    .is_some_and(|r| r.synced.alive() && !r.base.is_removed())
                             })
                             .filter_map(|key| entity_id_of(store, key))
                             .map(Target::Mob),
@@ -392,11 +392,9 @@ impl crate::game::ServerGame<'_> {
                                     let conn = if attacker {
                                         // `getLastHurtByMob`: the player who hit it,
                                         // not whichever client is reading it.
-                                        self.server.last_hurt_by_player.get(&id).and_then(
-                                            |credit| {
-                                                self.resolve_player_credit(lp, *credit).flatten()
-                                            },
-                                        )
+                                        self.living_credit(lp, id).and_then(|credit| {
+                                            self.resolve_player_credit(lp, credit).flatten()
+                                        })
                                     } else {
                                         None
                                     };

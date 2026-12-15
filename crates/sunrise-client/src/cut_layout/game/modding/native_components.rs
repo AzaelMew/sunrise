@@ -1091,9 +1091,11 @@ pub(crate) mod combat_query_tests {
                                     this: f64,
                                     attacker: f64,
                                     direct: f64| {
-                            knockback_mob(game, lp, 5000).fall_distance = this;
+                            let victim = entity_key(lp, 5000).unwrap();
+                            game.with_mob_turn(lp, victim, |t| t.base.fall_distance = this);
                             lp.common.pl.player.as_mut().unwrap().fall_distance = attacker;
-                            knockback_mob(game, lp, 5001).fall_distance = direct;
+                            let by = entity_key(lp, 5001).unwrap();
+                            game.with_mob_turn(lp, by, |t| t.base.fall_distance = direct);
                             read(game, lp, &falling, hit, o, p)
                         };
                         assert_eq!(fall(game, lp, 6.0, 6.0, 6.0), Some(11.0));

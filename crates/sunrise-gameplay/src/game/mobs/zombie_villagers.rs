@@ -16,7 +16,11 @@ use sunrise_sim::{
         Mob, MobEvent, MobSyncedRef, MobSyncedWork, Species, doors::is_zombie, drops, finalize,
         mob_synced_ref, villager, zombie_villager,
     },
-    store::{base::EntityBase, key::EntityKey, synced::types::SlotComponent},
+    store::{
+        base::{BaseFlags, EntityBase, RemovalReason},
+        key::EntityKey,
+        synced::types::SlotComponent,
+    },
 };
 use sunrise_world::food::Difficulty;
 
@@ -44,7 +48,8 @@ impl crate::game::ServerGame<'_> {
         ) else {
             return;
         };
-        let (Some((killer_mob, _)), Some((victim_mob, _))) = (mob_body(lp, k), mob_body(lp, v))
+        let (Some((killer_mob, _)), Some((victim_mob, victim_base))) =
+            (mob_body(lp, k), mob_body(lp, v))
         else {
             return;
         };
@@ -54,7 +59,7 @@ impl crate::game::ServerGame<'_> {
         if !is_zombie(killer_mob.species())
             || victim_mob.species() != Species::Villager
             || victim_synced.alive()
-            || victim_mob.removed
+            || victim_base.is_removed()
         {
             return;
         }
@@ -78,7 +83,7 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         self.with_mob_turn(lp, v, |t| {
-            t.mob.removed = true;
+            t.mark_removed(RemovalReason::Discarded);
             t.synced.set_health(0.0);
         });
         let Some(id) = self.spawn_mob(
@@ -202,16 +207,14 @@ impl crate::game::ServerGame<'_> {
         let Some((zombie, zombie_base)) = mob_body(lp, key) else {
             return;
         };
-        if zombie.removed || zombie_villager::cure(zombie).is_none() {
+        if zombie_base.is_removed() || zombie_villager::cure(zombie).is_none() {
             return;
         }
         let (old, old_base) = (zombie.clone(), *zombie_base);
         let Some(old_synced) = lend_mob_synced(&lp.common.lv.store, key) else {
             return;
         };
-        if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
-            m.removed = true;
-        }
+        self.with_mob_turn(lp, key, |t| t.mark_removed(RemovalReason::Discarded));
         let at = old_base.position().components();
         let Some(vid) = self.spawn_mob(
             lp,
@@ -349,22 +352,21 @@ fn carry_over(
 ) {
     to.previous = from_base.position();
     to_base.velocity = from_base.velocity;
-    to.yaw = from.yaw;
-    to.previous_yaw = from.yaw;
-    to_base.yaw = from.yaw;
-    to_base.pitch = from.head_pitch;
+    to.previous_yaw = from_base.yaw;
+    to_base.yaw = from_base.yaw;
+    to_base.pitch = from_base.pitch;
     to.body_yaw = from.body_yaw;
     to.previous_body_yaw = from.body_yaw;
     to.head_yaw = from.head_yaw;
     to.previous_head_yaw = from.head_yaw;
-    to.head_pitch = from.head_pitch;
-    to.previous_head_pitch = from.head_pitch;
-    to.fall_distance = from.fall_distance;
-    to_base.fall_distance = from.fall_distance;
+    to.previous_head_pitch = from_base.pitch;
+    to_base.fall_distance = from_base.fall_distance;
     to.hurt_time = from.hurt_time;
-    to.ground.on_ground = from.ground.on_ground;
-    to.fire_ticks = from.fire_ticks;
-    to_base.fire_ticks = from.fire_ticks;
+    to_base.flags.set(
+        BaseFlags::ON_GROUND,
+        from_base.flags.contains(BaseFlags::ON_GROUND),
+    );
+    to_base.fire_ticks = from_base.fire_ticks;
     to.persistent = from.persistent;
     to_synced.set_custom_name(from_synced.custom_name().cloned().map(SlotComponent));
     to_synced.set_name_visible(from_synced.name_visible());
@@ -373,7 +375,10 @@ fn carry_over(
     // ConversionType.convertCommon: the flags a converted mob keeps.
     to_synced.set_left_handed(from_synced.left_handed());
     to_synced.set_no_ai(from_synced.no_ai());
-    to.invulnerable_flag = from.invulnerable_flag;
+    to_base.flags.set(
+        BaseFlags::INVULNERABLE,
+        from_base.flags.contains(BaseFlags::INVULNERABLE),
+    );
     to.invulnerable_time = from.invulnerable_time;
     to_synced.set_no_gravity(from_synced.no_gravity());
     to_synced.set_silent(from_synced.silent());
@@ -709,34 +714,45 @@ mod tests {
         villager_synced.set_silent(true);
         villager_synced.set_no_ai(true);
         villager_synced.set_no_gravity(true);
-        villager.invulnerable_flag = true;
+        let mut villager_base = base_of(&villager);
+        villager_base.flags.insert(BaseFlags::INVULNERABLE);
         villager_synced.set_left_handed(true);
         villager.extra.passenger = true;
         let mut zombie = mob(Species::ZombieVillager, "minecraft:zombie_villager");
         let mut zombie_synced = synced_of(&zombie);
         assert!(!zombie_synced.silent() && !zombie_synced.no_ai() && !zombie_synced.left_handed());
         assert!(!zombie.extra.passenger);
-        to_zombie_villager(
-            (&villager, &villager_synced),
-            (&mut zombie, &mut zombie_synced),
+        let mut zombie_base = base_of(&zombie);
+        convert_to_zombie_villager(
+            &villager,
+            &villager_base,
+            villager_synced.read(),
+            &mut zombie,
+            &mut zombie_base,
+            &mut zombie_synced,
         );
         assert!(zombie_synced.silent());
         assert!(zombie_synced.no_ai());
         assert!(zombie_synced.no_gravity());
-        assert!(zombie.invulnerable_flag);
+        assert!(zombie_base.flags.contains(BaseFlags::INVULNERABLE));
         assert!(zombie_synced.left_handed());
         assert!(zombie.extra.passenger);
         let mut cured = mob(Species::Villager, "minecraft:villager");
         let mut cured_synced = synced_of(&cured);
-        to_villager(
-            (&zombie, &zombie_synced),
-            (&mut cured, &mut cured_synced),
+        let mut cured_base = base_of(&cured);
+        convert_to_villager(
+            &zombie,
+            &zombie_base,
+            zombie_synced.read(),
+            &mut cured,
+            &mut cured_base,
+            &mut cured_synced,
             true,
         );
         assert!(cured_synced.silent());
         assert!(cured_synced.no_ai());
         assert!(cured_synced.no_gravity());
-        assert!(cured.invulnerable_flag);
+        assert!(cured_base.flags.contains(BaseFlags::INVULNERABLE));
         assert!(cured_synced.left_handed());
         assert!(cured.extra.passenger);
         // The cure keeps no equipment: picked-up gear drops, cursed gear goes

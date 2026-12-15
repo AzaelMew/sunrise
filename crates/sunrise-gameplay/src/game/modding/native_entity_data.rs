@@ -323,21 +323,27 @@ impl crate::game::ServerGame<'_> {
         key: &str,
         value: Option<Tag>,
     ) {
-        match value {
-            Some(v) => {
-                let raw = (lp.common.lv.persist.raw)
-                    .entry(id)
-                    .or_insert_with(|| Tag::Compound(Compound::new()));
-                if let Tag::Compound(c) = raw {
-                    c.insert(key.into(), v);
+        let Some(entity_key) = sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+            &lp.common.lv.store,
+            id,
+        ) else {
+            return;
+        };
+        let _ = self
+            .edit_server(lp)
+            .mutate_raw(entity_key, |slot| match value {
+                Some(v) => {
+                    let raw = slot.get_or_insert_with(|| Tag::Compound(Compound::new()));
+                    if let Tag::Compound(c) = raw {
+                        c.insert(key.into(), v);
+                    }
                 }
-            }
-            None => {
-                if let Some(Tag::Compound(c)) = lp.common.lv.persist.raw.get_mut(&id) {
-                    c.remove(&key.into());
+                None => {
+                    if let Some(Tag::Compound(c)) = slot {
+                        c.remove(&key.into());
+                    }
                 }
-            }
-        }
+            });
     }
 }
 

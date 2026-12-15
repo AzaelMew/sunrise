@@ -1461,12 +1461,17 @@ fn vehicle_slot_read_fills_without_opener_while_acting() {
                 .unwrap();
             let boat = entity_key(lp, boat_id).unwrap();
             assert!(
-                lp.common.lv.persist.raw[&boat_id]
+                game.common
+                    .persist_raw(&lp.common, boat_id)
+                    .unwrap()
                     .get("LootTable")
                     .is_some()
             );
             assert_eq!(
-                lp.common.lv.persist.raw[&boat_id].get("LootTableSeed"),
+                game.common
+                    .persist_raw(&lp.common, boat_id)
+                    .unwrap()
+                    .get("LootTableSeed"),
                 Some(&Tag::Long(37))
             );
             lp.common.lv.bodies.boats.get_mut(boat).unwrap().items[0] = Some(resident.clone());
@@ -1504,12 +1509,16 @@ fn vehicle_slot_read_fills_without_opener_while_acting() {
                                 &lp.common.lv.bodies.carts.get(cart).unwrap().items
                             } else {
                                 assert!(
-                                    lp.common.lv.persist.raw[&boat_id]
+                                    game.common
+                                        .persist_raw(&lp.common, boat_id)
+                                        .unwrap()
                                         .get("LootTable")
                                         .is_none()
                                 );
                                 assert!(
-                                    lp.common.lv.persist.raw[&boat_id]
+                                    game.common
+                                        .persist_raw(&lp.common, boat_id)
+                                        .unwrap()
                                         .get("LootTableSeed")
                                         .is_none()
                                 );

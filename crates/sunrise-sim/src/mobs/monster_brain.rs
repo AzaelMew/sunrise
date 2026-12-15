@@ -319,7 +319,7 @@ fn tick_sensors(m: &mut Mob, base: &EntityBase, synced: MobSyncedRef<'_>, w: &Mo
         }
         match kind {
             Sensor::NearestLiving => sense_living(m, base, w),
-            Sensor::HurtBy => sense_hurt(m, w),
+            Sensor::HurtBy => sense_hurt(m, base, w),
             Sensor::NearestPlayers => sense_players(m, base, synced, w),
             Sensor::BreezeAttack => {
                 sense_living(m, base, w);
@@ -340,8 +340,8 @@ fn sense_living(m: &mut Mob, base: &EntityBase, w: &MobWorld) {
     });
 }
 /// `HurtBySensor`: the last damage (forgotten 40 ticks after) and who did it.
-fn sense_hurt(m: &mut Mob, w: &MobWorld) {
-    let age = i64::from(m.age);
+fn sense_hurt(m: &mut Mob, base: &EntityBase, w: &MobWorld) {
+    let age = i64::from(base.tick_count);
     let last = m
         .last_damage
         .as_ref()
@@ -623,7 +623,7 @@ impl B {
                 e.try_start(m, cx.base, cx.synced.read(), cx.w, random, cx.now)
             }
             B::Swim { t, creaking } => {
-                if *creaking && !super::creaking::can_move(m) || !swim_condition(m) {
+                if *creaking && !super::creaking::can_move(m) || !swim_condition(m, cx.base) {
                     return false;
                 }
                 let Ok(random) = cx.level.random() else {
@@ -1026,7 +1026,7 @@ impl B {
             | B::SetWalkTargetFromAttackTarget(r)
             | B::MeleeAttack(r) => *r = false,
             B::Swim { t, .. } => {
-                if now > t.end || !swim_condition(m) {
+                if now > t.end || !swim_condition(m, cx.base) {
                     self.do_stop(m, cx);
                 } else if m.random.next_float() < 0.8 {
                     m.ai.jump = true;
@@ -1205,8 +1205,8 @@ fn block_of(p: Vec3) -> [i32; 3] {
     [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
 }
 /// `Swim`: deeper than the jump threshold, or in lava.
-fn swim_condition(m: &Mob) -> bool {
-    m.floats()
+fn swim_condition(m: &Mob, base: &EntityBase) -> bool {
+    m.floats(base)
 }
 /// `PositionTracker.isVisibleBy`.
 fn tracker_visible(m: &mut Mob, base: &EntityBase, w: &MobWorld, t: Tracker) -> bool {
@@ -1238,7 +1238,7 @@ fn breeze_sound(cx: &mut Bx, sound: &'static str, volume: f32) {
     cx.events.push(MobEvent::Sound(sound, at, volume, 1.0));
 }
 /// `Entity.lookAt(EntityAnchorArgument.Anchor.EYES, pos)`.
-pub fn look_at_eyes(m: &mut Mob, base: &EntityBase, at: [f64; 3]) {
+pub fn look_at_eyes(m: &mut Mob, base: &mut EntityBase, at: [f64; 3]) {
     let position = base.position();
     let (xd, yd, zd) = (
         at[0] - position.x,
@@ -1248,11 +1248,11 @@ pub fn look_at_eyes(m: &mut Mob, base: &EntityBase, at: [f64; 3]) {
     let sd = (xd * xd + zd * zd).sqrt();
     // The compiled code multiplies by the folded `Mth.RAD_TO_DEG`.
     let deg = f64::from(trig::RAD_TO_DEG);
-    m.head_pitch = mth::wrap_degrees_f32((-(trig::atan2(yd, sd) * deg)) as f32);
-    m.yaw = mth::wrap_degrees_f32((trig::atan2(zd, xd) * deg) as f32 - 90.0);
-    m.head_yaw = m.yaw;
-    m.previous_head_pitch = m.head_pitch;
-    m.previous_yaw = m.yaw;
+    base.pitch = mth::wrap_degrees_f32((-(trig::atan2(yd, sd) * deg)) as f32);
+    base.yaw = mth::wrap_degrees_f32((trig::atan2(zd, xd) * deg) as f32 - 90.0);
+    m.head_yaw = base.yaw;
+    m.previous_head_pitch = base.pitch;
+    m.previous_yaw = base.yaw;
     // LivingEntity.lookAt: the body follows the head.
     m.previous_head_yaw = m.head_yaw;
     m.body_yaw = m.head_yaw;
@@ -1396,7 +1396,7 @@ fn long_jump_can_run(m: &mut Mob, cx: &mut Bx) -> bool {
     if !m.ground.on_ground && !m.fluids.in_water {
         return false;
     }
-    if m.floats() {
+    if m.floats(cx.base) {
         return false;
     }
     if mem(m).breeze_jump_target.present() {
@@ -1485,7 +1485,7 @@ fn long_jump_tick(m: &mut Mob, cx: &mut Bx) {
         }
         breeze_sound(cx, "entity.breeze.jump", 1.0);
         super::breeze::set_pose(m, super::breeze::LONG_JUMPING);
-        m.yaw = m.body_yaw;
+        cx.base.yaw = m.body_yaw;
         cx.base.velocity = v;
         return;
     }

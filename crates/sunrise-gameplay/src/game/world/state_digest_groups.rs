@@ -185,7 +185,7 @@ impl SharedEntity for MobRead<'_> {
         Some(&self.mob.ground)
     }
     fn shared_body_fall_distance(&self) -> f64 {
-        self.mob.fall_distance
+        self.base.fall_distance
     }
     fn shared_size_answer(&self) -> Option<SizeAnswer> {
         None
@@ -194,7 +194,7 @@ impl SharedEntity for MobRead<'_> {
         self.synced.no_gravity()
     }
     fn shared_no_physics(&self) -> bool {
-        self.mob.no_physics
+        self.base.flags.contains(BaseFlags::NO_PHYSICS)
     }
 }
 
@@ -244,11 +244,11 @@ impl SharedParts for MobRead<'_> {
     }
     fn shared(&self, _game: &ServerGame<'_>, _base: &StoreBase) -> Shared<'_> {
         Shared {
-            fire: Some(self.mob.fire_ticks),
+            fire: Some(self.base.fire_ticks),
             air: Some(self.synced.air()),
             base: Some(NativeEntityBase {
-                fire_ticks: self.mob.fire_ticks,
-                invulnerable: self.mob.invulnerable_flag,
+                fire_ticks: self.base.fire_ticks,
+                invulnerable: self.base.flags.contains(BaseFlags::INVULNERABLE),
                 no_gravity: self.synced.no_gravity(),
                 silent: self.synced.silent(),
                 glowing: self.synced.glowing_flag(),
@@ -650,7 +650,7 @@ fn decorations(
         e.kind.hash(h);
         vec3(h, e.position);
         (rotation([e.yaw, e.pitch]), e.knot_check).hash(h);
-        if let Some(Tag::Compound(raw)) = lp.common.lv.persist.raw.get(&id) {
+        if let Some(Tag::Compound(raw)) = lp.common.lv.store.raw(base.key()) {
             let mut payload: Vec<_> = raw
                 .iter()
                 .filter(|(key, value)| !other_shared_key(key, value))

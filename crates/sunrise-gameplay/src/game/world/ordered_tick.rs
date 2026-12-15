@@ -10,7 +10,8 @@ use sunrise_gameplay_common::game::native_entity_refs_common::store_family;
 use sunrise_gameplay_common::game::native_ticks::TickRound as HookRound;
 use sunrise_sim::{
     store::{
-        family::Family, key::EntityKey, level_lifetime::LevelInstance, occupant::ServerOccupant,
+        entity_store::RuntimeBits, family::Family, key::EntityKey, level_lifetime::LevelInstance,
+        occupant::ServerOccupant,
     },
     tick_schedule::{Continuation, TickRound, TurnFrame},
 };
@@ -191,7 +192,6 @@ macro_rules! ride_fall_distance {
 }
 
 ride_fall_distance!(
-    sunrise_sim::mobs::Mob,
     sunrise_sim::thrown_trident::ThrownTrident,
     sunrise_gameplay_common::game::minecarts::Minecart,
     sunrise_gameplay_common::game::boats_common::Boat,
@@ -229,17 +229,13 @@ pub(in crate::game) fn entity_removed(
     };
     let id = base.id.get();
     base.is_removed()
-        || lv.bodies.mobs.get(key).is_some_and(|mob| mob.removed)
-        || (!lv.persist.removals.is_empty()
+        || lv.store.life(key).is_some_and(|bits| {
+            bits & (RuntimeBits::REMOVAL_PENDING | RuntimeBits::DESTROYING) != 0
+        })
+        || (!lv.persist.destroying_vehicle_stack.is_empty()
             && lv
                 .persist
-                .removals
-                .iter()
-                .any(|target| target_id(*target) == Some(id)))
-        || (!lv.persist.destroying_vehicles.is_empty()
-            && lv
-                .persist
-                .destroying_vehicles
+                .destroying_vehicle_stack
                 .iter()
                 .any(|target| target_id(*target) == Some(id)))
 }
@@ -451,7 +447,7 @@ impl crate::game::ServerGame<'_> {
         let bodies = &mut lp.common.lv.bodies;
         sunrise_gameplay_common::level_body!(
             ride, get_mut, bodies, family, key,
-            mob = own(bodies.mobs.get_mut(key)),
+            mob = none,
             e => e.reset_ride_fall()
         );
     }

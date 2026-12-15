@@ -189,7 +189,7 @@ mod interaction_saved_defaults_tests {
             }
         }
         // The actual registered identity/position still supplies a fresh save without raw input.
-        lp.common.lv.persist.raw.remove(&ids[0]);
+        game.replace_persist_raw(lp, ids[0], None);
         let fresh = game.command_target_nbt(lp, Target::Other(ids[0])).unwrap();
         assert_eq!(fresh.get("UUID"), Some(&Tag::IntArray(vec![109, 0, 0, 1])));
         assert_eq!(fresh.get("width"), Some(&Tag::Float(1.0f32.to_bits())));
@@ -628,7 +628,7 @@ mod item_display_saved_transform_tests {
                 let identity = expected([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
                 let tag = game.command_target_nbt(lp, Target::Other(id)).unwrap();
                 assert_eq!(tag.get("transformation"), Some(&identity));
-                let raw = lp.common.lv.persist.raw.remove(&id).unwrap();
+                let raw = game.replace_persist_raw(lp, id, None).unwrap();
                 let fresh = game.command_target_nbt(lp, Target::Other(id)).unwrap();
                 assert_eq!(fresh.get("transformation"), Some(&identity));
                 assert_eq!(fresh.get("UUID"), tag.get("UUID"));
@@ -636,7 +636,7 @@ mod item_display_saved_transform_tests {
                 assert_eq!(fresh.get("interpolation_duration"), Some(&Tag::Int(0)));
                 assert_eq!(fresh.get("teleport_duration"), Some(&Tag::Int(0)));
                 assert!(fresh.get("start_interpolation").is_none());
-                lp.common.lv.persist.raw.insert(id, raw);
+                game.replace_persist_raw(lp, id, Some(raw));
                 assert_eq!(game.level_data.game_time, clock);
             });
         });
@@ -662,14 +662,14 @@ mod item_display_saved_transform_tests {
                     let id = summon(game, lp, n, Some(text));
                     let before = game.command_target_nbt(lp, Target::Other(id)).unwrap();
                     assert_eq!(before.get("transformation"), Some(&want));
-                    let raw = lp.common.lv.persist.raw.remove(&id).unwrap();
+                    let raw = game.replace_persist_raw(lp, id, None).unwrap();
                     let fresh = game.command_target_nbt(lp, Target::Other(id)).unwrap();
                     assert_eq!(
                         fresh.get("transformation"),
                         Some(&want),
                         "real loaded state survives without raw"
                     );
-                    lp.common.lv.persist.raw.insert(id, raw);
+                    game.replace_persist_raw(lp, id, Some(raw));
                 }
                 assert_eq!(game.level_data.game_time, clock);
             });
@@ -716,7 +716,7 @@ mod item_display_saved_transform_tests {
                     &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
                     1.25
                 ));
-                let raw = lp.common.lv.persist.raw.remove(&id).unwrap();
+                let raw = game.replace_persist_raw(lp, id, None).unwrap();
                 for field in [
                     "transformation",
                     "interpolation_duration",
@@ -804,10 +804,10 @@ mod item_display_saved_transform_tests {
                 let identity = expected([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
                 let saved = game.command_target_nbt(lp, Target::Other(id)).unwrap();
                 assert_eq!(saved.get("transformation"), Some(&identity), "{form}");
-                let raw = lp.common.lv.persist.raw.remove(&id).unwrap();
+                let raw = game.replace_persist_raw(lp, id, None).unwrap();
                 let fresh = game.command_target_nbt(lp, Target::Other(id)).unwrap();
                 assert_eq!(fresh.get("transformation"), Some(&identity), "{form}");
-                lp.common.lv.persist.raw.insert(id, raw);
+                game.replace_persist_raw(lp, id, Some(raw));
             }
             for (n, kind, extra) in [(8, "marker", ",data:{audit:7}"), (9, "leash_knot", "")] {
                 assert!(game.run_command(lp, &format!(
@@ -1251,10 +1251,8 @@ mod attribute_instance_save_tests {
             // Before any tick, without the load's compound.
             for (kind, n) in [("pig", 1), ("allay", 2)] {
                 let i = mob(game, lp, n);
-                lp.common.lv
-                    .persist
-                    .raw
-                    .remove(&lp.common.lv.store.base(i).unwrap().id.get());
+                let id = lp.common.lv.store.base(i).unwrap().id.get();
+                game.replace_persist_raw(lp, id, None);
                 if !saved_ids(game, lp, i).is_empty() {
                     failures.push(format!("{kind} before a tick: {:?}", saved_ids(game, lp, i)));
                 }
@@ -1262,10 +1260,8 @@ mod attribute_instance_save_tests {
             game.tick_world(lp, true).unwrap();
             for (kind, n) in [("pig", 1), ("allay", 2)] {
                 let i = mob(game, lp, n);
-                lp.common.lv
-                    .persist
-                    .raw
-                    .remove(&lp.common.lv.store.base(i).unwrap().id.get());
+                let id = lp.common.lv.store.base(i).unwrap().id.get();
+                game.replace_persist_raw(lp, id, None);
                 if saved_ids(game, lp, i) != speed() {
                     failures.push(format!("{kind} after a tick: {:?}", saved_ids(game, lp, i)));
                 }
@@ -1580,10 +1576,8 @@ mod mob_inventory_merge_tests {
                     )));
                     let i = mob(game, lp, n);
                     // No raw echo: the load's compound is gone, only the model is left.
-                    lp.common.lv
-                        .persist
-                        .raw
-                        .remove(&lp.common.lv.store.base(i).unwrap().id.get());
+                    let id = lp.common.lv.store.base(i).unwrap().id.get();
+                    game.replace_persist_raw(lp, id, None);
                     if &live(game, lp, i) != want {
                         failures.push(format!("{kind} {name}: live {:?}", live(game, lp, i)));
                     }
@@ -1809,12 +1803,12 @@ mod invalid_passenger_tests {
 
             // Without a kept compound the tree writer has only the live riders.
             let root = mob(game, lp, 105);
-            let kept = lp.common.lv.persist.raw.remove(&root);
+            let kept = game.replace_persist_raw(lp, root, None);
             if saved(game, lp, root) != Some(want.clone()) {
                 failures.push(format!("mixed, no raw: saved {:?}", saved(game, lp, root)));
             }
             if let Some(kept) = kept {
-                lp.common.lv.persist.raw.insert(root, kept);
+                game.replace_persist_raw(lp, root, Some(kept));
             }
 
             // Entity.load does not read Passengers: a merge leaves the riders.
@@ -1834,12 +1828,12 @@ mod invalid_passenger_tests {
                 ("{CustomName:\"merged2\"}", true),
                 ("{CustomName:\"merged2\"}", false),
             ] {
-                let raw = lp.common.lv.persist.raw.get(&root).cloned();
+                let raw = game.common.persist_raw(&lp.common, root).cloned();
                 let ok = merged(game, lp, merge);
                 if ok != expected {
                     failures.push(format!("merged {merge}: result {ok}, expected {expected}"));
                 }
-                if !expected && lp.common.lv.persist.raw.get(&root) != raw.as_ref() {
+                if !expected && game.common.persist_raw(&lp.common, root) != raw.as_ref() {
                     failures.push(format!("merged {merge}: a refused merge changed the raw"));
                 }
                 if saved(game, lp, root) != rider {
@@ -2014,14 +2008,7 @@ mod h262_enderman_absolute_anger_tests {
         );
         // Tags follow the existing raw-field policy; a deliberately no-raw
         // subject has no synthetic source of Tags. Preserve them when present.
-        if let Some(tags) = lp
-            .common
-            .lv
-            .persist
-            .raw
-            .get(&lp.common.lv.store.base(i).unwrap().id.get())
-            .and_then(|raw| raw.get("Tags"))
-        {
+        if let Some(tags) = lp.common.lv.store.raw(i).and_then(|raw| raw.get("Tags")) {
             assert_eq!(saved.get("Tags"), Some(tags));
         }
         assert!(saved.get("CustomName").is_some());
@@ -2034,7 +2021,7 @@ mod h262_enderman_absolute_anger_tests {
                 game.level_data.game_time = 100;
                 assert!(game.run_command(lp, "gamerule spawn_mobs false"));
                 let (id, i) = load(game, lp, 1, Some(999999));
-                let age = lp.common.lv.bodies.mobs.get(i).unwrap().age;
+                let age = lp.common.lv.store.base(i).unwrap().tick_count;
                 let mut failures = Vec::new();
                 for tick in 0..=2 {
                     if tick > 0 {
@@ -2044,7 +2031,7 @@ mod h262_enderman_absolute_anger_tests {
                         game.tick_creature_entities(lp).unwrap();
                     }
                     assert_eq!(lp.common.lv.store.base(i).unwrap().id.get(), id);
-                    assert_eq!(lp.common.lv.bodies.mobs.get(i).unwrap().age, age + tick);
+                    assert_eq!(lp.common.lv.store.base(i).unwrap().tick_count, age + tick);
                     assert_eq!(game.level_data.game_time, 100 + i64::from(tick));
                     assert_eq!(
                         lp.common.lv.store.base(i).unwrap().position(),
@@ -2054,15 +2041,16 @@ mod h262_enderman_absolute_anger_tests {
                     check(game, lp, i, 999999, "loaded/ticked", &mut failures);
                     check(game, lp, i, 999999, "repeated", &mut failures);
                 }
-                lp.common.lv.persist.raw.remove(&id);
+                game.replace_persist_raw(lp, id, None);
                 lp.common.lv.bodies.mobs.get_mut(i).unwrap().extra.anger_end = 777777;
                 check(game, lp, i, 777777, "no raw/model mutation", &mut failures);
-                lp.common.lv.persist.raw.insert(
+                game.replace_persist_raw(
+                    lp,
                     id,
-                    Tag::compound([
+                    Some(Tag::compound([
                         ("anger_end_time", Tag::Long(123)),
                         ("retained", Tag::Int(17)),
-                    ]),
+                    ])),
                 );
                 lp.common.lv.bodies.mobs.get_mut(i).unwrap().extra.anger_end = 888888;
                 check(
@@ -2113,14 +2101,14 @@ mod h262_enderman_absolute_anger_tests {
             game.with_turn(|game, lp| {
             game.level_data.game_time = 100;
             let (id, i) = load(game, lp, 9, Some(999999));
-            let age = lp.common.lv.bodies.mobs.get(i).unwrap().age;
+            let age = lp.common.lv.store.base(i).unwrap().tick_count;
             assert!(game.run_command(lp, "data modify entity 00000106-0000-0001-0000-000000000009 anger_end_time set value 777777L"));
             assert_eq!(
                 lp.common.lv.bodies.mobs.get(i).unwrap().extra.anger_end, 777777,
                 "actual adoption, before saved read"
             );
             assert_eq!(lp.common.lv.store.base(i).unwrap().id.get(), id);
-            assert_eq!(lp.common.lv.bodies.mobs.get(i).unwrap().age, age);
+            assert_eq!(lp.common.lv.store.base(i).unwrap().tick_count, age);
             assert_eq!(game.level_data.game_time, 100);
             assert!(lp.common.lv.bodies.mobs.get(i).unwrap().ai.target.is_none());
             let mut failures = Vec::new();
@@ -2665,11 +2653,11 @@ mod summoned_knot_tests {
                         Some(&Tag::List(vec![Tag::String("h129".into())]))
                     );
                     // The same real model, with no raw source, must still save defaults.
-                    let raw = lp.common.lv.persist.raw.remove(&id).unwrap();
+                    let raw = game.replace_persist_raw(lp, id, None).unwrap();
                     let fresh = game.command_target_nbt(lp, Target::Other(id)).unwrap();
                     assert_eq!(fresh.get("Air"), Some(&Tag::Short(300)));
                     assert_eq!(fresh.get("Pos"), tag.get("Pos"));
-                    lp.common.lv.persist.raw.insert(id, raw);
+                    game.replace_persist_raw(lp, id, Some(raw));
                 }
                 assert_eq!(game.level_data.game_time, clock);
             });
@@ -3004,11 +2992,12 @@ mod camel_pose_saved_tests {
                 let mob = lp.common.lv.bodies.mobs.get(index).unwrap();
                 let synced = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, index).unwrap();
                 assert!(synced.no_ai() && synced.alive());
-                assert_eq!(mob.age, elapsed as u32, "actual entity tick admission");
+                let base = lp.common.lv.store.base(index).unwrap();
+                assert_eq!(base.tick_count, elapsed as u32, "actual entity tick admission");
                 assert_eq!(synced.health(), 32.0);
                 assert_eq!(sunrise_sim::mobs::camel::sitting(mob), value < 0);
                 assert_eq!(
-                    sunrise_sim::mobs::camel::refuse_to_move(mob),
+                    sunrise_sim::mobs::camel::refuse_to_move(mob, base),
                     value < 0 || value == now - 24 || value == now + 20
                 );
                 let saved = game.mob_tree_nbt(lp, index);
@@ -3022,13 +3011,13 @@ mod camel_pose_saved_tests {
                     Some(&Tag::List(vec![Tag::String("h094".into())]))
                 );
                 // The authoritative Game save must also work without source NBT.
-                let raw = lp.common.lv.persist.raw.remove(&id);
+                let raw = game.replace_persist_raw(lp, id, None);
                 assert_eq!(
                     game.mob_tree_nbt(lp, index).get("LastPoseTick"),
                     Some(&Tag::Long(value))
                 );
                 if let Some(raw) = raw {
-                    lp.common.lv.persist.raw.insert(id, raw);
+                    game.replace_persist_raw(lp, id, Some(raw));
                 }
             }
             if elapsed == 0 {

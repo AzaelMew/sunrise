@@ -61,11 +61,14 @@ impl crate::game::ServerGame<'_> {
         mut dragon: Dragon,
         uuid: Option<[i32; 4]>,
     ) -> Option<EntityKey> {
-        if dragon.id == 0 {
-            dragon.id = candidate_entity_id(self.server.next_entity);
-            commit_dragon_and_part_ids(&mut self.server.next_entity);
-        }
-        let id = dragon.id;
+        let (id, parts) = if dragon.id == 0 {
+            let (minted, parts) = try_reserve_dragon_and_part_ids(&mut self.server.next_entity)?;
+            dragon.id = minted;
+            (minted, parts)
+        } else {
+            let id = dragon.id;
+            (id, checked_dragon_part_ids(id)?)
+        };
         let kind = sunrise_sim::lan::track::settings::kind_by_name("minecraft:ender_dragon")?;
         let uuid =
             uuid.unwrap_or_else(|| sunrise_sim::save::insecure_uuid(&mut random_source::entity()));
@@ -81,7 +84,6 @@ impl crate::game::ServerGame<'_> {
         base.velocity = dragon.velocity;
         let bounds = dragon_box(dragon.position);
         let cold = ColdBase::with_optional_random_and_tags(None, Default::default());
-        let parts: Vec<EntityId> = (1..=8).filter_map(|n| EntityId::new(id + n)).collect();
         let key = crate::game::server_side::entity_io::admit_loaded_body(
             self,
             lp,
@@ -175,18 +177,32 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         key: EntityKey,
     ) {
-        if let Some(id) = lp
+        let part_ids: Vec<u32> = lp
             .common
             .lv
-            .bodies
-            .dragons
-            .get(key)
-            .filter(|dragon| dragon.id != 0)
-            .map(|dragon| dragon.id)
-        {
-            for part in 0..8 {
-                self.forget_entity(lp, dragon_part_id(id, part));
-            }
+            .store
+            .parts_of(key)
+            .map(|part| part.part_id.get())
+            .collect();
+        for part_id in part_ids {
+            self.forget_entity(lp, part_id);
+        }
+        let parent_id = lp
+            .common
+            .lv
+            .store
+            .base(key)
+            .map(|base| base.id.get())
+            .or_else(|| {
+                lp.common
+                    .lv
+                    .bodies
+                    .dragons
+                    .get(key)
+                    .filter(|dragon| dragon.id != 0)
+                    .map(|dragon| dragon.id)
+            });
+        if let Some(id) = parent_id {
             self.forget_entity(lp, id);
         }
     }
@@ -197,13 +213,7 @@ impl crate::game::ServerGame<'_> {
         lp: &'a crate::game::server_side::ServerTurn,
         id: u32,
     ) -> Option<(&'a Dragon, usize)> {
-        let entry = lp
-            .common
-            .lv
-            .store
-            .dragon_parts()
-            .iter()
-            .find(|entry| entry.part_id.get() == id)?;
+        let entry = EntityId::new(id).and_then(|eid| lp.common.lv.store.part(eid))?;
         let dragon = lp.common.lv.bodies.dragons.get(entry.dragon)?;
         Some((dragon, usize::from(entry.part)))
     }
@@ -222,6 +232,7 @@ impl crate::game::ServerGame<'_> {
 mod departure_order_tests {
     use super::*;
     use crate::game::native_entity_refs::tests::with_resident_game;
+    use sunrise_gameplay_common::game::dragon_common::dragon_part_id;
 
     #[test]
     #[ignore = "daily"]
@@ -237,19 +248,24 @@ mod departure_order_tests {
                 game.replace_resident_dragon(lp, dragon);
                 let ids = (0..8).map(|part| dragon_part_id(100, part)).chain([100]);
                 for id in ids.clone() {
-                    lp.common
-                        .lv
-                        .persist
-                        .raw
-                        .insert(id, sunrise_core::nbt::Tag::Byte(1));
+                    game.common.entity_attachments.entry(id).or_default();
                 }
 
                 let key = dragon_key(lp).expect("the dragon is resident");
+                {
+                    let mut edit = game.edit_server(lp);
+                    edit.replace_raw(key, Some(sunrise_core::nbt::Tag::Byte(1)));
+                }
+                assert_eq!(
+                    lp.common.lv.store.raw(key),
+                    Some(&sunrise_core::nbt::Tag::Byte(1))
+                );
                 game.discard_resident_dragon(lp, key);
 
                 assert!(dragon_key(lp).is_none());
+                assert!(lp.common.lv.store.raw(key).is_none());
                 for id in ids {
-                    assert!(!lp.common.lv.persist.raw.contains_key(&id));
+                    assert!(!game.common.entity_attachments.contains_key(&id));
                     assert!(game.entity_uuid_in_level(lp, id).is_none());
                 }
             });

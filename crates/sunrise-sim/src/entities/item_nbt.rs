@@ -3,7 +3,7 @@ use crate::{
     entities::ItemEntity,
     nbt_path::int_value,
     save::{item_from_nbt, number, put},
-    store::base::EntityBase,
+    store::{base::EntityBase, entity_store::SyncBits},
 };
 use sunrise_core::{geometry::Vec3, nbt::Tag};
 
@@ -90,7 +90,7 @@ pub fn item_entity_from_nbt(tag: &Tag, position: Vec3, bob_offset: f32) -> Optio
             .unwrap_or(ItemEntity::LIFETIME),
         pickup_delay: i32::from(short("PickupDelay", 0)),
         bob_offset,
-        needs_sync: false,
+        sync_delta: SyncBits::EMPTY,
         stuck: Vec3::ZERO,
         was_touching_water: false,
     })

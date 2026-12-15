@@ -10,7 +10,7 @@ use sunrise_sim::mobs::MobRides as _;
 use sunrise_sim::mobs::{MobSyncedWork, mob_synced_ref};
 #[cfg(feature = "client")]
 use sunrise_sim::store::{
-    base::EntityBase,
+    base::{BaseFlags, EntityBase},
     classes_generated::EntityC,
     key::EntityKey,
     occupant::ClientOccupant,
@@ -62,9 +62,10 @@ impl crate::game::ClientGame<'_> {
             return;
         };
         work.set_health(work.health().min(m.attrs.max_health));
+        let base = *base;
         let mut edit = self.client.replica_store.edit();
         if let Some(mut synced) = edit.synced(ClientOccupant(key)) {
-            work.write_back(m, &mut synced);
+            work.write_back(m, &base, &mut synced);
         }
     }
     /// Whether entity `id` of the client level rides another: its tick is a ride visit.
@@ -463,7 +464,14 @@ impl crate::game::ClientGame<'_> {
                         .bodies
                         .mobs
                         .iter()
-                        .filter(|(_, m)| !m.removed)
+                        .filter(|(key, _)| {
+                            !self
+                                .client
+                                .replica_store
+                                .view()
+                                .base(*key)
+                                .is_some_and(EntityBase::is_removed)
+                        })
                         .filter_map(|(key, _)| {
                             let wire = self.client.replicas.wire_of_key(key)?;
                             let bounds = self.client.replica_store.view().bounds(key)?;
@@ -1337,12 +1345,12 @@ impl crate::game::ClientGame<'_> {
             m.previous = previous_position;
             // `Entity.deltaMovementOnPreviousTick`: the elytra's flight yaw lerps from it.
             m.extra.previous_velocity = base.velocity;
-            m.previous_yaw = m.yaw;
+            m.previous_yaw = base.yaw;
             m.previous_body_yaw = m.body_yaw;
             m.previous_head_yaw = m.head_yaw;
-            m.previous_head_pitch = m.head_pitch;
+            m.previous_head_pitch = base.pitch;
             m.previous_limb_speed = m.limb_speed;
-            m.age += 1;
+            base.tick_count = base.tick_count.wrapping_add(1);
             if m.species() == sunrise_sim::mobs::Species::Rabbit {
                 sunrise_sim::mobs::rabbit::base_tick(m, &base, synced);
             }
@@ -1416,8 +1424,8 @@ impl crate::game::ClientGame<'_> {
                 .and_then(|s| s.interpolate())
             {
                 let pos = Vec3::new(at.position[0], at.position[1], at.position[2]);
-                m.yaw = at.yaw;
-                m.head_pitch = at.pitch;
+                base.yaw = at.yaw;
+                base.pitch = at.pitch;
                 {
                     let mut edit = self.client.replica_store.edit();
                     edit.set_position(ClientOccupant(key), pos);
@@ -1426,7 +1434,9 @@ impl crate::game::ClientGame<'_> {
                     }
                 }
                 if let Some(stepped) = self.replica_base(key) {
+                    let ticks = base.tick_count;
                     base = stepped;
+                    base.tick_count = ticks;
                 }
             }
             // `ClientLevel.tickNonPassenger`'s `commonTick` interpolated the
@@ -1466,7 +1476,7 @@ impl crate::game::ClientGame<'_> {
             }
             // Chicken.aiStep: the wings follow the server's on-ground flag.
             if m.species() == sunrise_sim::mobs::Species::Chicken {
-                sunrise_sim::mobs::farm::chicken_flap(m);
+                sunrise_sim::mobs::farm::chicken_flap(m, &base);
             }
             // Parrot.calculateFlapping: the wings follow the server's
             // on-ground flag and the shoulder it sits on (the glide is the
@@ -1498,8 +1508,8 @@ impl crate::game::ClientGame<'_> {
                             m.extra.using_item as u32 - 1,
                             at,
                             eye,
-                            m.head_pitch,
-                            m.yaw,
+                            base.pitch,
+                            base.yaw,
                         ));
                     }
                 }
@@ -1511,10 +1521,9 @@ impl crate::game::ClientGame<'_> {
             if player {
                 remote_player_head_turn(m, &base);
                 // LivingEntity.tick: the glide count, wings and swim amount.
-                m.tick_avatar_pose(&base, synced, m.fluids.in_water);
+                m.tick_avatar_pose(&base, synced, base.flags.contains(BaseFlags::IN_WATER));
                 // LivingEntity.tick: a sleeper's xRot is 0.
                 if m.extra.ints[1] != 0 {
-                    m.head_pitch = 0.0;
                     m.previous_head_pitch = 0.0;
                     base.pitch = 0.0;
                 }
@@ -1541,7 +1550,7 @@ impl crate::game::ClientGame<'_> {
                 sunrise_sim::mobs::rabbit::post_tick(m);
             }
             if m.species() == sunrise_sim::mobs::Species::Bat {
-                sunrise_sim::mobs::bat::setup_animation_states(m);
+                sunrise_sim::mobs::bat::setup_animation_states(m, &base);
             }
             // The animation states a server computes in its own `ai_step`,
             // and the particles vanilla draws on the client.
@@ -1586,6 +1595,7 @@ impl crate::game::ClientGame<'_> {
                 if let Some((mut live, _)) = edit.turn_view(key) {
                     live.set_velocity(base.velocity);
                     live.set_rotation(base.yaw, base.pitch);
+                    *live.tick_count_mut() = base.tick_count;
                 }
             }
             if let Some(pose) = self.client.replicas.live_pose_mut(key) {

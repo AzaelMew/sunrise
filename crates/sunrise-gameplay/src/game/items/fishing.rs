@@ -747,15 +747,11 @@ impl crate::game::ServerGame<'_> {
                     return false;
                 };
                 // The change is made outside the item's tick, so its velocity comparison cannot request the sync.
-                let item = lp
-                    .common
-                    .lv
-                    .bodies
-                    .items
-                    .get_mut(key)
-                    .map(|item| item.needs_sync = true)
-                    .is_some();
+                let item = lp.common.lv.bodies.items.contains(key);
                 let mut edit = self.edit_server(lp);
+                if item {
+                    edit.request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
+                }
                 if let Some((mut actor, _)) = edit.turn_view(key) {
                     actor.set_velocity(pull_hooked(velocity, hook, owner));
                 }
@@ -1166,14 +1162,18 @@ impl crate::game::ServerGame<'_> {
             None => None,
         };
         match kept {
-            Some(hook) => {
+            Some(mut hook) => {
                 let (yaw, pitch, on_ground, fall_distance) = (
                     hook.yaw,
                     hook.pitch,
                     hook.ground.on_ground,
                     hook.fall_distance,
                 );
+                let sync_delta = hook.take_sync_delta();
                 self.sync_hook_pose(lp, key, pos, vel, (yaw, pitch), on_ground, fall_distance);
+                if !sync_delta.is_empty() {
+                    self.edit_server(lp).request_sync(key, sync_delta);
+                }
                 lp.common.lv.bodies.hooks.insert(key, hook);
             }
             None => self.discard_fishing_hook(lp, key),
@@ -1188,7 +1188,7 @@ impl crate::game::ServerGame<'_> {
         mut h: Hook,
         (pos, vel): (&mut Vec3, &mut Vec3),
     ) -> Option<Hook> {
-        h.needs_sync = false;
+        h.sync_delta = sunrise_sim::store::entity_store::SyncBits::EMPTY;
         let base = lp.common.lv.store.base(key)?;
         let (id, uuid, tick_count) = (base.id.get(), base.uuid, base.tick_count);
         h.sync_random
@@ -1809,7 +1809,8 @@ fn hit_entity(
             hook.yaw += rot;
             *vel = vel.scale(-0.5);
             hook.last_deflected_by = Some(id);
-            hook.needs_sync = true;
+            hook.sync_delta
+                .insert(sunrise_sim::store::entity_store::SyncBits::NEEDS);
         }
         return EntityCollision::Deflected { first, rot };
     }

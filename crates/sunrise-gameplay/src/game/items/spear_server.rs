@@ -319,7 +319,7 @@ impl crate::game::ServerGame<'_> {
             let source = Damage::spear(from);
             let aim = self.attacker_aim(lp, source.attacker);
             let plan = self.prepare_knockback_credit(lp, id as i32, None, &attack);
-            let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
+            let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
             if let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) {
                 mob.attacker_aim = aim;
             }
@@ -351,7 +351,7 @@ impl crate::game::ServerGame<'_> {
             let (strength, _) = self.extra_knockback(lp, &kind, id, 0.0, Some("minecraft:spear"));
             if strength > 0.0 {
                 let plan = self.prepare_knockback_credit(lp, id as i32, None, &attack);
-                let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
+                let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
                 if let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) {
                     mob.attacker_aim = aim;
                 }

@@ -1,11 +1,11 @@
 //! Narrow, per-victim context prepared before the hit borrows its victim.
 use super::combat_common::PlayerCredit;
-use std::collections::HashMap;
+use super::resident_state::LivingCold;
 use sunrise_items::items::ItemStack;
 use sunrise_sim::{
     health::{Attack, Hurting, KnockbackCredit},
     mobs::{Damage, Mob, Who},
-    store::base::EntityBase,
+    store::{base::EntityBase, column::SlotColumn, key::EntityKey},
 };
 
 #[derive(Default)]
@@ -39,14 +39,16 @@ pub struct HurtBy {
 
 pub struct CreditLoan<'a> {
     pub(in crate::game) plan: CreditPlan,
-    pub(in crate::game) players: &'a mut HashMap<u32, PlayerCredit>,
+    pub(in crate::game) key: EntityKey,
+    pub(in crate::game) living: &'a mut SlotColumn<LivingCold>,
 }
 
 impl CreditPlan {
-    pub fn lend(self, players: &mut HashMap<u32, PlayerCredit>) -> CreditLoan<'_> {
+    pub fn lend(self, key: EntityKey, living: &mut SlotColumn<LivingCold>) -> CreditLoan<'_> {
         CreditLoan {
             plan: self,
-            players,
+            key,
+            living,
         }
     }
 }
@@ -74,10 +76,17 @@ impl KnockbackCredit for CreditLoan<'_> {
             mob.ai.last_hurt_by_player = if responsibility.is_some() { 100 } else { 0 };
             match &responsibility {
                 Some((credit, _)) => {
-                    self.players.insert(base.id.get(), *credit);
+                    if !self.living.contains(self.key) {
+                        self.living.insert(self.key, LivingCold::default());
+                    }
+                    if let Some(cold) = self.living.get_mut(self.key) {
+                        cold.credit = Some(*credit);
+                    }
                 }
                 None => {
-                    self.players.remove(&base.id.get());
+                    if let Some(cold) = self.living.get_mut(self.key) {
+                        cold.credit = None;
+                    }
                 }
             }
             self.plan.player = responsibility;
@@ -102,7 +111,10 @@ impl KnockbackCredit for CreditLoan<'_> {
         if updated {
             self.plan.responsibility_live
         } else {
-            self.players.contains_key(&base.id.get()) && self.plan.existing_player_live
+            self.living
+                .get(self.key)
+                .is_some_and(|c| c.credit.is_some())
+                && self.plan.existing_player_live
         }
     }
 
@@ -110,11 +122,15 @@ impl KnockbackCredit for CreditLoan<'_> {
         let selected = match pushed {
             Hurting::Mob(mob, base, _, _) => {
                 assert_eq!(base.id.get(), self.plan.victim as u32);
-                if self.players.contains_key(&base.id.get()) {
+                if self
+                    .living
+                    .get(self.key)
+                    .is_some_and(|c| c.credit.is_some())
+                {
                     // An unresolved remembered player still takes precedence over a mob.
                     self.plan.player.as_ref().map(|(_, entity)| entity)
                 } else {
-                    match mob.recent_hurt_by() {
+                    match mob.recent_hurt_by(base) {
                         Some(Who::Mob(id)) if id as i32 == self.plan.attacking_mob.id => {
                             Some(&self.plan.attacking_mob)
                         }

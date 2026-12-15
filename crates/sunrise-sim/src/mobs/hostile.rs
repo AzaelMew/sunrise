@@ -1,13 +1,13 @@
 //! Creepers (swelling, explosions) and spiders (wall climbing, daylight
 //! neutrality, leaping).
 use super::{
-    Damage, DamageKind, Mob, MobEvent, MobSyncedRef, MobWorld, Species, Who,
+    Damage, DamageKind, Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobWorld, Species, Who,
     goals::{
         Avoid, AvoidEntity, ClimbOnTopOfPowderSnow, Cx, Float, Goal, HurtByTarget, LeapAtTarget,
         LookAtPlayer, MOVE, MeleeAttack, NearestTarget, RandomLookAround, Stroll, goal_clone,
     },
 };
-use crate::store::base::EntityBase;
+use crate::store::base::{EntityBase, RemovalReason};
 use sunrise_core::random::RandomSource;
 
 #[cfg(test)]
@@ -248,7 +248,7 @@ impl Goal for SilverfishMergeWithStone {
                 infested: true,
                 poof: Some(cx.base.id.get()),
             });
-            m.removed = true;
+            cx.synced.mark_removed(RemovalReason::Discarded);
         }
     }
     #[inline]
@@ -386,7 +386,7 @@ pub fn creeper_client_tick(m: &mut Mob, synced: MobSyncedRef<'_>) {
 pub fn creeper_tick(
     m: &mut Mob,
     base: &EntityBase,
-    synced: MobSyncedRef<'_>,
+    synced: &mut MobSyncedWork,
     events: &mut Vec<MobEvent>,
 ) {
     if !synced.alive() {
@@ -448,18 +448,18 @@ pub fn creeper_tick(
                     .collect(),
             });
         }
-        m.removed = true;
+        synced.mark_removed(RemovalReason::Discarded);
     }
 }
 
 /// Endermite.aiStep: `counter` is the life; an endermite not required to
 /// persist is discarded at 2400.
-pub(super) fn endermite_lifetime(m: &mut Mob) {
+pub(super) fn endermite_lifetime(m: &mut Mob, synced: &mut MobSyncedWork) {
     if !m.persistent {
         m.extra.counter += 1;
     }
     if m.extra.counter >= 2400 {
-        m.removed = true;
+        synced.mark_removed(RemovalReason::Discarded);
     }
 }
 

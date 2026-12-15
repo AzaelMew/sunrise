@@ -33,7 +33,7 @@ pub struct Hook {
     pub previous_yaw: f32,
     pub previous_pitch: f32,
     pub last_deflected_by: Option<u32>,
-    pub needs_sync: bool,
+    pub sync_delta: sunrise_sim::store::entity_store::SyncBits,
     pub tick_count: i32,
     pub life: i32,
     pub ground: sunrise_world::ground_support::GroundState,
@@ -194,6 +194,18 @@ impl Hook {
         };
         self.lerp.interpolate_to(entity, Some(target), None);
     }
+    pub fn sync_delta(&self) -> sunrise_sim::store::entity_store::SyncBits {
+        self.sync_delta
+    }
+    pub fn request_sync(&mut self, bits: sunrise_sim::store::entity_store::SyncBits) {
+        self.sync_delta.insert(bits);
+    }
+    pub fn take_sync_delta(&mut self) -> sunrise_sim::store::entity_store::SyncBits {
+        std::mem::replace(
+            &mut self.sync_delta,
+            sunrise_sim::store::entity_store::SyncBits::EMPTY,
+        )
+    }
     /// A hook a server sent (`handleAddEntity`), drawn and never ticked here; `at` seeds `previous`.
     pub fn remote(at: Vec3) -> Self {
         Self {
@@ -208,7 +220,7 @@ impl Hook {
             previous_yaw: 0.0,
             previous_pitch: 0.0,
             last_deflected_by: None,
-            needs_sync: false,
+            sync_delta: sunrise_sim::store::entity_store::SyncBits::EMPTY,
             tick_count: 0,
             life: 0,
             ground: Default::default(),

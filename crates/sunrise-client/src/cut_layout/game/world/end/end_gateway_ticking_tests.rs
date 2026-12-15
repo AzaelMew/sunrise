@@ -38,7 +38,7 @@ fn item(at: Vec3) -> ItemEntity {
         lifespan: ItemEntity::LIFETIME,
         pickup_delay: 0,
         bob_offset: 0.0,
-        needs_sync: false,
+        sync_delta: Default::default(),
         stuck: Vec3::ZERO,
         was_touching_water: false,
     }

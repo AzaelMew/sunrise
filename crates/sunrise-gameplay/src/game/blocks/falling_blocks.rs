@@ -5,7 +5,7 @@ use sunrise_sim::store::{
     base::{BaseFlags, EntityBase, RemovalReason, SHARED_FLAG_ON_FIRE},
     classes_generated::{EntityC, FallingBlockEntityC},
     cold::ColdBase,
-    entity_store::FamilyBody,
+    entity_store::{FamilyBody, SyncBits},
     family::Family,
     key::EntityKey,
     occupant::ServerOccupant,
@@ -393,7 +393,7 @@ impl crate::game::ServerGame<'_> {
         if in_lava {
             let vanilla = self.saved_refuses_damage(lp, id, "minecraft:lava", false);
             if !self.refuses_lava_hurt(lp, id, "minecraft:falling_block", vanilla) {
-                f.sync_velocity = true;
+                f.request_sync(SyncBits::VELOCITY);
             }
         }
         for pos in tops {
@@ -518,7 +518,7 @@ mod tests {
             size_answer: None,
             ground: Default::default(),
             fire_ticks: 0,
-            sync_velocity: false,
+            sync_delta: SyncBits::EMPTY,
             attachment_lifetime: Default::default(),
             rotation: [0.0; 2],
             state,

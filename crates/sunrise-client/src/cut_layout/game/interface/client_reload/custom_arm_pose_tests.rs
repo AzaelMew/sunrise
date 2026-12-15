@@ -56,7 +56,7 @@ fn arms(
         mob,
         base,
         synced,
-        &anim::state(mob, synced, None, false, 0.0),
+        &anim::state(mob, base, synced, None, false, 0.0),
         &mut poses,
         &HashMap::new(),
     );
@@ -72,9 +72,10 @@ fn admit(
 ) -> EntityKey {
     let bounds = mob.bounds_at(Vec3::ZERO);
     let key = game.admit_object_replica(lp, id, mob.kind.type_key, Vec3::ZERO, [0.0, 0.0], bounds);
+    let base = base_of(game, key);
     let mut edit = game.client.replica_store.edit();
     if let Some(mut slots) = edit.synced(ClientOccupant(key)) {
-        synced.write_back(&mob, &mut slots);
+        synced.write_back(&mob, &base, &mut slots);
     }
     edit.commit();
     lp.common.lv.bodies.mobs.insert(key, mob);
@@ -168,7 +169,7 @@ fn registered_angles_reach_local_remote_and_humanoid_before_species_animation() 
                         ),
                     ] {
                         let posed = arms(mob, &base, synced, models);
-                        let age = anim::state(mob, synced, None, false, 0.0).age;
+                        let age = anim::state(mob, &base, synced, None, false, 0.0).age;
                         // Vanilla's arm bobbing follows the custom pose at the model's age.
                         // Mth's 65536-entry trig table differs from sin/cos by at most
                         // one sample; after the 0.05 scale that is below 0.000005.

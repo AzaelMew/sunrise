@@ -1061,7 +1061,14 @@ pub(crate) mod hook_mutation_regressions {
                     }
                     let mut active = lp.common.lv.bodies.carts.get(cart).unwrap().clone();
                     game.activate_cart(lp, cart, &mut active, true);
-                    assert!(game.mob_object(lp, 72).unwrap().removed);
+                    assert!(
+                        lp.common
+                            .lv
+                            .store
+                            .base(entity_key(lp, 72).unwrap())
+                            .unwrap()
+                            .is_removed()
+                    );
                     assert_eq!(position_of(lp, 72), original);
                     assert_eq!(position_of(lp, 73), original);
                 });

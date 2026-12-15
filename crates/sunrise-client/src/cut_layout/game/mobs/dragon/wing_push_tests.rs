@@ -3,6 +3,7 @@ use sunrise_core::geometry::Vec3;
 use sunrise_gameplay::game::native_entity_refs::tests::with_game;
 use sunrise_items::items::ItemStack;
 use sunrise_sim::motion::PlayerMotion;
+use sunrise_sim::store::entity_store::SyncBits;
 
 #[test]
 #[ignore = "daily"]
@@ -22,25 +23,37 @@ fn wing_contacts_restore_motion_and_sync_only_when_hurt_is_refused() {
             let p = lp.common.pl.player.as_ref().unwrap();
             assert_eq!(p.health.health(), 15.0);
             assert_eq!(p.velocity, initial.add_vector(push));
-            assert!(p.health.sync_velocity);
+            assert!(p.health.sync_velocity_pending());
             assert_eq!(lp.common.pl.armor[1].as_ref().unwrap().damage, 1);
 
             // A same-strength hit in the cooldown cannot push or wear armor again.
-            lp.common.pl.player.as_mut().unwrap().health.sync_velocity = false;
+            lp.common
+                .pl
+                .player
+                .as_mut()
+                .unwrap()
+                .health
+                .ack_sync(SyncBits::VELOCITY);
             g.dragon_wing_knock_back(lp, push, false);
             let p = lp.common.pl.player.as_ref().unwrap();
             assert_eq!(p.health.health(), 15.0);
             assert_eq!(p.velocity, initial.add_vector(push));
-            assert!(!p.health.sync_velocity);
+            assert!(!p.health.sync_velocity_pending());
             assert_eq!(lp.common.pl.armor[1].as_ref().unwrap().damage, 1);
 
             // Sitting contacts must restore even a pre-existing sync marker.
-            lp.common.pl.player.as_mut().unwrap().health.sync_velocity = true;
+            lp.common
+                .pl
+                .player
+                .as_mut()
+                .unwrap()
+                .health
+                .request_sync(SyncBits::VELOCITY);
             g.dragon_wing_knock_back(lp, push, true);
             let p = lp.common.pl.player.as_ref().unwrap();
             assert_eq!(p.health.health(), 15.0);
             assert_eq!(p.velocity, initial.add_vector(push));
-            assert!(p.health.sync_velocity);
+            assert!(p.health.sync_velocity_pending());
             assert_eq!(lp.common.pl.armor[1].as_ref().unwrap().damage, 1);
 
             // Outside the cooldown an accepted contact carries another push.
@@ -48,12 +61,18 @@ fn wing_contacts_restore_motion_and_sync_only_when_hurt_is_refused() {
                 lp.common.pl.player.as_mut().unwrap().health.advance_clock();
                 g.level_data.game_time += 1;
             }
-            lp.common.pl.player.as_mut().unwrap().health.sync_velocity = false;
+            lp.common
+                .pl
+                .player
+                .as_mut()
+                .unwrap()
+                .health
+                .ack_sync(SyncBits::VELOCITY);
             g.dragon_wing_knock_back(lp, push, false);
             let p = lp.common.pl.player.as_ref().unwrap();
             assert_eq!(p.health.health(), 10.0);
             assert_eq!(p.velocity, initial.add_vector(push).add_vector(push));
-            assert!(p.health.sync_velocity);
+            assert!(p.health.sync_velocity_pending());
             assert_eq!(lp.common.pl.armor[1].as_ref().unwrap().damage, 2);
 
             // Creative refusal must stand alone, not be masked by hit cooldown.
@@ -62,12 +81,18 @@ fn wing_contacts_restore_motion_and_sync_only_when_hurt_is_refused() {
                 g.level_data.game_time += 1;
             }
             lp.common.pl.creative = true;
-            lp.common.pl.player.as_mut().unwrap().health.sync_velocity = false;
+            lp.common
+                .pl
+                .player
+                .as_mut()
+                .unwrap()
+                .health
+                .ack_sync(SyncBits::VELOCITY);
             g.dragon_wing_knock_back(lp, push, false);
             let p = lp.common.pl.player.as_ref().unwrap();
             assert_eq!(p.health.health(), 10.0);
             assert_eq!(p.velocity, initial.add_vector(push).add_vector(push));
-            assert!(!p.health.sync_velocity);
+            assert!(!p.health.sync_velocity_pending());
             assert_eq!(lp.common.pl.armor[1].as_ref().unwrap().damage, 2);
         });
     });
@@ -104,7 +129,7 @@ fn a_shield_faces_the_dragons_origin_not_the_wing_push() {
             let p = lp.common.pl.player.as_ref().unwrap();
             assert_eq!(p.health.health(), 20.0);
             assert_eq!(p.velocity, Vec3::ZERO);
-            assert!(!p.health.sync_velocity);
+            assert!(!p.health.sync_velocity_pending());
             assert_eq!(lp.common.pl.armor[1].as_ref().unwrap().damage, 0);
             // Items.SHIELD uses ItemDamageFunction(3, 1, 1): floor(1 + 5).
             assert_eq!(lp.common.pl.inventory[0].as_ref().unwrap().damage, 6);

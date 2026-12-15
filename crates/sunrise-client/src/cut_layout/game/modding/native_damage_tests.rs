@@ -13,7 +13,7 @@ use sunrise_items::items::ItemStack;
 use sunrise_sim::mobs::{Damage, DamageKind, Mob, MobSyncedRef, MobSyncedWork};
 use sunrise_sim::motion::PlayerMotion;
 use sunrise_sim::store::{
-    base::{DEFAULT_MAX_AIR, EntityBase},
+    base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
     cold::ColdBase,
     key::EntityKey,
 };
@@ -316,6 +316,14 @@ fn mob_ref(lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32) -> &Mo
         .bodies
         .mobs
         .get(entity_key(lp, id).unwrap())
+        .unwrap()
+}
+
+fn base_ref(lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32) -> &EntityBase {
+    lp.common
+        .lv
+        .store
+        .base(entity_key(lp, id).unwrap())
         .unwrap()
 }
 
@@ -1121,7 +1129,7 @@ fn mounted_fall_posts_before_the_next_rider() {
                 assert_eq!(rider_body.body.health(), 5.0);
                 let horse = u32::try_from(horse).unwrap();
                 assert_eq!(mob_synced(lp, horse).health(), 5.0);
-                assert_eq!(mob_ref(lp, horse).fall_distance, 0.0);
+                assert_eq!(base_ref(lp, horse).fall_distance, 0.0);
             });
         });
     });
@@ -1357,7 +1365,7 @@ fn a_falling_block_finishes_each_hit_before_the_next_victim() {
                     fall_distance: 2.0,
                     ground: sunrise_world::ground_support::GroundState::from_ground_flag(true),
                     fire_ticks: 0,
-                    sync_velocity: false,
+                    sync_delta: sunrise_sim::store::entity_store::SyncBits::EMPTY,
                     stuck: Vec3::ZERO,
                     damage: sunrise_sim::falling_block::Damage::anvil(),
                     saved: None,
@@ -1515,7 +1523,7 @@ fn borrowed_pufferfish_posts_before_poison_and_the_next_sting() {
                     Vec3::new(1.5, 80.0, 1.5),
                 );
                 puffer.extra.size = 2;
-                let age = puffer.age;
+                let age = puffer_base.tick_count;
                 let mut puffer_synced = MobSyncedWork::for_mob(&puffer, None);
                 puffer_synced.set_no_ai(true);
                 puffer_synced.set_no_gravity(true);
@@ -1556,9 +1564,9 @@ fn borrowed_pufferfish_posts_before_poison_and_the_next_sting() {
                     mob_synced(lp, first).alive(),
                     "the death veto revived the first victim"
                 );
-                let puffer = mob_ref(lp, fish);
+                let puffer = base_ref(lp, fish);
                 assert_eq!(
-                    puffer.age,
+                    puffer.tick_count,
                     age + 1,
                     "resuming a sting must not rerun the fish tick"
                 );
@@ -1852,14 +1860,9 @@ fn borrowed_base_tick_damage_settles_before_the_next_mob_tick() {
                     if hazard == "dolphin dry-out" {
                         assert_eq!(*trace.dry_out_velocity.lock().unwrap(), Some([0.0; 3]));
                         let dolphin = mob_ref(lp, 225043);
-                        let dolphin_base = lp
-                            .common
-                            .lv
-                            .store
-                            .base(entity_key(lp, 225043).unwrap())
-                            .unwrap();
+                        let dolphin_base = base_ref(lp, 225043);
                         assert_eq!(dolphin_base.velocity.y, 0.5, "one hop after death and Post");
-                        assert!(!dolphin.ground.on_ground);
+                        assert!(!dolphin_base.flags.contains(BaseFlags::ON_GROUND));
                         assert_eq!(dolphin.extra.counter, 0, "dry-out ran only once");
                     }
                 })
@@ -2201,7 +2204,7 @@ fn borrowed_mob_landing_posts_before_the_travel_tail() {
                 let (mut pig, mut pig_base) =
                     mob_at(game, id, "minecraft:pig", Vec3::new(1.5, 64.125, 1.5));
                 pig_base.velocity.y = -0.5;
-                pig.fall_distance = 6.0;
+                pig_base.fall_distance = 6.0;
                 pig.ai.goals = Default::default();
                 pig.ai.targets = Default::default();
                 let mut pig_synced = MobSyncedWork::for_mob(&pig, None);
@@ -2417,7 +2420,7 @@ fn a_dolphin_goal_move_posts_before_the_next_goal() {
                 };
                 let (mut mover, mut mover_base) = mob_at(game, id, kind, Vec3::new(1.5, 80.0, 1.5));
                 mover_base.velocity.y = -0.5;
-                mover.fall_distance = 6.0;
+                mover_base.fall_distance = 6.0;
                 let mut mover_synced = MobSyncedWork::for_mob(&mover, None);
                 mover_synced.set_health(0.5);
                 mover.ai.goals.clear();

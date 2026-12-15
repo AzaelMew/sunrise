@@ -126,7 +126,6 @@ impl crate::game::ServerGame<'_> {
         if self.hanging_place_cancelled(lp, "minecraft:painting", pos) {
             return true;
         }
-        lp.common.lv.persist.raw.insert(id, raw);
         let (lo, hi) = candidate.bounds();
         let at = [
             (lo[0] + hi[0]) / 2.0,
@@ -152,6 +151,7 @@ impl crate::game::ServerGame<'_> {
         ) else {
             return true;
         };
+        self.edit_server(lp).replace_raw(key, Some(raw));
         lp.common.lv.bodies.paintings.insert(key, candidate);
         self.sync_family_slots(lp, key);
         self.native_joins_flush(lp, false, 0);

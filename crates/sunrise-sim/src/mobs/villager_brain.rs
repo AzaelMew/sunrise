@@ -223,9 +223,9 @@ fn sense_bed(
     brain_mut(m).bed_cache = cache;
 }
 /// `HurtBySensor`: the last damage (forgotten 40 ticks after) and who did it.
-fn sense_hurt(m: &mut Mob, w: &MobWorld) {
+fn sense_hurt(m: &mut Mob, base: &EntityBase, w: &MobWorld) {
     // LivingEntity.getLastDamageSource: forgotten 40 ticks after the hit.
-    let age = i64::from(m.age);
+    let age = i64::from(base.tick_count);
     let last = m
         .last_damage
         .as_ref()

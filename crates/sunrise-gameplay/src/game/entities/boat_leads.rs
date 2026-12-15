@@ -206,7 +206,7 @@ impl ServerGame<'_> {
                         ),
                         width: hi.x - lo.x,
                         height: hi.y - lo.y,
-                        yaw: m.yaw,
+                        yaw: base.yaw,
                         velocity: base.velocity,
                     },
                     leash::quad_holder_offsets(m).is_some(),

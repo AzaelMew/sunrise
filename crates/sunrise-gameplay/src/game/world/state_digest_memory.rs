@@ -14,7 +14,10 @@ use std::hash::{DefaultHasher, Hash};
 use sunrise_core::{geometry::Vec3, nbt::Tag};
 use sunrise_gameplay_common::game::end_state::GatewayJob;
 use sunrise_items::items::Items;
-use sunrise_sim::lan::PlayerProgress as _;
+use sunrise_sim::{
+    lan::PlayerProgress as _,
+    store::entity_store::{RuntimeBits, SyncBits},
+};
 
 fn ordered<K: Copy + Ord, V>(entries: impl Iterator<Item = (K, V)>) -> Vec<(K, V)> {
     let mut sorted: Vec<_> = entries.collect();
@@ -43,19 +46,65 @@ pub(super) fn level(
     portals.append(out, "entity_portals");
 }
 
+fn merge_living_entries<T>(mut entries: Vec<(u32, bool, usize, T)>) -> Vec<(u32, T)> {
+    entries.sort_unstable_by_key(|entry| (entry.0, entry.1, entry.2));
+    entries.dedup_by_key(|entry| entry.0);
+    entries
+        .into_iter()
+        .map(|(id, _, _, value)| (id, value))
+        .collect()
+}
+
 fn saved(
     game: &ServerGame<'_>,
     lp: &crate::game::server_side::ServerTurn,
     shared: &EntityGroups,
 ) -> Group {
     let p = &lp.common.lv.persist;
+    let store = &lp.common.lv.store;
     let mut group = Group::default();
     let h = &mut group.hash;
-    sorted(p.transient.iter()).hash(h);
-    p.removals.hash(h);
+    sorted(
+        store
+            .view()
+            .iter_bases()
+            .filter(|&(key, _)| {
+                store
+                    .runtime(key)
+                    .is_some_and(|bits| bits.has_life(RuntimeBits::TRANSIENT))
+            })
+            .map(|(_, base)| base.id.get()),
+    )
+    .hash(h);
+    let removals: Vec<_> = p.removals.iter().map(|(target, _)| *target).collect();
+    removals.hash(h);
     sorted(p.restored.iter()).hash(h);
-    sorted(p.sync_body_position.iter()).hash(h);
-    sorted(p.score_destroyed.iter()).hash(h);
+    sorted(
+        store
+            .view()
+            .iter_bases()
+            .filter(|&(key, _)| {
+                store
+                    .sync(key)
+                    .is_some_and(|bits| bits.contains(SyncBits::POSITION))
+            })
+            .map(|(_, base)| base.id.get()),
+    )
+    .hash(h);
+    let mut score_destroyed = sorted(
+        store
+            .view()
+            .iter_bases()
+            .filter(|&(key, _)| {
+                store
+                    .runtime(key)
+                    .is_some_and(|bits| bits.has_life(RuntimeBits::SCORE_DESTROYED))
+            })
+            .map(|(_, base)| base.id.get())
+            .chain(p.released_score_destroyed.iter().map(|&(_, id)| id)),
+    );
+    score_destroyed.dedup();
+    score_destroyed.hash(h);
     p.dragon_death_canceled
         .as_ref()
         .map(|ids| sorted(ids.iter()))
@@ -63,7 +112,12 @@ fn saved(
     sorted(p.hidden_entity_sections.iter()).hash(h);
     (p.unreadable_entity_sections, p.entity_metadata_on_disk).hash(h);
 
-    let raw = ordered(p.raw.iter().filter(|(id, _)| !shared.visited.contains(*id)));
+    let raw = ordered(store.view().iter_bases().filter_map(|(key, base)| {
+        let id = base.id.get();
+        (!shared.visited.contains(&id))
+            .then(|| store.raw(key).map(|value| (id, value)))
+            .flatten()
+    }));
     raw.len().hash(h);
     for (id, value) in raw {
         id.hash(h);
@@ -120,21 +174,69 @@ pub(super) fn server(
 }
 
 fn cross_level_entities(game: &ServerGame<'_>, lp: &crate::game::server_side::ServerTurn) -> Group {
-    let server = &game.server;
     let mut group = Group::default();
     let h = &mut group.hash;
-    let credits = ordered(server.last_hurt_by_player.iter());
+    let mut credits = Vec::new();
+    let mut killers = Vec::new();
+    let mut loves = Vec::new();
+    let mut died = Vec::new();
+    let levels = std::iter::once(&*lp.common.lv).chain(
+        game.server
+            .levels
+            .0
+            .iter_home()
+            .map(|(_, level)| &*level.common),
+    );
+    for lv in levels {
+        for (key, cold) in lv.bodies.living.iter() {
+            let Some(id) = lv.store.base(key).map(|base| base.id.get()) else {
+                continue;
+            };
+            if let Some(credit) = cold.credit {
+                credits.push((id, false, 0, credit));
+            }
+            if let Some(killer) = cold.lead_killer {
+                killers.push((id, false, 0, killer));
+            }
+            if let Some(love) = cold.love {
+                loves.push((id, false, 0, love));
+            }
+            if cold.died {
+                died.push(id);
+            }
+        }
+        let released = &lv.persist.released_deaths;
+        for (idx, entry) in released.iter().enumerate() {
+            let rev = released.len() - idx;
+            if let Some(credit) = entry.credit {
+                credits.push((entry.id, true, rev, credit));
+            }
+            if let Some(killer) = entry.lead_killer {
+                killers.push((entry.id, true, rev, killer));
+            }
+            if let Some(love) = entry.love {
+                loves.push((entry.id, true, rev, love));
+            }
+            if entry.died {
+                died.push(entry.id);
+            }
+        }
+    }
+    let credits = merge_living_entries(credits);
     credits.len().hash(h);
     for (id, credit) in credits {
         (id, credit.0).hash(h);
     }
-    let killers = ordered(server.lead_killers.iter());
+    let killers = merge_living_entries(killers);
     killers.len().hash(h);
     for (id, (uuid, dim)) in killers {
         (id, uuid, dim.id()).hash(h);
     }
-    ordered(server.love_cause.iter()).hash(h);
-    sorted(server.died.iter()).hash(h);
+    let loves = merge_living_entries(loves);
+    loves.hash(h);
+    died.sort_unstable();
+    died.dedup();
+    died.hash(h);
     let attachments = ordered(game.common.entity_attachments.iter());
     attachments.len().hash(h);
     group.count = attachments.len();

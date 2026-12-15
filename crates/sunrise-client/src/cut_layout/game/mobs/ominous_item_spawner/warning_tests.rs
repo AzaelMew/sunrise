@@ -245,6 +245,8 @@ fn with_spawner_client(
     ),
 ) {
     use mod_api::__private::entity_types as vt;
+    use sunrise_client_gameplay::game::client_side::replicas::ReplicaColumn;
+    use sunrise_sim::store::family::Family;
     let spawners: Vec<_> = lp
         .common
         .lv
@@ -271,6 +273,11 @@ fn with_spawner_client(
                 client
                     .common
                     .add_remote_ominous_item_spawner(&mut lp2.common, key);
+                client
+                    .client
+                    .replicas
+                    .finish_placement(key, ReplicaColumn::Body(Family::OminousSpawner))
+                    .unwrap();
             }
             test(client, lp2);
         });

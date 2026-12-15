@@ -156,13 +156,7 @@ impl crate::game::ServerGame<'_> {
             &self.server.levels.0.home(dim)?.common.store
         };
         let players = &self.server.players;
-        match self
-            .server
-            .levels
-            .0
-            .directory()
-            .by_uuid(store.instance(), uuid)
-        {
+        match store.by_uuid(uuid) {
             Some(sunrise_sim::store::occupant::ServerOccupant::Entity(key)) => {
                 let id = store.base(key).filter(|base| !base.is_removed())?.id.get();
                 self.side_server_resident_entity(lp, id)

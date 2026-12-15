@@ -7,6 +7,9 @@ use sunrise_game_data::sound_source::BLOCKS;
 use sunrise_gameplay_common::game::minecarts::{
     CART_KEY_Y, CartKind, Minecart, TNT_PRIME_EVENT, cart_is_destroyed, display_offset,
 };
+use sunrise_gameplay_common::game::resident_memory::{
+    is_destroying_vehicle, is_preparing_vehicle_removal,
+};
 use sunrise_gameplay_common::game::resident_state::LevelBodies;
 use sunrise_gameplay_common::game::transactions::SaveGateLease;
 use sunrise_items::items::ItemStack;
@@ -383,13 +386,8 @@ impl ServerGame<'_> {
             return false;
         };
         let target = crate::game::commands::Target::Cart(id);
-        if lp.common.lv.persist.destroying_vehicles.contains(&target)
-            || lp
-                .common
-                .lv
-                .persist
-                .preparing_vehicle_removals
-                .contains(&target)
+        if is_destroying_vehicle(&lp.common.lv.store, &lp.common.lv.persist, &target)
+            || is_preparing_vehicle_removal(&lp.common.lv.store, &lp.common.lv.persist, &target)
         {
             return false;
         }
@@ -402,7 +400,7 @@ impl ServerGame<'_> {
             return false;
         }
         if !lp.common.lv.bodies.carts.contains(key)
-            || lp.common.lv.persist.removals.contains(&target)
+            || lp.common.lv.persist.contains_removal(&target)
         {
             return true;
         }
@@ -430,7 +428,7 @@ impl ServerGame<'_> {
         self.entity_event_by(lp, "minecraft:entity_damage", hurt_at, hit.by);
         // A `vanilla_game_event` hook may have removed carts: find this one again.
         if !lp.common.lv.bodies.carts.contains(key)
-            || lp.common.lv.persist.removals.contains(&target)
+            || lp.common.lv.persist.contains_removal(&target)
         {
             return true;
         }
@@ -460,7 +458,7 @@ impl ServerGame<'_> {
             } else {
                 self.native_vehicle_destroy(lp, kind.id(), at);
                 if !lp.common.lv.bodies.carts.contains(key)
-                    || lp.common.lv.persist.removals.contains(&target)
+                    || lp.common.lv.persist.contains_removal(&target)
                 {
                     return true;
                 }

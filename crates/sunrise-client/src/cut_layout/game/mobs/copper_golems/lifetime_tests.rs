@@ -60,7 +60,7 @@ fn statue_conversion_keeps_the_owner_until_physical_discard() {
             let before = index.lock().unwrap().snapshot(&key);
             assert_eq!(before.len(), 1);
             game.golem_become_statue(lp, 71);
-            assert!(lp.common.lv.bodies.mobs.get(mob_key).unwrap().removed);
+            assert!(lp.common.lv.store.base(mob_key).unwrap().is_removed());
             let current = lp
                 .common
                 .lv

@@ -18,7 +18,7 @@ use sunrise_core::{
 use sunrise_gameplay::teleport_transition::{Pose, Transition, absolute_pitch};
 use sunrise_gameplay_common::game::entity_initialization_common::EntityInitializationCommonGameExt1 as _;
 use sunrise_gameplay_common::game::native_entity_refs_common::{store_family, store_kind_id};
-use sunrise_gameplay_common::game::resident_state::LevelBodies;
+use sunrise_gameplay_common::game::resident_state::{LevelBodies, LivingCold};
 use sunrise_sim::{
     lan::{
         PlayerKey,
@@ -34,7 +34,8 @@ use sunrise_sim::{
         cold::ColdBase,
         departures::DepartureEvent,
         entity_store::{
-            EntityStore, FamilyBody, Notice, PlayerSyncedBody, ServerEdit, ServerTransferEdit,
+            EntityStore, FamilyBody, Notice, PlayerSyncedBody, RuntimeBits, ServerEdit,
+            ServerTransferEdit,
         },
         family::Family,
         key::EntityKey,
@@ -625,6 +626,7 @@ pub(in crate::game) struct PreparedEntityBody {
     pub(in crate::game) base: EntityBase,
     pub(in crate::game) synced: SyncedBase,
     pub(in crate::game) cold: ColdBase,
+    pub(in crate::game) raw: Option<Tag>,
     pub(in crate::game) bounds: Aabb,
     pub(in crate::game) body: FamilyBody,
     pub(in crate::game) part_ids: Vec<EntityId>,
@@ -633,6 +635,7 @@ pub(in crate::game) struct PreparedEntityBody {
 
 pub(in crate::game) struct PreparedPlayerBody {
     pub(in crate::game) ticket: PlayerTransitTicket,
+    pub(in crate::game) directory_id: Option<EntityId>,
     pub(in crate::game) body: PlayerSyncedBody,
     pub(in crate::game) synced: SyncedBase,
     pub(in crate::game) score: i32,
@@ -702,6 +705,7 @@ fn carried_lead(
 /// A mob leaving its level: the rider seat and the active lead go, the lead returns as the arrival's pending holder with a fresh 100-tick window; the holder released.
 fn depart_mob(
     m: &mut sunrise_sim::mobs::Mob,
+    tick_count: &mut u32,
     host_player: Option<[i32; 4]>,
     entity_uuid: impl FnOnce(u32) -> Option<[i32; 4]>,
 ) -> Option<Holder> {
@@ -714,7 +718,7 @@ fn depart_mob(
         m.extra.leash_pending = carried_lead(holder, player, entity_uuid);
     }
     if m.extra.leash_pending.is_some() {
-        m.age = 0;
+        *tick_count = 0;
     }
     holder
 }
@@ -753,11 +757,17 @@ fn release_departing_links(
     bodies: &mut LevelBodies,
     family: Family,
     key: EntityKey,
+    tick_count: &mut u32,
     host_player: Option<[i32; 4]>,
     entity_uuid: impl FnOnce(u32) -> Option<[i32; 4]>,
 ) -> Option<Holder> {
     match family {
-        Family::Mob => depart_mob(bodies.mobs.get_mut(key)?, host_player, entity_uuid),
+        Family::Mob => depart_mob(
+            bodies.mobs.get_mut(key)?,
+            tick_count,
+            host_player,
+            entity_uuid,
+        ),
         Family::Boat => depart_boat(bodies.boats.get_mut(key)?, host_player, entity_uuid),
         _ => None,
     }
@@ -782,13 +792,11 @@ fn sync_settled_body_shadows(
         Family::Mob => {
             if let Some(m) = bodies.mobs.get_mut(dst) {
                 m.previous = pos;
-                m.yaw = yaw;
                 m.previous_yaw = yaw;
                 m.body_yaw = yaw;
                 m.previous_body_yaw = yaw;
                 m.head_yaw = yaw;
                 m.previous_head_yaw = yaw;
-                m.head_pitch = pitch;
                 m.previous_head_pitch = pitch;
             }
         }
@@ -1401,8 +1409,9 @@ impl<'a> TransferCommitOperand<'a> {
                     ok = false;
                     break;
                 };
-                if self.directory.resolve(id).is_some()
-                    || self.dest.directory().by_id(id).is_some()
+                if self.directory.route(id).is_some()
+                    || self.source.resolve_in(self.source.instance(), id).is_some()
+                    || self.dest.resolve_in(self.dest.instance(), id).is_some()
                     || reserved.contains(&id)
                 {
                     start = raw.wrapping_add(1).max(1);
@@ -1541,8 +1550,9 @@ pub(in crate::game) fn admit(
                     level: from_lt.instance,
                     occupant,
                 });
-                if operand.directory.resolve_in(from_lt.instance, expected_id)
-                    != Some(expected_entry)
+                if operand.directory.route(expected_id) != Some(from_lt.instance)
+                    || operand.source.resolve_in(from_lt.instance, expected_id)
+                        != Some(expected_entry)
                 {
                     if plan_index == 0 {
                         return Err((plan, TransferRefusal::Canceled));
@@ -1551,8 +1561,7 @@ pub(in crate::game) fn admit(
                     continue;
                 }
                 let uuid = src_base.uuid_u128();
-                if operand.directory.by_uuid(to_lt.instance, uuid).is_some()
-                    || operand.dest.directory().by_uuid(uuid).is_some()
+                if operand.dest.directory().by_uuid(uuid).is_some()
                     || reserved_uuids.contains(&uuid)
                 {
                     if plan_index == 0 {
@@ -1611,12 +1620,23 @@ pub(in crate::game) fn admit(
                     saved.insert(JavaString::from("Health"), Tag::Float(health.to_bits()));
                 }
                 let state = TransferredState::capture(scope, saved, src_cold.tags());
+                let src_has_raw = operand
+                    .source
+                    .runtime(key)
+                    .is_some_and(|bits| bits.has_life(RuntimeBits::RAW_PRESENT));
+                let src_raw = if src_has_raw {
+                    operand.source.raw(key).cloned()
+                } else {
+                    None
+                };
                 let mut dest_cold = match src_cold.random.clone() {
                     Some(random) => ColdBase::with_random_and_tags(random, state.tags().clone()),
                     None => ColdBase::with_tags(state.tags().clone()),
                 };
                 dest_cold.custom_name = src_cold.custom_name.clone();
-                dest_cold.unknown_nbt = src_cold.unknown_nbt.clone();
+                if !src_has_raw {
+                    dest_cold.unknown_nbt = src_cold.unknown_nbt.clone();
+                }
                 let delta = src_pose.position.vector_to(dest_pose.position);
                 let dest_bounds = Aabb::new(
                     src_bounds.min_position().add_vector(delta),
@@ -1624,14 +1644,11 @@ pub(in crate::game) fn admit(
                 );
                 let dest_body = src_body.clone();
                 let ticking = operand.source.view().is_ticking(occupant);
+                let existing_parts = operand.source.parts_of(key).count();
                 let part_count = if src_base.kind == vt::ENDER_DRAGON {
-                    operand
-                        .source
-                        .part_aliases(key)
-                        .len()
-                        .max(DRAGON_PART_COUNT)
+                    existing_parts.max(DRAGON_PART_COUNT)
                 } else {
-                    operand.source.part_aliases(key).len()
+                    existing_parts
                 };
                 let mut alloc_ids =
                     operand.alloc_contiguous_entity_ids(1 + part_count, &reserved_ids);
@@ -1683,6 +1700,7 @@ pub(in crate::game) fn admit(
                         base: dest_base,
                         synced: *src_base.synced(),
                         cold: dest_cold,
+                        raw: src_raw,
                         bounds: dest_bounds,
                         body: dest_body,
                         part_ids,
@@ -1806,11 +1824,7 @@ pub(in crate::game) fn admit(
                     plan.exclude(plan_index, TransferRefusal::TransitRefused);
                     continue;
                 }
-                if operand
-                    .directory
-                    .by_uuid(to_lt.instance, ticket.uuid)
-                    .is_some()
-                    || operand.dest.directory().by_uuid(ticket.uuid).is_some()
+                if operand.dest.directory().by_uuid(ticket.uuid).is_some()
                     || reserved_uuids.contains(&ticket.uuid)
                 {
                     if plan_index == 0 {
@@ -1819,6 +1833,23 @@ pub(in crate::game) fn admit(
                     plan.exclude(plan_index, TransferRefusal::UuidOccupied);
                     continue;
                 }
+                let directory_id =
+                    if let Some(row) = operand.source.player_directory_row(source_body) {
+                        if row.uuid != ticket.uuid
+                            || operand.directory.route(row.id) != Some(from_lt.instance)
+                            || operand.dest.resolve_in(to_lt.instance, row.id).is_some()
+                            || reserved_ids.contains(&row.id)
+                        {
+                            if plan_index == 0 {
+                                return Err((plan, TransferRefusal::TransitRefused));
+                            }
+                            plan.exclude(plan_index, TransferRefusal::TransitRefused);
+                            continue;
+                        }
+                        Some(row.id)
+                    } else {
+                        None
+                    };
                 let mut saved = Compound::new();
                 saved.insert(JavaString::from("Air"), Tag::Int(src_synced.air));
                 saved.insert(JavaString::from("Health"), Tag::Float(src_health.to_bits()));
@@ -1838,6 +1869,9 @@ pub(in crate::game) fn admit(
 
                 let uuid = ticket.uuid;
                 reserved_uuids.insert(uuid);
+                if let Some(id) = directory_id {
+                    reserved_ids.insert(id);
+                }
                 reserved_player_bodies.insert(ticket.dest_body);
                 reserved_player_keys.insert(source_body.key);
                 source_poses[index] = Some(src_pose);
@@ -1856,6 +1890,7 @@ pub(in crate::game) fn admit(
                     dest_part_ids: Vec::new(),
                     prepared: PreparedNodeBody::Player(PreparedPlayerBody {
                         ticket,
+                        directory_id,
                         body: dest_player,
                         synced: src_synced,
                         score: src_score,
@@ -2027,6 +2062,9 @@ fn commit_subtree(slot: usize, ctx: &mut CommitCtx<'_, '_>) -> ServerOccupant {
                     prepared.ticking,
                 )
                 .expect("certified destination entity spawn cannot clash");
+            if let Some(raw) = prepared.raw {
+                dest_edit.replace_raw(new_key, Some(raw));
+            }
             apply_synced_base(
                 &mut dest_edit,
                 ServerOccupant::Entity(new_key),
@@ -2050,6 +2088,11 @@ fn commit_subtree(slot: usize, ctx: &mut CommitCtx<'_, '_>) -> ServerOccupant {
                 dest_edit
                     .register_player_body(dst_body, prepared.body)
                     .expect("certified destination player body cannot clash");
+                if let Some(id) = prepared.directory_id {
+                    dest_edit
+                        .bind_player_directory(dst_body, id, ticket.uuid)
+                        .expect("certified destination player directory cannot clash");
+                }
                 apply_synced_base(
                     &mut dest_edit,
                     ServerOccupant::Player(dst_body),
@@ -2578,8 +2621,10 @@ impl GameTransferSteps<'_, '_> {
                 })
                 .unwrap_or_default()
         };
-        let mut lifted = Vec::with_capacity(moves.len());
+        let mut lifted: Vec<(Option<MovedBody>, Option<LivingCold>, Option<i32>)> =
+            Vec::with_capacity(moves.len());
         let mut unleashed = Vec::new();
+        let mut reset_mob_ticks = Vec::new();
         let mut source_boat_stamps = Vec::new();
         let mut player_boat_holders = Vec::new();
         let host_player = self.game.common.level.player_uuid;
@@ -2592,7 +2637,7 @@ impl GameTransferSteps<'_, '_> {
             })
             .collect();
         if let Some(source) = level_side(&mut self.game.server.levels.0, self.lp, from) {
-            for (&(src, _, old, _, family, _), carried) in moves.iter().zip(carried) {
+            for (&(src, dst, old, _, family, _), carried) in moves.iter().zip(carried) {
                 let left = source.portals.entities.remove(&old).map(|s| s.cooldown);
                 if family == Family::Boat
                     && let Some(boat) = source.bodies.boats.get(src)
@@ -2641,43 +2686,56 @@ impl GameTransferSteps<'_, '_> {
                             ServerOccupant::Player(_) => None,
                         })
                 };
-                if let Some(holder) =
-                    release_departing_links(source.bodies, family, src, host_player, entity_uuid)
-                {
+                let mut tick_count = store.base(src).map_or(0, |base| base.tick_count);
+                if let Some(holder) = release_departing_links(
+                    source.bodies,
+                    family,
+                    src,
+                    &mut tick_count,
+                    host_player,
+                    entity_uuid,
+                ) {
                     unleashed.push((holder, old));
+                }
+                if family == Family::Mob
+                    && source
+                        .bodies
+                        .mobs
+                        .get(src)
+                        .is_some_and(|m| m.extra.leash_pending.is_some())
+                {
+                    reset_mob_ticks.push(dst);
                 }
                 lifted.push((
                     MovedBody::take(source.bodies, family, src),
+                    source.bodies.take_living(src),
                     carried.or(left),
                 ));
+            }
+            for uuid in player_boat_holders {
+                let raw = ints_uuid(uuid);
+                let holder = source
+                    .store
+                    .directory()
+                    .by_uuid(raw)
+                    .filter(|occ| matches!(occ, ServerOccupant::Player(_)))
+                    .or_else(|| {
+                        committed
+                            .nodes()
+                            .iter()
+                            .find(|node| {
+                                node.uuid == raw
+                                    && matches!(node.source_occupant, ServerOccupant::Player(_))
+                            })
+                            .map(|node| node.source_occupant)
+                    });
+                if let Some(holder) = holder {
+                    source_boat_stamps.push(holder);
+                }
             }
         } else {
             log::error!("transfer source {from:?} closed before its bodies settled");
             return;
-        }
-        for uuid in player_boat_holders {
-            let raw = ints_uuid(uuid);
-            let holder = self
-                .game
-                .server
-                .levels
-                .0
-                .directory()
-                .by_uuid(from.instance, raw)
-                .filter(|occ| matches!(occ, ServerOccupant::Player(_)))
-                .or_else(|| {
-                    committed
-                        .nodes()
-                        .iter()
-                        .find(|node| {
-                            node.uuid == raw
-                                && matches!(node.source_occupant, ServerOccupant::Player(_))
-                        })
-                        .map(|node| node.source_occupant)
-                });
-            if let Some(holder) = holder {
-                source_boat_stamps.push(holder);
-            }
         }
         let root = committed
             .nodes()
@@ -2691,7 +2749,7 @@ impl GameTransferSteps<'_, '_> {
                 log::error!("transfer destination {to:?} closed before its bodies settled");
                 return;
             };
-            for (&(_, dst, _, new, family, plan_index), (body, cooldown)) in
+            for (&(_, dst, _, new, family, plan_index), (body, living, cooldown)) in
                 moves.iter().zip(lifted)
             {
                 if let Some(body) = body {
@@ -2703,6 +2761,9 @@ impl GameTransferSteps<'_, '_> {
                             Some(ServerOccupant::Entity(dst)),
                         );
                     }
+                }
+                if let Some(living) = living {
+                    dest.bodies.install_transferred_living(dst, living);
                 }
                 if let Some(base) = dest.store.base(dst) {
                     sync_settled_body_shadows(dest.bodies, family, dst, base);
@@ -2739,6 +2800,24 @@ impl GameTransferSteps<'_, '_> {
             .zip(taken)
             .filter_map(|(&(_, _, _, new, ..), state)| Some((new?, state)))
             .collect();
+        if !reset_mob_ticks.is_empty()
+            && let Some(pin) = committed.to_pin()
+        {
+            let pin = pin.clone();
+            let state = &mut self.game.server;
+            if let Some(parts) = state
+                .levels
+                .0
+                .commit_parts(&mut self.lp.common.lv.store, from, to)
+            {
+                let mut edit = parts.dest.edit_server_direct(parts.directory, pin);
+                for dst in reset_mob_ticks {
+                    if let Some((mut actor, _)) = edit.turn_view(dst) {
+                        *actor.tick_count_mut() = 0;
+                    }
+                }
+            }
+        }
         if let (Some(arrival), Some(dst), Some(pin)) = (arrival, root_dest, committed.to_pin())
             && !matches!(arrival.motion, ArrivalMotion::Keep)
         {
@@ -2796,14 +2875,22 @@ impl TransferOuterSteps for GameTransferSteps<'_, '_> {
 
     fn stage(&mut self, intent: &TransferIntent) -> Option<TransferPlan> {
         self.staging = Some(*intent);
-        let levels = &self.game.server.levels.0;
         let (instance, occupant) = match intent.root {
-            ActorRef::Entity(id) => match levels.directory().resolve(id)? {
+            ActorRef::Entity(id) => match (super::ServerAtRef {
+                g: &*self.game,
+                lp: &*self.lp,
+            })
+            .target(id)?
+            {
                 ServerTarget::Entity(entry) => (entry.level, entry.occupant),
                 ServerTarget::Part(_) => return None,
             },
             ActorRef::Player(body) => {
-                let home = levels
+                let home = self
+                    .game
+                    .server
+                    .levels
+                    .0
                     .player_homes()
                     .home(body.key)
                     .filter(|home| home.body == body)?;
@@ -2811,6 +2898,7 @@ impl TransferOuterSteps for GameTransferSteps<'_, '_> {
             }
             ActorRef::Part { .. } => return None,
         };
+        let levels = &self.game.server.levels.0;
         let from = levels.lives().lifetime(instance)?;
         if from.instance == intent.to.instance {
             return None;
@@ -3237,13 +3325,12 @@ mod tests {
     const GUEST: [i32; 4] = [9, 9, 9, 9];
     const LEASHER: [i32; 4] = [5, 6, 7, 8];
 
-    fn led_mob(holder: Holder) -> Mob {
+    fn led_mob(holder: Holder) -> (Mob, u32) {
         let mut m = Mob::new(sensor_scan_tests::kind(), 0.0);
         m.extra.leash = Some(holder);
         m.extra.leash_knot_id = Some(9);
         m.rider = Some(Rider::default());
-        m.age = 250;
-        m
+        (m, 250)
     }
 
     fn led_boat(holder: Holder) -> Boat {
@@ -3269,14 +3356,17 @@ mod tests {
     #[test]
     fn a_departing_mob_carries_its_lead_as_a_pending_holder() {
         for (holder, pending) in CARRIED {
-            let mut m = led_mob(holder);
-            assert_eq!(depart_mob(&mut m, Some(HOST), uuid_of), Some(holder));
+            let (mut m, mut tick_count) = led_mob(holder);
+            assert_eq!(
+                depart_mob(&mut m, &mut tick_count, Some(HOST), uuid_of),
+                Some(holder)
+            );
             assert_eq!(m.extra.leash, None, "{holder:?}");
             assert_eq!(m.extra.leash_knot_id, None, "{holder:?}");
             assert_eq!(m.extra.leash_player, None, "{holder:?}");
             assert_eq!(m.extra.leash_pending, pending, "{holder:?}");
             assert!(m.rider.is_none(), "{holder:?}");
-            assert_eq!(m.age, if pending.is_some() { 0 } else { 250 });
+            assert_eq!(tick_count, if pending.is_some() { 0 } else { 250 });
         }
     }
 
@@ -3295,9 +3385,9 @@ mod tests {
 
     #[test]
     fn a_guest_holder_keeps_its_own_uuid() {
-        let mut m = led_mob(Holder::Player);
+        let (mut m, mut tick_count) = led_mob(Holder::Player);
         m.extra.leash_player = Some(GUEST);
-        depart_mob(&mut m, Some(HOST), uuid_of);
+        depart_mob(&mut m, &mut tick_count, Some(HOST), uuid_of);
         assert_eq!(m.extra.leash_pending, Some(Pending::Uuid(GUEST)));
         let mut b = led_boat(Holder::Player);
         b.leash_player = Some(GUEST);
@@ -3309,10 +3399,13 @@ mod tests {
     fn a_pending_holder_survives_the_move_with_a_fresh_window() {
         let mut m = Mob::new(sensor_scan_tests::kind(), 0.0);
         m.extra.leash_pending = Some(Pending::Uuid(LEASHER));
-        m.age = 250;
-        assert_eq!(depart_mob(&mut m, Some(HOST), uuid_of), None);
+        let mut tick_count = 250;
+        assert_eq!(
+            depart_mob(&mut m, &mut tick_count, Some(HOST), uuid_of),
+            None
+        );
         assert_eq!(m.extra.leash_pending, Some(Pending::Uuid(LEASHER)));
-        assert_eq!(m.age, 0);
+        assert_eq!(tick_count, 0);
         let mut b = Boat::new("oak".into(), Vec3::ZERO, 0.0);
         b.leash_pending = Some(Pending::Knot([1, 2, 3]));
         b.age = 250;
@@ -3424,6 +3517,8 @@ mod tests {
         let mut edit = source.edit_server(&mut directory, lives.pin(overworld).unwrap());
         edit.register_player_body(body, PlayerSyncedBody::with_health(20.0))
             .unwrap();
+        edit.bind_player_directory(body, EntityId::new(500).unwrap(), 7)
+            .unwrap();
         edit.commit().expect("root commit");
         let mut homes = PlayerRecordHomes::default();
         homes.register(PlayerRecordHome {
@@ -3443,7 +3538,7 @@ mod tests {
                 homes,
                 unwind_on_settle,
             },
-            next_id: 500,
+            next_id: 501,
             players: crate::game::server_side::players::Players::new(),
         };
         (steps, body)
@@ -3481,18 +3576,41 @@ mod tests {
         assert_eq!(home.level, steps.nether.instance);
         assert_eq!(home.body.key, body.key);
         assert_ne!(home.body, body);
+        let player_id = EntityId::new(500).unwrap();
+        assert_eq!(
+            steps.directory.route(player_id),
+            Some(steps.nether.instance)
+        );
+        assert!(
+            steps
+                .source
+                .resolve_in(steps.overworld.instance, player_id)
+                .is_none()
+        );
+        assert_eq!(
+            steps.dest.resolve_in(steps.nether.instance, player_id),
+            Some(ServerTarget::Entity(DirectoryEntry {
+                level: steps.nether.instance,
+                occupant: ServerOccupant::Player(home.body),
+            }))
+        );
         assert!(steps.players.actor_revision() > actor);
         assert_eq!(steps.players.connection_revision(), conn);
     }
 
     #[test]
     fn a_refused_or_unwound_transfer_keeps_the_home_and_the_revisions() {
+        let player_id = EntityId::new(500).unwrap();
         let (mut refused, body) = rehome_steps(false);
         refused.transit.homes.remove(body.key);
         let actor = refused.players.actor_revision();
         let outcomes = rehome(&mut refused, body);
         assert!(matches!(outcomes[..], [TransferOutcome::Refused { .. }]));
         assert_eq!(refused.players.actor_revision(), actor);
+        assert_eq!(
+            refused.directory.route(player_id),
+            Some(refused.overworld.instance)
+        );
 
         let (mut unwound, body) = rehome_steps(true);
         let before = unwound.transit.homes.home(body.key);
@@ -3502,6 +3620,90 @@ mod tests {
         assert!(run.is_err());
         assert_eq!(unwound.transit.homes.home(body.key), before);
         assert_eq!(unwound.players.actor_revision(), actor);
+        assert_eq!(
+            unwound.directory.route(player_id),
+            Some(unwound.overworld.instance)
+        );
+        assert_eq!(
+            unwound
+                .source
+                .resolve_in(unwound.overworld.instance, player_id),
+            Some(ServerTarget::Entity(DirectoryEntry {
+                level: unwound.overworld.instance,
+                occupant: ServerOccupant::Player(body),
+            }))
+        );
+        assert!(
+            unwound
+                .dest
+                .resolve_in(unwound.nether.instance, player_id)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn aborted_entity_transfer_preserves_source_raw_nbt_and_route() {
+        use sunrise_sim::store::base::DEFAULT_MAX_AIR;
+        use sunrise_sim::store::level_lifetime::LevelRegistryPin as _;
+
+        let mut lives = LevelLives::default();
+        let overworld = lives.open(sunrise_core::LevelKey::OVERWORLD);
+        let nether = lives.open(sunrise_core::LevelKey::NETHER);
+        let mut source = EntityStore::new(overworld);
+        let mut dest = EntityStore::new(nether);
+        let mut directory = ServerDirectory::default();
+        let src_id = EntityId::new(600).unwrap();
+        let dst_id = EntityId::new(601).unwrap();
+        let marker = Tag::String("aborted-raw-marker".into());
+        let unit = Aabb::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+        let src_key = {
+            let mut edit = source.edit_server(&mut directory, lives.pin(overworld).unwrap());
+            let base = EntityBase::new(
+                src_id,
+                vt::OAK_BOAT,
+                [0, 0, 0, 600],
+                Vec3::ZERO,
+                DEFAULT_MAX_AIR,
+            );
+            let key = edit.spawn(base, ColdBase::new(), unit, true).unwrap();
+            edit.replace_raw(key, Some(marker.clone()));
+            edit.commit().expect("root commit");
+            key
+        };
+        {
+            let mut tx = EntityStore::edit_server_transfer(
+                &mut source,
+                &mut dest,
+                &mut directory,
+                lives.pin(overworld).unwrap(),
+                lives.pin(nether).unwrap(),
+            );
+            tx.source_edit()
+                .remove(src_key, RemovalReason::ChangedDimension)
+                .unwrap();
+            let mut dest_edit = tx.dest_edit();
+            let dst_base = EntityBase::new(
+                dst_id,
+                vt::OAK_BOAT,
+                [0, 0, 0, 600],
+                Vec3::ZERO,
+                DEFAULT_MAX_AIR,
+            );
+            let dst_key = dest_edit
+                .spawn(dst_base, ColdBase::new(), unit, true)
+                .unwrap();
+            dest_edit.replace_raw(dst_key, Some(marker.clone()));
+            drop(dest_edit);
+        }
+        assert_eq!(directory.route(src_id), Some(overworld.instance));
+        assert_eq!(directory.route(dst_id), None);
+        assert_eq!(source.raw(src_key), Some(&marker));
+        assert!(
+            source
+                .runtime(src_key)
+                .is_some_and(|r| r.has_life(RuntimeBits::RAW_PRESENT))
+        );
+        assert!(dest.is_empty());
     }
 
     #[test]
@@ -3613,11 +3815,8 @@ mod tests {
                 let (boat_c_id, boat_c_key) = spawn_boat(game, lp, Vec3::new(9.5, 64.0, 0.5));
                 let (boat_d_id, boat_d_key) = spawn_boat(game, lp, Vec3::new(12.5, 64.0, 0.5));
                 let marker_raw = sunrise_core::nbt::Tag::String("recovered-boat".into());
-                lp.common
-                    .lv
-                    .persist
-                    .raw
-                    .insert(boat_c_id, marker_raw.clone());
+                game.edit_server(lp)
+                    .replace_raw(boat_c_key, Some(marker_raw.clone()));
                 assert!(game.set_leash(lp, Target::Boat(boat_c_id), Holder::Boat(holder_id), None));
                 assert!(game.set_leash(lp, Target::Boat(boat_d_id), Holder::Boat(holder_id), None));
                 lp.common
@@ -3711,7 +3910,12 @@ mod tests {
                     .map(|c| c.occupant)
                     .collect();
                 assert_eq!(dest_stamps_after.len(), 1);
-                assert!(nether.persist.raw.values().any(|tag| tag == &marker_raw));
+                assert!(
+                    nether
+                        .store
+                        .iter_live_keys()
+                        .any(|key| nether.store.raw(key) == Some(&marker_raw))
+                );
             });
         });
     }

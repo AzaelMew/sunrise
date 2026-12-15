@@ -10,7 +10,7 @@ use super::{
         RandomLookAround, Stroll, TARGET, TargetState, goal_clone, target_continue,
     },
 };
-use crate::store::base::EntityBase;
+use crate::store::base::{EntityBase, RemovalReason};
 use std::f32::consts::PI;
 use sunrise_core::geometry::{Vec3, trig::Mth};
 use sunrise_core::random::{LegacyRandom, RandomSource};
@@ -344,7 +344,7 @@ fn piglin_sense(m: &mut Mob, base: &EntityBase, w: &MobWorld) {
     }
     // `HurtBySensor.doTick`, on the piglin sensor's schedule: damage is
     // forgotten 40 ticks after it was taken.
-    let age = i64::from(m.age);
+    let age = i64::from(base.tick_count);
     let hurt = m.last_damage.as_ref().is_some_and(|(_, at)| age - at <= 40);
     let b = &mut m.extra.piglin;
     b.hurt = hurt;
@@ -1535,7 +1535,7 @@ impl Goal for BackUpIfTooClose {
         };
         m.look_at(eye);
         m.ai.mov.strafe(-0.75, 0.0);
-        m.yaw = super::control::rotate_if_necessary(m.yaw, m.head_yaw, 0.0);
+        cx.base.yaw = super::control::rotate_if_necessary(cx.base.yaw, m.head_yaw, 0.0);
     }
 }
 pub(crate) fn register_piglin(m: &mut Mob) {
@@ -2296,7 +2296,7 @@ pub fn ai_step(m: &mut Mob) {
 pub(crate) fn zombification_tick(
     m: &mut Mob,
     base: &EntityBase,
-    synced: &MobSyncedWork,
+    synced: &mut MobSyncedWork,
     w: &MobWorld,
     events: &mut Vec<MobEvent>,
 ) {
@@ -2381,7 +2381,7 @@ pub(crate) fn zombification_tick(
                 // `AbstractPiglin` and `Hoglin.customServerAiStep`, inside `Mob.serverAiStep`.
                 before_travel: true,
             });
-            m.removed = true;
+            synced.mark_removed(RemovalReason::Discarded);
         }
     } else {
         m.extra.counter2 = 0;
@@ -3249,7 +3249,7 @@ mod conversion_tests {
             m.extra.using_item = 60;
             m.extra.counter2 = CONVERSION + 1;
             let mut events = Vec::new();
-            zombification_tick(&mut m.mob, &m.base, &m.synced, w, &mut events);
+            zombification_tick(&mut m.mob, &m.base, &mut m.synced, w, &mut events);
             let relevant: Vec<_> = events
                 .iter()
                 .filter(|e| {
@@ -3302,7 +3302,7 @@ mod conversion_tests {
             m.extra.using_item = 60;
             m.extra.counter2 = CONVERSION + 1;
             let mut events = Vec::new();
-            zombification_tick(&mut m.mob, &m.base, &m.synced, w, &mut events);
+            zombification_tick(&mut m.mob, &m.base, &mut m.synced, w, &mut events);
             assert!(
                 events.iter().any(|e| matches!(
                     e,
@@ -3608,7 +3608,7 @@ mod hoglin_pacified_feeding_tests {
     /// hold one sensor tick.
     fn tick(m: &mut crate::mobs::TestMob, w: &MobWorld, n: usize) {
         for _ in 0..n {
-            m.age += 1;
+            m.base.tick_count += 1;
             brain_start(&mut m.mob, &mut m.base, m.synced.read(), w, &mut Vec::new());
             hoglin_repellent(&mut m.mob, &mut m.base, m.synced.read(), w);
         }

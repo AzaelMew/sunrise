@@ -51,7 +51,7 @@ fn a_trident_joining_after_tracking_is_paired_before_its_throw_sound() {
         streaming: None,
         ticking: None,
     };
-    hub.track_level_entities(ctx.level, ctx.entities, None, &slab);
+    hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
     while rx.try_recv().is_ok() {}
     let trident = EntityState {
         id: 37,
@@ -125,7 +125,7 @@ fn a_captured_sound_reaches_the_client_before_its_emitter_is_removed() {
         "minecraft:entity_type".into(),
         sunrise_protocol::registry::Ids::from_names(vec!["minecraft:mooshroom".into()]),
     );
-    let (mut hub, rx, slab) = hub_with_sync(sync);
+    let (mut hub, rx, mut slab) = hub_with_sync(sync);
     hub.guests.update(0, |g| g.sent_chunks.insert((0, 0)));
     let mooshroom = EntityState {
         id: 37,
@@ -159,7 +159,7 @@ fn a_captured_sound_reaches_the_client_before_its_emitter_is_removed() {
         streaming: None,
         ticking: None,
     };
-    hub.track_level_entities(ctx.level, ctx.entities, None, &slab);
+    hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
     assert!(hub.guests[0].tracker.is_tracking(37));
     while rx.try_recv().is_ok() {}
     // This is the current game's end-of-tick order: tracking sees the
@@ -177,7 +177,7 @@ fn a_captured_sound_reaches_the_client_before_its_emitter_is_removed() {
     };
     let mut sounds = vec![sound];
     hub.prepare_captured_sounds(level, &mut sounds, ctx.entities, &slab);
-    hub.track_level_entities(ctx.level, ctx.entities, None, &slab);
+    hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
     for sound in sounds {
         hub.captured_sound(level, &sound, None, &slab);
     }
@@ -216,7 +216,7 @@ fn a_new_pair_does_not_reorder_sounds_or_remove_an_old_emitter_early() {
                     "minecraft:happy_ghast".into(),
                 ]),
             );
-            let (mut hub, rx, slab) = hub_with_sync(sync);
+            let (mut hub, rx, mut slab) = hub_with_sync(sync);
             hub.guests.update(0, |g| g.sent_chunks.insert((0, 0)));
             let old = EntityState {
                 id: 37,
@@ -263,7 +263,7 @@ fn a_new_pair_does_not_reorder_sounds_or_remove_an_old_emitter_early() {
                 streaming: None,
                 ticking: None,
             };
-            hub.track_level_entities(ctx.level, ctx.entities, None, &slab);
+            hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
             assert!(hub.guests[0].tracker.is_tracking(37));
             assert!(hub.guests[0].tracker.is_tracking(39));
             while rx.try_recv().is_ok() {}
@@ -294,7 +294,7 @@ fn a_new_pair_does_not_reorder_sounds_or_remove_an_old_emitter_early() {
             ctx.entities = &current;
             hub.prepare_captured_sounds(level, &mut sounds, ctx.entities, &slab);
             assert_eq!(sounds.len(), if new_first { 2 } else { 1 });
-            hub.track_level_entities(ctx.level, ctx.entities, None, &slab);
+            hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
             for sound in sounds {
                 hub.captured_sound(level, &sound, None, &slab);
             }

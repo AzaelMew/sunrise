@@ -29,12 +29,12 @@ fn avatar(m: &Mob) -> bool {
 /// `EntityType` passenger attachment of a vehicle (before rotation): where a
 /// rider's attachment point sits relative to the vehicle's feet, in its
 /// scale (`getDimensions` scales the attachments with the box).
-pub fn passenger_attachment(v: &Mob) -> [f64; 3] {
-    passenger_attachment_at(v, 0)
+pub fn passenger_attachment(v: &Mob, base: &EntityBase) -> [f64; 3] {
+    passenger_attachment_at(v, base, 0)
 }
 /// Passenger attachment for seat `index`, clamped to the vehicle's last seat.
-pub fn passenger_attachment_at(v: &Mob, index: usize) -> [f64; 3] {
-    let [x, y, z] = scaled_attachment_at(v, index);
+pub fn passenger_attachment_at(v: &Mob, base: &EntityBase, index: usize) -> [f64; 3] {
+    let [x, y, z] = scaled_attachment_at(v, base, index);
     // AbstractHorse.getPassengerAttachmentPoint: a rearing horse slides it,
     // after the scaled attachment (`rear_offset` scales with age itself).
     let rear = super::equine::rear_offset(v);
@@ -53,12 +53,12 @@ pub fn strider_bob(v: &Mob) -> f64 {
     f64::from(offset * (v.model_scale() * age_scale))
 }
 /// A camel's or cube mob's own `getPassengerAttachmentPoint`, which reads the already scaled box.
-fn dimension_attachment(v: &Mob) -> Option<[f64; 3]> {
+fn dimension_attachment(v: &Mob, base: &EntityBase) -> Option<[f64; 3]> {
     if avatar(v) || !v.kind.passenger_attachments.is_empty() {
         return None;
     }
     match v.species() {
-        Species::Camel | Species::CamelHusk => Some(super::camel::passenger_attachment(v)),
+        Species::Camel | Species::CamelHusk => Some(super::camel::passenger_attachment(v, base)),
         Species::Slime | Species::MagmaCube | Species::SulfurCube => Some([
             0.0,
             f64::from(v.height()) - 0.015625 * f64::from(v.extra.size) * scale(v),
@@ -68,8 +68,8 @@ fn dimension_attachment(v: &Mob) -> Option<[f64; 3]> {
     }
 }
 /// The seat of `index` in the vehicle's scale, before its own rear and stride offsets.
-fn scaled_attachment_at(v: &Mob, index: usize) -> [f64; 3] {
-    dimension_attachment(v).unwrap_or_else(|| {
+fn scaled_attachment_at(v: &Mob, base: &EntityBase, index: usize) -> [f64; 3] {
+    dimension_attachment(v, base).unwrap_or_else(|| {
         let [x, y, z] = base_attachment_at(v, index);
         let s = scale(v);
         [x * s, y * s, z * s]
@@ -92,8 +92,8 @@ pub(crate) fn parse_passenger_attachments(value: &serde_json::Value) -> Vec<[f32
 }
 /// The type's attachment alone, in its scale: what a vehicle's own
 /// `getPassengerAttachmentPoint` adds its offset to (a rearing horse's slide).
-pub fn type_attachment(v: &Mob) -> [f64; 3] {
-    scaled_attachment_at(v, 0)
+pub fn type_attachment(v: &Mob, base: &EntityBase) -> [f64; 3] {
+    scaled_attachment_at(v, base, 0)
 }
 /// An `EntityType` attachment point from `passengerAttachments(float... offsetYs)`:
 /// the builder takes floats, so the double the position math sees is the
@@ -467,7 +467,7 @@ pub fn drive(m: &mut Mob, base: &EntityBase, synced: MobSyncedRef<'_>, w: &MobWo
         && m.distance_sqr(base, t.position) < RANGED_DISTANCE * RANGED_DISTANCE;
     if close {
         m.nav_stop();
-    } else if m.ai.nav.is_done() || (m.age + base.id.get()).is_multiple_of(10) {
+    } else if m.ai.nav.is_done() || (base.tick_count + base.id.get()).is_multiple_of(10) {
         m.nav_move_to_entity(
             base,
             synced,
@@ -547,7 +547,7 @@ impl<'a> NavigationLoan<'a> {
             body,
             follow_range: vehicle.attrs.follow_range as f32,
             passenger: vehicle_passenger,
-            in_liquid: vehicle.is_in_liquid(),
+            in_liquid: vehicle.is_in_liquid(vehicle_base),
         }));
         Self { rider, vehicle }
     }
@@ -648,7 +648,7 @@ pub fn resume_after_register_behaviors(
                 events,
                 Some(movement),
             );
-            settle(m, synced.read(), w, progress)
+            settle(m, base, synced.read(), w, progress)
         },
     )
 }
@@ -681,7 +681,7 @@ pub fn resume_after_equipment(
                 events,
                 Some(movement),
             );
-            settle(m, synced.read(), w, progress)
+            settle(m, base, synced.read(), w, progress)
         },
     )
 }
@@ -711,7 +711,7 @@ pub fn resume_after_consumption(
                 events,
                 Some(movement),
             );
-            settle(m, synced.read(), w, progress)
+            settle(m, base, synced.read(), w, progress)
         },
     )
 }
@@ -743,7 +743,7 @@ pub fn resume_after_drink(
                 resume,
                 Some(movement),
             );
-            settle(m, synced.read(), w, progress)
+            settle(m, base, synced.read(), w, progress)
         },
     )
 }
@@ -770,7 +770,7 @@ pub fn resume_after_stab(
         |m, base, synced, w, level, events| {
             let progress =
                 super::ai::resume_after_stab(m, base, synced, w, level, events, Some(movement));
-            settle(m, synced.read(), w, progress)
+            settle(m, base, synced.read(), w, progress)
         },
     )
 }
@@ -806,7 +806,7 @@ pub fn resume_after_breathing(
                 breath,
                 Some(movement),
             );
-            settle(m, synced.read(), w, progress)
+            settle(m, base, synced.read(), w, progress)
         },
     )
 }
@@ -830,7 +830,7 @@ pub fn resume_after_birth(
         |m, base, synced, w, level, events| {
             let progress =
                 super::ai::resume_after_birth(m, base, synced, w, level, events, resume, movement);
-            settle(m, synced.read(), w, progress)
+            settle(m, base, synced.read(), w, progress)
         },
     )
 }
@@ -862,7 +862,7 @@ pub fn resume_after_damage(
                 resume,
                 Some(movement),
             );
-            settle(m, synced.read(), w, progress)
+            settle(m, base, synced.read(), w, progress)
         },
     )
 }
@@ -884,7 +884,7 @@ pub fn resume_movement(
         events,
         |m, base, synced, w, level, events| {
             let progress = super::ai::resume_movement(m, base, synced, w, level, movement, events);
-            settle(m, synced.read(), w, progress)
+            settle(m, base, synced.read(), w, progress)
         },
     )
 }
@@ -906,24 +906,26 @@ pub fn resume_after_inside_effects(
         |m, base, synced, w, level, events| {
             let progress =
                 super::ai::resume_after_inside_effects(m, base, synced, w, level, events, paused);
-            settle(m, synced.read(), w, progress)
+            settle(m, base, synced.read(), w, progress)
         },
     )
 }
 
 /// A resume asked for a row the owner has already removed from the level.
 fn is_gone(mobs: &impl MobRows, key: EntityKey) -> bool {
-    mobs.row(key).is_none_or(|r| r.mob.removed)
+    mobs.row(key)
+        .is_none_or(|r| r.base.is_removed() || r.synced.pending_removal().is_some())
 }
 
 fn settle(
     m: &mut Mob,
+    base: &EntityBase,
     synced: MobSyncedRef<'_>,
     w: &MobWorld,
     progress: super::ai::TickProgress,
 ) -> super::ai::TickProgress {
     if matches!(progress, super::ai::TickProgress::Complete(_)) {
-        super::neutral_anger::after_tick(m, synced, w.game_time);
+        super::neutral_anger::after_tick(m, base, synced, w.game_time);
     }
     progress
 }
@@ -1089,6 +1091,7 @@ pub fn read_nbt(m: &mut Mob, tag: &Tag) {
 mod tests {
     use super::*;
     use crate::mobs::{EmptyRides, MobTurn, WireRides};
+    use crate::store::base::BaseFlags;
 
     struct Rows(Vec<(Mob, EntityBase, MobSyncedWork)>);
 
@@ -1187,6 +1190,10 @@ mod tests {
         crate::mobs::living::test_base(m, id, at)
     }
 
+    fn attachment(v: &Mob) -> [f64; 3] {
+        passenger_attachment(v, &base_of(v, 1, Vec3::ZERO))
+    }
+
     #[test]
     #[ignore = "daily"]
     fn actual_tick_restores_navigation_after_goal_unwind() {
@@ -1232,10 +1239,10 @@ mod tests {
         kind.species = Species::Zombie;
         kind.id = "minecraft:zombie".into();
         let mut rider = Mob::new(Arc::new(kind), 0.0);
-        let rider_base = base_of(&rider, 72, Vec3::new(2.0, 80.0, 0.5));
+        let mut rider_base = base_of(&rider, 72, Vec3::new(2.0, 80.0, 0.5));
         let rider_synced = MobSyncedWork::for_mob(&rider, None);
         let rides = WireRides(vec![(72, 71)]);
-        rider.ground.on_ground = true;
+        rider_base.flags.insert(BaseFlags::ON_GROUND);
         rider.ai.nav.speed_modifier = 3.75;
         rider.ai.nav.target_pos = Some([1, 2, 3]);
         rider.ai.goals.clear();
@@ -1625,9 +1632,11 @@ mod tests {
         // Halfway, the vehicle's body is at 40: the head is 60 off, so the
         // body is 85-clamped to 40 and turned a fifth of 60 toward the head.
         assert!(close(super::super::anim::body_rot(&m, Some(7), 0.5), 52.0));
+        let base = base_of(&m, 1, Vec3::ZERO);
         assert!(close(
             super::super::anim::state(
                 &m,
+                &base,
                 MobSyncedWork::for_mob(&m, None).read(),
                 Some(7),
                 false,
@@ -1652,8 +1661,8 @@ mod tests {
     #[test]
     fn a_scaled_player_carries_and_sits_in_its_scale() {
         let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
-        assert!(close(passenger_attachment(&npc(0.0))[1], 1.8));
-        assert!(close(passenger_attachment(&npc(1.5))[1], 2.7));
+        assert!(close(attachment(&npc(0.0))[1], 1.8));
+        assert!(close(attachment(&npc(1.5))[1], 2.7));
         assert!(close(vehicle_attachment(&npc(0.0), 1.375), 0.6));
         assert!(close(vehicle_attachment(&npc(1.5), 1.375), 0.9));
         // On a seat at y 55 (a text display, whose attachment is its feet):
@@ -1674,9 +1683,9 @@ mod tests {
         let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
         let mut cow = Mob::new(crate::mobs::sensor_scan_tests::kind(), 0.0);
         // `EntityTypes.COW`: passengerAttachments(1.36875F).
-        assert!(close(passenger_attachment(&cow)[1], 1.36875));
+        assert!(close(attachment(&cow)[1], 1.36875));
         cow.extra.model_scale = 2.0;
-        assert!(close(passenger_attachment(&cow)[1], 2.7375));
+        assert!(close(attachment(&cow)[1], 2.7375));
     }
     /// The attachments are `EntityTypes` floats widened to double, and a
     /// zombie's seat (2.0125) is above its box (1.95).
@@ -1708,12 +1717,17 @@ mod tests {
             vehicle.extra.model_scale = scale;
             for (age, expected) in [(-24000, baby_y), (-1, baby_y), (0, adult_y), (42, adult_y)] {
                 vehicle.extra.age = age;
-                let attachment = passenger_attachment(&vehicle);
+                let attachment = passenger_attachment(&vehicle, &vehicle_base);
                 assert_eq!(attachment, [0.0, expected, 0.0], "age={age}, scale={scale}");
                 let offset = vehicle_attachment(&rider, vehicle.width());
                 assert_eq!(offset, 0.0);
                 assert_eq!(
-                    seat(attachment, offset, vehicle_base.position(), vehicle.yaw),
+                    seat(
+                        attachment,
+                        offset,
+                        vehicle_base.position(),
+                        vehicle_base.yaw
+                    ),
                     Vec3::new(4.5, 200.0 + expected, 4.5)
                 );
             }
@@ -1816,6 +1830,7 @@ mod keeps_alive_key_tests {
 #[cfg(test)]
 mod happy_ghast_seat_tests {
     use super::happy_ghast_attachment;
+    use sunrise_core::geometry::Vec3;
 
     #[test]
     fn passengers_take_separate_seats() {
@@ -1837,24 +1852,26 @@ mod happy_ghast_seat_tests {
         let kind = std::sync::Arc::new(kind);
 
         let vehicle = super::Mob::new(kind.clone(), 0.0);
-        let first = super::passenger_attachment(&vehicle);
+        let vehicle_base = crate::mobs::living::test_base(&vehicle, 1, Vec3::ZERO);
+        let first = super::passenger_attachment(&vehicle, &vehicle_base);
         assert!(close(first[0], 0.0));
         assert!(close(first[1], 0.7));
         assert!(close(first[2], -0.1));
 
-        let second = super::passenger_attachment_at(&vehicle, 1);
+        let second = super::passenger_attachment_at(&vehicle, &vehicle_base, 1);
         assert!(close(second[0], 0.0));
         assert!(close(second[1], 0.9));
         assert!(close(second[2], 0.2));
 
         // Clamps to last seat
-        let clamped = super::passenger_attachment_at(&vehicle, 5);
+        let clamped = super::passenger_attachment_at(&vehicle, &vehicle_base, 5);
         assert_eq!(clamped, second);
 
         // Scale scales the attachments
         let mut scaled = super::Mob::new(kind, 0.0);
         scaled.extra.model_scale = 2.0;
-        let scaled_first = super::passenger_attachment(&scaled);
+        let scaled_base = crate::mobs::living::test_base(&scaled, 1, Vec3::ZERO);
+        let scaled_first = super::passenger_attachment(&scaled, &scaled_base);
         assert!(close(scaled_first[1], 1.4));
         assert!(close(scaled_first[2], -0.2));
     }
@@ -1863,6 +1880,11 @@ mod happy_ghast_seat_tests {
 #[cfg(test)]
 mod vehicle_attachment_tests {
     use super::{Mob, Species, passenger_attachment, vehicle_attachment};
+    use sunrise_core::geometry::Vec3;
+
+    fn attachment(v: &Mob) -> [f64; 3] {
+        passenger_attachment(v, &crate::mobs::living::test_base(v, 1, Vec3::ZERO))
+    }
 
     fn vehicle(id: &str, species: Species) -> Mob {
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
@@ -1876,19 +1898,22 @@ mod vehicle_attachment_tests {
         let mut slime = vehicle("minecraft:slime", Species::Slime);
         slime.extra.size = 4;
         let top = f64::from(slime.height());
-        assert!((passenger_attachment(&slime)[1] - (top - 0.0625)).abs() < 1e-9);
+        assert!((attachment(&slime)[1] - (top - 0.0625)).abs() < 1e-9);
     }
 
     #[test]
     fn a_baby_declares_its_own_seat_and_a_scaled_camel_is_scaled_once() {
         let mut calf = vehicle("minecraft:cow", Species::Cow);
         calf.extra.age = -1;
-        assert!((passenger_attachment(&calf)[1] - 0.75).abs() < 1e-9);
+        assert!((attachment(&calf)[1] - 0.75).abs() < 1e-9);
         let mut camel = vehicle("minecraft:camel", Species::Camel);
         camel.extra.model_scale = 2.0;
         assert_eq!(
-            passenger_attachment(&camel),
-            super::super::camel::passenger_attachment(&camel)
+            attachment(&camel),
+            super::super::camel::passenger_attachment(
+                &camel,
+                &crate::mobs::living::test_base(&camel, 1, Vec3::ZERO)
+            )
         );
     }
 
@@ -1896,7 +1921,7 @@ mod vehicle_attachment_tests {
     fn a_size_scaled_phantom_and_a_baby_piglin_rider_follow_their_dimensions() {
         let mut phantom = vehicle("minecraft:phantom", Species::Phantom);
         phantom.extra.size = 10;
-        assert!((passenger_attachment(&phantom)[1] - 0.3375 * 2.5).abs() < 1e-6);
+        assert!((attachment(&phantom)[1] - 0.3375 * 2.5).abs() < 1e-6);
         assert!((vehicle_attachment(&phantom, 1.0) - 0.125 * 2.5).abs() < 1e-6);
         let mut piglin = vehicle("minecraft:zombified_piglin", Species::ZombifiedPiglin);
         piglin.extra.age = -1;

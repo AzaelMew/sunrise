@@ -195,7 +195,7 @@ fn step(
     age: u32,
     change: impl FnOnce(&mut Mob, &mut Cx),
 ) -> Vec<MobEvent> {
-    m.age = age;
+    m.base.tick_count = age;
     let mut events = Vec::new();
     let mut lr = crate::health::TestLevel::new(0);
     let mut cx = Cx {

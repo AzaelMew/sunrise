@@ -9,7 +9,7 @@ use sunrise_core::geometry::Vec3;
 use sunrise_gameplay_common::game::{TryIntoApi as _, chat_common::ChatCommonGameExt1 as _};
 use sunrise_sim::mobs::{Mob, MobSyncedWork};
 use sunrise_sim::store::{
-    base::{DEFAULT_MAX_AIR, EntityBase},
+    base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
     cold::ColdBase,
     key::EntityKey,
 };
@@ -351,10 +351,9 @@ pub(crate) fn pig_ticks(replace_cancels: bool) -> TickCalls {
                     w.set_no_ai(false);
                     w.set_no_gravity(false);
                 });
-                let mob = lp.common.lv.bodies.mobs.get_mut(first).unwrap();
-                mob.ground.on_ground = false;
                 // Already falling, so the first tick moves it.
                 let mut base = *lp.common.lv.store.base(first).unwrap();
+                base.flags.set(BaseFlags::ON_GROUND, false);
                 base.velocity = Vec3::new(0.0, -0.5, 0.0);
                 game.commit_base(lp, first, &base);
                 game.tick_creature_entities(lp).unwrap();
@@ -438,17 +437,17 @@ fn trader_milk_finishes_before_its_own_entity_tick_post() {
                 game.entity_discard(lp, pig);
                 game.native_removals_flush(lp);
                 let mut trader = Mob::new(kind, 0.0);
-                trader.ground.on_ground = true;
                 let mut trader_synced = MobSyncedWork::for_mob(&trader, None);
                 trader_synced.set_no_gravity(true);
                 trader.add_effect(&mut trader_synced, "minecraft:invisibility", 3600, 0);
-                let base = EntityBase::new(
+                let mut base = EntityBase::new(
                     EntityId::new(71).unwrap(),
                     trader.kind.type_key,
                     [0, 0, 0, 71],
                     at,
                     DEFAULT_MAX_AIR,
                 );
+                base.flags.set(BaseFlags::ON_GROUND, true);
                 game.admit_new_mob_with_synced(lp, base, ColdBase::new(), trader, &trader_synced);
                 // Start the actual daylight drink goal, whose first tick still precedes completion.
                 game.tick_creature_entities(lp).unwrap();

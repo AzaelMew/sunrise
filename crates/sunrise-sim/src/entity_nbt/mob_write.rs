@@ -368,9 +368,9 @@ pub fn write_mob(
         uuid: entity.uuid,
         position: entity.position(),
         motion: entity.velocity,
-        rotation: [m.yaw, m.head_pitch],
-        on_ground: m.ground.on_ground,
-        fall_distance: m.fall_distance,
+        rotation: [entity.yaw, entity.pitch],
+        on_ground: entity.flags.contains(BaseFlags::ON_GROUND),
+        fall_distance: entity.fall_distance,
     };
     // `Entity.saveWithoutId` consumes these live values in its own order.
     map.saved
@@ -379,7 +379,7 @@ pub fn write_mob(
         .insert("Air".into(), Tag::Short(synced.air() as i16));
     map.saved.insert(
         "Invulnerable".into(),
-        Tag::Byte(i8::from(m.invulnerable_flag)),
+        Tag::Byte(i8::from(entity.flags.contains(BaseFlags::INVULNERABLE))),
     );
     for (key, on) in [
         ("CustomNameVisible", synced.name_visible()),
@@ -473,7 +473,7 @@ pub fn write_mob(
     // The instances their own construction and load make (finalize::made_at_load),
     // which AttributeMap.pack saves although the loaded tag had none.
     use crate::mobs::finalize::Attr;
-    let made = crate::mobs::finalize::made_at_load(m);
+    let made = crate::mobs::finalize::made_at_load(m, entity);
     // AttributeMap.pack writes the list even when no instance exists.
     map.entry("attributes".into())
         .or_insert_with(|| Tag::List(Vec::new()));
@@ -1042,7 +1042,7 @@ pub fn write_mob(
                 // LastPoseTick is negative while sitting.
                 map.insert(
                     "LastPoseTick".into(),
-                    Tag::Long(crate::mobs::camel::synced_pose_tick(m, game_time)),
+                    Tag::Long(crate::mobs::camel::synced_pose_tick(m, entity, game_time)),
                 );
             }
             if id == "minecraft:horse" {

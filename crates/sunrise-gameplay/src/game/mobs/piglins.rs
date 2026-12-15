@@ -34,7 +34,14 @@ impl ServerGame<'_> {
             .server
             .lan
             .as_ref()
-            .and_then(|host| host.mob_players.get(&source).copied())
+            .and_then(|host| {
+                let key = sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                    &lp.common.lv.store,
+                    source,
+                )?;
+                let inc = lp.common.lv.bodies.living(key)?.selected?;
+                Some(host.hub.guests.by_incarnation(inc)?.conn)
+            })
             .or(self.server.players.actor_conn());
         let target_team = match target {
             Who::Mob(id) => self.mob_team(lp, id),
@@ -354,7 +361,7 @@ impl ServerGame<'_> {
             };
             if m.species() != Species::Piglin
                 || !synced.alive()
-                || !self.common.creatures.ticked.contains(&id)
+                || !lp.lv.was_ticked(&lp.common.lv.bodies, key)
             {
                 continue;
             }

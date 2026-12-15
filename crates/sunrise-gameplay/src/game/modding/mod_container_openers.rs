@@ -229,14 +229,10 @@ impl ServerGame<'_> {
                 .iter()
                 .filter(|(key, m)| {
                     m.species() == Species::CopperGolem
-                        && !m.removed
                         && m.extra.opened_chest == Some([pos.0, pos.1, pos.2])
-                        && lp
-                            .common
-                            .lv
-                            .store
-                            .base(*key)
-                            .is_some_and(|base| m.bounds(base).intersects(area))
+                        && lp.common.lv.store.base(*key).is_some_and(|base| {
+                            !base.is_removed() && m.bounds(base).intersects(area)
+                        })
                 })
                 .count() as u32;
             count += golems;

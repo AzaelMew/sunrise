@@ -215,6 +215,7 @@ impl crate::game::ClientGame<'_> {
         if !self.mod_render_pre(
             lp,
             mob,
+            base,
             synced,
             wire,
             pose,
@@ -243,6 +244,7 @@ impl crate::game::ClientGame<'_> {
             self.extract_living_render_state(
                 lp,
                 mob,
+                base,
                 synced,
                 wire,
                 pose,
@@ -256,6 +258,7 @@ impl crate::game::ClientGame<'_> {
         let modded = self.mod_living_renderer_geometry_with_state(
             lp,
             mob,
+            base,
             synced,
             wire,
             pose,
@@ -502,6 +505,7 @@ impl crate::game::ClientGame<'_> {
         self.mod_render_post(
             lp,
             mob,
+            base,
             synced,
             wire,
             pose,
@@ -754,7 +758,6 @@ mod tests {
             mob.previous = pose.old_pos;
             let mut synced = MobSyncedWork::for_mob(&mob, None);
             synced.set_invisible(true);
-            mob.age = 0;
             mob.extra.model_scale = scale;
             mob.extra.illusions = Some(illusioner::Illusions {
                 ticks: 0,

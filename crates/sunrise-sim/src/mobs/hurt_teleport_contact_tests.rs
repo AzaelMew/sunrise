@@ -98,7 +98,7 @@ fn a_burning_teleport_does_not_take_the_old_spots_fire_along() {
                 let mut teleported = 0;
                 for seed in 0..40 {
                     let mut m = enderman(types, seed);
-                    m.fire_ticks = 20;
+                    m.base.fire_ticks = 20;
                     // Whether the burning hurt's own teleport lands (one in ten
                     // draws none, and a try can find no ground: the old spot's
                     // fire then ignites it before the second hurt teleports it).
@@ -136,7 +136,10 @@ fn a_burning_teleport_does_not_take_the_old_spots_fire_along() {
                             "seed {seed}: the same teleport"
                         );
                         teleported += 1;
-                        assert_eq!(m.fire_ticks, 19, "seed {seed}: no fire where it landed");
+                        assert_eq!(
+                            m.base.fire_ticks, 19,
+                            "seed {seed}: no fire where it landed"
+                        );
                     }
                 }
                 assert!(teleported > 0, "some seed teleports");
@@ -470,7 +473,7 @@ fn freezing_and_cramming_each_teleport_inside_the_hurt() {
                 let mut m = enderman(types, seed);
                 m.synced
                     .set_ticks_frozen(crate::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE);
-                m.age = 40;
+                m.base.tick_count = 40;
                 let mut expected = m.clone();
                 hurt(
                     &mut expected.mob,
@@ -679,7 +682,7 @@ fn two_hurts_in_a_tick_each_teleport_inside_their_own_hurt() {
                 let mut m = enderman(types, seed);
                 m.synced
                     .set_ticks_frozen(crate::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE);
-                m.age = 40;
+                m.base.tick_count = 40;
                 let mut expected = m.clone();
                 for (amount, kind) in [(2.0, DamageKind::Generic), (1.0, DamageKind::Freeze)] {
                     hurt(
@@ -988,7 +991,7 @@ fn the_walks_powder_snow_outlasts_a_teleport_out_of_it() {
                 m.previous = m.base.position();
                 m.synced
                     .set_ticks_frozen(crate::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE);
-                m.age = 40;
+                m.base.tick_count = 40;
                 let start = m.random.clone();
                 let mut expected = m.clone();
                 for kind in [DamageKind::Cactus, DamageKind::Freeze] {

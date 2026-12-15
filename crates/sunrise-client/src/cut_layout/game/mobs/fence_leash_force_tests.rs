@@ -201,9 +201,9 @@ fn vectors(
     uuid: &str,
 ) -> ([f64; 3], f32) {
     let key = pig(game, lp, uuid);
-    let m = lp.common.lv.bodies.mobs.get(key).unwrap();
-    let velocity = lp.common.lv.store.base(key).unwrap().velocity;
-    ([velocity.x, velocity.y, velocity.z], m.yaw)
+    let base = lp.common.lv.store.base(key).unwrap();
+    let velocity = base.velocity;
+    ([velocity.x, velocity.y, velocity.z], base.yaw)
 }
 
 #[test]
@@ -216,13 +216,14 @@ fn a_fence_leash_pulls_a_pig_as_vanilla_does() {
     // on stone, with gravity.
     for (key, fence) in [(elastic, [8, 201, 0]), (slack, [40, 201, 0])] {
         let m = lp.common.lv.bodies.mobs.get(key).unwrap();
-        let velocity = lp.common.lv.store.base(key).unwrap().velocity;
+        let base = lp.common.lv.store.base(key).unwrap();
+        let velocity = base.velocity;
         assert_eq!(m.extra.leash_pending, Some(Pending::Knot(fence)), "pending");
         assert_eq!(m.extra.leash, None, "not live yet");
         let synced = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key).unwrap();
         assert!(synced.no_ai() && !synced.no_gravity());
         assert_eq!(
-            ([velocity.x, velocity.y, velocity.z], m.yaw),
+            ([velocity.x, velocity.y, velocity.z], base.yaw),
             ([0.0; 3], 0.0)
         );
     }

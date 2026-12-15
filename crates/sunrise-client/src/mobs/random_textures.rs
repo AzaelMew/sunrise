@@ -257,7 +257,7 @@ mod tests {
     ) {
         let render = fixture.render();
         let work = crate::mobs::MobSyncedWork::for_mob(m, None);
-        let names = super::super::render::drawn_textures(m, work.read(), &render);
+        let names = super::super::render::drawn_textures(m, &base_of(m), work.read(), &render);
         choose(m, work.read(), textures, names, seen, seed);
     }
 
@@ -412,7 +412,7 @@ mod tests {
             Some(crate::items::ItemStack::new("test:custom_equipment", 1)),
         );
         let work = crate::mobs::MobSyncedWork::for_mob(&m, None);
-        let names = render::drawn_textures(&m, work.read(), &source);
+        let names = render::drawn_textures(&m, &base_of(&m), work.read(), &source);
         choose(
             &mut m,
             work.read(),

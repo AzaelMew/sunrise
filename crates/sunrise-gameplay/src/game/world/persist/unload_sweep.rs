@@ -245,9 +245,7 @@ impl crate::game::ServerGame<'_> {
             lp.common.lv.bodies.remove(family, key);
             match forget {
                 Forget::Entity => removed.push(id),
-                Forget::Transient => {
-                    lp.common.lv.persist.transient.remove(&id);
-                }
+                Forget::Transient => {}
             }
         }
     }

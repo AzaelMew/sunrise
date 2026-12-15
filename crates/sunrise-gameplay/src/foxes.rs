@@ -18,9 +18,12 @@ fn mobs_of(level: &mut impl MobLevel, species: Species) -> Vec<EntityKey> {
 
 /// A ticked, living, kept mob's wire id, its pickup reach (`Mob.aiStep`: its box grown by (1, 0, 1)) and `canPickUpLoot`.
 fn looter(level: &mut impl MobLevel, key: EntityKey) -> Option<(u32, Aabb, bool)> {
+    if !level.was_ticked(key) {
+        return None;
+    }
     let p = level.parts();
     let r = mob_read(p.mobs, p.store, key)?;
-    if !r.synced.alive() || r.mob.removed || !p.ticked.contains(&r.base.id.get()) {
+    if !r.synced.alive() || r.base.is_removed() {
         return None;
     }
     Some((
@@ -204,7 +207,7 @@ mod tests {
         blocks::BlockFacts,
         items::{ItemStack, Items},
     };
-    use sunrise_level::{fast_hash::FxHashSet, world::World};
+    use sunrise_level::world::World;
     use sunrise_sim::{
         entities::ItemEntity,
         mobs::{Anim, Brain, Mob, MobType},
@@ -263,7 +266,6 @@ mod tests {
         store: TestStore,
         mobs: SlotColumn<Mob>,
         dropped: SlotColumn<ItemEntity>,
-        ticked: FxHashSet<u32>,
         items: Items,
         facts: BlockFacts,
         world: World,
@@ -276,12 +278,14 @@ mod tests {
                 mobs: &mut self.mobs,
                 dropped: &mut self.dropped,
                 next_entity: 10,
-                ticked: &self.ticked,
                 items: &self.items,
                 facts: &self.facts,
                 world: &mut self.world,
                 game_time: 0,
             }
+        }
+        fn was_ticked(&self, _key: EntityKey) -> bool {
+            false
         }
         fn mob_griefing(&self) -> bool {
             true
@@ -327,7 +331,6 @@ mod tests {
             store: TestStore::new(),
             mobs: SlotColumn::default(),
             dropped: SlotColumn::default(),
-            ticked: FxHashSet::default(),
             items: Items::empty(),
             facts: BlockFacts {
                 states: vec![],

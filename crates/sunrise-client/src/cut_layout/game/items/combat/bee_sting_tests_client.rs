@@ -103,13 +103,12 @@ fn a_refused_sting_leaves_the_bee_alone() {
         let bee = spawn(game, lp, 41, "minecraft:bee", Vec3::new(1.5, 64.0, 0.5));
         let pig = spawn(game, lp, 42, "minecraft:pig", Vec3::new(0.5, 64.0, 0.5));
         let pig_key = mob_key(lp, pig);
-        lp.common
-            .lv
-            .bodies
-            .mobs
-            .get_mut(pig_key)
-            .unwrap()
-            .invulnerable_flag = true;
+        game.with_mob_turn(lp, pig_key, |t| {
+            t.base
+                .flags
+                .set(sunrise_sim::store::base::BaseFlags::INVULNERABLE, true)
+        })
+        .unwrap();
         let bee_key = mob_key(lp, bee);
         let bee_mob = lp.common.lv.bodies.mobs.get_mut(bee_key).unwrap();
         let b = bee_mob.extra.bee.get_or_insert_with(Default::default);

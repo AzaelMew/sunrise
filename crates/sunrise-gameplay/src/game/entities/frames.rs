@@ -309,7 +309,6 @@ impl crate::game::ServerGame<'_> {
         if let sunrise_core::nbt::Tag::Compound(map) = &mut raw {
             map.remove(&"UUID".into());
         }
-        lp.common.lv.persist.raw.insert(id, raw);
         let at = center(&frame);
         let uuid = sunrise_sim::save::insecure_uuid(&mut sunrise_level::random_source::entity());
         let entity_type = if glow {
@@ -329,6 +328,7 @@ impl crate::game::ServerGame<'_> {
         ) else {
             return true;
         };
+        self.edit_server(lp).replace_raw(key, Some(raw));
         lp.common.lv.bodies.item_frames.insert(key, frame);
         self.sync_frame_slots(lp, key);
         self.native_joins_flush(lp, false, 0);

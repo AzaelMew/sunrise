@@ -332,7 +332,7 @@ impl crate::game::ServerGame<'_> {
                 let (xd, zd) = self.extra_knockback_direction(lp);
                 let aim = self.attacker_aim(lp, source.attacker);
                 let plan = self.prepare_knockback_credit(lp, id as i32, None, &attack);
-                let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
+                let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
                 if let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) {
                     mob.attacker_aim = aim;
                 }

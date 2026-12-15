@@ -582,12 +582,15 @@ impl ServerGame<'_> {
             return true;
         }
         // doPlayerRide: `AbstractHorse.doPlayerRide` turns the rider to the horse's yaw before it seats them.
+        let Some(yaw) = lp.common.lv.store.base(key).map(|base| base.yaw) else {
+            return false;
+        };
         let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
             return false;
         };
         m.extra.flag = false;
         m.extra.counter = 0;
-        lp.common.pl.yaw = m.yaw;
+        lp.common.pl.yaw = yaw;
         lp.common.pl.mount.jump_ticks = 0;
         lp.common.pl.mount.jump_scale = 0.0;
         self.start_riding(lp, id);
@@ -700,7 +703,7 @@ impl ServerGame<'_> {
         }
         let silent = synced.silent();
         let at = base.position();
-        let offset = sunrise_sim::mobs::riders::passenger_attachment(m)[1];
+        let offset = sunrise_sim::mobs::riders::passenger_attachment(m, base)[1];
         self.damage_held_tool(lp);
         lp.common.lv.bodies.mobs.get_mut(key)?.set_saddle(None);
         let context = self.who_context(lp, Some(Who::Player), None);
@@ -803,9 +806,7 @@ impl ServerGame<'_> {
         self.post_game_event(lp, "minecraft:eat", at, ctx);
         // Animal.setInLove: entity event 18.
         if loved {
-            self.server
-                .love_cause
-                .insert(id, self.server.players.actor_conn());
+            self.set_living_love(lp, key, Some(self.server.players.actor_conn()));
             if let Some(kind) = lp.common.lv.bodies.mobs.get(key).map(|m| m.kind.id.clone()) {
                 self.native_entity_enter_love_mode(lp, id, &kind, self.server.players.actor_uuid());
             }
@@ -1336,7 +1337,7 @@ impl ServerGame<'_> {
                 let Some(rider) = lp.common.lv.bodies.mobs.get_mut(key) else {
                     break;
                 };
-                if rider.removed || !seated {
+                if base.is_removed() || !seated {
                     break;
                 }
                 crate::game::entity_server::damage_level_at!(hit_dim; lp;
@@ -1426,7 +1427,7 @@ impl Mount {
             position: base.position(),
             bounds: m.bounds(base),
             width: m.width(),
-            yaw: m.yaw,
+            yaw: base.yaw,
         }
     }
 }
@@ -1676,6 +1677,7 @@ pub(in crate::game::server_side) fn strider_dismount_location(
 /// `ServerGamePacketListenerImpl.handlePlayerCommand` START_RIDING_JUMP on the vehicle `m` (`PlayerRideableJumping`): `canJump()`, a scale above zero and then the vehicle's own `handleStartJump`.
 pub(in crate::game) fn start_riding_jump(
     m: &mut sunrise_sim::mobs::Mob,
+    base: &EntityBase,
     data: i32,
 ) -> Option<(&'static str, f32)> {
     // PlayerRideableJumping.canJump: AbstractHorse.isSaddled, and a camel that is not refusing to move keeps its own gate.
@@ -1683,11 +1685,11 @@ pub(in crate::game) fn start_riding_jump(
         return None;
     }
     if sunrise_sim::mobs::camel::is_camel(m.species()) {
-        if sunrise_sim::mobs::camel::refuse_to_move(m) {
+        if sunrise_sim::mobs::camel::refuse_to_move(m, base) {
             return None;
         }
         // Camel.handleStartJump: the dash sound, the entity action and DASH.
-        sunrise_sim::mobs::camel::set_dashing(m, true);
+        sunrise_sim::mobs::camel::set_dashing(m, base, true);
         Some((sunrise_sim::mobs::camel::voice(m, 3), 1.0))
     } else if sunrise_sim::mobs::nautilus::is_nautilus(m.species()) {
         // AbstractNautilus.handleStartJump: DASH, and the dash sound it makes itself when the dash runs.
@@ -1696,7 +1698,7 @@ pub(in crate::game) fn start_riding_jump(
     } else if equine::is_equine(m.species()) {
         // AbstractHorse.handleStartJump, which is onPlayerJump for the slide and the rear, then playJumpSound.
         equine::on_player_jump(m);
-        Some((equine::jump_sound(m), 0.4))
+        Some((equine::jump_sound(m, base), 0.4))
     } else {
         None
     }
@@ -1769,9 +1771,22 @@ pub mod tests {
     #[cfg(test)]
     use sunrise_gameplay_common::game::server_side::mounts::tests::mob;
 
+    #[cfg(test)]
+    fn jump_base(m: &sunrise_sim::mobs::Mob) -> EntityBase {
+        EntityBase::new(
+            EntityId::new(1).unwrap(),
+            m.kind.type_key,
+            [0; 4],
+            Vec3::new(0.0, 0.0, 0.0),
+            DEFAULT_MAX_AIR,
+        )
+    }
+
     use super::*;
     #[cfg(test)]
     use std::collections::HashMap;
+    #[cfg(test)]
+    use sunrise_sim::store::base::BaseFlags;
     use sunrise_sim::store::{base::DEFAULT_MAX_AIR, cold::ColdBase};
 
     #[cfg(test)]
@@ -1820,8 +1835,9 @@ pub mod tests {
         let Some(mut horse) = mob("minecraft:horse") else {
             return;
         };
+        let base = jump_base(&horse);
         // Unsaddled: AbstractHorse.canJump is isSaddled.
-        assert_eq!(start_riding_jump(&mut horse, 100), None);
+        assert_eq!(start_riding_jump(&mut horse, &base, 100), None);
         assert_eq!(horse.extra.counter, 0, "no rear without a jump");
         assert!(!horse.extra.stand_sliding);
         horse.set_saddle(Some(sunrise_items::items::ItemStack::new(
@@ -1829,10 +1845,10 @@ pub mod tests {
             1,
         )));
         // A scale of zero is not a jump (`data > 0`).
-        assert_eq!(start_riding_jump(&mut horse, 0), None);
+        assert_eq!(start_riding_jump(&mut horse, &base, 0), None);
         assert_eq!(horse.extra.counter, 0);
         assert_eq!(
-            start_riding_jump(&mut horse, 100),
+            start_riding_jump(&mut horse, &base, 100),
             Some(("entity.horse.jump", 0.4))
         );
         assert_eq!(
@@ -1851,7 +1867,12 @@ pub mod tests {
                 "minecraft:saddle",
                 1,
             )));
-            assert_eq!(start_riding_jump(&mut m, 55), Some((sound, 0.4)), "{kind}");
+            let base = jump_base(&m);
+            assert_eq!(
+                start_riding_jump(&mut m, &base, 55),
+                Some((sound, 0.4)),
+                "{kind}"
+            );
         }
         // A skeleton horse in water splashes instead.
         let Some(mut skeleton) = mob("minecraft:skeleton_horse") else {
@@ -1861,9 +1882,10 @@ pub mod tests {
             "minecraft:saddle",
             1,
         )));
-        skeleton.fluids.in_water = true;
+        let mut base = jump_base(&skeleton);
+        base.flags.set(BaseFlags::IN_WATER, true);
         assert_eq!(
-            start_riding_jump(&mut skeleton, 100),
+            start_riding_jump(&mut skeleton, &base, 100),
             Some(("entity.skeleton_horse.jump_water", 0.4))
         );
     }
@@ -1875,13 +1897,14 @@ pub mod tests {
         let Some(mut camel) = mob("minecraft:camel") else {
             return;
         };
-        assert_eq!(start_riding_jump(&mut camel, 100), None, "no saddle");
+        let base = jump_base(&camel);
+        assert_eq!(start_riding_jump(&mut camel, &base, 100), None, "no saddle");
         camel.set_saddle(Some(sunrise_items::items::ItemStack::new(
             "minecraft:saddle",
             1,
         )));
         assert_eq!(
-            start_riding_jump(&mut camel, 100),
+            start_riding_jump(&mut camel, &base, 100),
             Some(("entity.camel.dash", 1.0))
         );
         assert!(camel.extra.flag2, "Camel.setDashing(true)");
@@ -1892,7 +1915,7 @@ pub mod tests {
         // Sitting out the ride: refuseToMove keeps the dash from starting.
         camel.extra.camel_sitting = true;
         camel.extra.flag2 = false;
-        assert_eq!(start_riding_jump(&mut camel, 100), None);
+        assert_eq!(start_riding_jump(&mut camel, &base, 100), None);
         assert!(!camel.extra.flag2);
     }
 
@@ -1907,11 +1930,12 @@ pub mod tests {
             "minecraft:saddle",
             1,
         )));
-        assert_eq!(start_riding_jump(&mut m, 75), None);
-        assert_eq!(start_riding_jump(&mut m, 100), None);
+        let base = jump_base(&m);
+        assert_eq!(start_riding_jump(&mut m, &base, 75), None);
+        assert_eq!(start_riding_jump(&mut m, &base, 100), None);
         // An unsaddled nautilus cannot jump at all (`AbstractNautilus.canJump`).
         m.extra.set_saddled(false);
-        assert_eq!(start_riding_jump(&mut m, 100), None);
+        assert_eq!(start_riding_jump(&mut m, &base, 100), None);
     }
 
     #[cfg(test)]

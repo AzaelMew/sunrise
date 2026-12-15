@@ -216,8 +216,9 @@ pub(crate) mod tests {
                             (Event::Attack, id, PACKAGE.into())
                         ]
                     );
-                    lp.common.lv.persist.removals.push(
+                    lp.common.lv.persist.push_removal(
                         sunrise_gameplay_common::game::commands_common::Target::General(id as u32),
+                        None,
                     );
                     assert_eq!(
                         game.guest_attack(lp, 1, 0, id),

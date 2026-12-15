@@ -110,14 +110,17 @@ impl crate::game::ServerGame<'_> {
         amount: i32,
     ) -> i32 {
         let killer = self.mob_damage_source(lp, id, killed).1;
-        let fall_flying = self
-            .mob_key_by_id(lp, id)
+        let key = self.mob_key_by_id(lp, id);
+        let fall_flying = key
             .and_then(|key| sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key))
             .is_some_and(|synced| synced.fall_flying());
+        let fall_distance = key
+            .and_then(|key| lp.common.lv.store.base(key))
+            .map_or(0.0, |base| base.fall_distance);
         let clocks = self.common.ui.clocks.loot_values();
         let ctx = sunrise_items::enchant::EffectContext {
             this: Some(&killed.kind.id),
-            this_motion: Some((killed.fall_distance, fall_flying)),
+            this_motion: Some((fall_distance, fall_flying)),
             clocks: Some(&clocks),
             ..Default::default()
         };
@@ -256,12 +259,13 @@ impl crate::game::ServerGame<'_> {
             return false;
         };
         let Some(key) = self.mob_key_by_id(lp, id).filter(|&key| {
-            lp.common
-                .lv
-                .bodies
-                .mobs
-                .get(key)
-                .is_some_and(|m| !m.removed)
+            lp.common.lv.bodies.mobs.contains(key)
+                && lp
+                    .common
+                    .lv
+                    .store
+                    .base(key)
+                    .is_some_and(|b| !b.is_removed())
         }) else {
             return false;
         };
@@ -276,8 +280,8 @@ impl crate::game::ServerGame<'_> {
         // The projectile's shooter, the hit's causing entity.
         let shooter = lp.pl.combat.0.attack().attacker;
         let decision = crate::game::server_side::entity_server::causer_decision!(lp; self, shooter);
-        let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
         let hit_dim = lp.common.lv.dim();
+        let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
         crate::game::server_side::entity_server::victim_and_causer!(lp;
             self, key, shooter, decision => victim, lend
         );

@@ -16,7 +16,7 @@ use super::{
     sniffer,
 };
 use crate::health::DamageLevel;
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use sunrise_core::{
     geometry::Vec3,
     random::{LegacyRandom, RandomSource},
@@ -747,7 +747,7 @@ fn tick_sensors(
                 });
                 mem(m).nearest_visible_adult.set_opt(found);
             }
-            Sensor::HurtBy => sense_hurt(m, w, tags),
+            Sensor::HurtBy => sense_hurt(m, base, w, tags),
             Sensor::Players => sense_players(m, base, synced, w),
             Sensor::Tempting => sense_tempting(m, base, w),
             Sensor::AdultAnyType => sense_adult(m, base, w),
@@ -850,8 +850,13 @@ fn sense_players(m: &mut Mob, base: &EntityBase, synced: MobSyncedRef<'_>, w: &M
         .set_opt(attackable.first().copied());
 }
 /// `HurtBySensor`: the last damage (forgotten 40 ticks after) and who did it.
-fn sense_hurt(m: &mut Mob, w: &MobWorld, tags: &sunrise_game_data::tags::TagGeneration) {
-    let age = i64::from(m.age);
+fn sense_hurt(
+    m: &mut Mob,
+    base: &EntityBase,
+    w: &MobWorld,
+    tags: &sunrise_game_data::tags::TagGeneration,
+) {
+    let age = i64::from(base.tick_count);
     let last = m
         .last_damage
         .as_ref()
@@ -1213,7 +1218,7 @@ impl B {
                 e.try_start(m, cx.base, cx.synced.read(), cx.w, random, cx.now)
             }
             B::PlayDead(t) => {
-                if !m.fluids.in_water
+                if !cx.base.flags.contains(BaseFlags::IN_WATER)
                     || !mem(m).play_dead_ticks.present()
                     || !mem(m).hurt_by_entity.present()
                 {
@@ -1228,7 +1233,7 @@ impl B {
                 true
             }
             B::Swim(t) => {
-                if !swim_condition(m) {
+                if !swim_condition(m, cx.base) {
                     return false;
                 }
                 if !cx.begin(t) {
@@ -1395,7 +1400,7 @@ impl B {
                 {
                     return false;
                 }
-                if !can_sniff(m) {
+                if !can_sniff(m, cx.base) {
                     return false;
                 }
                 if !cx.begin(t) {
@@ -1427,7 +1432,7 @@ impl B {
                 {
                     return false;
                 }
-                if !can_sniff(m) {
+                if !can_sniff(m, cx.base) {
                     return false;
                 }
                 if !cx.begin(t) {
@@ -1463,7 +1468,7 @@ impl B {
                 {
                     return false;
                 }
-                if m.is_baby() || !can_sniff(m) {
+                if m.is_baby() || !can_sniff(m, cx.base) {
                     return false;
                 }
                 if !cx.begin(t) {
@@ -1591,7 +1596,7 @@ impl B {
             B::Stroll {
                 fly, speed, range, ..
             } => {
-                if m.species() == Species::Axolotl && m.fluids.in_water {
+                if m.species() == Species::Axolotl && cx.base.flags.contains(BaseFlags::IN_WATER) {
                     return false;
                 }
                 if mem(m).walk_target.present() {
@@ -1633,7 +1638,7 @@ impl B {
                     return false;
                 }
                 let speed = if m.species() == Species::Axolotl {
-                    axolotl_speed(m, true)
+                    axolotl_speed(m, cx.base, true)
                 } else {
                     1.1
                 };
@@ -1674,14 +1679,17 @@ impl B {
         match self {
             B::AxolotlAction { .. } => {}
             B::PlayDead(t) => {
-                if t.timed_out(now) || !m.fluids.in_water || !mem(m).play_dead_ticks.present() {
+                if t.timed_out(now)
+                    || !cx.base.flags.contains(BaseFlags::IN_WATER)
+                    || !mem(m).play_dead_ticks.present()
+                {
                     self.do_stop(m, cx);
                 }
             }
             B::Gate(g) => g.tick_or_stop(m, cx),
             B::Mod(e) => e.tick_or_stop(m, cx.base, cx.synced.read(), cx.w, cx.now),
             B::Swim(t) => {
-                if t.timed_out(now) || !swim_condition(m) {
+                if t.timed_out(now) || !swim_condition(m, cx.base) {
                     self.do_stop(m, cx);
                 } else if m.random.next_float() < 0.8 {
                     m.ai.jump = true;
@@ -1849,7 +1857,7 @@ impl B {
                     cx.w.target_info(player)
                         .is_some_and(|t| m.distance_sqr(cx.base, t.position) < close * close);
                 let speed = if m.species() == Species::Axolotl {
-                    axolotl_speed(m, false)
+                    axolotl_speed(m, cx.base, false)
                 } else {
                     1.25
                 };
@@ -1898,7 +1906,7 @@ impl B {
                 }
             }
             B::Searching(t) => {
-                let still = if !can_sniff(m) {
+                let still = if !can_sniff(m, cx.base) {
                     transition(m, cx, sniffer::IDLING);
                     false
                 } else {
@@ -1917,7 +1925,7 @@ impl B {
                 }
             }
             B::Sniffing(t) => {
-                if t.timed_out(now) || !can_sniff(m) {
+                if t.timed_out(now) || !can_sniff(m, cx.base) {
                     self.do_stop(m, cx);
                 }
             }
@@ -2025,7 +2033,7 @@ impl B {
             }
             B::Searching(t) => {
                 t.running = false;
-                if can_dig(m, cx.base, cx.synced.read(), cx.w) && can_sniff(m) {
+                if can_dig(m, cx.base, cx.synced.read(), cx.w) && can_sniff(m, cx.base) {
                     mem(m).sniffer_digging.set(true);
                 }
                 let mm = mem(m);
@@ -2075,8 +2083,8 @@ fn manhattan(a: [i32; 3], b: [i32; 3]) -> i32 {
     (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
 }
 /// `Swim`: deeper than the jump threshold, or in lava.
-fn swim_condition(m: &Mob) -> bool {
-    m.floats()
+fn swim_condition(m: &Mob, base: &EntityBase) -> bool {
+    m.floats(base)
 }
 /// `PositionTracker.isVisibleBy`.
 fn tracker_visible(m: &mut Mob, base: &EntityBase, w: &MobWorld, t: Tracker) -> bool {
@@ -2213,7 +2221,7 @@ pub(crate) fn transition(m: &mut Mob, cx: &mut Bx, to: u8) {
         }
         sniffer::SNIFFING => cx.events.extend(sound("entity.sniffer.sniffing", 1.0)),
         // onDiggingStart: the seed drops 120 ticks in.
-        sniffer::DIGGING => m.extra.ints[3] = m.age as i32 + 120,
+        sniffer::DIGGING => m.extra.ints[3] = cx.base.tick_count as i32 + 120,
         sniffer::RISING => cx.events.extend(sound("entity.sniffer.digging_stop", 1.0)),
         _ => {}
     }
@@ -2227,12 +2235,12 @@ fn reset_sniffing(m: &mut Mob, cx: &mut Bx) {
     transition(m, cx, sniffer::IDLING);
 }
 /// `Sniffer.canSniff`.
-fn can_sniff(m: &Mob) -> bool {
+fn can_sniff(m: &Mob, base: &EntityBase) -> bool {
     !is_tempted(m)
         && !is_panicking(m)
-        && !m.fluids.in_water
+        && !base.flags.contains(BaseFlags::IN_WATER)
         && m.extra.in_love <= 0
-        && m.ground.on_ground
+        && base.flags.contains(BaseFlags::ON_GROUND)
         && !m.extra.passenger
         && m.extra.leash.is_none()
 }
@@ -2256,8 +2264,8 @@ fn can_dig(m: &mut Mob, base: &EntityBase, synced: MobSyncedRef<'_>, w: &MobWorl
     if is_panicking(m)
         || is_tempted(m)
         || m.is_baby()
-        || m.fluids.in_water
-        || !m.ground.on_ground
+        || base.flags.contains(BaseFlags::IN_WATER)
+        || !base.flags.contains(BaseFlags::ON_GROUND)
         || m.extra.passenger
     {
         return false;
@@ -2535,8 +2543,8 @@ enum AxolotlAction {
     StayWater,
     StayGround,
 }
-fn axolotl_speed(m: &Mob, chase: bool) -> f32 {
-    if m.fluids.in_water {
+fn axolotl_speed(_m: &Mob, base: &EntityBase, chase: bool) -> f32 {
+    if base.flags.contains(BaseFlags::IN_WATER) {
         if chase { 0.6 } else { 0.5 }
     } else {
         0.15
@@ -2677,7 +2685,7 @@ fn axolotl_action(m: &mut Mob, cx: &mut Bx, action: AxolotlAction, until: &mut i
             let Some(target) = mem(m).attack_target.value() else {
                 return false;
             };
-            let speed = axolotl_speed(m, true);
+            let speed = axolotl_speed(m, cx.base, true);
             if cx
                 .w
                 .target_info(target)
@@ -2813,7 +2821,7 @@ fn axolotl_action(m: &mut Mob, cx: &mut Bx, action: AxolotlAction, until: &mut i
             true
         }
         SwimStroll => {
-            if mem(m).walk_target.present() || !m.fluids.in_water {
+            if mem(m).walk_target.present() || !cx.base.flags.contains(BaseFlags::IN_WATER) {
                 return false;
             }
             let mut fallback: Option<Vec3> = None;
@@ -2879,10 +2887,12 @@ fn axolotl_action(m: &mut Mob, cx: &mut Bx, action: AxolotlAction, until: &mut i
                 return false;
             };
             let Some(p) = t.block(cx.w) else { return false };
-            if (cx.w.fluid(p[0], p[1], p[2]) == crate::blocks::Fluid::Water) != m.fluids.in_water {
+            if (cx.w.fluid(p[0], p[1], p[2]) == crate::blocks::Fluid::Water)
+                != cx.base.flags.contains(BaseFlags::IN_WATER)
+            {
                 return false;
             }
-            let speed = axolotl_speed(m, false);
+            let speed = axolotl_speed(m, cx.base, false);
             mem(m).walk_target.set(WalkTarget {
                 target: t,
                 speed,
@@ -2904,8 +2914,8 @@ fn axolotl_action(m: &mut Mob, cx: &mut Bx, action: AxolotlAction, until: &mut i
             });
             true
         }
-        StayWater => m.fluids.in_water,
-        StayGround => m.ground.on_ground,
+        StayWater => cx.base.flags.contains(BaseFlags::IN_WATER),
+        StayGround => cx.base.flags.contains(BaseFlags::ON_GROUND),
     }
 }
 /// `TadpoleAi`: the core activity (panic 2.0, the look and move sinks, the temptation
@@ -3305,7 +3315,7 @@ mod axolotl_parity_tests {
         kind.flags.entity_tag_slot = Some(0);
         kind.species = Species::Cod;
         let mut prey = TestMob::new(2, Arc::new(kind), Vec3::new(2.0, 80.0, 0.0), 0.0);
-        prey.fluids.in_water = true;
+        prey.base.flags.insert(BaseFlags::IN_WATER);
         let others = [prey.seen(&crate::mobs::EmptyRides, None, &items)];
         assert!(crate::mobs::world::with_test_world(
             &others,

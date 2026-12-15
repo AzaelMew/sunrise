@@ -120,7 +120,6 @@ fn the_panic_goal_looks_for_water_in_a_published_empty_shape() {
                 |game: &sunrise_gameplay::game::ServerGame<'_>,
                  lp: &sunrise_gameplay::game::server_side::ServerTurn| {
                     let mut pig = Mob::new(kind.clone(), 0.0);
-                    pig.fire_ticks = 20;
                     let mut base = EntityBase::new(
                         EntityId::new(60).unwrap(),
                         pig.kind.type_key,
@@ -128,6 +127,7 @@ fn the_panic_goal_looks_for_water_in_a_published_empty_shape() {
                         Vec3::new(2.5, 64.0, 2.5),
                         DEFAULT_MAX_AIR,
                     );
+                    base.fire_ticks = 20;
                     let mut synced = MobSyncedWork::for_mob(&pig, None);
                     let mut goal = Panic::new(1.0);
                     let mut test_level = sunrise_sim::health::TestLevel::new(0);

@@ -60,7 +60,7 @@ fn actual_holder_detach_does_not_reaward_the_held_lead_criterion() {
     assert!(game.run_command(lp, "item replace entity @s hotbar.0 with lead 4"));
     assert!(!lp.common.pl.adv_progress.has(ADV, CRITERION));
     // Actual modeled frog and player are authoritative; no replayed source tag.
-    lp.common.lv.persist.raw.remove(&id);
+    game.replace_persist_raw(lp, id, None);
     let clock = game.level_data.game_time;
     let target = || {
         Some(InteractTarget {
@@ -90,7 +90,7 @@ fn actual_holder_detach_does_not_reaward_the_held_lead_criterion() {
     assert_eq!(game.held(&lp.common).unwrap().count, 3);
     assert_eq!(game.level.player_uuid, Some([413, 0, 0, 1]));
     assert_eq!(game.level_data.game_time, clock);
-    assert!(!lp.common.lv.persist.raw.contains_key(&id));
+    assert!(game.common.persist_raw(&lp.common, id).is_none());
     assert!(
         !lp.common.pl.adv_progress.has(ADV, CRITERION),
         "holder detach is a without-item success, not a second held-lead use"

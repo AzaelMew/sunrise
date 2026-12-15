@@ -10,7 +10,7 @@ use super::{
         Tempt, goal_clone,
     },
 };
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::f32::consts::PI;
 use sunrise_core::geometry::Vec3;
 use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
@@ -191,11 +191,13 @@ pub(crate) fn on_elastic_leash_pull(
 }
 /// `AbstractHorse.getJumpSound` (`playJumpSound` plays it at 0.4): the donkey
 /// and the mule have their own, and a skeleton horse in water splashes.
-pub fn jump_sound(m: &Mob) -> &'static str {
+pub fn jump_sound(m: &Mob, base: &EntityBase) -> &'static str {
     match m.species() {
         Species::Donkey => "entity.donkey.jump",
         Species::Mule => "entity.mule.jump",
-        Species::SkeletonHorse if m.fluids.in_water => "entity.skeleton_horse.jump_water",
+        Species::SkeletonHorse if base.flags.contains(BaseFlags::IN_WATER) => {
+            "entity.skeleton_horse.jump_water"
+        }
         _ => "entity.horse.jump",
     }
 }
@@ -682,7 +684,7 @@ impl Goal for RandomStand {
         stand_if_possible(m);
         // playStandSound: getAmbientStandSound is the ambient sound, plain
         // playSound(sound) at volume and pitch 1.
-        let sound = super::entity_sounds::voices(m, cx.synced.read())[0];
+        let sound = super::entity_sounds::voices(m, cx.base, cx.synced.read())[0];
         let at = [
             cx.base.position().x,
             cx.base.position().y,
@@ -709,8 +711,12 @@ pub(crate) fn is_vehicle_with(m: &Mob, first_passenger: Option<u32>) -> bool {
 /// ridden one counts on the same `gallopSoundCounter` its hoof steps use, so
 /// it splashes for the first five steps, then gallops through the water every
 /// third and swims in between.
-pub(crate) fn skeleton_horse_swim_sound(m: &mut Mob, ridden: bool) -> &'static str {
-    if !m.ground.on_ground {
+pub(crate) fn skeleton_horse_swim_sound(
+    m: &mut Mob,
+    base: &EntityBase,
+    ridden: bool,
+) -> &'static str {
+    if !base.flags.contains(BaseFlags::ON_GROUND) {
         return "entity.skeleton_horse.swim";
     }
     if !ridden {
@@ -729,11 +735,11 @@ pub(crate) fn skeleton_horse_swim_sound(m: &mut Mob, ridden: bool) -> &'static s
 /// `SkeletonHorse.playSwimSound`: a skeleton horse standing on the ground
 /// splashes at 0.3, and one in the water at `min(0.1, f * 25.0)` - which
 /// saturates at 0.1 for any speed a swim sound plays at.
-pub(crate) fn swim_volume(m: &Mob, f: f32) -> f32 {
+pub(crate) fn swim_volume(m: &Mob, base: &EntityBase, f: f32) -> f32 {
     if m.species() != Species::SkeletonHorse {
         return f;
     }
-    if m.ground.on_ground {
+    if base.flags.contains(BaseFlags::ON_GROUND) {
         0.3
     } else {
         (f * 25.0).min(0.1)
@@ -838,23 +844,23 @@ pub fn ridden_step(
         return super::nautilus::ridden(m, base, synced);
     }
     if m.species() == Species::HappyGhast {
-        return super::happy_ghast::ridden(m);
+        return super::happy_ghast::ridden(m, base);
     }
     // AbstractHorse.tickRidden: setRot(getRiddenRotation), then the body and
     // head turn with it. A camel that refuses to move keeps its rotation
     // (Camel.getRiddenRotation).
-    if !(super::camel::is_camel(m.species()) && super::camel::refuse_to_move(m)) {
-        m.yaw = r.yaw;
-        m.head_pitch = r.pitch * 0.5;
+    if !(super::camel::is_camel(m.species()) && super::camel::refuse_to_move(m, base)) {
+        base.yaw = r.yaw;
+        base.pitch = r.pitch * 0.5;
     }
-    m.body_yaw = m.yaw;
-    m.head_yaw = m.yaw;
+    m.body_yaw = base.yaw;
+    m.head_yaw = base.yaw;
     m.ai.nav.stop();
 
     if matches!(m.species(), Species::Pig | Species::Strider) {
         // Pig/Strider: always forward along the rider's look, at a fraction
         // of the movement speed, boosted by the stick.
-        m.head_pitch = r.pitch * 0.5;
+        base.pitch = r.pitch * 0.5;
         // Strider.getRiddenSpeed: slower while it shivers out of the warmth.
         let factor = if m.species() == Species::Pig {
             0.225
@@ -875,11 +881,11 @@ pub fn ridden_step(
     if super::camel::is_camel(m.species()) {
         // Camel.tickRidden / getRiddenInput: forward stands it up once a pose
         // transition is over; no input while sitting; the jump is a dash.
-        if r.forward > 0.0 && super::camel::sitting(m) && !super::camel::in_transition(m) {
+        if r.forward > 0.0 && super::camel::sitting(m) && !super::camel::in_transition(m, base) {
             let mut ev = Vec::new();
             super::camel::stand_up(m, base, &mut ev);
         }
-        if super::camel::refuse_to_move(m) {
+        if super::camel::refuse_to_move(m, base) {
             m.ai.xxa = 0.0;
             m.ai.zza = 0.0;
             return;
@@ -910,7 +916,11 @@ pub fn ridden_step(
     // AbstractHorse.getRiddenInput: no input on the ground while rearing,
     // unless a jump let it slide.
     let standing = m.extra.counter > 0;
-    if m.ground.on_ground && r.jump == 0.0 && standing && !m.extra.stand_sliding {
+    if base.flags.contains(BaseFlags::ON_GROUND)
+        && r.jump == 0.0
+        && standing
+        && !m.extra.stand_sliding
+    {
         m.ai.xxa = 0.0;
         m.ai.zza = 0.0;
         return;
@@ -924,12 +934,12 @@ pub fn ridden_step(
     m.set_speed(speed);
     m.ai.xxa = r.strafe * 0.5;
     m.ai.zza = forward;
-    if m.ground.on_ground && r.jump > 0.0 {
+    if base.flags.contains(BaseFlags::ON_GROUND) && r.jump > 0.0 {
         // executeRidersJump
         let impulse = m.extra.vector[0] as f32 * r.jump;
         base.velocity.y = f64::from(impulse);
         if forward > 0.0 {
-            let yaw = m.yaw * DEG_TO_RAD;
+            let yaw = base.yaw * DEG_TO_RAD;
             let (s, c) = (yaw.msin(), yaw.mcos());
             base.velocity.x += f64::from(-0.4 * s * r.jump);
             base.velocity.z += f64::from(0.4 * c * r.jump);
@@ -1136,7 +1146,7 @@ pub fn model_name(s: Species) -> &'static str {
     }
 }
 /// `AbstractEquineModel.setupAnim` with the adult and baby offsets.
-pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
+pub fn anim(m: &Mob, base: &EntityBase, s: &State, p: &mut Poses) {
     let baby = m.is_baby();
     let donkey = matches!(m.species(), Species::Donkey | Species::Mule);
     // Leg/tail/head parameters (getLeg*, getTailXRotOffset).
@@ -1155,7 +1165,11 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     let standing = m.anim.lerp(STAND, s.partial);
     let istand = 1.0 - standing;
     let feeding = m.anim.lerp(MOUTH, s.partial);
-    let in_water = if m.fluids.in_water { 0.2 } else { 1.0 };
+    let in_water = if base.flags.contains(BaseFlags::IN_WATER) {
+        0.2
+    } else {
+        1.0
+    };
     let leg1 = (in_water * pos * 0.6662 + PI).mcos();
     let leg_x = leg1 * 0.8 * speed;
     let base = (1.0 - standing.max(eating)) * (PI / 6.0 + head_x + feeding * s.age.msin() * 0.05);
@@ -1593,16 +1607,21 @@ mod tests {
     /// through the water every third step and a swim sound in between.
     #[test]
     fn a_skeleton_horse_splashes_and_swims_with_its_own_sounds() {
-        let sound = |m: &mut Mob, ridden: bool| crate::mobs::ai::swim_sound(m, ridden);
-        let (mut m, _) = equine(1, Species::SkeletonHorse, "minecraft:skeleton_horse");
+        let sound = |m: &mut Mob, base: &EntityBase, ridden: bool| {
+            crate::mobs::ai::swim_sound(m, base, ridden)
+        };
+        let (mut m, mut base) = equine(1, Species::SkeletonHorse, "minecraft:skeleton_horse");
         // In the water it swims; every other animal's default is the generic
         // splash (Entity.getSwimSound).
-        m.ground.on_ground = false;
-        assert_eq!(sound(&mut m, false), "entity.skeleton_horse.swim");
+        base.flags.set(BaseFlags::ON_GROUND, false);
+        assert_eq!(sound(&mut m, &base, false), "entity.skeleton_horse.swim");
         // Standing on the ground with nobody on it, it splashes.
-        m.ground.on_ground = true;
-        assert_eq!(sound(&mut m, false), "entity.skeleton_horse.step_water");
-        let ridden: Vec<&str> = (0..9).map(|_| sound(&mut m, true)).collect();
+        base.flags.set(BaseFlags::ON_GROUND, true);
+        assert_eq!(
+            sound(&mut m, &base, false),
+            "entity.skeleton_horse.step_water"
+        );
+        let ridden: Vec<&str> = (0..9).map(|_| sound(&mut m, &base, true)).collect();
         assert_eq!(
             ridden,
             [
@@ -1619,8 +1638,8 @@ mod tests {
         );
         assert_eq!(m.ai.steps.gallop, 9);
         // A plain horse keeps the generic splash.
-        let (mut horse, _) = equine(2, Species::Horse, "minecraft:horse");
-        assert_eq!(sound(&mut horse, false), "entity.generic.swim");
+        let (mut horse, horse_base) = equine(2, Species::Horse, "minecraft:horse");
+        assert_eq!(sound(&mut horse, &horse_base, false), "entity.generic.swim");
     }
 
     /// `SkeletonHorse.playSwimSound`: 0.3 on the ground, and no more than 0.1
@@ -1628,16 +1647,16 @@ mod tests {
     /// `waterSwimSound` works out from its speed.
     #[test]
     fn a_skeleton_horses_splash_is_quiet_in_the_water() {
-        let (mut m, _) = equine(1, Species::SkeletonHorse, "minecraft:skeleton_horse");
-        m.ground.on_ground = true;
-        assert_eq!(swim_volume(&m, 0.35), 0.3);
-        m.ground.on_ground = false;
-        assert_eq!(swim_volume(&m, 0.35), 0.1);
-        assert_eq!(swim_volume(&m, 1.0), 0.1);
-        assert!((swim_volume(&m, 0.001) - 0.025).abs() < 1.0e-6);
-        let (mut horse, _) = equine(2, Species::Horse, "minecraft:horse");
-        horse.ground.on_ground = false;
-        assert_eq!(swim_volume(&horse, 0.35), 0.35);
+        let (m, mut base) = equine(1, Species::SkeletonHorse, "minecraft:skeleton_horse");
+        base.flags.set(BaseFlags::ON_GROUND, true);
+        assert_eq!(swim_volume(&m, &base, 0.35), 0.3);
+        base.flags.set(BaseFlags::ON_GROUND, false);
+        assert_eq!(swim_volume(&m, &base, 0.35), 0.1);
+        assert_eq!(swim_volume(&m, &base, 1.0), 0.1);
+        assert!((swim_volume(&m, &base, 0.001) - 0.025).abs() < 1.0e-6);
+        let (horse, mut horse_base) = equine(2, Species::Horse, "minecraft:horse");
+        horse_base.flags.set(BaseFlags::ON_GROUND, false);
+        assert_eq!(swim_volume(&horse, &horse_base, 0.35), 0.35);
     }
 
     /// `RunAroundLikeCrazyGoal.canUse`: `isVehicle()` is any rider, so an
@@ -1649,7 +1668,7 @@ mod tests {
         use crate::mobs::world::with_built_test_world;
         let (mut horse, mut horse_base) = horse(Species::Horse);
         crate::mobs::set_base_position(&mut horse_base, Vec3::new(0.5, 1.0, 0.5));
-        horse.ground.on_ground = true;
+        horse_base.flags.set(BaseFlags::ON_GROUND, true);
         let (mut zombie, mut zombie_base) = zombie_horse();
         let mut horse_synced = MobSyncedWork::for_mob(&horse, None);
         let mut zombie_synced = MobSyncedWork::for_mob(&zombie, None);
@@ -1718,9 +1737,9 @@ mod tests {
 
     /// The zombie-horse half of the test above, built like `horse`.
     fn zombie_horse() -> (Mob, EntityBase) {
-        let (mut m, mut base) = horse(Species::ZombieHorse);
+        let (m, mut base) = horse(Species::ZombieHorse);
         crate::mobs::set_base_position(&mut base, Vec3::new(0.5, 1.0, 0.5));
-        m.ground.on_ground = true;
+        base.flags.set(BaseFlags::ON_GROUND, true);
         (m, base)
     }
 }
@@ -1744,7 +1763,7 @@ mod follow_mommy_tests {
             let mob = |id: u32, name: &str, at: Vec3| {
                 let mut m =
                     crate::mobs::TestMob::new(id, Arc::new(types.types[name].clone()), at, 0.0);
-                m.ground.on_ground = true;
+                m.base.flags.set(BaseFlags::ON_GROUND, true);
                 m
             };
             let seen: Vec<_> = others

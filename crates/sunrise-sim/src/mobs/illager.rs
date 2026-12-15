@@ -154,7 +154,7 @@ pub fn cast_particles(m: &Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
         return;
     }
     let [r, g, b] = spell_color(m.extra.variant2);
-    let angle = m.body_yaw * DEG_TO_RAD + (m.age as f32 * 0.6662).mcos() * 0.25;
+    let angle = m.body_yaw * DEG_TO_RAD + (base.tick_count as f32 * 0.6662).mcos() * 0.25;
     let (cos, sin) = (f64::from(angle.mcos()), f64::from(angle.msin()));
     let scale = super::riders::scale(m);
     let (reach, height) = (0.6 * scale, 1.8 * scale);
@@ -242,7 +242,7 @@ impl Goal for UseSpell {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let age = i64::from(m.age);
+        let age = i64::from(cx.base.tick_count);
         if self.spell == Spell::Wololo {
             // EvokerWololoSpellGoal.canUse: a blue sheep within the box
             // (16 sideways, 4 up or down) and `range(16)`, no target, griefing on.
@@ -314,7 +314,7 @@ impl Goal for UseSpell {
         let (warmup, casting, interval, sound) = self.timing();
         self.warmup = reduced(warmup);
         m.extra.counter = casting;
-        self.next = i64::from(m.age) + interval;
+        self.next = i64::from(cx.base.tick_count) + interval;
         let p = cx.base.position();
         cx.events
             .push(MobEvent::Sound(sound, [p.x, p.y, p.z], 1.0, 1.0));
@@ -962,7 +962,7 @@ mod tests {
         let mut m = crate::mobs::TestMob::new(1, kind, Vec3::new(10.0, 64.0, -5.0), 0.0);
         m.extra.variant2 = spell;
         m.body_yaw = 90.0;
-        m.age = 7;
+        m.base.tick_count = 7;
         m
     }
 

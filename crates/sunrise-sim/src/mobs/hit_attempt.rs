@@ -32,7 +32,7 @@ impl Mob {
         level: &mut DamageLevel<'_>,
         source: &Damage,
     ) -> (bool, bool) {
-        let vanilla = self.base_damage_immune(level, source);
+        let vanilla = self.base_damage_immune(base, level, source);
         let immune = level.invulnerability_check(
             crate::health::Hurting::Mob(self, base, synced, source),
             vanilla,
@@ -41,7 +41,12 @@ impl Mob {
     }
 
     /// `Entity.isInvulnerableToBase`, with the species' short-circuit rules.
-    pub(super) fn base_damage_immune(&self, level: &DamageLevel<'_>, source: &Damage) -> bool {
+    pub(super) fn base_damage_immune(
+        &self,
+        base: &EntityBase,
+        level: &DamageLevel<'_>,
+        source: &Damage,
+    ) -> bool {
         use sunrise_world::damage_immunity::ImmunityTag;
 
         let tags = level.damage_tags();
@@ -51,14 +56,14 @@ impl Mob {
             self.species() == Species::Warden && warden::digging_or_emerging(self) && !bypasses;
         // Ghast.isInvulnerableTo can short-circuit the shared living predicate.
         let flagged_ghast =
-            self.species() == Species::Ghast && self.is_invulnerable_to(source, tags);
+            self.species() == Species::Ghast && self.is_invulnerable_to(base, source, tags);
         digging
             || if reflected || flagged_ghast {
-                self.removed || flagged_ghast
+                base.is_removed() || flagged_ghast
             } else {
                 crate::health::BodyImmunity {
-                    removed: self.removed,
-                    invulnerable: self.is_invulnerable(),
+                    removed: base.is_removed(),
+                    invulnerable: self.is_invulnerable(base),
                     creative_source: self.creative_attacker,
                     fire_immune: self.fire_immune(),
                     fall_immune: self.in_entity_tag(EntityTypeTag::FallDamageImmune, tags),

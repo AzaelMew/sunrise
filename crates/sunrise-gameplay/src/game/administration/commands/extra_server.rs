@@ -623,8 +623,14 @@ impl crate::game::ServerGame<'_> {
         // modifier among the others (`Mob::set_effect_modifiers`).
         if let Target::Mob(id) = t {
             return mob_key_of(lp, id)
+                .filter(|&key| {
+                    lp.common
+                        .lv
+                        .store
+                        .base(key)
+                        .is_some_and(|b| !b.is_removed())
+                })
                 .and_then(|key| lp.common.lv.bodies.mobs.get(key))
-                .filter(|m| !m.removed)
                 .map_or(0.0, |m| {
                     sunrise_sim::mobs::finalize::value(
                         m,

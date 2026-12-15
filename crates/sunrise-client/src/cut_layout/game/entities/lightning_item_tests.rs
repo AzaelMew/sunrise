@@ -80,11 +80,14 @@ fn lightning_items_take_five_damage_per_strike() {
                     .last()
                     .unwrap();
                 let invulnerable_id = entity_id_of(&lp.common.lv.store, invulnerable_key).unwrap();
-                lp.common.lv.persist.raw.insert(
+                game.replace_persist_raw(
+                    lp,
                     invulnerable_id,
-                    sunrise_core::nbt::parse_snbt("{Invulnerable:1b}")
-                        .unwrap()
-                        .0,
+                    Some(
+                        sunrise_core::nbt::parse_snbt("{Invulnerable:1b}")
+                            .unwrap()
+                            .0,
+                    ),
                 );
                 game.thunder_hit(lp, 77, [0.5, 64.0, 0.5], &mut bolt);
                 assert_eq!(lp.common.lv.bodies.items.iter().len(), 6);

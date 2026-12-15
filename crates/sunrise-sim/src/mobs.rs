@@ -191,7 +191,12 @@ impl StoredEffect {
 use crate::{
     blocks::BlockFacts,
     health::{DamageContainer, DamageLevel, Reduction},
-    store::{base::EntityBase, key::EntityKey, level_lifetime::LevelInstance},
+    store::{
+        base::{BaseFlags, EntityBase},
+        column::SlotColumn,
+        key::EntityKey,
+        level_lifetime::LevelInstance,
+    },
     world::World,
 };
 pub use data::MobData;
@@ -1038,24 +1043,14 @@ pub struct Mob {
     pub attachment_lifetime: sunrise_mod_runtime::attachments::AttachmentLifetime,
     pub kind: Arc<MobType>,
     pub previous: Vec3,
-    /// Entity.yRot (movement facing).
-    pub yaw: f32,
     pub previous_yaw: f32,
     pub body_yaw: f32,
     pub previous_body_yaw: f32,
     pub head_yaw: f32,
     pub previous_head_yaw: f32,
-    /// Entity.xRot
-    pub head_pitch: f32,
     pub previous_head_pitch: f32,
     pub ground: sunrise_world::ground_support::GroundState,
     pub vertical_collision_below: bool,
-    /// `Entity.needsSync`: knocked back, pushed or jumped since its server
-    /// last sent it, so the next update goes out at once.
-    pub needs_sync: bool,
-    /// `Entity.syncPosition`: it bounced this tick (`restituteMovementAfterCollisions`),
-    /// so its tracker keeps this position as a step of the next move it sends.
-    pub sync_position: bool,
     /// Footstep, splash and landing bookkeeping, retained across teleports.
     pub movement_emission: Option<MovementEmission>,
     pub hurt_time: i32,
@@ -1070,7 +1065,6 @@ pub struct Mob {
     /// `LivingEntity.currentImpulseContextResetGraceTime`: ticks left to keep
     /// the impulse context after a wind charge or mace impulse.
     pub impulse_grace_time: i32,
-    pub age: u32,
     pub limb_position: f32,
     pub limb_speed: f32,
     pub previous_limb_speed: f32,
@@ -1079,7 +1073,6 @@ pub struct Mob {
     /// Creeper.maxSwell (`Fuse`): local NBT state, not synced entity data.
     pub max_swell: i32,
     pub ambient_timer: i32,
-    pub fall_distance: f64,
     /// `Entity.stuckSpeedMultiplier`: the next move is scaled by it.
     pub stuck_multiplier: Vec3,
     /// `Entity.pistonDeltas` and `pistonDeltasGameTime`: how far a moving
@@ -1093,22 +1086,16 @@ pub struct Mob {
     /// Staged `register_goals` and `register_behaviors` dispatches waiting for
     /// the owning server `Game` boundary.
     pub staged_parts: StagedMobParts,
-    pub extra: Extra,
+    pub extra: Box<Extra>,
     pub fluids: living::Fluids,
     /// Entity.wasEyeInWater: the eyes were in water before this tick's fluid
     /// update (`isUnderWater` reads it).
     pub was_eye_in_water: bool,
     /// `Entity.firstTick`: no splash for a mob that appears in water.
     pub first_tick: bool,
-    /// `Entity.noPhysics`: its moves pass through blocks. No save writes it
-    /// (`Entity.saveWithoutId` omits it) and no mob tick rewrites it except a
-    /// vex, which sets it only for the length of its own tick.
-    pub no_physics: bool,
     /// The block under the mob's feet by name (`minecraft:grass_block`), kept for the
     /// packs' random-model rules (`rule_index`); `None` without rules or off the ground.
     pub standing_on: Option<String>,
-    /// `Invulnerable`: immune to damage (but not to `/kill`).
-    pub invulnerable_flag: bool,
     /// The entity that causes the blow being dealt (`source.getEntity()`): its eye, view
     /// direction and feet, which `SulfurCube.knockback` turns the launch by. Set by whoever deals
     /// the blow (`Game::attacker_aim`) and cleared once it is dealt.
@@ -1125,7 +1112,6 @@ pub struct Mob {
     /// `LivingEntity.onClimbable` as of the last mob tick, for `isPushable`
     /// checks made outside the mob world (minecarts, boats).
     pub on_climbable: bool,
-    pub fire_ticks: i32,
     /// Unsaved fire immunity granted on this logical side.
     pub mod_fire_immune: bool,
     /// `Entity.isInPowderSnow` as of the last mob tick, for the skeleton's
@@ -1156,8 +1142,6 @@ pub struct Mob {
     pub last_direct: Option<&'static str>,
     /// `LivingEntity.combatTracker`: the hits taken lately.
     pub combat: combat::Tracker,
-    /// Set by `remove`: the mob disappears without dying (conversion, despawn, pickup).
-    pub removed: bool,
     /// What `mob_despawn` answered for this tick, read and reset by `check_despawn`.
     pub despawn: mod_api::Despawn,
     /// Client-side animation clocks (attack swing, eating, shaking...).
@@ -2353,30 +2337,31 @@ impl Mob {
     pub fn fire_immune(&self) -> bool {
         self.kind.flags.fire_immune || self.mod_fire_immune
     }
-    /// Entity.isOnFire: fire-immune mobs never count as burning, even on the
-    /// tick a sun or fire check set their timer before `base_tick` clears it.
-    pub fn is_on_fire(&self) -> bool {
-        self.is_on_fire_with_synced(false)
+    /// `Entity.isOnFire`: fire-immune mobs never count as burning.
+    pub fn is_on_fire(&self, base: &EntityBase) -> bool {
+        self.is_on_fire_with_synced(base, false)
     }
     /// `Entity.isOnFire` on a client, where the shared flag can show flames without a countdown.
-    pub fn is_on_fire_with_synced(&self, synced_on_fire: bool) -> bool {
-        (self.fire_ticks > 0 || synced_on_fire) && !self.fire_immune()
+    pub fn is_on_fire_with_synced(&self, base: &EntityBase, synced_on_fire: bool) -> bool {
+        (base.fire_ticks > 0 || synced_on_fire) && !self.fire_immune()
     }
-    pub fn ignite_for_ticks(&mut self, synced: &mut MobSyncedWork, ticks: i32) {
+    pub fn ignite_for_ticks(
+        &mut self,
+        base: &mut EntityBase,
+        synced: &mut MobSyncedWork,
+        ticks: i32,
+    ) {
         if self.mod_fire_immune {
             return;
         }
-        self.fire_ticks = self
+        base.fire_ticks = base
             .fire_ticks
             .max((f64::from(ticks) * self.burning_time()).ceil() as i32);
         synced.set_ticks_frozen(0);
     }
-    /// `Entity.extinguishFire`: a burning mob first plays the extinguish sound
-    /// (`playEntityOnFireExtinguishedSound`: volume 0.7, pitch from two draws
-    /// of its random, at its feet), then `clearFire` keeps only the
-    /// fire-immune countdown.
-    pub fn extinguish_fire(&mut self, base: &EntityBase) {
-        if self.is_on_fire() {
+    /// `Entity.extinguishFire`: plays the extinguish sound if burning, then keeps only the fire-immune countdown.
+    pub fn extinguish_fire(&mut self, base: &mut EntityBase) {
+        if self.is_on_fire(base) {
             let pitch = 1.6 + (self.random.next_float() - self.random.next_float()) * 0.4;
             let at = base.position().components();
             self.outbox.push(MobEvent::Sound(
@@ -2386,7 +2371,7 @@ impl Mob {
                 pitch,
             ));
         }
-        self.fire_ticks = self.fire_ticks.min(0);
+        base.fire_ticks = base.fire_ticks.min(0);
     }
 
     /// What other mobs see of this one this tick, its villager food counted by `items` (`_player` is unused).
@@ -2425,7 +2410,7 @@ impl Mob {
         if !Arc::ptr_eq(&row.kind, &m.kind) {
             row.kind = Arc::clone(&m.kind);
         }
-        row.in_water = self.fluids.in_water;
+        row.in_water = base.flags.contains(BaseFlags::IN_WATER);
         row.playing_dead = axolotl::is_playing_dead(self);
         row.last_damage = self.last_damage.map(|(d, _)| d);
         row.id = id;
@@ -2435,8 +2420,8 @@ impl Mob {
         row.hitbox = m.hitbox_from_bounds(base, bounds, vehicle);
         row.eye_y = m.eye_y(base);
         row.alive = synced.alive();
-        row.removed = m.removed;
-        row.invulnerable = m.is_invulnerable();
+        row.removed = base.is_removed() || synced.pending_removal().is_some();
+        row.invulnerable = m.is_invulnerable(base);
         row.baby = m.is_baby();
         // A villager is "in love" when it is willing to breed (`canBreed`).
         row.in_love = if villager {
@@ -2457,7 +2442,7 @@ impl Mob {
         row.color = m.extra.color;
         row.job = villager.then_some(m.extra.home).flatten();
         row.bed = villager.then_some(m.extra.bed).flatten();
-        row.yaw = m.yaw;
+        row.yaw = base.yaw;
         row.velocity = base.velocity;
         row.known_speed = base.position().subtract(m.previous);
         row.leash = m.extra.leash;
@@ -2564,9 +2549,15 @@ pub fn mob_can_use_portal(m: MobRead<'_>) -> bool {
         && m.species() != Species::Wither
         && creaking::can_use_portal(m)
 }
-pub fn take_mob_pushes(events: &mut Vec<MobEvent>, from: usize, pending: &mut PendingPushes) {
-    // One pass: a crowd's tick holds a push per neighbour, and removing each
-    // in place would shift the rest every time.
+pub fn take_mob_pushes(events: &mut Vec<MobEvent>, from: usize, pushes: &mut PendingPushes) {
+    take_mob_pushes_resolved(events, from, pushes, |_| None);
+}
+pub fn take_mob_pushes_resolved(
+    events: &mut Vec<MobEvent>,
+    from: usize,
+    pushes: &mut PendingPushes,
+    mut resolve: impl FnMut(u32) -> Option<EntityKey>,
+) {
     let mut kept = from;
     for i in from..events.len() {
         match events[i] {
@@ -2574,14 +2565,14 @@ pub fn take_mob_pushes(events: &mut Vec<MobEvent>, from: usize, pending: &mut Pe
                 target: Who::Mob(id),
                 velocity,
             } => {
-                pending.push(id, Vec3::new(velocity[0], velocity[1], velocity[2]));
+                pushes.push_resolved(
+                    id,
+                    Vec3::new(velocity[0], velocity[1], velocity[2]),
+                    &mut resolve,
+                );
             }
             MobEvent::PushJoined { id, key, velocity } => {
-                pending.push_with_key(
-                    id,
-                    Some(key),
-                    Vec3::new(velocity[0], velocity[1], velocity[2]),
-                );
+                pushes.push_keyed(id, key, Vec3::new(velocity[0], velocity[1], velocity[2]));
             }
             _ => {
                 events.swap(kept, i);
@@ -2687,93 +2678,381 @@ impl sunrise_world::item_durability::DurabilityWorld for WornStack<'_, '_> {
         Ok(())
     }
 }
-/// Pushes waiting for their mob's tick, in push order. A list while short;
-/// past [`PendingPushes::LIST_MAX`] (a crowd pushing each other) one list
-/// per mob, as scanning the whole list for each mob grows with its square.
-#[derive(Clone, Default)]
-pub struct PendingPushes {
-    list: Vec<(u32, PushImpulse)>,
-    // LOOKUP
-    by_mob: crate::fast_hash::FxHashMap<u32, Vec<PushImpulse>>,
+#[derive(Clone, Copy, Debug)]
+struct PendingPush {
+    ordinal: u64,
+    id: u32,
+    key: Option<EntityKey>,
+    delta: Vec3,
 }
 
-type PushImpulse = (Option<EntityKey>, Vec3);
+/// Pushes waiting for their mob's tick in arrival order, spilling resolved keys past [`PendingPushes::LIST_MAX`] into a key-indexed column.
+#[derive(Clone, Debug, Default)]
+pub struct PendingPushes {
+    list: Vec<PendingPush>,
+    by_key: SlotColumn<Vec<(u64, Vec3)>>,
+    next_ordinal: u64,
+}
 
 impl PendingPushes {
-    /// `other`'s pushes after these, each mob's in their order.
-    pub fn append(&mut self, other: PendingPushes) {
-        for (id, (key, v)) in other.list {
-            self.push_with_key(id, key, v);
-        }
-        // ORDER-FREE: pushes queue per mob, so only each mob's own order shows.
-        for (id, list) in other.by_mob {
-            for (key, v) in list {
-                self.push_with_key(id, key, v);
-            }
-        }
-    }
     const LIST_MAX: usize = 64;
+
     /// Whether every queued push has been consumed or retired with its target.
     pub fn is_empty(&self) -> bool {
-        self.list.is_empty() && self.by_mob.is_empty()
+        self.list.is_empty() && self.by_key.is_empty()
     }
+
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.by_key.clear();
+        self.next_ordinal = 0;
+    }
+
     pub fn push(&mut self, id: u32, v: Vec3) {
         self.push_with_key(id, None, v);
     }
 
-    fn push_with_key(&mut self, id: u32, key: Option<EntityKey>, v: Vec3) {
-        if self.by_mob.is_empty() && self.list.len() < Self::LIST_MAX {
-            self.list.push((id, (key, v)));
+    pub fn push_keyed(&mut self, id: u32, key: EntityKey, v: Vec3) {
+        self.push_with_key(id, Some(key), v);
+    }
+
+    pub fn push_resolved(
+        &mut self,
+        id: u32,
+        v: Vec3,
+        resolve: impl FnOnce(u32) -> Option<EntityKey>,
+    ) {
+        self.push_with_key(id, resolve(id), v);
+    }
+
+    /// `other`'s pushes after these, rebasing incoming ordinals so per-target arrival order is preserved.
+    pub fn append(&mut self, mut other: Self) {
+        if other.is_empty() {
             return;
         }
-        // Older pushes first, so each mob's stay in order.
-        for (id, impulse) in self.list.drain(..) {
-            self.by_mob.entry(id).or_default().push(impulse);
+        if self.is_empty() && self.next_ordinal == 0 {
+            *self = other;
+            return;
         }
-        self.by_mob.entry(id).or_default().push((key, v));
+        let offset = self.next_ordinal;
+        self.next_ordinal = self
+            .next_ordinal
+            .checked_add(other.next_ordinal)
+            .expect("pending push ordinal overflow");
+        let use_column = !self.by_key.is_empty()
+            || !other.by_key.is_empty()
+            || self.list.len() + other.list.len() > Self::LIST_MAX;
+        if !use_column {
+            self.list.extend(other.list.drain(..).map(|mut entry| {
+                entry.ordinal += offset;
+                entry
+            }));
+            return;
+        }
+        self.flush_keyed_to_column();
+        for mut entry in other.list.drain(..) {
+            entry.ordinal += offset;
+            if let Some(key) = entry.key {
+                self.push_by_key(key, entry.ordinal, entry.delta);
+            } else {
+                self.list.push(entry);
+            }
+        }
+        for (key, entries) in other.by_key.iter_mut() {
+            let moved = std::mem::take(entries);
+            if let Some(dst) = self.by_key.get_mut(key) {
+                dst.reserve(moved.len());
+                for (ord, delta) in moved {
+                    dst.push((ord + offset, delta));
+                }
+            } else {
+                let rebased: Vec<(u64, Vec3)> = moved
+                    .into_iter()
+                    .map(|(ord, delta)| (ord + offset, delta))
+                    .collect();
+                self.by_key.insert(key, rebased);
+            }
+        }
+    }
+
+    fn alloc_ordinal(&mut self) -> u64 {
+        let ordinal = self.next_ordinal;
+        self.next_ordinal = self
+            .next_ordinal
+            .checked_add(1)
+            .expect("pending push ordinal overflow");
+        ordinal
+    }
+
+    fn push_by_key(&mut self, key: EntityKey, ordinal: u64, delta: Vec3) {
+        if let Some(entries) = self.by_key.get_mut(key) {
+            entries.push((ordinal, delta));
+        } else {
+            self.by_key.insert(key, vec![(ordinal, delta)]);
+        }
+    }
+
+    fn flush_keyed_to_column(&mut self) {
+        let mut kept = 0;
+        for i in 0..self.list.len() {
+            let entry = self.list[i];
+            if let Some(key) = entry.key {
+                self.push_by_key(key, entry.ordinal, entry.delta);
+            } else {
+                self.list[kept] = entry;
+                kept += 1;
+            }
+        }
+        self.list.truncate(kept);
+    }
+
+    fn push_with_key(&mut self, id: u32, key: Option<EntityKey>, delta: Vec3) {
+        let ordinal = self.alloc_ordinal();
+        if self.by_key.is_empty() && self.list.len() < Self::LIST_MAX {
+            self.list.push(PendingPush {
+                ordinal,
+                id,
+                key,
+                delta,
+            });
+            return;
+        }
+        self.flush_keyed_to_column();
+        if let Some(key) = key {
+            self.push_by_key(key, ordinal, delta);
+        } else {
+            self.list.push(PendingPush {
+                ordinal,
+                id,
+                key: None,
+                delta,
+            });
+        }
     }
 }
 #[cfg(test)]
 mod pending_push_tests {
-    use super::PendingPushes;
+    use super::{
+        EntityBase, EntityKey, MobEvent, PendingPushes, Who, apply_mob_pushes,
+        take_mob_pushes_resolved,
+    };
+    use mod_api::{__private::entity_types as vt, EntityId};
     use sunrise_core::geometry::Vec3;
 
-    /// Each mob's pushes, in the order they apply.
-    fn per_mob(p: &PendingPushes) -> std::collections::BTreeMap<u32, Vec<[f64; 3]>> {
-        let mut out = std::collections::BTreeMap::<u32, Vec<[f64; 3]>>::new();
-        for (id, (_, v)) in &p.list {
-            out.entry(*id).or_default().push([v.x, v.y, v.z]);
-        }
-        for (id, list) in &p.by_mob {
-            out.entry(*id)
-                .or_default()
-                .extend(list.iter().map(|(_, v)| [v.x, v.y, v.z]));
-        }
-        out
+    fn base_for(id: u32) -> EntityBase {
+        EntityBase::new(
+            EntityId::new(id).expect("non-zero id"),
+            vt::COW,
+            [0; 4],
+            Vec3::ZERO,
+            crate::store::base::DEFAULT_MAX_AIR,
+        )
     }
 
-    /// Two lists of pushes, the second appended to the first, apply as one list of them all in
-    /// that order, on either side of the switch from one list to a list per mob.
+    fn key_for(id: u32) -> EntityKey {
+        EntityKey::from_parts(id, 1)
+    }
+
+    fn per_mob(p: &PendingPushes) -> std::collections::BTreeMap<u32, Vec<[f64; 3]>> {
+        let mut by_id = std::collections::BTreeMap::<u32, Vec<(u64, [f64; 3])>>::new();
+        for entry in &p.list {
+            by_id
+                .entry(entry.id)
+                .or_default()
+                .push((entry.ordinal, [entry.delta.x, entry.delta.y, entry.delta.z]));
+        }
+        for (key, entries) in p.by_key.iter() {
+            by_id
+                .entry(key.slot())
+                .or_default()
+                .extend(entries.iter().map(|&(ord, v)| (ord, [v.x, v.y, v.z])));
+        }
+        by_id
+            .into_iter()
+            .map(|(id, mut list)| {
+                list.sort_by_key(|&(ord, _)| ord);
+                (id, list.into_iter().map(|(_, v)| v).collect())
+            })
+            .collect()
+    }
+
     #[test]
     fn appended_pushes_apply_in_order() {
-        let pushes: Vec<(u32, Vec3)> = (0..200u32)
-            .map(|k| (k * 7 % 11, Vec3::new(f64::from(k), 0.0, -f64::from(k))))
+        let pushes: Vec<(u32, bool, Vec3)> = (0..200u32)
+            .map(|k| {
+                (
+                    k * 7 % 11 + 1,
+                    k % 3 != 0,
+                    Vec3::new(f64::from(k), 0.0, -f64::from(k)),
+                )
+            })
             .collect();
-        let mut all = PendingPushes::default();
-        for &(id, v) in &pushes {
-            all.push(id, v);
-        }
-        for split in [0, 30, 64, 70, 150, 200] {
-            let (mut first, mut second) = (PendingPushes::default(), PendingPushes::default());
-            for &(id, v) in &pushes[..split] {
-                first.push(id, v);
+        let enqueue = |dst: &mut PendingPushes, id: u32, keyed: bool, v: Vec3| {
+            if keyed {
+                dst.push_keyed(id, key_for(id), v);
+            } else {
+                dst.push(id, v);
             }
-            for &(id, v) in &pushes[split..] {
-                second.push(id, v);
+        };
+        let mut all = PendingPushes::default();
+        for &(id, keyed, v) in &pushes {
+            enqueue(&mut all, id, keyed, v);
+        }
+        for split in [0, 30, 64, 65, 70, 150, 200] {
+            let (mut first, mut second) = (PendingPushes::default(), PendingPushes::default());
+            for &(id, keyed, v) in &pushes[..split] {
+                enqueue(&mut first, id, keyed, v);
+            }
+            for &(id, keyed, v) in &pushes[split..] {
+                enqueue(&mut second, id, keyed, v);
             }
             first.append(second);
             assert_eq!(per_mob(&first), per_mob(&all), "split at {split}");
+            let mut merged = first.clone();
+            let mut reference = all.clone();
+            for id in 1..=11 {
+                let (mut ba, mut bb) = (base_for(id), base_for(id));
+                let applied_a = apply_mob_pushes(&mut merged, id, key_for(id), &mut ba, false);
+                let applied_b = apply_mob_pushes(&mut reference, id, key_for(id), &mut bb, false);
+                assert_eq!(applied_a, applied_b);
+                assert_eq!(
+                    (
+                        ba.velocity.x.to_bits(),
+                        ba.velocity.y.to_bits(),
+                        ba.velocity.z.to_bits(),
+                    ),
+                    (
+                        bb.velocity.x.to_bits(),
+                        bb.velocity.y.to_bits(),
+                        bb.velocity.z.to_bits(),
+                    ),
+                    "split at {split}, id {id}"
+                );
+            }
+            assert!(merged.is_empty());
         }
+    }
+
+    #[test]
+    fn overflow_mixed_ordinals_and_stale_key_isolation() {
+        let mut pushes = PendingPushes::default();
+        let (id_a, key_a) = (1, EntityKey::from_parts(1, 1));
+        let (id_b, key_b) = (2, EntityKey::from_parts(2, 1));
+        let stale_id = 7;
+        let stale_key = EntityKey::from_parts(3, 1);
+        let successor_same_slot = EntityKey::from_parts(3, 2);
+        let successor_other_slot = EntityKey::from_parts(4, 1);
+        pushes.push_keyed(stale_id, stale_key, Vec3::new(5.0, 0.0, 0.0));
+        let mut base_succ = base_for(stale_id);
+        assert!(!apply_mob_pushes(
+            &mut pushes,
+            stale_id,
+            successor_same_slot,
+            &mut base_succ,
+            false,
+        ));
+        assert!(!apply_mob_pushes(
+            &mut pushes,
+            stale_id,
+            successor_other_slot,
+            &mut base_succ,
+            false,
+        ));
+        assert_eq!(base_succ.velocity, Vec3::ZERO);
+        for n in 0..62u32 {
+            pushes.push_keyed(
+                100 + n,
+                EntityKey::from_parts(100 + n, 1),
+                Vec3::new(0.25, 0.0, 0.0),
+            );
+        }
+        // Entry 64 stays in the short list until the 65th push spills keyed entries into `by_key`.
+        pushes.push_keyed(id_a, key_a, Vec3::new(1.0e16, 0.0, 0.0));
+        assert!(pushes.by_key.is_empty());
+        pushes.push(id_a, Vec3::new(-1.0e16, 0.0, 0.0));
+        assert!(!pushes.by_key.is_empty());
+        pushes.push_keyed(id_a, key_a, Vec3::new(1.0, 0.0, 0.0));
+        // Reverse interleaving (`list` -> `by_key` -> `list`) checks merge symmetry across both streams.
+        let mut tail = PendingPushes::default();
+        tail.push(id_b, Vec3::new(1.0e16, 0.0, 0.0));
+        tail.push_keyed(id_b, key_b, Vec3::new(-1.0e16, 0.0, 0.0));
+        tail.push(id_b, Vec3::new(1.0, 0.0, 0.0));
+        pushes.append(tail);
+        let mut base_a = base_for(id_a);
+        assert!(!apply_mob_pushes(
+            &mut pushes,
+            id_a,
+            key_a,
+            &mut base_a,
+            true
+        ));
+        assert_eq!(base_a.velocity, Vec3::ZERO);
+        assert!(apply_mob_pushes(
+            &mut pushes,
+            id_a,
+            key_a,
+            &mut base_a,
+            false
+        ));
+        assert_eq!(base_a.velocity.x, 1.0);
+        let mut base_b = base_for(id_b);
+        assert!(apply_mob_pushes(
+            &mut pushes,
+            id_b,
+            key_b,
+            &mut base_b,
+            false
+        ));
+        assert_eq!(base_b.velocity.x, 1.0);
+        assert!(!apply_mob_pushes(
+            &mut pushes,
+            stale_id,
+            successor_same_slot,
+            &mut base_succ,
+            false,
+        ));
+        assert!(!apply_mob_pushes(
+            &mut pushes,
+            stale_id,
+            successor_other_slot,
+            &mut base_succ,
+            false,
+        ));
+        assert_eq!(base_succ.velocity, Vec3::ZERO);
+        let mut events = vec![
+            MobEvent::Hiss { mob: 9 },
+            MobEvent::Push {
+                target: Who::Mob(id_a),
+                velocity: [2.0, 0.0, 0.0],
+            },
+            MobEvent::PushJoined {
+                id: stale_id,
+                key: stale_key,
+                velocity: [9.0, 0.0, 0.0],
+            },
+        ];
+        pushes.clear();
+        assert!(pushes.is_empty());
+        take_mob_pushes_resolved(&mut events, 0, &mut pushes, |id| {
+            (id == id_a).then_some(key_a)
+        });
+        assert_eq!(events.len(), 1);
+        let mut resolved_a = base_for(id_a);
+        assert!(apply_mob_pushes(
+            &mut pushes,
+            id_a,
+            key_a,
+            &mut resolved_a,
+            false,
+        ));
+        assert_eq!(resolved_a.velocity.x, 2.0);
+        assert!(!apply_mob_pushes(
+            &mut pushes,
+            stale_id,
+            successor_same_slot,
+            &mut base_succ,
+            false,
+        ));
     }
 }
 /// `ServerLevel.sendBlockUpdated`: for each write that changed a block's collision
@@ -2904,12 +3183,12 @@ impl PufferfishReaction {
         self.fish_key
     }
 
-    pub fn same_target(&self, key: EntityKey, mob: &Mob) -> bool {
-        key == self.target_key && !mob.removed
+    pub fn same_target(&self, key: EntityKey, target: MobRead<'_>) -> bool {
+        key == self.target_key && !target.is_removed()
     }
 
-    pub fn same_fish(&self, key: EntityKey, mob: &Mob) -> bool {
-        key == self.fish_key && !mob.removed
+    pub fn same_fish(&self, key: EntityKey, fish: MobRead<'_>) -> bool {
+        key == self.fish_key && !fish.is_removed()
     }
 
     pub fn resolved_hit(&mut self, landed: bool) {
@@ -2919,23 +3198,21 @@ impl PufferfishReaction {
     pub fn poison_ticks(&self) -> Option<i32> {
         self.landed.then_some(self.poison_ticks)
     }
-    pub fn poison(
-        &self,
-        target: Option<(EntityKey, &mut Mob, &mut MobSyncedWork)>,
-    ) -> Vec<MobEvent> {
+    pub fn poison(&self, target: Option<(EntityKey, &mut MobTurn<'_>)>) -> Vec<MobEvent> {
         if self.landed
-            && let Some((_, target, synced)) =
-                target.filter(|(key, m, _)| self.same_target(*key, m))
+            && let Some((_, target)) = target.filter(|(key, t)| self.same_target(*key, t.read()))
         {
-            target.add_effect(synced, "minecraft:poison", self.poison_ticks, 0);
-            std::mem::take(&mut target.outbox)
+            target
+                .mob
+                .add_effect(target.synced, "minecraft:poison", self.poison_ticks, 0);
+            std::mem::take(&mut target.mob.outbox)
         } else {
             Vec::new()
         }
     }
 
     pub fn sound(&self, key: EntityKey, fish: MobRead<'_>) -> Option<MobEvent> {
-        (self.landed && self.same_fish(key, fish.mob) && !fish.synced.silent()).then_some(
+        (self.landed && self.same_fish(key, fish) && !fish.synced.silent()).then_some(
             MobEvent::Sound(
                 "entity.puffer_fish.sting",
                 fish.base.position().components(),
@@ -3013,7 +3290,7 @@ pub fn apply_brain_events_until_hurt(
                     mob: fish,
                     base: fish_base,
                     ..
-                }) = mobs.row(fish_key).filter(|r| !r.mob.removed)
+                }) = mobs.row(fish_key).filter(|r| !r.is_removed())
                 else {
                     continue;
                 };
@@ -3039,18 +3316,18 @@ pub fn apply_brain_events_until_hurt(
                 };
                 let aim = Aim {
                     eye: [pos[0], fish.eye_y(fish_base), pos[2]],
-                    look: fish.look_angle(),
+                    look: fish.look_angle(fish_base),
                     feet: pos,
                 };
                 let target_found = mobs.key_of(target).filter(|&key| {
                     target_key.is_none_or(|want| want == key)
                         && mobs
                             .row(key)
-                            .is_some_and(|r| r.synced.alive() && !r.mob.removed)
+                            .is_some_and(|r| r.synced.alive() && !r.is_removed())
                 });
                 if let Some(tk) = target_found {
                     // The fish (the sting's cause) is lent beside its target while a `HitHost` hook listens.
-                    let (t, lend) = if crate::health::hit_host_listened() && fish_key != tk {
+                    let (mut t, lend) = if crate::health::hit_host_listened() && fish_key != tk {
                         let (t, fish) = mobs
                             .pair_mut(tk, fish_key)
                             .expect("the sting's target and fish are two mobs");
@@ -3085,8 +3362,7 @@ pub fn apply_brain_events_until_hurt(
                             || (landed && hit_level.defers_death_protection_effects()))
                     {
                         let mut position = 0;
-                        // The rest of this candidate list belongs to the same objects
-                        // even if the host removes one or inserts a new occupant of its id.
+                        // Keep remaining candidates bound to the same objects across host removal or id reuse.
                         events.retain_mut(|event| {
                             let pending = position >= i;
                             position += 1;
@@ -3101,14 +3377,14 @@ pub fn apply_brain_events_until_hurt(
                             {
                                 *target_key = mobs
                                     .key_of(*target)
-                                    .filter(|&key| mobs.row(key).is_some_and(|r| !r.mob.removed));
+                                    .filter(|&key| mobs.row(key).is_some_and(|r| !r.is_removed()));
                                 return target_key.is_some();
                             }
                             true
                         });
                         return Some(tail);
                     }
-                    let poison = tail.poison(Some((tk, &mut *t.mob, &mut *t.synced)));
+                    let poison = tail.poison(Some((tk, &mut t)));
                     let sound = mobs
                         .row(fish_key)
                         .and_then(|fish| tail.sound(fish_key, fish));
@@ -3715,25 +3991,20 @@ impl Mob {
         let mut mob = Self {
             attachment_lifetime: Default::default(),
             previous: Vec3::ZERO,
-            yaw,
             previous_yaw: yaw,
             body_yaw: yaw,
             previous_body_yaw: yaw,
             head_yaw: yaw,
             previous_head_yaw: yaw,
-            head_pitch: 0.0,
             previous_head_pitch: 0.0,
             ground: Default::default(),
             vertical_collision_below: false,
-            needs_sync: false,
-            sync_position: false,
             movement_emission: None,
             hurt_time: 0,
             invulnerable: 0,
             invulnerable_time: 0,
             death_time: 0,
             impulse_grace_time: 0,
-            age: 0,
             limb_position: 0.0,
             limb_speed: 0.0,
             previous_limb_speed: 0.0,
@@ -3742,26 +4013,22 @@ impl Mob {
             max_swell: 30,
             // Mob.ambientSoundTime starts at 0.
             ambient_timer: 0,
-            fall_distance: 0.0,
             stuck_multiplier: Vec3::ZERO,
             piston: Default::default(),
             persistent: false,
             random,
             ai: Box::default(),
             staged_parts: StagedMobParts::default(),
-            extra: Extra::default(),
+            extra: Box::new(Extra::default()),
             fluids: living::Fluids::default(),
             was_eye_in_water: false,
             first_tick: true,
-            no_physics: false,
             standing_on: None,
-            invulnerable_flag: false,
             attacker_aim: None,
             creative_attacker: false,
             projectile_motion: None,
             climbing: false,
             on_climbable: false,
-            fire_ticks: 0,
             mod_fire_immune: false,
             in_powder_snow: false,
             was_in_powder_snow: false,
@@ -3778,7 +4045,6 @@ impl Mob {
             death_canceled: false,
             last_direct: None,
             combat: combat::Tracker::default(),
-            removed: false,
             despawn: mod_api::Despawn::Default,
             effects_dirty: true,
             anim: anim::AnimState::default(),
@@ -3894,7 +4160,7 @@ impl Mob {
             kind: self.solid_kind(),
             bounds: self.bounds(base),
             alive: synced.alive(),
-            removed: base.is_removed(),
+            removed: base.is_removed() || synced.pending_removal().is_some(),
             baby: self.is_baby(),
             still: self.species() == Species::HappyGhast && happy_ghast::on_still_timeout(self),
             carrying: self.rider.is_some() || rides.first_passenger(id).is_some(),
@@ -3922,23 +4188,19 @@ impl Mob {
             ),
         )
     }
-    /// `CombatTracker.recordDamage`: a hit that took `damage` health, with
-    /// the fall it ends.
-    pub fn record_damage(&mut self, source: Damage, damage: f32) {
+    /// `CombatTracker.recordDamage`: records a hit that took `damage` health with the fall it ends.
+    pub fn record_damage(&mut self, base: &EntityBase, source: Damage, damage: f32) {
         let entry = combat::Entry {
             source,
             damage,
-            in_water: self.fluids.in_water,
-            fall_distance: self.fall_distance as f32,
+            in_water: base.flags.contains(BaseFlags::IN_WATER),
+            fall_distance: base.fall_distance as f32,
         };
-        self.combat.record(entry, self.age);
+        self.combat.record(entry, base.tick_count);
     }
-    /// `Entity.isInvulnerable` (#916): the permanent `Invulnerable` flag or
-    /// the temporary window `invulnerableTime > 0` — what damage refusal
-    /// (`isInvulnerableToBase`) and enemy targeting (`canBeSeenAsEnemy`)
-    /// both read.
-    pub fn is_invulnerable(&self) -> bool {
-        self.invulnerable_flag || self.invulnerable_time > 0
+    /// `Entity.isInvulnerable`: permanent `Invulnerable` flag or temporary `invulnerable_time > 0` window.
+    pub fn is_invulnerable(&self, base: &EntityBase) -> bool {
+        base.flags.contains(BaseFlags::INVULNERABLE) || self.invulnerable_time > 0
     }
     pub fn hostile(&self) -> bool {
         self.kind.category == "monster"
@@ -3971,8 +4233,8 @@ impl Mob {
         }
     }
     /// Pickable check for a mob row (non-removed and non-spectator player avatar).
-    pub fn is_pickable(&self) -> bool {
-        !self.removed && !(&*self.kind.id == "minecraft:player" && self.extra.spectator)
+    pub fn is_pickable(&self, base: &EntityBase) -> bool {
+        !base.is_removed() && !(&*self.kind.id == "minecraft:player" && self.extra.spectator)
     }
     /// The player hit this mob (melee): LivingEntity.hurt with knockback.
     pub fn hurt(
@@ -4278,7 +4540,7 @@ impl Mob {
         // LivingEntity.actuallyHurt asks the current predicate again, without
         // reporting a new attempt. Only the inner damage is skipped on refusal.
         let actually_hurt = !absorbed
-            && (forced_allow || !self.base_damage_immune(level, &source))
+            && (forced_allow || !self.base_damage_immune(base, level, &source))
             && (reflected || !self.enchantment_immune(level, &source));
         let mut reduced = ReducedHurt {
             amount,
@@ -4322,7 +4584,7 @@ impl Mob {
                     level.armor_effectiveness(
                         crate::health::mob_source(&source, attack),
                         &self.kind.id,
-                        (self.fall_distance, synced.fall_flying()),
+                        (base.fall_distance, synced.fall_flying()),
                         &mut self.random,
                         fraction,
                     )
@@ -4428,7 +4690,7 @@ impl Mob {
                             &self.kind.id,
                         );
                         ctx.clocks = clocks.as_ref();
-                        ctx.this_motion = Some((self.fall_distance, synced.fall_flying()));
+                        ctx.this_motion = Some((base.fall_distance, synced.fall_flying()));
                         let mut value = 0.0;
                         let equipment =
                             sunrise_core::equipment_slot::EquipmentSlot::ALL.map(|slot| {
@@ -4508,7 +4770,7 @@ impl Mob {
         // recorded (`CombatTracker.recordDamage`), with the fall it ends;
         // Wolf.actuallyHurt keeps a hit its armor takes out of it.
         if !absorbed && dealt != 0.0 {
-            self.record_damage(source, dealt);
+            self.record_damage(base, source, dealt);
         }
         container.record_health_damage(through);
         // LivingEntity.hurtArmor: `Horse` is the only mob that overrides it, and
@@ -4542,10 +4804,10 @@ impl Mob {
         // effects' `onMobHurt` only for a success.
         let success = blocked <= 0.0 || incoming > 0.0;
         if success {
-            self.last_damage = Some((source, i64::from(self.age)));
+            self.last_damage = Some((source, i64::from(base.tick_count)));
         }
         self.last_direct = None;
-        hurt_by::resolve(self, &source, level.damage_tags());
+        hurt_by::resolve(self, base, &source, level.damage_tags());
         level.accepted_mob_hit(self, base, synced.read(), &source);
         if knock && !blocked_hit && self.species() == Species::Villager {
             let attacker = level.attack().attacker;
@@ -4687,7 +4949,7 @@ impl Mob {
             } else if variant_sound.is_some() {
                 ""
             } else {
-                entity_sounds::voices(self, synced)[if dead { 2 } else { 1 }]
+                entity_sounds::voices(self, base, synced)[if dead { 2 } else { 1 }]
             };
             if !dead {
                 self.ambient_timer = self.ambient_interval(ridden).wrapping_neg();
@@ -4809,8 +5071,9 @@ impl Mob {
         // a lingering cloud's `indirect_magic` goes through it.
         let cloud = self.species() == Species::Enderman
             && direct == "minecraft:area_effect_cloud"
-            && !self.removed
-            && !self.is_invulnerable_to(&source, level.damage_tags());
+            && !base.is_removed()
+            && synced.pending_removal().is_none()
+            && !self.is_invulnerable_to(base, &source, level.damage_tags());
         let hurt = self.damage(base, synced, level, amount, source);
         if self.hurt_paused {
             level.paused_mob_hurt().direct_tail = Some((direct, cloud));
@@ -4903,7 +5166,7 @@ impl Mob {
         level: &mut DamageLevel<'_>,
         events: &mut Vec<MobEvent>,
     ) -> bool {
-        self.prepare_tick(synced);
+        self.prepare_tick(base, synced);
         let mut turn = MobTurn {
             mob: self,
             base,
@@ -4922,8 +5185,8 @@ impl Mob {
         level: &mut DamageLevel<'_>,
         events: &mut Vec<MobEvent>,
     ) -> ai::UntilStab {
-        self.prepare_tick(synced);
-        neutral_anger::before_tick(self, w.game_time);
+        self.prepare_tick(base, synced);
+        neutral_anger::before_tick(self, base, w.game_time);
         let turn = &mut MobTurn {
             mob: self,
             base,
@@ -4931,7 +5194,7 @@ impl Mob {
         };
         let progress = ai::tick_until_stab(turn, w, level, events);
         if matches!(progress, ai::UntilStab::Complete(_)) {
-            neutral_anger::after_tick(turn.mob, turn.synced.read(), w.game_time);
+            neutral_anger::after_tick(turn.mob, turn.base, turn.synced.read(), w.game_time);
         }
         progress
     }
@@ -4950,7 +5213,7 @@ impl Mob {
             synced,
         };
         let kept = ai::resume_hostless_after_stab(turn, w, level, events);
-        neutral_anger::after_tick(turn.mob, turn.synced.read(), w.game_time);
+        neutral_anger::after_tick(turn.mob, turn.base, turn.synced.read(), w.game_time);
         kept
     }
     /// A game-owned tick may pause before fox consumption to release its loans.
@@ -4963,7 +5226,7 @@ impl Mob {
         events: &mut Vec<MobEvent>,
         movement: &mut Option<ai::MobMovement>,
     ) -> ai::TickProgress {
-        self.prepare_tick(synced);
+        self.prepare_tick(base, synced);
         let turn = &mut MobTurn {
             mob: self,
             base,
@@ -4971,9 +5234,9 @@ impl Mob {
         };
         neutral_anger::tick_until_consumption(turn, w, level, events, movement)
     }
-    fn prepare_tick(&mut self, synced: &mut MobSyncedWork) {
+    fn prepare_tick(&mut self, base: &EntityBase, synced: &mut MobSyncedWork) {
         // LivingEntity.tick: CombatTracker.recheckStatus.
-        self.combat.recheck(synced.alive(), self.age);
+        self.combat.recheck(synced.alive(), base.tick_count);
         let (mut arrows, mut stingers) = (synced.arrows(), synced.stingers());
         if self.extra.stuck.tick(&mut arrows, &mut stingers) {
             synced.set_arrows(arrows);
@@ -5070,15 +5333,16 @@ impl Mob {
         self.refresh_dirty_attributes(synced, dirty);
         let changed = self.extra.effects.len() != before;
         if changed {
-            self.extra.effects_revision += 1;
-            let effects = &self.extra.effects;
-            self.extra
+            let extra = &mut *self.extra;
+            extra.effects_revision += 1;
+            let effects = &extra.effects;
+            extra
                 .effect_chains
                 .retain(|e| effects.iter().any(|x| x.id == e.id));
-            self.extra
+            extra
                 .hidden_effects
                 .retain(|e| effects.iter().any(|x| x.id == *e));
-            self.extra
+            extra
                 .ambient_effects
                 .retain(|e| effects.iter().any(|x| x.id == *e));
         }
@@ -5478,20 +5742,19 @@ impl Mob {
         }
         changed
     }
-    /// `BaseFireBlock::fireIgnite` for a mob: advances the fire delay, ignites
-    /// for 8s scaled by `burning_time`, and clears freeze when lit.
-    pub fn fire_ignite_contact(&mut self, synced: &mut MobSyncedWork) {
+    /// `BaseFireBlock::fireIgnite`: advances the fire delay, ignites scaled by `burning_time`, and clears freeze when lit.
+    pub fn fire_ignite_contact(&mut self, base: &mut EntityBase, synced: &mut MobSyncedWork) {
         if self.fire_immune() {
             return;
         }
         let multiplier = self.burning_time();
-        self.fire_ticks = crate::motion::environment::ignite_contact(
-            self.fire_ticks,
+        base.fire_ticks = crate::motion::environment::ignite_contact(
+            base.fire_ticks,
             false,
             &mut self.random,
             multiplier,
         );
-        if self.fire_ticks >= 0 {
+        if base.fire_ticks >= 0 {
             synced.set_ticks_frozen(0);
         }
     }
@@ -5693,9 +5956,9 @@ impl Mob {
         in_water: bool,
     ) {
         let (p, v) = (self.previous, base.velocity);
-        let on_ground_alive = self.ground.on_ground && synced.alive();
+        let on_ground_alive = base.flags.contains(BaseFlags::ON_GROUND) && synced.alive();
         let (fall_flying, crouching) = (synced.fall_flying(), synced.crouching());
-        let e = &mut self.extra;
+        let e = &mut *self.extra;
         e.fall_fly_ticks = if fall_flying { e.fall_fly_ticks + 1 } else { 0 };
         // LivingEntity.isVisuallySwimming: the swimming pose, or the gliding
         // pose after the glide ended.
@@ -5760,13 +6023,16 @@ pub mod server_effects {
 
     /// `Camel.onSyncedDataUpdated(DASH)`: a dash after the first tick starts the cooldown.
     pub fn camel_sync_dash_cooldown(
-        _edit: &mut ServerEdit<'_>,
+        edit: &mut ServerEdit<'_>,
         mobs: &mut Mobs,
         at: ServerOccupant,
     ) {
-        if let Some(mob) = row(mobs, at) {
+        if let Some(key) = at.entity_key()
+            && let Some(base) = edit.base(key)
+            && let Some(mob) = mobs.get_mut(key)
+        {
             let dashing = mob.extra.flag2;
-            camel::set_dashing(mob, dashing);
+            camel::set_dashing(mob, base, dashing);
         }
     }
 
@@ -5786,9 +6052,12 @@ pub mod server_effects {
     }
 
     /// `Frog.onSyncedDataUpdated(DATA_POSE)`: the animation states of the pose it took.
-    pub fn frog_pose_animations(_edit: &mut ServerEdit<'_>, mobs: &mut Mobs, at: ServerOccupant) {
-        if let Some(mob) = row(mobs, at) {
-            frog::pose_changed(mob);
+    pub fn frog_pose_animations(edit: &mut ServerEdit<'_>, mobs: &mut Mobs, at: ServerOccupant) {
+        if let Some(key) = at.entity_key()
+            && let Some(base) = edit.base(key)
+            && let Some(mob) = mobs.get_mut(key)
+        {
+            frog::pose_changed(mob, base);
         }
     }
 
@@ -5798,8 +6067,12 @@ pub mod server_effects {
         mobs: &mut Mobs,
         at: ServerOccupant,
     ) {
-        if let Some(mob) = row(mobs, at) {
-            sniffer::animate(mob);
+        if let Some(key) = at.entity_key()
+            && let Some(mob) = mobs.get_mut(key)
+        {
+            if let Some(base) = edit.base(key) {
+                sniffer::animate(mob, base);
+            }
             refresh_bounds(edit, mob, at);
         }
     }
@@ -5843,7 +6116,12 @@ pub mod server_effects {
     pub fn cube_mob_sync_size(edit: &mut ServerEdit<'_>, mobs: &mut Mobs, at: ServerOccupant) {
         if let Some(mob) = row(mobs, at) {
             refresh_bounds(edit, mob, at);
-            mob.yaw = mob.head_yaw;
+            if let Some(key) = at.entity_key()
+                && let Some((mut actor, _)) = edit.turn_view(key)
+            {
+                let pitch = actor.base().pitch;
+                actor.set_rotation(mob.head_yaw, pitch);
+            }
             mob.body_yaw = mob.head_yaw;
         }
     }
@@ -5856,11 +6134,16 @@ pub mod server_effects {
     }
 
     /// `Warden.onSyncedDataUpdated(DATA_POSE)`: the pose's keyframes start.
-    pub fn warden_pose_animations(_edit: &mut ServerEdit<'_>, mobs: &mut Mobs, at: ServerOccupant) {
-        let Some(mob) = row(mobs, at) else {
+    pub fn warden_pose_animations(edit: &mut ServerEdit<'_>, mobs: &mut Mobs, at: ServerOccupant) {
+        let Some(key) = at.entity_key() else {
             return;
         };
-        let age = mob.age as f32;
+        let Some(age) = edit.base(key).map(|base| base.tick_count as f32) else {
+            return;
+        };
+        let Some(mob) = mobs.get_mut(key) else {
+            return;
+        };
         let state = match warden::pose(mob) {
             warden::Pose::Emerging => warden::EMERGE,
             warden::Pose::Digging => warden::DIGGING,
@@ -5920,9 +6203,15 @@ impl TestMob {
         let id = mod_api::EntityId::new(id).expect("a test mob's id is not zero");
         let max_air = crate::store::base::DEFAULT_MAX_AIR;
         let mut base = EntityBase::new(id, mob.kind.type_key, [0; 4], position, max_air);
-        base.yaw = mob.yaw;
+        base.yaw = mob.previous_yaw;
         let synced = MobSyncedWork::for_mob(&mob, None);
         Self { mob, base, synced }
+    }
+    pub(crate) fn is_on_fire(&self) -> bool {
+        self.mob.is_on_fire(&self.base)
+    }
+    pub(crate) fn is_removed(&self) -> bool {
+        self.read().is_removed()
     }
     pub(crate) fn turn(&mut self) -> MobTurn<'_> {
         MobTurn {
@@ -6337,8 +6626,9 @@ pub mod sensor_scan_tests {
             let a: Vec<bool> = queries
                 .iter()
                 .map(|&q| {
-                    mobs.iter()
-                        .any(|m| m.synced.alive() && !m.removed && m.bounds().intersects(q))
+                    mobs.iter().any(|m| {
+                        m.synced.alive() && !m.read().is_removed() && m.bounds().intersects(q)
+                    })
                 })
                 .collect();
             let before = t.elapsed().as_secs_f64() * 1e3;
@@ -6458,50 +6748,69 @@ mod push_tests {
 
     #[test]
     fn pushes_land_as_with_the_list() {
-        for n in [1u32, 3, 8, 20, 60] {
-            let mut new_mobs = mobs(n);
-            let mut old_v = vec![Vec3::ZERO; n as usize];
-            let mut pending = PendingPushes::default();
-            let mut old_pending = Vec::new();
-            for tick in 0..4 {
-                let new_events = {
-                    let pending = std::cell::RefCell::new(&mut pending);
-                    let mobs = std::cell::RefCell::new(&mut new_mobs);
-                    crowd_tick(
-                        n,
-                        tick,
-                        |e, from| take_mob_pushes(e, from, &mut pending.borrow_mut()),
-                        |i| {
-                            let mut mobs = mobs.borrow_mut();
-                            let TestMob { mob, base, .. } = &mut mobs[i as usize - 1];
-                            apply_mob_pushes(mob, base, &mut pending.borrow_mut())
-                        },
-                    )
-                };
-                let old_events = {
-                    let pending = std::cell::RefCell::new(&mut old_pending);
-                    let v = std::cell::RefCell::new(&mut old_v);
-                    crowd_tick(
-                        n,
-                        tick,
-                        |e, from| take_old(e, from, &mut pending.borrow_mut()),
-                        |i| {
-                            apply_old(
-                                &mut v.borrow_mut()[i as usize - 1],
-                                i,
-                                &mut pending.borrow_mut(),
-                            )
-                        },
-                    )
-                };
-                assert_eq!(format!("{new_events:?}"), format!("{old_events:?}"));
-                for i in 0..n as usize {
-                    let (a, b) = (new_mobs[i].base.velocity, old_v[i]);
-                    assert_eq!(
-                        (a.x.to_bits(), a.y.to_bits(), a.z.to_bits()),
-                        (b.x.to_bits(), b.y.to_bits(), b.z.to_bits()),
-                        "{n} mobs, tick {tick}, mob {i}"
-                    );
+        for resolved in [false, true] {
+            for n in [1u32, 3, 8, 20, 60] {
+                let mut new_mobs = mobs(n);
+                let mut old_v = vec![Vec3::ZERO; n as usize];
+                let mut pending = PendingPushes::default();
+                let mut old_pending = Vec::new();
+                for tick in 0..4 {
+                    let new_events = {
+                        let pending = std::cell::RefCell::new(&mut pending);
+                        let mobs = std::cell::RefCell::new(&mut new_mobs);
+                        crowd_tick(
+                            n,
+                            tick,
+                            |e, from| {
+                                if resolved {
+                                    take_mob_pushes_resolved(
+                                        e,
+                                        from,
+                                        &mut pending.borrow_mut(),
+                                        |id| Some(EntityKey::from_parts(id, 1)),
+                                    );
+                                } else {
+                                    take_mob_pushes(e, from, &mut pending.borrow_mut());
+                                }
+                            },
+                            |i| {
+                                let mut mobs = mobs.borrow_mut();
+                                let TestMob { base, .. } = &mut mobs[i as usize - 1];
+                                let _ = apply_mob_pushes(
+                                    &mut pending.borrow_mut(),
+                                    i,
+                                    EntityKey::from_parts(i, 1),
+                                    base,
+                                    false,
+                                );
+                            },
+                        )
+                    };
+                    let old_events = {
+                        let pending = std::cell::RefCell::new(&mut old_pending);
+                        let v = std::cell::RefCell::new(&mut old_v);
+                        crowd_tick(
+                            n,
+                            tick,
+                            |e, from| take_old(e, from, &mut pending.borrow_mut()),
+                            |i| {
+                                apply_old(
+                                    &mut v.borrow_mut()[i as usize - 1],
+                                    i,
+                                    &mut pending.borrow_mut(),
+                                )
+                            },
+                        )
+                    };
+                    assert_eq!(format!("{new_events:?}"), format!("{old_events:?}"));
+                    for i in 0..n as usize {
+                        let (a, b) = (new_mobs[i].base.velocity, old_v[i]);
+                        assert_eq!(
+                            (a.x.to_bits(), a.y.to_bits(), a.z.to_bits()),
+                            (b.x.to_bits(), b.y.to_bits(), b.z.to_bits()),
+                            "resolved={resolved}, {n} mobs, tick {tick}, mob {i}"
+                        );
+                    }
                 }
             }
         }
@@ -6539,11 +6848,21 @@ mod push_tests {
                 crowd_tick(
                     n,
                     0,
-                    |e, from| take_mob_pushes(e, from, &mut pending.borrow_mut()),
+                    |e, from| {
+                        take_mob_pushes_resolved(e, from, &mut pending.borrow_mut(), |id| {
+                            Some(EntityKey::from_parts(id, 1))
+                        })
+                    },
                     |i| {
                         let mut ms = ms.borrow_mut();
-                        let TestMob { mob, base, .. } = &mut ms[i as usize - 1];
-                        apply_mob_pushes(mob, base, &mut pending.borrow_mut())
+                        let TestMob { base, .. } = &mut ms[i as usize - 1];
+                        let _ = apply_mob_pushes(
+                            &mut pending.borrow_mut(),
+                            i,
+                            EntityKey::from_parts(i, 1),
+                            base,
+                            false,
+                        );
                     },
                 );
             }
@@ -6635,7 +6954,7 @@ mod fire_resistance_damage_tests {
             assert_eq!(resistant.synced.health(), 9.2);
 
             let mut invulnerable = pig();
-            invulnerable.invulnerable_flag = true;
+            invulnerable.turn().set_invulnerable(true);
             assert!(!invulnerable.damage(level, 1.0, Damage::of(kind)));
             assert_eq!(invulnerable.synced.health(), 10.0);
         }
@@ -7794,7 +8113,7 @@ mod effect_refusal_tests {
         assert_eq!(cow.synced.health(), 9.0);
         // A parent's existing rejection never reaches the subclass aftermath.
         let mut protected = mob(&types, id);
-        protected.invulnerable_flag = true;
+        protected.turn().set_invulnerable(true);
         assert!(!protected.damage(level, 1.0, by_cow));
         assert_eq!(protected.synced.health(), 10.0);
         if protected.species() == Species::GlowSquid {
@@ -8392,7 +8711,7 @@ mod hidden_speed_mob_tick_tests {
                     [("minecraft:speed", 160, 0)],
                     "actual Mob tick must promote its counted-down fallback"
                 );
-                assert_eq!(m.age, 40);
+                assert_eq!(m.base.tick_count, 40);
                 assert!(m.tick(w, &mut test_level.level(), &mut events));
                 assert_eq!(
                     m.extra
@@ -8601,33 +8920,85 @@ mod hidden_speed_mob_tick_tests {
 
 mod projectile_damage;
 
-pub fn apply_mob_pushes(m: &mut Mob, base: &mut EntityBase, pending: &mut PendingPushes) {
-    let id = base.id.get();
-    let own = base.key();
-    // Entity.push(x, y, z) sets needsSync.
-    let mut add = |(key, v): PushImpulse| {
-        if key.is_none_or(|key| key == own && !m.removed) {
-            base.velocity = Vec3::new(
-                base.velocity.x + v.x,
-                base.velocity.y + v.y,
-                base.velocity.z + v.z,
-            );
-            m.needs_sync = true;
-        }
-    };
-    if !pending.list.is_empty() {
-        pending.list.retain(|(pushed, v)| {
-            if *pushed != id {
-                return true;
-            }
-            add(*v);
-            false
-        });
+pub fn apply_mob_pushes(
+    pushes: &mut PendingPushes,
+    id: u32,
+    own: EntityKey,
+    base: &mut EntityBase,
+    removed: bool,
+) -> bool {
+    if removed || pushes.is_empty() {
+        return false;
     }
-    if !pending.by_mob.is_empty()
-        && let Some(pushes) = pending.by_mob.remove(&id)
-    {
-        pushes.into_iter().for_each(add);
+    let add = |base: &mut EntityBase, v: Vec3| {
+        base.velocity = Vec3::new(
+            base.velocity.x + v.x,
+            base.velocity.y + v.y,
+            base.velocity.z + v.z,
+        );
+    };
+    let matches =
+        |entry: &PendingPush| entry.key == Some(own) || (entry.key.is_none() && entry.id == id);
+    let col = if pushes.by_key.is_empty() {
+        None
+    } else {
+        pushes.by_key.remove(own)
+    };
+    match col {
+        None => {
+            let mut applied = false;
+            pushes.list.retain(|entry| {
+                if !matches(entry) {
+                    return true;
+                }
+                add(base, entry.delta);
+                applied = true;
+                false
+            });
+            applied
+        }
+        Some(col) if pushes.list.is_empty() => {
+            for &(_, v) in &col {
+                add(base, v);
+            }
+            !col.is_empty()
+        }
+        Some(col) => {
+            let mut from_list = Vec::new();
+            pushes.list.retain(|entry| {
+                if !matches(entry) {
+                    return true;
+                }
+                from_list.push((entry.ordinal, entry.delta));
+                false
+            });
+            if from_list.is_empty() {
+                for &(_, v) in &col {
+                    add(base, v);
+                }
+                return !col.is_empty();
+            }
+            let (mut li, mut ci) = (0, 0);
+            while li < from_list.len() && ci < col.len() {
+                let delta = if from_list[li].0 <= col[ci].0 {
+                    let v = from_list[li].1;
+                    li += 1;
+                    v
+                } else {
+                    let v = col[ci].1;
+                    ci += 1;
+                    v
+                };
+                add(base, delta);
+            }
+            for &(_, v) in &from_list[li..] {
+                add(base, v);
+            }
+            for &(_, v) in &col[ci..] {
+                add(base, v);
+            }
+            true
+        }
     }
 }
 #[cfg(test)]
@@ -9406,7 +9777,7 @@ mod seen_into_tests {
 }
 #[cfg(test)]
 mod mob_event_size_tests {
-    use super::MobEvent;
+    use super::{Extra, Mob, MobEvent};
 
     #[test]
     fn a_mob_event_does_not_embed_a_projectile_by_value() {
@@ -9417,6 +9788,15 @@ mod mob_event_size_tests {
         assert!(
             event < projectile,
             "MobEvent {event} B, Projectile {projectile} B"
+        );
+    }
+
+    #[test]
+    fn mob_hot_row_is_compact_after_extra_split() {
+        let (mob, extra) = (std::mem::size_of::<Mob>(), std::mem::size_of::<Extra>());
+        assert!(
+            mob < extra,
+            "Mob {mob} B must stay smaller than Extra {extra} B"
         );
     }
 }

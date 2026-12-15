@@ -69,8 +69,12 @@ fn a_piglin_converting_as_its_admiring_ends_drops_its_stash_and_is_replaced_befo
                 game.tick_server(lp, false).unwrap();
 
                 assert!(
-                    !lp.common.lv.bodies.mobs.iter().any(|(key, m)| {
-                        lp.common.lv.store.base(key).is_some_and(|b| b.id == id) && !m.removed
+                    !lp.common.lv.bodies.mobs.iter().any(|(key, _)| {
+                        lp.common
+                            .lv
+                            .store
+                            .base(key)
+                            .is_some_and(|b| b.id == id && !b.is_removed())
                     }),
                     "the piglin converted"
                 );

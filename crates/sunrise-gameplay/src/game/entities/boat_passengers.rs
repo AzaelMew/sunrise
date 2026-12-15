@@ -621,9 +621,8 @@ impl crate::game::ServerGame<'_> {
         }
         if moves {
             self.change_velocity(lp, mob, |vel| vel.add_vector(v));
-            if let Some(m) = lp.common.lv.bodies.mobs.get_mut(mob) {
-                m.needs_sync = true;
-            }
+            self.edit_server(lp)
+                .request_sync(mob, sunrise_sim::store::entity_store::SyncBits::NEEDS);
         }
     }
 
@@ -671,11 +670,12 @@ impl crate::game::ServerGame<'_> {
         if let Target::Cart(_) = target
             && self.keeps_broken_cart_row(id)
         {
-            let persist = &mut lp.common.lv.persist;
-            if !persist.removals.contains(&target) {
-                persist.removals.push(target);
-            }
-            persist.notified_vehicle_removals.insert(id);
+            let key = vehicle_key(lp, id);
+            lp.common.lv.persist.push_removal(target, key);
+            sunrise_gameplay_common::game::resident_memory::mark_vehicle_notified(
+                &mut self.edit_server(lp),
+                id,
+            );
             return;
         }
         let Some(key) = vehicle_key(lp, id) else {
@@ -745,7 +745,7 @@ impl crate::game::ServerGame<'_> {
             let Some((m, rbase, _)) = live_mob(lp, rider) else {
                 continue;
             };
-            let (wire, width, yaw) = (rbase.id.get(), f64::from(m.width()), m.yaw);
+            let (wire, width, yaw) = (rbase.id.get(), f64::from(m.width()), rbase.yaw);
             let at = self.boat_dismount_target(lp, key, width, yaw);
             let Some(actor) = self.mint_wire_actor(lp, wire) else {
                 continue;

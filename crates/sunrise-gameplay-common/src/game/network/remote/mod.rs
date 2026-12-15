@@ -124,12 +124,12 @@ pub fn menu_title(tag: &Tag) -> sunrise_game_data::text::Text {
 }
 
 /// Applies `Entity::setRot` to a mob with continuous yaw, clamped pitch, and non-finite axes discarded.
-pub fn set_mob_rotation(m: &mut Mob, yaw: f32, pitch: f32) {
+pub fn set_mob_rotation(base: &mut sunrise_sim::store::base::EntityBase, yaw: f32, pitch: f32) {
     if yaw.is_finite() {
-        m.yaw += wrap_degrees(yaw - m.yaw);
+        base.yaw += wrap_degrees(yaw - base.yaw);
     }
     if pitch.is_finite() {
-        m.head_pitch = (pitch % 360.0).clamp(-90.0, 90.0);
+        base.pitch = (pitch % 360.0).clamp(-90.0, 90.0);
     }
 }
 
@@ -326,7 +326,7 @@ pub fn remote_player_head_turn(m: &mut Mob, base: &sunrise_sim::store::base::Ent
     let mut target = m.body_yaw;
     if (dx * dx + dz * dz) as f32 > 0.002_500_000_2 {
         let walk = sunrise_core::mth::atan2(dz, dx) as f32 * sunrise_core::mth::RAD_TO_DEG - 90.0;
-        let facing = (wrap_degrees(m.yaw) - walk).abs();
+        let facing = (wrap_degrees(base.yaw) - walk).abs();
         target = if 95.0 < facing && facing < 265.0 {
             walk - 180.0
         } else {
@@ -334,10 +334,10 @@ pub fn remote_player_head_turn(m: &mut Mob, base: &sunrise_sim::store::base::Ent
         };
     }
     if m.anim.attack_anim > 0.0 {
-        target = m.yaw;
+        target = base.yaw;
     }
     m.body_yaw += wrap_degrees(target - m.body_yaw) * 0.3;
-    let head = wrap_degrees(m.yaw - m.body_yaw);
+    let head = wrap_degrees(base.yaw - m.body_yaw);
     if head.abs() > 50.0 {
         m.body_yaw += head - head.signum() * 50.0;
     }

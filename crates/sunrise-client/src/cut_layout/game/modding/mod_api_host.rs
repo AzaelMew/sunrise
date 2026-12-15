@@ -5,6 +5,7 @@ mod attachment_membership_tests {
     use mod_api::EntityId;
     use sunrise_core::geometry::{Aabb, Vec3};
     use sunrise_gameplay_common::game::mod_api_host::AttachmentAccess;
+    use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
     use sunrise_gameplay_common::game::{fishing_common::Hook, resident_state::LevelBodies};
     use sunrise_sim::{
         mobs::Mob,
@@ -184,7 +185,7 @@ mod attachment_membership_tests {
                     )
                     .is_ok()
                 );
-                lp.common.lv.persist.removals.push(Target::Hook(900));
+                lp.common.lv.persist.push_removal(Target::Hook(900), None);
                 assert_membership(game, lp, 900);
             });
         });
@@ -285,7 +286,10 @@ mod attachment_membership_tests {
                         );
                     },
                 );
-                lp.common.lv.persist.removals.push(Target::Painting(420));
+                lp.common
+                    .lv
+                    .persist
+                    .push_removal(Target::Painting(420), None);
                 assert_eq!(
                     game.attachment_entity_exists(lp, 420),
                     walked_membership(game, lp, 420)
@@ -326,22 +330,24 @@ mod attachment_membership_tests {
                         walked_membership(game, lp, id)
                     );
                 }
-                lp.common.lv.persist.removals.push(Target::Dragon(500));
+                lp.common.lv.persist.push_removal(Target::Dragon(500), None);
                 for id in 500..=508 {
                     assert_eq!(
                         game.attachment_entity_exists(lp, id),
                         walked_membership(game, lp, id)
                     );
                 }
-                lp.common.lv.persist.removals.push(Target::Mob(410));
+                lp.common.lv.persist.push_removal(Target::Mob(410), None);
                 check(game, lp);
                 lp.common
                     .lv
                     .persist
-                    .destroying_vehicles
-                    .insert(Target::Mob(410));
+                    .destroying_vehicle_stack
+                    .push(Target::Mob(410));
                 check(game, lp);
-                lp.common.lv.bodies.mobs.get_mut(mob_key).unwrap().removed = true;
+                let mob_id = lp.common.lv.store.base(mob_key).unwrap().id.get();
+                let mob_ref = game.entity(lp, mob_id).unwrap();
+                assert!(game.entity_remove(lp, mob_ref, mod_api::RemovalReason::Discarded));
                 check(game, lp);
                 game.set_root_dim(lp, sunrise_gameplay_common::game::Dim::Nether)
                     .unwrap();

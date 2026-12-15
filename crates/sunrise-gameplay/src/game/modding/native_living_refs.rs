@@ -164,7 +164,8 @@ impl ServerGame<'_> {
                 };
                 let knocked = {
                     let plan = self.prepare_knockback_credit(lp, id.get() as i32, None, &NO_ATTACK);
-                    let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
+                    self.journal_living(lp, key);
+                    let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
                     crate::game::server_side::entity_server::damage_level_of!(lp;
                         self,
                         &NO_ATTACK,
@@ -192,22 +193,22 @@ impl ServerGame<'_> {
             }
             Target::Stand(id) => self.knock_back_armor_stand(lp, id, knock, SOURCE, &NO_ATTACK),
             Target::Dragon(dragon_id) => {
+                let Some(key) = entity_key_of(&lp.common.lv.store, dragon_id) else {
+                    return false;
+                };
                 let resistance = self.dragon_knockback_resistance(lp);
                 let plan = self.prepare_knockback_credit(lp, id.get() as i32, None, &NO_ATTACK);
-                let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
+                self.journal_living(lp, key);
+                let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
                 crate::game::server_side::entity_server::damage_level_of!(lp;
                     self,
                     &NO_ATTACK,
                     &mut credit,
                     None => level
                 );
-                let key = entity_key_of(&lp.common.lv.store, dragon_id);
-                key.and_then(|key| lp.common.lv.bodies.dragons.get_mut(key))
-                    .is_some_and(|d| {
-                        crate::game::server_side::dragon::knockback(
-                            d, level, knock, SOURCE, resistance,
-                        )
-                    })
+                lp.common.lv.bodies.dragons.get_mut(key).is_some_and(|d| {
+                    crate::game::server_side::dragon::knockback(d, level, knock, SOURCE, resistance)
+                })
             }
             _ => false,
         }
@@ -229,6 +230,11 @@ impl ServerGame<'_> {
             .living_last_attacker(lp, living)
             .map(|attacker| self.last_attacker_attack(lp, attacker.id().get()));
         let attack = remembered.as_ref().unwrap_or(&NO_ATTACK);
+        let key = entity_key_of(&lp.common.lv.store, id.get());
+        if let Some(key) = key {
+            self.journal_living(lp, key);
+        }
+        let key = key.unwrap_or_else(|| sunrise_sim::store::key::EntityKey::from_parts(0, 0));
         let hub = &self.server.lan.as_ref()?.hub;
         let player = match target {
             Target::Player => {
@@ -246,11 +252,12 @@ impl ServerGame<'_> {
         };
         let mut random = player.random.clone();
         let plan = self.prepare_knockback_credit(lp, id.get() as i32, None, attack);
+        let level_dim = lp.common.lv.dim();
         let dimension = self
             .resident_target_dimension(lp, target)
-            .unwrap_or(lp.common.lv.dim());
-        let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
-        let world = if dimension == lp.common.lv.dim() {
+            .unwrap_or(level_dim);
+        let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
+        let world = if dimension == level_dim {
             &mut lp.common.lv.world
         } else {
             &mut self.server.levels.0.home_mut(dimension)?.common.world
@@ -335,7 +342,8 @@ impl ServerGame<'_> {
             )
             .unwrap_or(0.0);
         let plan = self.prepare_knockback_credit(lp, id as i32, None, attack);
-        let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
+        self.journal_living(lp, key);
+        let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
         crate::game::server_side::entity_server::damage_level_of!(lp;
             self,
             attack,
@@ -753,7 +761,6 @@ impl ServerGame<'_> {
                     let revived =
                         t.mob.death_canceled && t.synced.health() <= 0.0 && health.min(max) > 0.0;
                     t.synced.set_health(health.clamp(0.0, max));
-                    t.mob.needs_sync = true;
                     if revived {
                         t.mob.death_canceled = false;
                         t.mob.death_time = 0;
@@ -763,8 +770,10 @@ impl ServerGame<'_> {
                 let Some(revived) = revived else {
                     return false;
                 };
+                self.edit_server(lp)
+                    .request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
                 if revived {
-                    self.server.died.remove(&id);
+                    self.clear_living_died(lp, id);
                 }
                 true
             }
@@ -814,8 +823,9 @@ impl ServerGame<'_> {
                     &|| crate::game::entity_server::hit_reads_of!(lp; self),
                     amount,
                 );
-                m.needs_sync = true;
                 self.write_back_mob(lp, key, Some(&synced));
+                self.edit_server(lp)
+                    .request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
                 true
             }
             _ => false,
@@ -839,7 +849,7 @@ impl ServerGame<'_> {
                 .and_then(|host| self.server.players.by_conn(host, conn))
                 .and_then(|p| p.server.combat.0.record())
                 .and_then(|combat| combat.player_credit(self.level_data.game_time)),
-            Target::Mob(id) => self.server.last_hurt_by_player.get(&id).copied(),
+            Target::Mob(id) => self.living_credit(lp, id),
             _ => None,
         };
         if let Some(credit) = credit {
@@ -882,8 +892,8 @@ impl ServerGame<'_> {
                 .kill_credit(self.level_data.game_time)
                 .and_then(|id| self.credited_entity(lp, id)),
             Target::Mob(id) => {
-                let m = live_mob(lp, id)?;
-                let who = m.recent_hurt_by()?;
+                let read = live_mob_read(lp, id)?;
+                let who = read.mob.recent_hurt_by(read.base)?;
                 let attacker = match who {
                     Who::Mob(attacker) => {
                         return self.credited_entity(lp, attacker);
@@ -897,10 +907,7 @@ impl ServerGame<'_> {
                     // is out of reach (the same None the other players'
                     // handles read while the hub is out).
                     Who::Player => {
-                        let conn = self.resolve_player_credit(
-                            lp,
-                            *self.server.last_hurt_by_player.get(&id)?,
-                        )?;
+                        let conn = self.resolve_player_credit(lp, self.living_credit(lp, id)?)?;
                         match conn {
                             None if self.server.players.actor_conn().is_some() => None,
                             None => Some(lp.common.pl.player.as_ref()?.entity_id as u32),
@@ -1560,7 +1567,7 @@ impl ServerGame<'_> {
     ) -> Option<u32> {
         let key = mob_key(lp, id)?;
         let (m, base) = mob_row(lp, id)?;
-        let (yaw, pitch, position, eye_y) = (m.yaw, m.head_pitch, base.position(), m.eye_y(base));
+        let (yaw, pitch, position, eye_y) = (base.yaw, base.pitch, base.position(), m.eye_y(base));
         let m = lp.common.lv.bodies.mobs.get_mut(key)?;
         let v = sunrise_sim::entities::drop_motion(&mut m.random, yaw, pitch, randomly);
         let at = [position.x, eye_y - f64::from(0.3f32), position.z];
@@ -1705,11 +1712,10 @@ pub mod tests {
                     );
                     fixture_resident_column(&mut lp.common.lv.world, (0, 0));
                     let pig = summon_mob(game, lp, "minecraft:pig", "{NoAI:1b}");
+                    let pig_key = mob_key(lp, pig).unwrap();
                     let living = game.living(lp, game.entity(lp, pig).unwrap()).unwrap();
                     // `with_guests_at` puts the guest with UUID 12 in the first row.
-                    game.server
-                        .last_hurt_by_player
-                        .insert(pig, PlayerCredit(12));
+                    game.set_living_credit(lp, pig_key, Some(PlayerCredit(12)));
                     assert_eq!(
                         living
                             .kill_credit(&game.at_ref(lp))

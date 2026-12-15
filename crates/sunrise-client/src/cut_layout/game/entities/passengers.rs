@@ -91,11 +91,6 @@ fn admit_cart(game: &mut Game<'_>, lp: &mut Turn, id: u32, cart: Minecart, at: V
     game.admit_new_cart(lp, base, ColdBase::new(), cart)
 }
 
-fn mob_body(lp: &Turn, id: u32) -> &Mob {
-    let key = entity_key(lp, id).unwrap();
-    lp.common.lv.bodies.mobs.get(key).unwrap()
-}
-
 fn mob_body_mut(lp: &mut Turn, id: u32) -> &mut Mob {
     let key = entity_key(lp, id).unwrap();
     lp.common.lv.bodies.mobs.get_mut(key).unwrap()
@@ -678,9 +673,10 @@ pub(crate) mod nested_vehicle_discard_tests {
                 let kind = game.res.mob_types().get(rider_kind).unwrap().clone();
                 let rider = Mob::new(kind, 0.0);
                 admit_mob(game, lp, 72, rider, Vec3::new(2.0, 190.0, 3.0));
-                let mut child = Mob::new(pig, 0.0);
-                child.age = 19;
-                admit_mob(game, lp, 73, child, Vec3::ZERO);
+                let child = Mob::new(pig, 0.0);
+                let mut child_base = mob_base(game, 73, &child, Vec3::ZERO);
+                child_base.tick_count = 19;
+                game.admit_new_mob(lp, child_base, ColdBase::new(), child);
                 seat(game, lp, 72, 71);
                 seat(game, lp, 73, 72);
                 move_to(game, lp, 72, Vec3::new(2.0, 190.0, 3.0));
@@ -1594,9 +1590,9 @@ pub(crate) mod nested_vehicle_discard_tests {
                             assert!(game.entity(lp, 71).is_none());
                             assert_eq!(game.side_entity_vehicle(lp, 72), None);
                             assert_eq!(mob_position(lp, 72), Vec3::new(2.0, 190.0, 3.0));
-                            let child = mob_body(lp, 73);
+                            let child_key = entity_key(lp, 73).unwrap();
                             assert_eq!(game.side_entity_vehicle(lp, 73), Some(72));
-                            assert_eq!(child.age, 19);
+                            assert_eq!(lp.common.lv.store.base(child_key).unwrap().tick_count, 19);
                             assert_eq!(mob_position(lp, 73), Vec3::ZERO);
                             assert!(game.entity(lp, 73).is_some());
                             assert!(lp.common.lv.persist.mount_notifications.is_empty());
@@ -1829,12 +1825,13 @@ pub(crate) mod content_seat_tests {
             Arc::make_mut(&mut kind).passenger_attachments =
                 vec![[1.0, 2.0, 3.0], [-1.0, 4.0, 5.0]];
             let vehicle = sunrise_sim::mobs::Mob::new(kind, 0.0);
+            let vehicle_base = mob_base(game, 71, &vehicle, Vec3::ZERO);
             assert_eq!(
-                riders::passenger_attachment_at(&vehicle, 0),
+                riders::passenger_attachment_at(&vehicle, &vehicle_base, 0),
                 [1.0, 2.0, 3.0]
             );
             assert_eq!(
-                riders::passenger_attachment_at(&vehicle, 1),
+                riders::passenger_attachment_at(&vehicle, &vehicle_base, 1),
                 [-1.0, 4.0, 5.0]
             );
         });

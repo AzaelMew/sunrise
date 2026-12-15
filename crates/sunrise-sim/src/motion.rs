@@ -10,7 +10,7 @@ mod player_init;
 mod pose_update;
 use crate::{
     Result, assets::Assets, collisions::SceneCollisions, living_attributes::attribute_error,
-    mobs::LivingLend, world::World,
+    mobs::LivingLend, store::entity_store::SyncBits, world::World,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -565,8 +565,7 @@ pub struct PlayerMotion {
     /// amethyst chime grows with steps taken close together.
     pub crystal_sound_intensity: f32,
     pub last_crystal_sound_play_tick: i32,
-    pub needs_sync: bool,
-    pub sync_position: bool,
+    pub sync: SyncBits,
     /// Moved by an ender pearl (`ServerPlayer.teleport`): a server sends the
     /// position packet even when the player lands where they stood. The
     /// server takes it at the end of a guest's turn.
@@ -641,6 +640,28 @@ impl PlayerMotion {
                 .push(MotionEvent::FallDistanceReset(self.position));
         }
         self.fall_distance = 0.0;
+    }
+
+    pub fn sync_bits(&self) -> SyncBits {
+        self.sync | self.health.sync
+    }
+
+    pub fn request_sync(&mut self, bits: SyncBits) {
+        self.sync
+            .insert(bits & (SyncBits::NEEDS | SyncBits::POSITION));
+        self.health.request_sync(bits & SyncBits::VELOCITY);
+    }
+
+    pub fn ack_sync(&mut self, consumed: SyncBits) {
+        self.sync.remove(consumed);
+        self.health.ack_sync(consumed);
+    }
+
+    pub fn take_sync(&mut self) -> SyncBits {
+        let bits = self.sync | self.health.sync;
+        self.sync = SyncBits::EMPTY;
+        self.health.sync = SyncBits::EMPTY;
+        bits
     }
 
     /// `Entity.setDeltaMovement`: keep only finite values.
@@ -1426,7 +1447,7 @@ impl RestitutionWorld for MotionWorld<'_, '_, '_> {
     }
     #[inline]
     fn mark_position_for_sync(&mut self) {
-        self.player.sync_position = true;
+        self.player.sync.insert(SyncBits::POSITION);
     }
     #[inline]
     fn set_velocity(&mut self, value: Vec3) -> Result<()> {
@@ -1532,7 +1553,7 @@ impl LivingMotionWorld for MotionWorld<'_, '_, '_> {
     }
     #[inline]
     fn mark_needs_sync(&mut self) {
-        self.player.needs_sync = true;
+        self.player.sync.insert(SyncBits::NEEDS);
     }
     #[inline]
     fn no_gravity(&mut self) -> Result<bool> {

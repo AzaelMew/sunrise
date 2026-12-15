@@ -307,7 +307,7 @@ impl PlayerMotion {
             events: &mut self.events,
             dead: &mut h.dead,
             damage_completion: &mut h.damage_completion,
-            sync_velocity: &mut h.sync_velocity,
+            sync: &mut h.sync,
             game_time: h.game_time,
             status: self.status.clone(),
             helmet: hit.helmet,

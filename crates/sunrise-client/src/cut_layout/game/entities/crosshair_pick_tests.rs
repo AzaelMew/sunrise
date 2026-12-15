@@ -240,8 +240,8 @@ fn pin_entity_pose(
         let bodies = &mut lp.common.lv.bodies;
         if let Some(m) = bodies.mobs.get_mut(key) {
             m.previous = pos;
-            (m.yaw, m.previous_yaw, m.head_yaw, m.previous_head_yaw) = (yaw, yaw, yaw, yaw);
-            (m.head_pitch, m.previous_head_pitch) = (pitch, pitch);
+            (m.previous_yaw, m.head_yaw, m.previous_head_yaw) = (yaw, yaw, yaw);
+            m.previous_head_pitch = pitch;
         }
         if let Some(a) = bodies.armor_stands.get_mut(key) {
             a.previous = pos;
@@ -1051,9 +1051,9 @@ fn admit_server_falling(
         fall_distance: 0.0,
         ground: Default::default(),
         fire_ticks: 0,
-        sync_velocity: false,
         stuck: Vec3::ZERO,
         damage: Default::default(),
+        sync_delta: Default::default(),
         saved: None,
     };
     let base = server_base(id, mod_api::__private::entity_types::FALLING_BLOCK, at);

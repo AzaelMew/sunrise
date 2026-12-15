@@ -149,12 +149,12 @@ pub fn visit_store<O: OccupantKey>(
                 if take(QueryHit::Occupant(o)) == QueryControl::Stop {
                     return QueryControl::Stop;
                 }
-                for &(part_id, alias) in store.part_aliases(key) {
+                for part in store.parts_of(key) {
                     let hit = QueryHit::Part {
                         dragon: key,
-                        dragon_id: alias.dragon,
-                        part_id,
-                        part: alias.part,
+                        dragon_id: part.dragon_id,
+                        part_id: part.part_id,
+                        part: part.part,
                     };
                     if take(hit) == QueryControl::Stop {
                         return QueryControl::Stop;

@@ -3,6 +3,7 @@
 use crate::entity_nbt::{mob_from_nbt, mob_to_nbt};
 use crate::mobs::TestMob;
 use crate::mobs::world::with_test_world;
+use crate::store::base::BaseFlags;
 use std::sync::Arc;
 use sunrise_core::nbt::Tag;
 
@@ -35,7 +36,7 @@ fn a_grazing_horse_clears_eating_haystack_after_51_ticks_while_a_llama_keeps_it(
                 let (base, mob, synced) =
                     mob_from_nbt(&raw, &scoped_types, 1, Some(w.registry)).unwrap();
                 let mut m = TestMob { mob, base, synced };
-                m.ground.on_ground = true;
+                m.base.flags.set(BaseFlags::ON_GROUND, true);
                 let mut test_level = crate::health::TestLevel::new(0);
                 let mut events = Vec::new();
                 for tick in 1..=51 {

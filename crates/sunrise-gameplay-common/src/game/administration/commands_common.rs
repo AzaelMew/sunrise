@@ -820,11 +820,8 @@ pub trait CommandsCommonGameExt2<'__sg>: crate::game::SideGame<'__sg> {
         let bodies = &lp.common.lv.bodies;
         let key = |id| self.side_entity_key_of_wire(lp, id);
         let saved_rotation = |id| {
-            lp.common
-                .lv
-                .persist
-                .raw
-                .get(&id)
+            entity_key_of(&lp.common.lv.store, id)
+                .and_then(|key| lp.common.lv.store.raw(key))
                 .map_or([0.0; 2], loaded_rotation)
         };
         match t {

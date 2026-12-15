@@ -206,22 +206,35 @@ impl crate::game::ServerGame<'_> {
         }
         Some(())
     }
-    pub(in crate::game) fn raw_mut<'a>(
-        &'a mut self,
-        lp: &'a mut crate::game::server_side::ServerTurn,
+    pub(in crate::game) fn edit_raw_compound(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         t: Target,
-    ) -> Option<&'a mut Tag> {
+        edit: impl FnOnce(&mut Tag),
+    ) -> bool {
         match t {
-            Target::Player => Some(lp.pl.data.persistent.get_or_insert_with(empty)),
+            Target::Player => {
+                edit(lp.pl.data.persistent.get_or_insert_with(empty));
+                true
+            }
             Target::Guest(conn) => {
                 if self.server.players.actor_conn() == Some(conn) {
-                    Some(lp.pl.data.persistent.get_or_insert_with(empty))
+                    edit(lp.pl.data.persistent.get_or_insert_with(empty));
+                    true
                 } else {
-                    let key = self.server.lan.as_ref()?.hub.guest(conn)?.player;
-                    self.server
-                        .players
-                        .get_mut(key)
-                        .map(|r| r.server.data.persistent.get_or_insert_with(empty))
+                    let Some(key) = self
+                        .server
+                        .lan
+                        .as_ref()
+                        .and_then(|h| Some(h.hub.guest(conn)?.player))
+                    else {
+                        return false;
+                    };
+                    let Some(record) = self.server.players.get_mut(key) else {
+                        return false;
+                    };
+                    edit(record.server.data.persistent.get_or_insert_with(empty));
+                    true
                 }
             }
             Target::Mob(id)
@@ -231,8 +244,6 @@ impl crate::game::ServerGame<'_> {
             | Target::Painting(id)
             | Target::Boat(id)
             | Target::Cart(id)
-            // `tags_of` reads a primed TNT's compound; without this arm
-            // `/tag` wrote nothing and still reported success.
             | Target::Tnt(id)
             | Target::Cushion(id)
             | Target::Orb(id)
@@ -243,14 +254,20 @@ impl crate::game::ServerGame<'_> {
             | Target::Fangs(id)
             | Target::Cloud(id)
             | Target::Eye(id)
-            | Target::Bolt(id) => Some(lp.common.lv.persist.raw.entry(id).or_insert_with(empty)),
-            // `tags_of` reads these two from the same map and a falling
-            // block from its saved compound; without these arms `/tag`
-            // wrote nothing and still reported success.
-            Target::Rocket(id) | Target::Trident(id) => {
-                Some(lp.common.lv.persist.raw.entry(id).or_insert_with(empty))
+            | Target::Bolt(id)
+            | Target::Rocket(id)
+            | Target::Trident(id) => {
+                let Some(key) = sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                    &lp.common.lv.store,
+                    id,
+                ) else {
+                    return false;
+                };
+                self.edit_server(lp)
+                    .mutate_raw(key, |slot| edit(slot.get_or_insert_with(empty)))
+                    .is_some()
             }
-            _ => None,
+            _ => false,
         }
     }
     /// The record `t` names when it is a player: the acting one (the console outside a guest's turn), or a guest by connection.
@@ -1142,11 +1159,11 @@ impl crate::game::ServerGame<'_> {
             return Ok(None);
         };
         // Check UUIDs only for the feature-eligible tree that will be published.
-        let level = lp.common.lv.store.instance();
-        let directory = self.server.levels.0.directory();
         if self.summon_tree_uuids(tree.tag()).into_iter().any(|u| {
-            directory
-                .by_uuid(level, sunrise_sim::lan::playerdata::ints_uuid(u))
+            lp.common
+                .lv
+                .store
+                .by_uuid(sunrise_sim::lan::playerdata::ints_uuid(u))
                 .is_some()
         }) {
             return Err(err("commands.summon.failed.uuid", &[]));

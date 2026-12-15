@@ -63,13 +63,16 @@ pub fn tick_allays(level: &mut impl AllayLevel) {
     let griefing = level.mob_griefing();
     let allays: Vec<EntityKey> = level.parts().mobs.species_keys(Species::Allay);
     for key in allays {
+        if !level.was_ticked(key) {
+            continue;
+        }
         let (id, pos, held, loots, no_ai, bounds, eye_y) = {
             let p = level.parts();
             let Some(r) = mob_read(p.mobs, p.store, key) else {
                 continue;
             };
             let (m, base) = (r.mob, r.base);
-            if !r.synced.alive() || !p.ticked.contains(&base.id.get()) {
+            if !r.synced.alive() {
                 continue;
             }
             (

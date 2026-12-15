@@ -39,12 +39,14 @@ impl MobLevel for crate::game::server_side::ServerAt<'_, '_> {
             mobs: &mut self.lp.common.lv.bodies.mobs,
             dropped: &mut self.lp.common.lv.bodies.items,
             next_entity: self.g.server.next_entity,
-            ticked: &self.g.common.creatures.ticked,
             items: server_world_items!(self.g),
             facts: self.g.common.res.facts(),
             world: &mut self.lp.common.lv.world,
             game_time: self.g.common.level_data.game_time,
         }
+    }
+    fn was_ticked(&self, key: EntityKey) -> bool {
+        self.lp.lv.was_ticked(&self.lp.common.lv.bodies, key)
     }
     fn mob_griefing(&self) -> bool {
         self.g

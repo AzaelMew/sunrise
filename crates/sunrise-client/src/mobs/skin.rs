@@ -979,7 +979,7 @@ mod tests {
                     );
                     base.yaw = yaw;
                     m.previous = sunrise_core::geometry::Vec3::new(at.x - 0.1, at.y, at.z + 0.05);
-                    m.age = age;
+                    base.tick_count = age;
                     m.limb_speed = 0.6;
                     m.limb_position = age as f32 * 0.37;
                     // A farmer: its type, profession and level layers repeat

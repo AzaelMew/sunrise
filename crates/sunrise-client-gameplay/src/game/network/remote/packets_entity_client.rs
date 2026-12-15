@@ -179,7 +179,7 @@ impl ClientEntityEffects<'_, '_> {
                         .replica_store
                         .view()
                         .base(key)
-                        .map_or(m.yaw, |base| base.yaw);
+                        .map_or(m.previous_yaw, |base| base.yaw);
                     let mut edit = self.game.client.replica_store.edit();
                     if let Some(at) = at {
                         edit.set_position(ClientOccupant(key), at);
@@ -198,7 +198,6 @@ impl ClientEntityEffects<'_, '_> {
                 if let Some(at) = at {
                     m.previous = at;
                 }
-                m.head_pitch = 0.0;
                 m.previous_head_pitch = 0.0;
             }
         }
@@ -943,8 +942,13 @@ impl crate::game::ClientGame<'_> {
     }
 
     fn mob_sync_event(&mut self, lp: &mut crate::game::ClientTurn, id: i32, event: i8) {
-        if let Some(m) = mob_in_mut(&self.client.replicas, lp, id) {
-            sunrise_sim::mobs::sync::entity_event(m, event as u8);
+        let base = self
+            .client
+            .replicas
+            .key_by_wire_i32(id)
+            .and_then(|key| self.client.replica_store.view().base(key).copied());
+        if let (Some(base), Some(m)) = (base, mob_in_mut(&self.client.replicas, lp, id)) {
+            sunrise_sim::mobs::sync::entity_event(m, &base, event as u8);
         }
     }
 
@@ -1309,7 +1313,7 @@ mod inherited_data_tests {
         assert_eq!(saved.get("TicksFrozen"), Some(&Tag::Int(25)));
         assert_eq!(saved.get("Fire"), Some(&Tag::Short(0)));
         assert!(saved.get("Glowing").is_none());
-        assert!(mob.is_on_fire_with_synced(true));
-        assert!(!mob.is_on_fire_with_synced(false));
+        assert!(mob.is_on_fire_with_synced(&base, true));
+        assert!(!mob.is_on_fire_with_synced(&base, false));
     }
 }

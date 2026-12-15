@@ -96,12 +96,18 @@ impl crate::game::ClientGame<'_> {
             Holder::Entity(p.id as u32)
         };
         if let Some(key) = self.spawn_entity_with_uuid(lp, p.id, uuid, kind, p.position, rotation) {
+            let Some(replica) = EntityId::from_wire(p.id)
+                .and_then(|wire| self.client.replicas.mint_by_wire(wire))
+                .filter(|&replica| self.client.replicas.resolve_exact(replica) == Some(key))
+            else {
+                return;
+            };
             self.client.replicas.remove_cart_lerp(key);
             if let Some(pose) = self.client.replicas.live_pose_mut(key) {
                 pose.linear = None;
             }
             // The object or projectile family places its body on this replica, never a second admission.
-            let slot = Slot::Added(key);
+            let slot = Slot::Added(replica, key);
             let placed = match self
                 .place_remote_object(lp, slot, p.id, uuid, kind, p.position, rotation, p.data)
             {
@@ -110,16 +116,31 @@ impl crate::game::ClientGame<'_> {
                 }
                 placed => placed,
             };
-            if placed == Placement::Refused {
-                // The family discarded the entity in `recreateFromPacket`: no generic replica stays behind.
-                self.retire_replica(lp, p.id);
-                if let Some(r) = self.client.remote.as_mut()
-                    && r.level_entity_uuids.remove(&p.id) == Some(p.uuid)
-                    && r.level_uuids.get(&p.uuid) == Some(&p.id)
-                {
-                    r.level_uuids.remove(&p.uuid);
+            match placed {
+                Placement::Refused => {
+                    // The family discarded the entity in `recreateFromPacket`: no generic replica stays behind.
+                    self.retire_replica(lp, p.id);
+                    if let Some(r) = self.client.remote.as_mut()
+                        && r.level_entity_uuids.remove(&p.id) == Some(p.uuid)
+                        && r.level_uuids.get(&p.uuid) == Some(&p.id)
+                    {
+                        r.level_uuids.remove(&p.uuid);
+                    }
+                    return;
                 }
-                return;
+                Placement::NotFamily if self.client.replicas.column_of(key).is_none() => {
+                    if let Err(err) = self.client.replicas.finish_placement_for(
+                        replica,
+                        key,
+                        ReplicaColumn::BaseOnly,
+                    ) {
+                        log::warn!(
+                            "Sunrise: failed to finish BaseOnly placement for entity {} ({kind}): {err}",
+                            p.id
+                        );
+                    }
+                }
+                Placement::Placed | Placement::NotFamily => {}
             }
         }
         // The constructor's `EntityEvent.Size` comes after replica attach and before `EntityConstructing`.
@@ -609,10 +630,12 @@ use sunrise_sim::store::occupant::ClientOccupant;
 
 use sunrise_sim::store::riding_authority::{Side, is_local_instance_authoritative};
 
-use crate::game::client_side::replicas::HeadRotationStep;
+use crate::game::client_side::replicas::{HeadRotationStep, ReplicaColumn};
 
 #[cfg(feature = "client")]
 use crate::game::client_side::remote_objects::{Placement, Slot};
+#[cfg(feature = "client")]
+use mod_api::EntityId;
 
 use sunrise_gameplay_common::game::side_ops::presentation::PresentationSideGameExt as _;
 

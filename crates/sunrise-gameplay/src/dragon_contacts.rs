@@ -63,7 +63,7 @@ pub fn contact_part(
             base.velocity.z += dz / dd * 4.0;
             if !f.sitting
                 && teams_allow
-                && m.ai.last_hurt_by_time < (m.age as i32).saturating_sub(2)
+                && m.ai.last_hurt_by_time < (base.tick_count as i32).saturating_sub(2)
             {
                 m.damage(base, synced, level, 5.0, source);
                 return true;
@@ -92,11 +92,11 @@ mod tests {
         )
     }
     fn setup() -> (Mob, EntityBase, MobSyncedWork, Frame) {
-        let mut m = Mob::new(sunrise_sim::mobs::sensor_scan_tests::kind(), 0.0);
-        let base = base_of(&m, Vec3::new(1.0, 0.0, 0.0));
+        let m = Mob::new(sunrise_sim::mobs::sensor_scan_tests::kind(), 0.0);
+        let mut base = base_of(&m, Vec3::new(1.0, 0.0, 0.0));
         let mut synced = MobSyncedWork::for_mob(&m, None);
         synced.set_health(40.0);
-        m.age = 100;
+        base.tick_count = 100;
         let f = Frame {
             dragon_id: 99,
             origin: Vec3::ZERO,
@@ -196,7 +196,7 @@ mod parity {
             let mut m = Mob::new(std::sync::Arc::new(kind), 0.0);
             let mut base = super::tests::base_of(&m, Vec3::new(1.0, 0.0, 0.0));
             let mut synced = MobSyncedWork::for_mob(&m, None);
-            m.age = 100;
+            base.tick_count = 100;
             let near = Aabb::new(Vec3::new(-10.0, -10.0, -10.0), Vec3::new(10.0, 10.0, 10.0));
             let far = near.move_by(Vec3::new(100.0, 0.0, 0.0));
             let mut f = Frame {

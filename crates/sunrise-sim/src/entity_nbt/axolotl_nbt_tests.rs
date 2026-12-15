@@ -1,5 +1,6 @@
 use super::*;
 use crate::mobs::MobSyncedWork;
+use crate::store::base::BaseFlags;
 use crate::store::synced::types::SlotComponent;
 
 fn entity(id: u32, uuid: [i32; 4], position: Vec3) -> EntityBase {
@@ -200,7 +201,7 @@ fn bucket_cooldown_and_brain_memories_survive_and_expired_cooldown_is_removed() 
     let data = crate::mobs::MobTypes::load(&root).unwrap();
     let kind = Arc::new(data.types.get("minecraft:axolotl").unwrap().clone());
     let mut m = Mob::new(kind.clone(), 0.0);
-    let m_base = entity(1, [1, 2, 3, 4], Vec3::new(0.0, 4.0, 0.0));
+    let mut m_base = entity(1, [1, 2, 3, 4], Vec3::new(0.0, 4.0, 0.0));
     let mut synced = MobSyncedWork::for_mob(&m, None);
     crate::mobs::animal_brain::set_hunting_cooldown(&mut m, &m_base, 123);
     m.extra.variant = 4;
@@ -210,7 +211,7 @@ fn bucket_cooldown_and_brain_memories_survive_and_expired_cooldown_is_removed() 
     synced.set_silent(true);
     synced.set_no_gravity(true);
     m.has_glowing_tag = true;
-    m.invulnerable_flag = true;
+    m_base.flags.set(BaseFlags::INVULNERABLE, true);
     m.persistent = true;
     synced.set_custom_name(Some(SlotComponent(string("Bucket friend"))));
     synced.set_health(5.0);
@@ -257,17 +258,26 @@ fn bucket_cooldown_and_brain_memories_survive_and_expired_cooldown_is_removed() 
         Some(42)
     );
     let mut stack = crate::items::ItemStack::new("minecraft:axolotl_bucket", 1);
-    stack.extra = Some(Box::new(bucket_components(&m, synced.read())));
+    stack.extra = Some(Box::new(bucket_components(&m, &m_base, synced.read())));
     assert_eq!(
         text(stack.data().unwrap().other("minecraft:axolotl/variant")),
         Some("blue".into())
     );
-    assert!(bucket_data(&m, synced.read()).get("Variant").is_none());
+    assert!(
+        bucket_data(&m, &m_base, synced.read())
+            .get("Variant")
+            .is_none()
+    );
     let stack = item_from_nbt(&item_to_nbt(&stack, &Default::default())).unwrap();
     let mut restored = Mob::new(kind, 0.0);
-    let restored_base = entity(2, [0; 4], Vec3::new(0.0, 4.0, 0.0));
+    let mut restored_base = entity(2, [0; 4], Vec3::new(0.0, 4.0, 0.0));
     let mut restored_synced = MobSyncedWork::for_mob(&restored, None);
-    apply_item_components(&mut restored, &restored_base, &mut restored_synced, &stack);
+    apply_item_components(
+        &mut restored,
+        &mut restored_base,
+        &mut restored_synced,
+        &stack,
+    );
     assert_eq!(
         crate::mobs::animal_brain::hunting_cooldown(&restored),
         Some(123)
@@ -285,7 +295,7 @@ fn bucket_cooldown_and_brain_memories_survive_and_expired_cooldown_is_removed() 
             && restored_synced.silent()
             && restored_synced.no_gravity()
             && restored.has_glowing_tag
-            && restored.invulnerable_flag
+            && restored_base.flags.contains(BaseFlags::INVULNERABLE)
             && restored.persistent
     );
     assert_eq!(
@@ -296,10 +306,14 @@ fn bucket_cooldown_and_brain_memories_survive_and_expired_cooldown_is_removed() 
     m.has_glowing_tag = false;
     m.add_effect(&mut synced, "glowing", 200, 0);
     assert!(m.has_effect("minecraft:glowing"));
-    assert!(bucket_data(&m, synced.read()).get("Glowing").is_none());
+    assert!(
+        bucket_data(&m, &m_base, synced.read())
+            .get("Glowing")
+            .is_none()
+    );
     m.has_glowing_tag = true;
     assert_eq!(
-        number(bucket_data(&m, synced.read()).get("Glowing")),
+        number(bucket_data(&m, &m_base, synced.read()).get("Glowing")),
         Some(1)
     );
     for (persistent, expected) in [(None, false), (Some(0), false), (Some(1), true)] {
@@ -312,17 +326,27 @@ fn bucket_cooldown_and_brain_memories_survive_and_expired_cooldown_is_removed() 
             .data_mut()
             .set_other("minecraft:bucket_entity_data", Some(data));
         restored.persistent = false;
-        apply_item_components(&mut restored, &restored_base, &mut restored_synced, &bucket);
+        apply_item_components(
+            &mut restored,
+            &mut restored_base,
+            &mut restored_synced,
+            &bucket,
+        );
         assert_eq!(restored.persistent, expected);
         restored.persistent = true;
-        apply_item_components(&mut restored, &restored_base, &mut restored_synced, &bucket);
+        apply_item_components(
+            &mut restored,
+            &mut restored_base,
+            &mut restored_synced,
+            &bucket,
+        );
         assert!(restored.persistent, "bucket data cannot clear persistence");
     }
     restored_synced.set_ticks_frozen(140);
-    restored.ignite_for_ticks(&mut restored_synced, 160);
+    restored.ignite_for_ticks(&mut restored_base, &mut restored_synced, 160);
     assert_eq!(restored_synced.ticks_frozen(), 0);
     restored_synced.set_ticks_frozen(140);
-    restored.ignite_for_ticks(&mut restored_synced, 1);
+    restored.ignite_for_ticks(&mut restored_base, &mut restored_synced, 1);
     assert_eq!(
         restored_synced.ticks_frozen(),
         0,
@@ -335,7 +359,7 @@ fn bucket_cooldown_and_brain_memories_survive_and_expired_cooldown_is_removed() 
             .set_other("minecraft:axolotl/variant", Some(string(name)));
         apply_item_components(
             &mut restored,
-            &restored_base,
+            &mut restored_base,
             &mut restored_synced,
             &vanilla,
         );
@@ -350,12 +374,22 @@ fn bucket_cooldown_and_brain_memories_survive_and_expired_cooldown_is_removed() 
         "minecraft:bucket_entity_data",
         Some(Tag::compound([("Variant", Tag::Int(3))])),
     );
-    apply_item_components(&mut restored, &restored_base, &mut restored_synced, &legacy);
+    apply_item_components(
+        &mut restored,
+        &mut restored_base,
+        &mut restored_synced,
+        &legacy,
+    );
     assert_eq!(restored.extra.variant, 3);
     legacy
         .data_mut()
         .set_other("minecraft:axolotl/variant", Some(string("gold")));
-    apply_item_components(&mut restored, &restored_base, &mut restored_synced, &legacy);
+    apply_item_components(
+        &mut restored,
+        &mut restored_base,
+        &mut restored_synced,
+        &legacy,
+    );
     assert_eq!(
         restored.extra.variant, 2,
         "component wins over old Sunrise data"
@@ -363,7 +397,7 @@ fn bucket_cooldown_and_brain_memories_survive_and_expired_cooldown_is_removed() 
 
     crate::mobs::animal_brain::set_hunting_cooldown(&mut m, &m_base, 0);
     assert!(
-        bucket_data(&m, synced.read())
+        bucket_data(&m, &m_base, synced.read())
             .get("HuntingCooldown")
             .is_none()
     );

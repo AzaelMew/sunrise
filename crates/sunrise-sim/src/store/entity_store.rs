@@ -1,4 +1,9 @@
-use std::{cmp::Ordering, fmt, sync::Arc};
+use std::{
+    cmp::Ordering,
+    fmt,
+    ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Sub, SubAssign},
+    sync::Arc,
+};
 
 use mod_api::{__private::entity_types as vt, EntityId, EntityTypeKey};
 use sunrise_core::{
@@ -23,7 +28,7 @@ use super::{
     column::{OccupantKey, SlotColumn},
     departures::{DepartureEvent, Departures, LiveRecord},
     journal::{
-        CommitOutcome, DerivedUndo, Inverse, LevelJournal, UnsyncedBaseSnapshot,
+        CaptureKey, CommitOutcome, DerivedUndo, Inverse, LevelJournal, UnsyncedBaseSnapshot,
         UnsyncedBodySnapshot, UnsyncedPlayerSnapshot,
     },
     key::{EntityKey, Occupant},
@@ -31,8 +36,8 @@ use super::{
     move_gate::{MoveGate, MoveOutcome, MoveRecord},
     occupant::{ClientOccupant, ServerOccupant},
     owner::{
-        DirectoryClash, DirectoryEntry, DirectoryRow, EntityDirectory, PartAlias, ServerClash,
-        ServerDirectory,
+        DirectoryClash, DirectoryEntry, DirectoryRow, EntityDirectory, PartAlias, RouteClash,
+        ServerClash, ServerDirectory, ServerTarget,
     },
     query::{DragonPartBox, QueryControl, QueryHit, QueryRoute, visit_store},
     riding::{RideRefusal, RideRules, RideUndo, RidingGraph},
@@ -95,6 +100,183 @@ pub use super::synced::family_slots::{
 pub const DISPLAY_LATCH_START_TICK: u32 = 1 << 0;
 pub const DISPLAY_LATCH_INTERP_DURATION: u32 = 1 << 1;
 pub const DISPLAY_LATCH_RENDER_STATE: u32 = 1 << 2;
+
+/// Per-entity K9 network synchronization requests cleared selectively at rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct SyncBits(pub u8);
+
+impl SyncBits {
+    pub const EMPTY: Self = Self(0);
+    pub const NEEDS: Self = Self(1 << 0);
+    pub const POSITION: Self = Self(1 << 1);
+    pub const VELOCITY: Self = Self(1 << 2);
+    pub const ALL: Self = Self(Self::NEEDS.0 | Self::POSITION.0 | Self::VELOCITY.0);
+
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    #[inline]
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    #[inline]
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+}
+
+impl BitOr for SyncBits {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for SyncBits {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for SyncBits {
+    type Output = Self;
+
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl BitAndAssign for SyncBits {
+    #[inline]
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+impl Sub for SyncBits {
+    type Output = Self;
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        Self(self.0 & !rhs.0)
+    }
+}
+
+impl SubAssign for SyncBits {
+    #[inline]
+    fn sub_assign(&mut self, rhs: Self) {
+        self.0 &= !rhs.0;
+    }
+}
+
+/// Key-owned runtime synchronization and lifecycle flags stored beside `EntityBase`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RuntimeBits {
+    pub sync: SyncBits,
+    pub life: u16,
+}
+
+impl RuntimeBits {
+    pub const TRANSIENT: u16 = 1 << 0;
+    pub const SCORE_DESTROYED: u16 = 1 << 1;
+    pub const VEHICLE_NOTIFIED: u16 = 1 << 2;
+    pub const PREPARING: u16 = 1 << 3;
+    pub const DESTROYING: u16 = 1 << 4;
+    pub const REMOVAL_PENDING: u16 = 1 << 5;
+    pub const RAW_PRESENT: u16 = 1 << 6;
+    pub const LIVE_SEEN: u16 = 1 << 7;
+
+    #[inline]
+    pub const fn has_life(self, bits: u16) -> bool {
+        (self.life & bits) == bits
+    }
+
+    #[inline]
+    pub const fn any_life(self, bits: u16) -> bool {
+        (self.life & bits) != 0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.sync.is_empty() && self.life == 0
+    }
+}
+
+#[inline]
+fn aabb_bits_eq(a: Aabb, b: Aabb) -> bool {
+    let (amin, amax) = (a.min_position(), a.max_position());
+    let (bmin, bmax) = (b.min_position(), b.max_position());
+    amin.x.to_bits() == bmin.x.to_bits()
+        && amin.y.to_bits() == bmin.y.to_bits()
+        && amin.z.to_bits() == bmin.z.to_bits()
+        && amax.x.to_bits() == bmax.x.to_bits()
+        && amax.y.to_bits() == bmax.y.to_bits()
+        && amax.z.to_bits() == bmax.z.to_bits()
+}
+
+fn directory_clash_to_server_clash(level: LevelInstance, clash: DirectoryClash) -> ServerClash {
+    match clash {
+        DirectoryClash::Id(occupant) => ServerClash::Id(DirectoryEntry { level, occupant }),
+        DirectoryClash::Uuid(occupant) => ServerClash::Uuid(occupant),
+    }
+}
+
+fn classify_route_clash(
+    store: &EntityStore<ServerOccupant>,
+    level: LevelInstance,
+    clash: RouteClash,
+) -> ServerClash {
+    if clash.level == level
+        && let Some(target) = store.resolve_reserved_in(level, clash.id)
+    {
+        return match target {
+            ServerTarget::Entity(entry) => ServerClash::Id(entry),
+            ServerTarget::Part(alias) => ServerClash::Part(alias),
+        };
+    }
+    ServerClash::Routed {
+        id: clash.id,
+        level: clash.level,
+    }
+}
 
 const DISPLAY_KIND_FIRST_INDEX: u8 = DisplaySlots::FIRST_INDEX + DisplaySlots::SLOT_COUNT;
 
@@ -2058,6 +2240,7 @@ impl<O: Occupant> Notices<O> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompactionReport {
     pub base_slots: usize,
+    pub runtime_slots: usize,
     pub cold_slots: usize,
     pub bounds_slots: usize,
     pub body_slots: usize,
@@ -2097,7 +2280,7 @@ impl std::error::Error for PlayerBodyError {}
 struct PendingRemoval {
     key: EntityKey,
     directory: Option<DirectoryRow>,
-    part_aliases: Vec<(EntityId, PartAlias)>,
+    part_ids: Vec<EntityId>,
 }
 
 const NOT_DENSE: u32 = u32::MAX;
@@ -3197,6 +3380,7 @@ pub struct StoreQueryView<'a, O: OccupantKey> {
     lifetime: LevelLifetime,
     actor: O,
     bases: BaseQueryRef<'a>,
+    runtime: &'a SlotColumn<RuntimeBits>,
     bodies: BodyQueryRef<'a>,
     cold: &'a SlotColumn<ColdBase>,
     bounds: &'a SlotColumn<Aabb>,
@@ -3225,6 +3409,33 @@ impl<'a, O: OccupantKey> StoreQueryView<'a, O> {
             return None;
         }
         self.cold.get(key)
+    }
+
+    pub fn runtime(&self, key: EntityKey) -> Option<RuntimeBits> {
+        if self.actor.entity_key() != Some(key) && self.base(key).is_none() {
+            return None;
+        }
+        self.runtime.get(key).copied()
+    }
+
+    pub fn sync(&self, key: EntityKey) -> Option<SyncBits> {
+        self.runtime(key).map(|bits| bits.sync)
+    }
+
+    pub fn life(&self, key: EntityKey) -> Option<u16> {
+        self.runtime(key).map(|bits| bits.life)
+    }
+
+    pub fn raw(&self, key: EntityKey) -> Option<&'a Tag> {
+        if !self
+            .runtime(key)
+            .is_some_and(|bits| bits.has_life(RuntimeBits::RAW_PRESENT))
+        {
+            return None;
+        }
+        self.cold
+            .get(key)
+            .and_then(|cold| cold.unknown_nbt.first().map(|(_, tag)| tag))
     }
 
     pub fn bounds(&self, key: EntityKey) -> Option<Aabb> {
@@ -3277,9 +3488,10 @@ impl<'a, O: OccupantKey> StoreQueryView<'a, O> {
     }
 }
 
-/// Read-only view of entity synced columns split out from `EntityStore`'s tracker for at-rest K9 passes.
+/// View of entity synced columns and at-rest runtime sync bits split out from `EntityStore`'s tracker for K9 passes.
 pub struct StoreTrackRead<'a> {
     bases: &'a SplitColumn<EntityBase>,
+    runtime: &'a mut SlotColumn<RuntimeBits>,
     cold: &'a SlotColumn<ColdBase>,
     bodies: &'a SplitSlotColumn<FamilyBody>,
     players: &'a PlayerTable,
@@ -3298,6 +3510,30 @@ impl<'a> StoreTrackRead<'a> {
 
     pub fn base(&self, key: EntityKey) -> Option<&'a EntityBase> {
         self.bases.get(key)
+    }
+
+    #[inline]
+    pub fn runtime(&self, key: EntityKey) -> Option<RuntimeBits> {
+        self.runtime.get(key).copied()
+    }
+
+    #[inline]
+    pub fn sync(&self, key: EntityKey) -> Option<SyncBits> {
+        self.runtime.get(key).map(|bits| bits.sync)
+    }
+
+    #[inline]
+    pub fn life(&self, key: EntityKey) -> Option<u16> {
+        self.runtime.get(key).map(|bits| bits.life)
+    }
+
+    /// Clears only `consumed` sync request bits at rest; returns false when `key` is absent.
+    pub fn ack_sync(&mut self, key: EntityKey, consumed: SyncBits) -> bool {
+        let Some(slot) = self.runtime.get_mut(key) else {
+            return false;
+        };
+        slot.sync.remove(consumed);
+        true
     }
 
     pub fn pack_non_default(
@@ -3613,11 +3849,13 @@ impl StoreChangeLog {
 pub struct EntityStore<O: OccupantKey> {
     lifetime: LevelLifetime,
     bases: SplitColumn<EntityBase>,
+    runtime: SlotColumn<RuntimeBits>,
     lookup_order: LookupOrder,
     cold: SlotColumn<ColdBase>,
     bounds: SlotColumn<Aabb>,
     bodies: SplitSlotColumn<FamilyBody>,
     players: PlayerTable,
+    player_directory: FxHashMap<PlayerBody, DirectoryRow>, // LOOKUP
     riding: RidingGraph<O>,
     sections: SectionIndex<O>,
     tick_list: TickList<O>,
@@ -3629,8 +3867,6 @@ pub struct EntityStore<O: OccupantKey> {
     pending_removals: Vec<PendingRemoval>,
     tracker: TrackOrder<PlayerBody>,
     tracker_stream: Vec<TrackOutput>,
-    // LOOKUP
-    part_aliases: FxHashMap<EntityKey, Vec<(EntityId, PartAlias)>>,
     dragon_parts: Vec<DragonPartBox>,
     changes: StoreChangeLog,
 }
@@ -3640,11 +3876,13 @@ impl<O: OccupantKey> EntityStore<O> {
         Self {
             lifetime,
             bases: SplitColumn::new(),
+            runtime: SlotColumn::new(),
             lookup_order: LookupOrder::new(),
             cold: SlotColumn::new(),
             bounds: SlotColumn::new(),
             bodies: SplitSlotColumn::new(),
             players: PlayerTable::default(),
+            player_directory: FxHashMap::default(),
             riding: RidingGraph::new(),
             sections: SectionIndex::new(),
             tick_list: TickList::new(),
@@ -3656,7 +3894,6 @@ impl<O: OccupantKey> EntityStore<O> {
             pending_removals: Vec::new(),
             tracker: TrackOrder::new(),
             tracker_stream: Vec::new(),
-            part_aliases: FxHashMap::default(),
             dragon_parts: Vec::new(),
             changes: StoreChangeLog::new(lifetime.instance),
         }
@@ -3760,6 +3997,40 @@ impl<O: OccupantKey> EntityStore<O> {
     }
 
     #[inline]
+    pub fn is_live(&self, key: EntityKey) -> bool {
+        self.bases.get(key).is_some_and(|b| !b.is_removed())
+    }
+
+    #[inline]
+    pub fn runtime(&self, key: EntityKey) -> Option<RuntimeBits> {
+        self.runtime.get(key).copied()
+    }
+
+    #[inline]
+    pub fn sync(&self, key: EntityKey) -> Option<SyncBits> {
+        self.runtime.get(key).map(|bits| bits.sync)
+    }
+
+    #[inline]
+    pub fn life(&self, key: EntityKey) -> Option<u16> {
+        self.runtime.get(key).map(|bits| bits.life)
+    }
+
+    /// The preserved raw NBT image for a raw-backed entity row, discriminated exclusively by `RuntimeBits::RAW_PRESENT`.
+    pub fn raw(&self, key: EntityKey) -> Option<&Tag> {
+        if !self
+            .runtime
+            .get(key)
+            .is_some_and(|bits| bits.has_life(RuntimeBits::RAW_PRESENT))
+        {
+            return None;
+        }
+        self.cold
+            .get(key)
+            .and_then(|cold| cold.unknown_nbt.first().map(|(_, tag)| tag))
+    }
+
+    #[inline]
     pub fn cold(&self, key: EntityKey) -> Option<&ColdBase> {
         self.cold.get(key)
     }
@@ -3806,14 +4077,29 @@ impl<O: OccupantKey> EntityStore<O> {
         self.bodies.get(key)
     }
 
-    #[inline]
-    pub fn part_aliases(&self, key: EntityKey) -> &[(EntityId, PartAlias)] {
-        self.part_aliases.get(&key).map_or(&[], Vec::as_slice)
+    /// Resolves one live dragon part box by its wire id from the ordered level part slice.
+    pub fn part(&self, id: EntityId) -> Option<&DragonPartBox> {
+        self.dragon_parts
+            .iter()
+            .find(|part| part.part_id == id && self.is_live(part.dragon))
+    }
+
+    /// Iterates one live dragon's part boxes in insertion-then-part order.
+    pub fn parts_of(&self, key: EntityKey) -> impl Iterator<Item = &DragonPartBox> + '_ {
+        let live = self.is_live(key);
+        self.dragon_parts
+            .iter()
+            .filter(move |part| live && part.dragon == key)
     }
 
     #[inline]
     pub fn player_body(&self, body: PlayerBody) -> Option<&PlayerSyncedBody> {
         self.players.get(body)
+    }
+
+    #[inline]
+    pub fn player_directory_row(&self, body: PlayerBody) -> Option<DirectoryRow> {
+        self.player_directory.get(&body).copied()
     }
 
     /// Every dragon part box of the level, in part-table order.
@@ -3863,10 +4149,31 @@ impl<O: OccupantKey> EntityStore<O> {
         self.directory.by_uuid(uuid)
     }
 
-    fn forget_dragon_parts(&mut self, key: EntityKey) {
-        if self.part_aliases.contains_key(&key) {
+    fn remove_columns_unseated(&mut self, key: EntityKey) {
+        self.bases.remove(key, &self.barrier);
+        self.lookup_order.remove(key);
+        self.runtime.remove(key);
+        self.cold.remove(key);
+        self.bounds.remove(key);
+        self.bodies.remove(key);
+    }
+
+    fn retire_entity_records<A: MembershipAuthority<O>>(
+        &mut self,
+        authority: &mut A,
+        key: EntityKey,
+        directory: Option<DirectoryRow>,
+        part_ids: &[EntityId],
+    ) {
+        if let Some(row) = directory
+            && self.directory.remove_exact(row)
+        {
+            authority.on_routes_release(row.id, part_ids);
+        }
+        if !part_ids.is_empty() {
             self.dragon_parts.retain(|part| part.dragon != key);
         }
+        self.remove_columns_unseated(key);
     }
 
     #[inline]
@@ -4042,17 +4349,7 @@ impl<O: OccupantKey> EntityStore<O> {
         if let CommitOutcome::Root { mut track_outputs } = outcome {
             let pending: Vec<PendingRemoval> = std::mem::take(&mut self.pending_removals);
             for item in pending {
-                authority.on_remove_retire(item.directory, &item.part_aliases);
-                self.forget_dragon_parts(item.key);
-                self.part_aliases.remove(&item.key);
-                if let Some(row) = item.directory {
-                    self.directory.remove_exact(row);
-                }
-                self.bases.remove(item.key, &self.barrier);
-                self.lookup_order.remove(item.key);
-                self.cold.remove(item.key);
-                self.bounds.remove(item.key);
-                self.bodies.remove(item.key);
+                self.retire_entity_records(authority, item.key, item.directory, &item.part_ids);
             }
             self.departures.release_at_root_commit();
             self.notices.release_at_root_commit();
@@ -4077,7 +4374,7 @@ impl<O: OccupantKey> EntityStore<O> {
                 Inverse::Spawned {
                     key,
                     directory,
-                    part_aliases,
+                    part_ids,
                     seat,
                     ticked,
                 } => {
@@ -4088,17 +4385,7 @@ impl<O: OccupantKey> EntityStore<O> {
                     if let Some(s) = seat {
                         self.sections.undo_insert(o, s);
                     }
-                    authority.on_spawn_unwind(directory, &part_aliases);
-                    self.forget_dragon_parts(key);
-                    self.part_aliases.remove(&key);
-                    if let Some(row) = directory {
-                        self.directory.remove_exact(row);
-                    }
-                    self.bases.remove(key, &self.barrier);
-                    self.lookup_order.remove(key);
-                    self.cold.remove(key);
-                    self.bounds.remove(key);
-                    self.bodies.remove(key);
+                    self.retire_entity_records(authority, key, directory, &part_ids);
                 }
                 Inverse::Removed {
                     key,
@@ -4202,6 +4489,35 @@ impl<O: OccupantKey> EntityStore<O> {
                         .insert_new(body, *data)
                         .expect("unwound player body slot must be vacant");
                 }
+                Inverse::PlayerDirectoryBound { row } => {
+                    if self.directory.remove_exact(row) {
+                        authority.on_route_release(row.id);
+                        if let ServerOccupant::Player(body) = row.at
+                            && self.player_directory.get(&body) == Some(&row)
+                        {
+                            self.player_directory.remove(&body);
+                        }
+                    }
+                }
+                Inverse::PlayerDirectoryUnbound { row } => {
+                    self.directory
+                        .restore(row)
+                        .expect("unwound player directory row must be vacant");
+                    authority.on_route_restore(row.id);
+                    if let ServerOccupant::Player(body) = row.at {
+                        self.player_directory.insert(body, row);
+                    }
+                }
+                Inverse::Runtime { key, was } => {
+                    if let Some(slot) = self.runtime.get_mut(key) {
+                        *slot = was;
+                    }
+                }
+                Inverse::UnknownNbt { key, was } => {
+                    if let Some(cold) = self.cold.get_mut(key) {
+                        cold.unknown_nbt = was;
+                    }
+                }
                 Inverse::Derived { at, undo } => match undo {
                     DerivedUndo::Bounds { aabb, .. } => {
                         if let Some(key) = at.entity_key() {
@@ -4253,6 +4569,7 @@ impl<O: OccupantKey> EntityStore<O> {
     #[inline]
     pub fn needs_compact(&self) -> bool {
         self.bases.needs_compact()
+            || self.runtime.needs_compact()
             || self.cold.needs_compact()
             || self.bounds.needs_compact()
             || self.bodies.needs_compact()
@@ -4266,6 +4583,7 @@ impl<O: OccupantKey> EntityStore<O> {
             return Ok(CompactionReport::default());
         }
         let base_slots = self.bases.compact(&self.barrier)?;
+        let runtime_slots = self.runtime.compact(&self.barrier)?;
         let cold_slots = self.cold.compact(&self.barrier)?;
         let bounds_slots = self.bounds.compact(&self.barrier)?;
         let body_slots = self.bodies.compact(&self.barrier)?;
@@ -4273,6 +4591,7 @@ impl<O: OccupantKey> EntityStore<O> {
         let tick_entries = self.tick_list.compact(&self.barrier)?;
         Ok(CompactionReport {
             base_slots,
+            runtime_slots,
             cold_slots,
             bounds_slots,
             body_slots,
@@ -4410,6 +4729,7 @@ impl<O: OccupantKey> EntityStore<O> {
                 lifetime: self.lifetime,
                 actor: O::from_entity_key(actor),
                 bases: BaseQueryRef::Split(other_bases),
+                runtime: &self.runtime,
                 bodies: BodyQueryRef::Split(other_bodies),
                 cold: &self.cold,
                 bounds: &self.bounds,
@@ -4462,7 +4782,15 @@ impl<O: OccupantKey> EntityStore<O> {
         let dir_row = o
             .as_server_occupant()
             .map(|at| DirectoryRow { id, uuid, at });
-        let part_aliases = self.part_aliases.get(&key).cloned().unwrap_or_default();
+        let part_ids: Vec<EntityId> = if self.dragon_parts.is_empty() {
+            Vec::new()
+        } else {
+            self.dragon_parts
+                .iter()
+                .filter(|part| part.dragon == key)
+                .map(|part| part.part_id)
+                .collect()
+        };
         if let Some(base) = self.bases.get_mut(key) {
             base.set_removal_raw(Some(reason));
         }
@@ -4492,7 +4820,7 @@ impl<O: OccupantKey> EntityStore<O> {
             self.pending_removals.push(PendingRemoval {
                 key,
                 directory: dir_row,
-                part_aliases,
+                part_ids,
             });
             self.journal.push_inverse(Inverse::Removed {
                 key,
@@ -4502,20 +4830,10 @@ impl<O: OccupantKey> EntityStore<O> {
                 tick,
             });
         } else {
-            authority.on_remove_retire(dir_row, &part_aliases);
-            self.forget_dragon_parts(key);
-            self.part_aliases.remove(&key);
-            if let Some(row) = dir_row {
-                self.directory.remove_exact(row);
-            }
+            self.retire_entity_records(authority, key, dir_row, &part_ids);
             self.departures.stage(departure);
             self.departures.release_at_root_commit();
             self.notices.push_released(notice);
-            self.bases.remove(key, &self.barrier);
-            self.lookup_order.remove(key);
-            self.cold.remove(key);
-            self.bounds.remove(key);
-            self.bodies.remove(key);
         }
         Some(RemovedEntity {
             key,
@@ -4536,6 +4854,67 @@ pub struct AbortedHostScope {
 }
 
 impl EntityStore<ServerOccupant> {
+    /// Resolves `id` inside this shard only when `self.lifetime.instance == level`: live ordinary id first, else live dragon part.
+    pub fn resolve_in(&self, level: LevelInstance, id: EntityId) -> Option<ServerTarget> {
+        if self.lifetime.instance != level {
+            return None;
+        }
+        if let Some(occupant) = self.directory.by_id(id) {
+            let live = match occupant {
+                ServerOccupant::Entity(key) => self.is_live(key),
+                ServerOccupant::Player(body) => self.players.get(body).is_some(),
+            };
+            return live.then_some(ServerTarget::Entity(DirectoryEntry { level, occupant }));
+        }
+        self.dragon_parts.iter().find_map(|part| {
+            if part.part_id != id || !self.is_live(part.dragon) {
+                return None;
+            }
+            let occupant = ServerOccupant::Entity(part.dragon);
+            (self.directory.by_id(part.dragon_id) == Some(occupant)).then_some(ServerTarget::Part(
+                PartAlias {
+                    level,
+                    dragon: part.dragon_id,
+                    dragon_occupant: occupant,
+                    part: part.part,
+                },
+            ))
+        })
+    }
+
+    fn resolve_reserved_in(&self, level: LevelInstance, id: EntityId) -> Option<ServerTarget> {
+        if self.lifetime.instance != level {
+            return None;
+        }
+        if let Some(occupant) = self.directory.by_id(id) {
+            return Some(ServerTarget::Entity(DirectoryEntry { level, occupant }));
+        }
+        self.dragon_parts.iter().find_map(|part| {
+            if part.part_id != id {
+                return None;
+            }
+            Some(ServerTarget::Part(PartAlias {
+                level,
+                dragon: part.dragon_id,
+                dragon_occupant: ServerOccupant::Entity(part.dragon),
+                part: part.part,
+            }))
+        })
+    }
+
+    /// Clears only `consumed` sync request bits at rest; returns false when `key` is absent.
+    pub fn ack_sync(&mut self, _rest: &LevelAtRest, key: EntityKey, consumed: SyncBits) -> bool {
+        assert!(
+            !self.journal.is_open(),
+            "ack_sync requires the store to be at rest"
+        );
+        let Some(slot) = self.runtime.get_mut(key) else {
+            return false;
+        };
+        slot.sync.remove(consumed);
+        true
+    }
+
     pub fn split_for_k9_pass(
         &mut self,
         _rest: &LevelAtRest,
@@ -4544,8 +4923,13 @@ impl EntityStore<ServerOccupant> {
         &mut Vec<TrackOutput>,
         StoreTrackRead<'_>,
     ) {
+        assert!(
+            !self.journal.is_open(),
+            "split_for_k9_pass requires the store to be at rest"
+        );
         let Self {
             bases,
+            runtime,
             cold,
             bodies,
             players,
@@ -4560,6 +4944,7 @@ impl EntityStore<ServerOccupant> {
             tracker_stream,
             StoreTrackRead {
                 bases,
+                runtime,
                 cold,
                 bodies,
                 players,
@@ -4708,6 +5093,7 @@ impl EntityStore<ServerOccupant> {
                 lifetime: self.lifetime,
                 actor: ServerOccupant::Player(body),
                 bases: BaseQueryRef::Whole(&self.bases),
+                runtime: &self.runtime,
                 bodies: BodyQueryRef::Whole(&self.bodies),
                 cold: &self.cold,
                 bounds: &self.bounds,
@@ -4919,6 +5305,7 @@ impl<O: OccupantKey> EntityStore<O> {
             slot.set_key(key);
         }
         self.lookup_order.push_back(key);
+        self.runtime.insert(key, RuntimeBits::default());
         self.cold.insert(key, cold);
         self.bounds.insert(key, bounds);
         self.bodies.insert(key, body);
@@ -4931,7 +5318,7 @@ impl<O: OccupantKey> EntityStore<O> {
         key: EntityKey,
         ticking: bool,
         directory: Option<DirectoryRow>,
-        part_aliases: Vec<(EntityId, PartAlias)>,
+        part_ids: Vec<EntityId>,
     ) {
         let base = self.bases.get(key).expect("spawned entity is live");
         let (id, kind, pos) = (base.id, base.kind, base.position());
@@ -4947,7 +5334,7 @@ impl<O: OccupantKey> EntityStore<O> {
             self.journal.push_inverse(Inverse::Spawned {
                 key,
                 directory,
-                part_aliases,
+                part_ids,
                 seat: Some(seat),
                 ticked: added_tick,
             });
@@ -5291,7 +5678,27 @@ impl<'a, O: OccupantKey> StoreView<'a, O> {
 
     #[inline]
     pub fn is_live(&self, key: EntityKey) -> bool {
-        self.store.bases.get(key).is_some_and(|b| !b.is_removed())
+        self.store.is_live(key)
+    }
+
+    #[inline]
+    pub fn runtime(&self, key: EntityKey) -> Option<RuntimeBits> {
+        self.store.runtime(key)
+    }
+
+    #[inline]
+    pub fn sync(&self, key: EntityKey) -> Option<SyncBits> {
+        self.store.sync(key)
+    }
+
+    #[inline]
+    pub fn life(&self, key: EntityKey) -> Option<u16> {
+        self.store.life(key)
+    }
+
+    #[inline]
+    pub fn raw(&self, key: EntityKey) -> Option<&'a Tag> {
+        self.store.raw(key)
     }
 
     #[inline]
@@ -5360,8 +5767,18 @@ impl<'a, O: OccupantKey> StoreView<'a, O> {
     }
 
     #[inline]
-    pub fn part_aliases(&self, key: EntityKey) -> &'a [(EntityId, PartAlias)] {
-        self.store.part_aliases(key)
+    pub fn part(&self, id: EntityId) -> Option<&'a DragonPartBox> {
+        self.store.part(id)
+    }
+
+    #[inline]
+    pub fn parts_of(&self, key: EntityKey) -> impl Iterator<Item = &'a DragonPartBox> + use<'a, O> {
+        self.store.parts_of(key)
+    }
+
+    #[inline]
+    pub fn player_directory_row(&self, body: PlayerBody) -> Option<DirectoryRow> {
+        self.store.player_directory_row(body)
     }
 
     #[inline]
@@ -5420,18 +5837,19 @@ impl<'a, O: OccupantKey> StoreView<'a, O> {
     }
 }
 
-trait MembershipAuthority<O: OccupantKey> {
-    fn on_spawn_unwind(
-        &mut self,
-        row: Option<DirectoryRow>,
-        part_aliases: &[(EntityId, PartAlias)],
-    );
+impl StoreView<'_, ServerOccupant> {
+    #[inline]
+    pub fn resolve_in(&self, level: LevelInstance, id: EntityId) -> Option<ServerTarget> {
+        self.store.resolve_in(level, id)
+    }
+}
 
-    fn on_remove_retire(
-        &mut self,
-        row: Option<DirectoryRow>,
-        part_aliases: &[(EntityId, PartAlias)],
-    );
+trait MembershipAuthority<O: OccupantKey> {
+    fn on_routes_release(&mut self, id: EntityId, part_ids: &[EntityId]);
+
+    fn on_route_release(&mut self, id: EntityId);
+
+    fn on_route_restore(&mut self, id: EntityId);
 }
 
 struct ServerMembership<'a> {
@@ -5440,51 +5858,32 @@ struct ServerMembership<'a> {
 }
 
 impl MembershipAuthority<ServerOccupant> for ServerMembership<'_> {
-    fn on_spawn_unwind(
-        &mut self,
-        row: Option<DirectoryRow>,
-        part_aliases: &[(EntityId, PartAlias)],
-    ) {
-        // ORDER-FREE: slice in fixed part-index order
-        for &(part_id, alias) in part_aliases {
-            self.directory.remove_part_exact(part_id, alias);
+    fn on_routes_release(&mut self, id: EntityId, part_ids: &[EntityId]) {
+        for &part_id in part_ids {
+            self.directory.remove_route_exact(part_id, self.level);
         }
-        if let Some(row) = row {
-            self.directory.remove_exact(self.level, row);
-        }
+        self.directory.remove_route_exact(id, self.level);
     }
 
-    fn on_remove_retire(
-        &mut self,
-        row: Option<DirectoryRow>,
-        part_aliases: &[(EntityId, PartAlias)],
-    ) {
-        // ORDER-FREE: slice in fixed part-index order
-        for &(part_id, alias) in part_aliases {
-            self.directory.remove_part_exact(part_id, alias);
-        }
-        if let Some(row) = row {
-            self.directory.remove_exact(self.level, row);
-        }
+    fn on_route_release(&mut self, id: EntityId) {
+        self.directory.remove_route_exact(id, self.level);
+    }
+
+    fn on_route_restore(&mut self, id: EntityId) {
+        self.directory
+            .insert_route(id, self.level)
+            .expect("unwound route must be vacant");
     }
 }
 
 struct ClientMembership;
 
 impl MembershipAuthority<ClientOccupant> for ClientMembership {
-    fn on_spawn_unwind(
-        &mut self,
-        _row: Option<DirectoryRow>,
-        _part_aliases: &[(EntityId, PartAlias)],
-    ) {
-    }
+    fn on_routes_release(&mut self, _id: EntityId, _part_ids: &[EntityId]) {}
 
-    fn on_remove_retire(
-        &mut self,
-        _row: Option<DirectoryRow>,
-        _part_aliases: &[(EntityId, PartAlias)],
-    ) {
-    }
+    fn on_route_release(&mut self, _id: EntityId) {}
+
+    fn on_route_restore(&mut self, _id: EntityId) {}
 }
 
 struct EditCore<'a, O: OccupantKey, A: MembershipAuthority<O>> {
@@ -5877,6 +6276,196 @@ impl<'a, O: OccupantKey, A: MembershipAuthority<O>> EditCore<'a, O, A> {
         self.store.bodies.get(key)
     }
 
+    #[inline]
+    fn runtime(&self, key: EntityKey) -> Option<RuntimeBits> {
+        self.store.runtime(key)
+    }
+
+    #[inline]
+    fn sync(&self, key: EntityKey) -> Option<SyncBits> {
+        self.store.sync(key)
+    }
+
+    #[inline]
+    fn life(&self, key: EntityKey) -> Option<u16> {
+        self.store.life(key)
+    }
+
+    #[inline]
+    fn raw(&self, key: EntityKey) -> Option<&Tag> {
+        self.store.raw(key)
+    }
+
+    #[inline]
+    fn part(&self, id: EntityId) -> Option<&DragonPartBox> {
+        self.store.part(id)
+    }
+
+    #[inline]
+    fn parts_of(&self, key: EntityKey) -> impl Iterator<Item = &DragonPartBox> + '_ {
+        self.store.parts_of(key)
+    }
+
+    fn request_sync(&mut self, key: EntityKey, bits: SyncBits) -> bool {
+        self.store.journal.flush_pending_tag_undo();
+        if !self.store.is_live(key) {
+            return false;
+        }
+        let Some(&was) = self.store.runtime.get(key) else {
+            return false;
+        };
+        let next = was.sync.union(bits);
+        if next == was.sync {
+            return true;
+        }
+        if self.store.journal.is_open() {
+            self.store.journal.record_runtime(key, was);
+        }
+        if let Some(slot) = self.store.runtime.get_mut(key) {
+            slot.sync = next;
+        }
+        true
+    }
+
+    fn set_life_bits(&mut self, key: EntityKey, bits: u16) -> bool {
+        let bits = bits & !RuntimeBits::RAW_PRESENT;
+        self.store.journal.flush_pending_tag_undo();
+        let Some(&was) = self.store.runtime.get(key) else {
+            return false;
+        };
+        let next = was.life | bits;
+        if next == was.life {
+            return true;
+        }
+        if self.store.journal.is_open() {
+            self.store.journal.record_runtime(key, was);
+        }
+        if let Some(slot) = self.store.runtime.get_mut(key) {
+            slot.life = next;
+        }
+        true
+    }
+
+    fn clear_life_bits(&mut self, key: EntityKey, bits: u16) -> bool {
+        let bits = bits & !RuntimeBits::RAW_PRESENT;
+        self.store.journal.flush_pending_tag_undo();
+        let Some(&was) = self.store.runtime.get(key) else {
+            return false;
+        };
+        let next = was.life & !bits;
+        if next == was.life {
+            return true;
+        }
+        if self.store.journal.is_open() {
+            self.store.journal.record_runtime(key, was);
+        }
+        if let Some(slot) = self.store.runtime.get_mut(key) {
+            slot.life = next;
+        }
+        true
+    }
+
+    fn capture_raw_undo(&mut self, key: EntityKey, was_runtime: RuntimeBits) {
+        if !self.store.journal.is_open() {
+            return;
+        }
+        self.store.journal.record_runtime(key, was_runtime);
+        if !self
+            .store
+            .journal
+            .is_captured_in_current(CaptureKey::UnknownNbt { key })
+        {
+            let was_nbt = self
+                .store
+                .cold
+                .get(key)
+                .map(|cold| cold.unknown_nbt.clone())
+                .unwrap_or_default();
+            self.store.journal.record_unknown_nbt(key, was_nbt);
+        }
+    }
+
+    fn write_raw_slot(&mut self, key: EntityKey, had_raw: bool, value: Option<Tag>) {
+        match value {
+            Some(tag) => {
+                if let Some(cold) = self.store.cold.get_mut(key) {
+                    cold.unknown_nbt.clear();
+                    cold.unknown_nbt.push((String::new(), tag));
+                }
+                if let Some(runtime) = self.store.runtime.get_mut(key) {
+                    runtime.life |= RuntimeBits::RAW_PRESENT;
+                }
+            }
+            None => {
+                if had_raw && let Some(cold) = self.store.cold.get_mut(key) {
+                    cold.unknown_nbt.clear();
+                }
+                if let Some(runtime) = self.store.runtime.get_mut(key) {
+                    runtime.life &= !RuntimeBits::RAW_PRESENT;
+                }
+            }
+        }
+    }
+
+    fn replace_raw(&mut self, key: EntityKey, value: Option<Tag>) -> Option<Tag> {
+        self.store.journal.flush_pending_tag_undo();
+        let was_runtime = *self.store.runtime.get(key)?;
+        self.store.cold.get(key)?;
+        let had_raw = was_runtime.has_life(RuntimeBits::RAW_PRESENT);
+        if !had_raw && value.is_none() {
+            return None;
+        }
+        self.capture_raw_undo(key, was_runtime);
+        let prev = if had_raw {
+            self.store
+                .cold
+                .get_mut(key)
+                .and_then(|cold| cold.unknown_nbt.drain(..).next().map(|(_, tag)| tag))
+        } else {
+            None
+        };
+        self.write_raw_slot(key, had_raw, value);
+        self.store.observe(
+            O::from_entity_key(key),
+            ChangeDomain::StoreBase,
+            ChangeReason::BaseWrite,
+        );
+        prev
+    }
+
+    fn mutate_raw<R>(
+        &mut self,
+        key: EntityKey,
+        f: impl FnOnce(&mut Option<Tag>) -> R,
+    ) -> Option<R> {
+        self.store.journal.flush_pending_tag_undo();
+        let was_runtime = *self.store.runtime.get(key)?;
+        let had_raw = was_runtime.has_life(RuntimeBits::RAW_PRESENT);
+        let mut slot = if had_raw {
+            self.store
+                .cold
+                .get(key)?
+                .unknown_nbt
+                .first()
+                .map(|(_, tag)| tag.clone())
+        } else {
+            self.store.cold.get(key)?;
+            None
+        };
+        let result = f(&mut slot);
+        if !had_raw && slot.is_none() {
+            return Some(result);
+        }
+        self.capture_raw_undo(key, was_runtime);
+        self.write_raw_slot(key, had_raw, slot);
+        self.store.observe(
+            O::from_entity_key(key),
+            ChangeDomain::StoreBase,
+            ChangeReason::BaseWrite,
+        );
+        Some(result)
+    }
+
     fn body_live(&mut self, key: EntityKey) -> Option<LiveBodyMut<'_, O>> {
         self.store.body_live_inner(key)
     }
@@ -5903,7 +6492,7 @@ impl<'a, O: OccupantKey, A: MembershipAuthority<O>> EditCore<'a, O, A> {
     fn is_synced_captured(&mut self, at: O, slot: u8) -> bool {
         self.store
             .journal
-            .is_captured_in_current(super::journal::CaptureKey::Synced { at, slot })
+            .is_captured_in_current(CaptureKey::Synced { at, slot })
     }
 
     fn record_synced_inverse(
@@ -6171,6 +6760,56 @@ impl ClientEdit<'_> {
         self.core.body(key)
     }
 
+    #[inline]
+    pub fn runtime(&self, key: EntityKey) -> Option<RuntimeBits> {
+        self.core.runtime(key)
+    }
+
+    #[inline]
+    pub fn sync(&self, key: EntityKey) -> Option<SyncBits> {
+        self.core.sync(key)
+    }
+
+    #[inline]
+    pub fn life(&self, key: EntityKey) -> Option<u16> {
+        self.core.life(key)
+    }
+
+    #[inline]
+    pub fn raw(&self, key: EntityKey) -> Option<&Tag> {
+        self.core.raw(key)
+    }
+
+    #[inline]
+    pub fn part(&self, id: EntityId) -> Option<&DragonPartBox> {
+        self.core.part(id)
+    }
+
+    #[inline]
+    pub fn parts_of(&self, key: EntityKey) -> impl Iterator<Item = &DragonPartBox> + '_ {
+        self.core.parts_of(key)
+    }
+
+    pub fn set_life_bits(&mut self, key: EntityKey, bits: u16) -> bool {
+        self.core.set_life_bits(key, bits)
+    }
+
+    pub fn clear_life_bits(&mut self, key: EntityKey, bits: u16) -> bool {
+        self.core.clear_life_bits(key, bits)
+    }
+
+    pub fn replace_raw(&mut self, key: EntityKey, value: Option<Tag>) -> Option<Tag> {
+        self.core.replace_raw(key, value)
+    }
+
+    pub fn mutate_raw<R>(
+        &mut self,
+        key: EntityKey,
+        f: impl FnOnce(&mut Option<Tag>) -> R,
+    ) -> Option<R> {
+        self.core.mutate_raw(key, f)
+    }
+
     pub fn body_live(&mut self, key: EntityKey) -> Option<LiveBodyMut<'_, ClientOccupant>> {
         self.core.body_live(key)
     }
@@ -6356,7 +6995,7 @@ impl<'a> ServerEdit<'a> {
         self.spawn_with_body_and_parts(base, cold, bounds, body, &[], ticking)
     }
 
-    /// Spawns an entity and any dragon part aliases atomically across the store and `ServerDirectory`.
+    /// Spawns an entity and any dragon part routes atomically across the store and `ServerDirectory`.
     pub fn spawn_with_body_and_parts(
         &mut self,
         base: EntityBase,
@@ -6373,97 +7012,67 @@ impl<'a> ServerEdit<'a> {
         ) {
             cold.random = None;
         }
-        self.core.store.journal.flush_pending_tag_undo();
-        let level = self.core.authority.level;
+        let store = &mut *self.core.store;
+        let authority = &mut self.core.authority;
+        store.journal.flush_pending_tag_undo();
+        let level = authority.level;
         let id = base.id;
         let uuid = base.uuid_u128();
         let pos = base.position();
-        if let Some(held) = self.core.authority.directory.entry(id) {
-            return Err(ServerClash::Id(held));
-        }
-        if let Some(held) = self.core.authority.directory.part(id) {
-            return Err(ServerClash::Part(held));
-        }
-        if let Some(held) = self.core.authority.directory.by_uuid(level, uuid) {
-            return Err(ServerClash::Uuid(held));
-        }
-        if let Some(held) = self.core.store.directory.by_id(id) {
-            return Err(ServerClash::Id(DirectoryEntry {
-                level,
-                occupant: held,
-            }));
-        }
-        if let Some(held) = self.core.store.directory.by_uuid(uuid) {
-            return Err(ServerClash::Uuid(held));
+        if part_ids.len() > usize::from(u8::MAX) + 1 {
+            return Err(ServerClash::TooManyParts);
         }
         for (index, &part_id) in part_ids.iter().enumerate() {
-            if let Some(held) = self.core.authority.directory.entry(part_id) {
-                return Err(ServerClash::Id(held));
-            }
-            if let Some(held) = self.core.authority.directory.part(part_id) {
-                return Err(ServerClash::Part(held));
-            }
-            if part_id == id {
-                return Err(ServerClash::Id(DirectoryEntry {
-                    level,
-                    occupant: ServerOccupant::Entity(EntityKey::from_parts(0, 0)),
-                }));
-            }
-            if let Some(prev) = part_ids[..index].iter().position(|&seen| seen == part_id) {
-                return Err(ServerClash::Part(PartAlias {
-                    level,
-                    dragon: id,
-                    dragon_occupant: ServerOccupant::Entity(EntityKey::from_parts(0, 0)),
-                    part: prev as u8,
-                }));
+            if part_id == id || part_ids[..index].contains(&part_id) {
+                return Err(ServerClash::DuplicateId(part_id));
             }
         }
-        let key = self.core.store.insert_columns(base, cold, bounds, body);
+        if let Some(target) = store.resolve_reserved_in(level, id) {
+            return Err(match target {
+                ServerTarget::Entity(entry) => ServerClash::Id(entry),
+                ServerTarget::Part(alias) => ServerClash::Part(alias),
+            });
+        }
+        if let Some(held) = store.directory.by_uuid(uuid) {
+            return Err(ServerClash::Uuid(held));
+        }
+        for &part_id in part_ids {
+            if let Some(target) = store.resolve_reserved_in(level, part_id) {
+                return Err(match target {
+                    ServerTarget::Entity(entry) => ServerClash::Id(entry),
+                    ServerTarget::Part(alias) => ServerClash::Part(alias),
+                });
+            }
+        }
+        let reservation = match authority.directory.reserve_group(level, id, part_ids) {
+            Ok(reservation) => reservation,
+            Err(clash) => return Err(classify_route_clash(store, level, clash)),
+        };
+        let key = store.insert_columns(base, cold, bounds, body);
         let o = ServerOccupant::Entity(key);
         let row = DirectoryRow { id, uuid, at: o };
-        self.core
-            .store
-            .directory
-            .insert(row)
-            .expect("prechecked local directory clash");
-        self.core
-            .authority
-            .directory
-            .insert(level, row)
-            .expect("prechecked server directory clash");
-        let mut aliases = Vec::with_capacity(part_ids.len());
-        for (index, &part_id) in part_ids.iter().enumerate() {
-            let part = u8::try_from(index).expect("dragon part index fits u8");
-            let alias = PartAlias {
-                level,
-                dragon: id,
-                dragon_occupant: o,
-                part,
-            };
-            self.core
-                .authority
-                .directory
-                .insert_part(part_id, alias)
-                .expect("prechecked part alias clash");
-            aliases.push((part_id, alias));
+        if let Err(clash) = store.directory.insert(row) {
+            store.remove_columns_unseated(key);
+            return Err(directory_clash_to_server_clash(level, clash));
         }
-        if !aliases.is_empty() {
+        if !part_ids.is_empty() {
             let at_spawn = Aabb::new(pos, pos);
-            self.core
-                .store
+            store
                 .dragon_parts
-                .extend(aliases.iter().map(|&(part_id, alias)| DragonPartBox {
-                    dragon: key,
-                    dragon_id: id,
-                    part_id,
-                    part: alias.part,
-                    bounds: at_spawn,
-                }));
-            self.core.store.part_aliases.insert(key, aliases.clone());
+                .extend(
+                    (0u8..=u8::MAX)
+                        .zip(part_ids.iter().copied())
+                        .map(|(part, part_id)| DragonPartBox {
+                            dragon: key,
+                            dragon_id: id,
+                            part_id,
+                            part,
+                            bounds: at_spawn,
+                        }),
+                );
         }
-        self.core
-            .store
-            .seat_and_announce_spawn(o, key, ticking, Some(row), aliases);
+        store.seat_and_announce_spawn(o, key, ticking, Some(row), part_ids.to_vec());
+        reservation.commit();
         Ok(key)
     }
 
@@ -6560,14 +7169,76 @@ impl<'a> ServerEdit<'a> {
     }
 
     #[inline]
-    pub fn part_aliases(&self, key: EntityKey) -> &[(EntityId, PartAlias)] {
-        self.core.store.part_aliases(key)
+    pub fn runtime(&self, key: EntityKey) -> Option<RuntimeBits> {
+        self.core.runtime(key)
     }
 
-    /// Moves one dragon part's box (vanilla `EnderDragon.tickPart`); false when the dragon has no such part.
+    #[inline]
+    pub fn sync(&self, key: EntityKey) -> Option<SyncBits> {
+        self.core.sync(key)
+    }
+
+    #[inline]
+    pub fn life(&self, key: EntityKey) -> Option<u16> {
+        self.core.life(key)
+    }
+
+    #[inline]
+    pub fn raw(&self, key: EntityKey) -> Option<&Tag> {
+        self.core.raw(key)
+    }
+
+    #[inline]
+    pub fn part(&self, id: EntityId) -> Option<&DragonPartBox> {
+        self.core.part(id)
+    }
+
+    #[inline]
+    pub fn parts_of(&self, key: EntityKey) -> impl Iterator<Item = &DragonPartBox> + '_ {
+        self.core.parts_of(key)
+    }
+
+    #[inline]
+    pub fn resolve_in(&self, level: LevelInstance, id: EntityId) -> Option<ServerTarget> {
+        self.core.store.resolve_in(level, id)
+    }
+
+    #[inline]
+    pub fn player_directory_row(&self, body: PlayerBody) -> Option<DirectoryRow> {
+        self.core.store.player_directory_row(body)
+    }
+
+    pub fn request_sync(&mut self, key: EntityKey, bits: SyncBits) -> bool {
+        self.core.request_sync(key, bits)
+    }
+
+    pub fn set_life_bits(&mut self, key: EntityKey, bits: u16) -> bool {
+        self.core.set_life_bits(key, bits)
+    }
+
+    pub fn clear_life_bits(&mut self, key: EntityKey, bits: u16) -> bool {
+        self.core.clear_life_bits(key, bits)
+    }
+
+    pub fn replace_raw(&mut self, key: EntityKey, value: Option<Tag>) -> Option<Tag> {
+        self.core.replace_raw(key, value)
+    }
+
+    pub fn mutate_raw<R>(
+        &mut self,
+        key: EntityKey,
+        f: impl FnOnce(&mut Option<Tag>) -> R,
+    ) -> Option<R> {
+        self.core.mutate_raw(key, f)
+    }
+
+    /// Moves one live dragon part's box (vanilla `EnderDragon.tickPart`); false when the dragon is gone or lacks that part.
     pub fn set_dragon_part_bounds(&mut self, dragon: EntityKey, part: u8, bounds: Aabb) -> bool {
         let store = &mut *self.core.store;
         store.journal.flush_pending_tag_undo();
+        if !store.is_live(dragon) {
+            return false;
+        }
         let Some(entry) = store
             .dragon_parts
             .iter_mut()
@@ -6576,14 +7247,15 @@ impl<'a> ServerEdit<'a> {
             return false;
         };
         let was = std::mem::replace(&mut entry.bounds, bounds);
-        if was != bounds {
+        let changed = !aabb_bits_eq(was, bounds);
+        if changed {
             store.observe(
                 ServerOccupant::Entity(dragon),
                 ChangeDomain::StoreBounds,
                 ChangeReason::BoundsOrSection,
             );
         }
-        if store.journal.is_open() && was != bounds {
+        if store.journal.is_open() && changed {
             store.journal.record_derived(
                 ServerOccupant::Entity(dragon),
                 DerivedUndo::DragonPartBounds { part, aabb: was },
@@ -6697,9 +7369,91 @@ impl<'a> ServerEdit<'a> {
         Ok(())
     }
 
+    /// Binds one player's wire id and UUID atomically across the shard `EntityDirectory` and shared `ServerDirectory`.
+    pub fn bind_player_directory(
+        &mut self,
+        body: PlayerBody,
+        id: EntityId,
+        uuid: u128,
+    ) -> Result<(), ServerClash> {
+        let store = &mut *self.core.store;
+        let authority = &mut self.core.authority;
+        let level = authority.level;
+        store.journal.flush_pending_tag_undo();
+        if store.players.get(body).is_none() {
+            return Err(ServerClash::PlayerAbsent);
+        }
+        if let Some(&existing) = store.player_directory.get(&body) {
+            return Err(ServerClash::Id(DirectoryEntry {
+                level,
+                occupant: existing.at,
+            }));
+        }
+        if let Some(target) = store.resolve_reserved_in(level, id) {
+            return Err(match target {
+                ServerTarget::Entity(entry) => ServerClash::Id(entry),
+                ServerTarget::Part(alias) => ServerClash::Part(alias),
+            });
+        }
+        if let Some(held) = store.directory.by_uuid(uuid) {
+            return Err(ServerClash::Uuid(held));
+        }
+        let reservation = match authority.directory.reserve_group(level, id, &[]) {
+            Ok(reservation) => reservation,
+            Err(clash) => return Err(classify_route_clash(store, level, clash)),
+        };
+        let row = DirectoryRow {
+            id,
+            uuid,
+            at: ServerOccupant::Player(body),
+        };
+        if let Err(clash) = store.directory.insert(row) {
+            return Err(directory_clash_to_server_clash(level, clash));
+        }
+        store.player_directory.insert(body, row);
+        if store.journal.is_open() {
+            store
+                .journal
+                .push_inverse(Inverse::PlayerDirectoryBound { row });
+        }
+        reservation.commit();
+        Ok(())
+    }
+
+    /// Releases one player's exact shard `EntityDirectory` row and shared `ServerDirectory` route, journaling restore when scoped.
+    pub fn unbind_player_directory(&mut self, body: PlayerBody, id: EntityId, uuid: u128) -> bool {
+        let store = &mut *self.core.store;
+        let authority = &mut self.core.authority;
+        store.journal.flush_pending_tag_undo();
+        let row = DirectoryRow {
+            id,
+            uuid,
+            at: ServerOccupant::Player(body),
+        };
+        if !store.directory.remove_exact(row) {
+            return false;
+        }
+        authority.directory.remove_route_exact(id, authority.level);
+        if store.player_directory.get(&body) == Some(&row) {
+            store.player_directory.remove(&body);
+        }
+        if store.journal.is_open() {
+            store
+                .journal
+                .push_inverse(Inverse::PlayerDirectoryUnbound { row });
+        }
+        true
+    }
+
     /// Retires one registered player body, moving its exact prior state into the journal when scoped.
     pub fn unregister_player_body(&mut self, body: PlayerBody) -> Result<(), PlayerBodyError> {
         self.core.store.journal.flush_pending_tag_undo();
+        if !self.core.store.players.contains(body) {
+            return Err(PlayerBodyError::NotRegistered(body));
+        }
+        if let Some(row) = self.core.store.player_directory.get(&body).copied() {
+            self.unbind_player_directory(body, row.id, row.uuid);
+        }
         let removed = self
             .core
             .store
@@ -8106,5 +8860,451 @@ mod turn_change_tests {
         ));
         store.note_change(D::World, R::BaseWrite, None);
         assert!(store.revisions().stamp(D::World) > world_before);
+    }
+}
+
+#[cfg(test)]
+mod store_core_seam_tests {
+    use super::*;
+    use crate::lan::{PlayerKey, player_record::BodyGuard};
+    use crate::store::{
+        base::DEFAULT_MAX_AIR,
+        level_lifetime::{LevelLives, LevelRegistryPin as _},
+    };
+    use std::num::NonZeroU32;
+
+    fn eid(raw: u32) -> EntityId {
+        EntityId::new(raw).expect("nonzero entity id")
+    }
+
+    fn make_base(id: u32, uuid: i32, kind: EntityTypeKey, pos: Vec3) -> EntityBase {
+        EntityBase::new(eid(id), kind, [0, 0, 0, uuid], pos, DEFAULT_MAX_AIR)
+    }
+
+    fn unit_box(pos: Vec3) -> Aabb {
+        Aabb::new(pos, pos.add_vector(Vec3::new(1.0, 1.0, 1.0)))
+    }
+
+    #[test]
+    fn dragon_part_order_after_middle_remove_and_abort() {
+        let mut lives = LevelLives::default();
+        let lifetime = lives.open(LevelKey::OVERWORLD);
+        let level = lifetime.instance;
+        let mut store = EntityStore::<ServerOccupant>::new(lifetime);
+        let mut dir = ServerDirectory::default();
+        let pos = Vec3::new(0.0, 80.0, 0.0);
+
+        let (d1, d2, d3) = {
+            let mut edit = store.edit_server_direct(&mut dir, lives.pin(lifetime).unwrap());
+            let d1 = edit
+                .spawn_with_body_and_parts(
+                    make_base(100, 1, vt::ENDER_DRAGON, pos),
+                    ColdBase::new(),
+                    unit_box(pos),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &[eid(101), eid(102)],
+                    true,
+                )
+                .unwrap();
+            let d2 = edit
+                .spawn_with_body_and_parts(
+                    make_base(200, 2, vt::ENDER_DRAGON, pos),
+                    ColdBase::new(),
+                    unit_box(pos),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &[eid(201), eid(202)],
+                    true,
+                )
+                .unwrap();
+            let d3 = edit
+                .spawn_with_body_and_parts(
+                    make_base(300, 3, vt::ENDER_DRAGON, pos),
+                    ColdBase::new(),
+                    unit_box(pos),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &[eid(301), eid(302)],
+                    true,
+                )
+                .unwrap();
+            (d1, d2, d3)
+        };
+
+        let part_ids = |s: &EntityStore<ServerOccupant>| -> Vec<u32> {
+            s.dragon_parts().iter().map(|p| p.part_id.get()).collect()
+        };
+        assert_eq!(part_ids(&store), vec![101, 102, 201, 202, 301, 302]);
+
+        let moved_box = Aabb::new(Vec3::new(1.0, 81.0, 1.0), Vec3::new(3.0, 83.0, 3.0));
+        {
+            let mut edit = store.edit_server(&mut dir, lives.pin(lifetime).unwrap());
+            assert!(edit.set_dragon_part_bounds(d2, 0, moved_box));
+            assert_eq!(edit.part(eid(201)).map(|p| p.bounds), Some(moved_box));
+            assert!(edit.remove(d2, RemovalReason::Killed).is_some());
+            assert!(edit.part(eid(201)).is_none());
+            assert_eq!(edit.parts_of(d2).count(), 0);
+            assert_eq!(edit.resolve_in(level, eid(201)), None);
+            assert!(!edit.set_dragon_part_bounds(d2, 1, moved_box));
+            assert_eq!(edit.directory().route(eid(201)), Some(level));
+            let clash = edit.spawn(
+                make_base(201, 99, vt::ZOMBIE, pos),
+                ColdBase::new(),
+                unit_box(pos),
+                false,
+            );
+            assert_eq!(
+                clash,
+                Err(ServerClash::Part(PartAlias {
+                    level,
+                    dragon: eid(200),
+                    dragon_occupant: ServerOccupant::Entity(d2),
+                    part: 0,
+                }))
+            );
+            assert!(edit.abort());
+        }
+
+        assert_eq!(part_ids(&store), vec![101, 102, 201, 202, 301, 302]);
+        assert_eq!(
+            store.part(eid(201)).map(|p| p.bounds),
+            Some(Aabb::new(pos, pos))
+        );
+        assert_eq!(
+            store.resolve_in(level, eid(201)),
+            Some(ServerTarget::Part(PartAlias {
+                level,
+                dragon: eid(200),
+                dragon_occupant: ServerOccupant::Entity(d2),
+                part: 0,
+            }))
+        );
+
+        {
+            let mut edit = store.edit_server(&mut dir, lives.pin(lifetime).unwrap());
+            assert!(edit.remove(d2, RemovalReason::Killed).is_some());
+            assert!(edit.commit().is_some());
+        }
+        assert_eq!(part_ids(&store), vec![101, 102, 301, 302]);
+        assert_eq!(dir.route(eid(200)), None);
+        assert_eq!(dir.route(eid(201)), None);
+        assert_eq!(dir.route(eid(202)), None);
+        assert_eq!(
+            store
+                .parts_of(d1)
+                .map(|p| p.part_id.get())
+                .collect::<Vec<_>>(),
+            vec![101, 102]
+        );
+        assert_eq!(
+            store
+                .parts_of(d3)
+                .map(|p| p.part_id.get())
+                .collect::<Vec<_>>(),
+            vec![301, 302]
+        );
+    }
+
+    #[test]
+    fn spawn_atomicity_clashes_leave_directory_and_store_untouched() {
+        let mut lives = LevelLives::default();
+        let overworld = lives.open(LevelKey::OVERWORLD);
+        let nether = lives.open(LevelKey::NETHER);
+        let mut ow = EntityStore::<ServerOccupant>::new(overworld);
+        let mut ne = EntityStore::<ServerOccupant>::new(nether);
+        let mut dir = ServerDirectory::default();
+        let pos = Vec3::ZERO;
+
+        let pig = {
+            let mut edit = ow.edit_server_direct(&mut dir, lives.pin(overworld).unwrap());
+            edit.spawn(
+                make_base(50, 50, vt::PIG, pos),
+                ColdBase::new(),
+                unit_box(pos),
+                true,
+            )
+            .unwrap()
+        };
+
+        let too_many: Vec<EntityId> = (1000..1257).map(eid).collect();
+        {
+            let mut edit = ne.edit_server_direct(&mut dir, lives.pin(nether).unwrap());
+            assert_eq!(
+                edit.spawn_with_body_and_parts(
+                    make_base(999, 999, vt::ENDER_DRAGON, pos),
+                    ColdBase::new(),
+                    unit_box(pos),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &too_many,
+                    true,
+                ),
+                Err(ServerClash::TooManyParts)
+            );
+            assert_eq!(
+                edit.spawn_with_body_and_parts(
+                    make_base(10, 10, vt::ENDER_DRAGON, pos),
+                    ColdBase::new(),
+                    unit_box(pos),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &[eid(11), eid(10)],
+                    true,
+                ),
+                Err(ServerClash::DuplicateId(eid(10)))
+            );
+            assert_eq!(
+                edit.spawn_with_body_and_parts(
+                    make_base(10, 10, vt::ENDER_DRAGON, pos),
+                    ColdBase::new(),
+                    unit_box(pos),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &[eid(11), eid(12), eid(11)],
+                    true,
+                ),
+                Err(ServerClash::DuplicateId(eid(11)))
+            );
+            assert_eq!(
+                edit.spawn_with_body_and_parts(
+                    make_base(10, 10, vt::ENDER_DRAGON, pos),
+                    ColdBase::new(),
+                    unit_box(pos),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &[eid(11), eid(50)],
+                    true,
+                ),
+                Err(ServerClash::Routed {
+                    id: eid(50),
+                    level: overworld.instance,
+                })
+            );
+        }
+        assert!(ne.is_empty());
+        assert_eq!(dir.len(), 1);
+        assert_eq!(dir.route(eid(10)), None);
+        assert_eq!(dir.route(eid(11)), None);
+        assert_eq!(dir.route(eid(50)), Some(overworld.instance));
+        assert_eq!(
+            ow.resolve_in(overworld.instance, eid(50)),
+            Some(ServerTarget::Entity(DirectoryEntry {
+                level: overworld.instance,
+                occupant: ServerOccupant::Entity(pig),
+            }))
+        );
+    }
+
+    #[test]
+    fn player_directory_bind_unbind_and_transfer_rollback() {
+        let mut lives = LevelLives::default();
+        let overworld = lives.open(LevelKey::OVERWORLD);
+        let nether = lives.open(LevelKey::NETHER);
+        let mut src = EntityStore::<ServerOccupant>::new(overworld);
+        let mut dst = EntityStore::<ServerOccupant>::new(nether);
+        let mut dir = ServerDirectory::default();
+        let key = PlayerKey::from_parts(0, NonZeroU32::MIN);
+        let src_body = PlayerBody {
+            key,
+            guard: BodyGuard::FIRST,
+        };
+        let dst_body = PlayerBody {
+            key,
+            guard: BodyGuard::FIRST.next().unwrap(),
+        };
+
+        {
+            let mut edit = src.edit_server_direct(&mut dir, lives.pin(overworld).unwrap());
+            edit.register_player_body(src_body, PlayerSyncedBody::with_health(20.0))
+                .unwrap();
+            edit.bind_player_directory(src_body, eid(7), 77).unwrap();
+        }
+        assert_eq!(dir.route(eid(7)), Some(overworld.instance));
+        assert_eq!(src.by_uuid(77), Some(ServerOccupant::Player(src_body)));
+
+        {
+            let mut tx = EntityStore::edit_server_transfer(
+                &mut src,
+                &mut dst,
+                &mut dir,
+                lives.pin(overworld).unwrap(),
+                lives.pin(nether).unwrap(),
+            );
+            tx.source_edit().unregister_player_body(src_body).unwrap();
+            let mut dest_edit = tx.dest_edit();
+            dest_edit
+                .register_player_body(dst_body, PlayerSyncedBody::with_health(20.0))
+                .unwrap();
+            dest_edit
+                .bind_player_directory(dst_body, eid(7), 77)
+                .unwrap();
+            drop(dest_edit);
+            drop(tx);
+        }
+        assert_eq!(dir.route(eid(7)), Some(overworld.instance));
+        assert_eq!(src.by_id(eid(7)), Some(ServerOccupant::Player(src_body)));
+        assert!(dst.by_id(eid(7)).is_none());
+
+        {
+            let mut tx = EntityStore::edit_server_transfer(
+                &mut src,
+                &mut dst,
+                &mut dir,
+                lives.pin(overworld).unwrap(),
+                lives.pin(nether).unwrap(),
+            );
+            tx.source_edit().unregister_player_body(src_body).unwrap();
+            let mut dest_edit = tx.dest_edit();
+            dest_edit
+                .register_player_body(dst_body, PlayerSyncedBody::with_health(20.0))
+                .unwrap();
+            dest_edit
+                .bind_player_directory(dst_body, eid(7), 77)
+                .unwrap();
+            drop(dest_edit);
+            tx.commit();
+        }
+        assert_eq!(dir.route(eid(7)), Some(nether.instance));
+        assert!(src.by_id(eid(7)).is_none());
+        assert_eq!(dst.by_id(eid(7)), Some(ServerOccupant::Player(dst_body)));
+        assert_eq!(dst.by_uuid(77), Some(ServerOccupant::Player(dst_body)));
+    }
+
+    #[test]
+    fn runtime_sync_bits_and_at_rest_ack_preserve_unconsumed_and_unwind_on_abort() {
+        let mut lives = LevelLives::default();
+        let lifetime = lives.open(LevelKey::OVERWORLD);
+        let mut store = EntityStore::<ServerOccupant>::new(lifetime);
+        let mut dir = ServerDirectory::default();
+        let pos = Vec3::ZERO;
+
+        let pig = {
+            let mut edit = store.edit_server_direct(&mut dir, lives.pin(lifetime).unwrap());
+            let k = edit
+                .spawn(
+                    make_base(1, 1, vt::PIG, pos),
+                    ColdBase::new(),
+                    unit_box(pos),
+                    true,
+                )
+                .unwrap();
+            assert!(edit.request_sync(k, SyncBits::NEEDS));
+            assert!(edit.set_life_bits(k, RuntimeBits::TRANSIENT | RuntimeBits::LIVE_SEEN));
+            k
+        };
+        assert_eq!(store.sync(pig), Some(SyncBits::NEEDS));
+        assert_eq!(
+            store.life(pig),
+            Some(RuntimeBits::TRANSIENT | RuntimeBits::LIVE_SEEN)
+        );
+
+        {
+            let mut edit = store.edit_server(&mut dir, lives.pin(lifetime).unwrap());
+            assert!(edit.request_sync(pig, SyncBits::POSITION | SyncBits::VELOCITY));
+            assert!(edit.clear_life_bits(pig, RuntimeBits::TRANSIENT));
+            assert!(edit.set_life_bits(pig, RuntimeBits::PREPARING));
+            assert_eq!(edit.sync(pig), Some(SyncBits::ALL));
+            assert!(edit.remove(pig, RemovalReason::Discarded).is_some());
+            assert!(!edit.request_sync(pig, SyncBits::NEEDS));
+            assert!(edit.set_life_bits(pig, RuntimeBits::REMOVAL_PENDING));
+            assert!(edit.abort());
+        }
+        assert_eq!(store.sync(pig), Some(SyncBits::NEEDS));
+        assert_eq!(
+            store.life(pig),
+            Some(RuntimeBits::TRANSIENT | RuntimeBits::LIVE_SEEN)
+        );
+
+        {
+            let mut edit = store.edit_server_direct(&mut dir, lives.pin(lifetime).unwrap());
+            assert!(edit.request_sync(pig, SyncBits::POSITION | SyncBits::VELOCITY));
+        }
+        let rest = store.level_at_rest().expect("store at rest");
+        {
+            let (_, _, mut read) = store.split_for_k9_pass(&rest);
+            assert_eq!(read.sync(pig), Some(SyncBits::ALL));
+            assert!(read.ack_sync(pig, SyncBits::NEEDS | SyncBits::POSITION));
+            assert_eq!(read.sync(pig), Some(SyncBits::VELOCITY));
+        }
+        assert!(store.ack_sync(&rest, pig, SyncBits::VELOCITY));
+        assert_eq!(store.sync(pig), Some(SyncBits::EMPTY));
+
+        {
+            let mut edit = store.edit_server_direct(&mut dir, lives.pin(lifetime).unwrap());
+            assert!(edit.remove(pig, RemovalReason::Discarded).is_some());
+        }
+        let report = store.compact().expect("compacts at rest");
+        assert!(report.runtime_slots >= 1);
+    }
+
+    #[test]
+    fn raw_nbt_discriminator_uses_only_raw_present_and_unwinds_cleanly() {
+        let mut lives = LevelLives::default();
+        let lifetime = lives.open(LevelKey::OVERWORLD);
+        let mut store = EntityStore::<ServerOccupant>::new(lifetime);
+        let mut dir = ServerDirectory::default();
+        let pos = Vec3::ZERO;
+
+        let mut filtered_cold = ColdBase::new();
+        filtered_cold
+            .unknown_nbt
+            .push((String::new(), Tag::Int(42)));
+        let pig = {
+            let mut edit = store.edit_server_direct(&mut dir, lives.pin(lifetime).unwrap());
+            edit.spawn(
+                make_base(2, 2, vt::PIG, pos),
+                filtered_cold,
+                unit_box(pos),
+                true,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(store.raw(pig), None);
+        {
+            let mut edit = store.edit_server_direct(&mut dir, lives.pin(lifetime).unwrap());
+            assert_eq!(edit.replace_raw(pig, None), None);
+            assert_eq!(edit.mutate_raw(pig, |slot| slot.is_some()), Some(false));
+        }
+        assert_eq!(
+            store.cold(pig).unwrap().unknown_nbt,
+            vec![(String::new(), Tag::Int(42))]
+        );
+
+        {
+            let mut edit = store.edit_server(&mut dir, lives.pin(lifetime).unwrap());
+            assert_eq!(edit.replace_raw(pig, Some(Tag::Int(100))), None);
+            assert_eq!(edit.raw(pig), Some(&Tag::Int(100)));
+            assert!(
+                edit.runtime(pig)
+                    .unwrap()
+                    .has_life(RuntimeBits::RAW_PRESENT)
+            );
+            assert_eq!(
+                edit.mutate_raw(pig, |slot| slot.replace(Tag::Int(200))),
+                Some(Some(Tag::Int(100)))
+            );
+            assert_eq!(edit.raw(pig), Some(&Tag::Int(200)));
+            assert!(edit.abort());
+        }
+        assert_eq!(store.raw(pig), None);
+        assert!(
+            !store
+                .runtime(pig)
+                .unwrap()
+                .has_life(RuntimeBits::RAW_PRESENT)
+        );
+        assert_eq!(
+            store.cold(pig).unwrap().unknown_nbt,
+            vec![(String::new(), Tag::Int(42))]
+        );
+
+        {
+            let mut edit = store.edit_server(&mut dir, lives.pin(lifetime).unwrap());
+            assert_eq!(edit.replace_raw(pig, Some(Tag::Int(300))), None);
+            assert!(edit.commit().is_some());
+        }
+        assert_eq!(store.raw(pig), Some(&Tag::Int(300)));
+        {
+            let mut edit = store.edit_server(&mut dir, lives.pin(lifetime).unwrap());
+            assert_eq!(edit.replace_raw(pig, None), Some(Tag::Int(300)));
+            assert_eq!(edit.raw(pig), None);
+            assert!(edit.abort());
+        }
+        assert_eq!(store.raw(pig), Some(&Tag::Int(300)));
     }
 }

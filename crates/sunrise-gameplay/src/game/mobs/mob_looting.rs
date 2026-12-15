@@ -215,7 +215,7 @@ mod tests {
                         .expect("the zombie body")
                         .extra
                         .pick_up_loot = true;
-                    game.common.creatures.ticked.insert(zombie_id);
+                    lp.common.lv.bodies.mark_ticked(zombie, lp.lv.tick_pass);
                     game.spawn_item_own(
                         lp,
                         ItemStack::new("minecraft:iron_helmet", 1),

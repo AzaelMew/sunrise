@@ -82,11 +82,7 @@ impl crate::game::ServerGame<'_> {
                     .map(|(_, mob)| mob)
             })
             .flatten();
-        let existing_player = self
-            .server
-            .last_hurt_by_player
-            .get(&(victim as u32))
-            .copied();
+        let existing_player = self.living_credit(lp, victim as u32);
         let existing_player_live =
             existing_player.is_some_and(|credit| self.resolve_player_credit(lp, credit).is_some());
         let player = mob.and(existing_player);

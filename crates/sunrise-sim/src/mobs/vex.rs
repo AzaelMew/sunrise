@@ -247,7 +247,7 @@ pub fn move_control(m: &mut Mob, base: &mut EntityBase) {
         }
         None => -(trig::atan2(base.velocity.x, base.velocity.z) as f32) * RAD_TO_DEG,
     };
-    m.yaw = yaw;
+    base.yaw = yaw;
     m.body_yaw = yaw;
 }
 /// `Vex` travel with `noPhysics`: straight through blocks, air friction, and

@@ -408,7 +408,7 @@ fn prepare_tick(m: &mut Mob, cx: &mut Cx) {
         return;
     };
     m.look_at([t.position.x, t.eye_y, t.position.z]);
-    let now = m.age as i32;
+    let now = cx.base.tick_count as i32;
     let at = [
         f64::from(c.start[0]) + 0.5,
         f64::from(c.start[1]),

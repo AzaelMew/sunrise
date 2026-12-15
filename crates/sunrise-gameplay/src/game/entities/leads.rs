@@ -134,12 +134,12 @@ impl crate::game::ServerGame<'_> {
     }
     /// The fences the live leads of the level in place hang on, mobs first, each once.
     pub(in crate::game::server_side) fn lead_fences(&self, lp: &ServerTurn) -> Vec<[i32; 3]> {
-        let bodies = &lp.common.lv.bodies;
+        let (store, bodies) = (&lp.common.lv.store, &lp.common.lv.bodies);
         let mut fences = Vec::new();
         let mobs = bodies
             .mobs
             .iter()
-            .filter(|(_, m)| !m.removed)
+            .filter(|&(key, _)| store.base(key).is_some_and(|b| !b.is_removed()))
             .map(|(_, m)| m.extra.leash);
         for holder in mobs.chain(bodies.boats.iter().map(|(_, b)| b.leash)) {
             if let Some(Holder::Knot(p)) = holder
@@ -225,13 +225,14 @@ impl crate::game::ServerGame<'_> {
         };
         let (store, bodies) = (&lp.common.lv.store, &lp.common.lv.bodies);
         let other = |key: EntityKey| store.base(key).is_some_and(|b| b.id.get() != departing);
-        let held =
-            bodies.mobs.iter().any(|(key, m)| {
-                !m.removed && m.extra.leash == Some(Holder::Knot(fence)) && other(key)
-            }) || bodies
-                .boats
-                .iter()
-                .any(|(key, b)| b.leash == Some(Holder::Knot(fence)) && other(key));
+        let held = bodies.mobs.iter().any(|(key, m)| {
+            store.base(key).is_some_and(|b| !b.is_removed())
+                && m.extra.leash == Some(Holder::Knot(fence))
+                && other(key)
+        }) || bodies
+            .boats
+            .iter()
+            .any(|(key, b)| b.leash == Some(Holder::Knot(fence)) && other(key));
         if held {
             return;
         }
@@ -299,7 +300,14 @@ impl crate::game::ServerGame<'_> {
             .bodies
             .mobs
             .iter()
-            .filter(|(_, mob)| !mob.removed && mob.extra.leash == holder)
+            .filter(|&(key, mob)| {
+                lp.common
+                    .lv
+                    .store
+                    .base(key)
+                    .is_some_and(|b| !b.is_removed())
+                    && mob.extra.leash == holder
+            })
             .filter_map(|(mob, _)| id_of(lp, mob))
             .collect();
         let boats: Vec<u32> = lp
@@ -433,7 +441,7 @@ impl crate::game::ServerGame<'_> {
         };
         let alive =
             sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key).is_some_and(|s| s.alive());
-        if !leash::can_be_leashed(m, base.id.get(), &self.mob_rides(lp)) || !alive {
+        if !leash::can_be_leashed(m, base, &self.mob_rides(lp)) || !alive {
             return false;
         }
         let (lo, hi) = (bounds.min_position(), bounds.max_position());
@@ -699,9 +707,7 @@ impl crate::game::ServerGame<'_> {
         used: bool,
     ) {
         let killer = self
-            .server
-            .lead_killers
-            .remove(&id)
+            .take_living_lead_killer(lp, id)
             .map(|(killer, _)| killer);
         let Some(key) = mob_key_of(lp, id) else {
             return;
@@ -817,7 +823,12 @@ impl crate::game::ServerGame<'_> {
         let (mut mobs, mut boats) = (Vec::new(), Vec::new());
         for (key, m) in lp.common.lv.bodies.mobs.iter() {
             if let Some(Holder::Knot(fence)) = m.extra.leash
-                && !m.removed
+                && lp
+                    .common
+                    .lv
+                    .store
+                    .base(key)
+                    .is_some_and(|b| !b.is_removed())
                 && knot_broken(lp, fence, m.extra.leash_knot_id)
                 && let Some(id) = id_of(lp, key)
             {
@@ -845,16 +856,32 @@ impl crate::game::ServerGame<'_> {
             }
         }
         // A corpse gone without dropping its lead takes its killer along.
-        // Only this level's: the others' mobs aren't in place.
-        if !self.server.lead_killers.is_empty() {
-            let dim = lp.common.lv.dim();
-            let lp_ref = &*lp;
-            self.server.lead_killers.retain(|id, (_, at)| {
-                *at != dim
-                    || mob_key_of(lp_ref, *id)
-                        .and_then(|key| lp_ref.common.lv.bodies.mobs.get(key))
-                        .is_some_and(|m| !m.removed)
-            });
+        let dim = lp.common.lv.dim();
+        let stale: Vec<EntityKey> = lp
+            .common
+            .lv
+            .bodies
+            .living
+            .iter()
+            .filter_map(|(key, cold)| {
+                let (_, at) = cold.lead_killer?;
+                let live = lp
+                    .common
+                    .lv
+                    .store
+                    .base(key)
+                    .is_some_and(|base| !base.is_removed())
+                    && lp.common.lv.bodies.mobs.contains(key);
+                (at == dim && !live).then_some(key)
+            })
+            .collect();
+        for key in stale {
+            self.set_living_lead_killer(lp, key, None);
+        }
+        for entry in &mut lp.common.lv.persist.released_deaths {
+            if entry.lead_killer.is_some_and(|(_, at)| at == dim) {
+                entry.lead_killer = None;
+            }
         }
     }
     /// Whether the hub guest `u` is placed in this level and loaded; `None` when `u` is no guest.
@@ -880,7 +907,8 @@ impl crate::game::ServerGame<'_> {
             .bodies
             .mobs
             .get(key)
-            .and_then(|m| Some((m.extra.leash_pending?, i64::from(m.age))))
+            .zip(lp.common.lv.store.base(key))
+            .and_then(|(m, base)| Some((m.extra.leash_pending?, i64::from(base.tick_count))))
         else {
             return;
         };
@@ -1013,7 +1041,7 @@ impl crate::game::ServerGame<'_> {
             return None;
         }
         // Sneaking with mobs in hand: tie them to this one.
-        if sneaking && leash::can_be_leashed(m, id, &self.mob_rides(lp)) && !m.is_baby() {
+        if sneaking && leash::can_be_leashed(m, base, &self.mob_rides(lp)) && !m.is_baby() {
             let (lo, hi) = (bounds.min_position(), bounds.max_position());
             let center = glam::DVec3::new(
                 (lo.x + hi.x) / 2.0,

@@ -137,7 +137,7 @@ impl Goal for BlazeAttack {
                         dir,
                         &mut velocity,
                     )
-                    .facing_shooter(m.yaw, m.head_pitch);
+                    .facing_shooter(cx.base.yaw, cx.base.pitch);
                     cx.events.push(MobEvent::Projectile {
                         projectile: Box::new(projectile),
                         velocity,
@@ -342,15 +342,16 @@ impl Goal for GhastLook {
         match m.ai.target.and_then(|t| cx.w.target_info(t)) {
             None => {
                 let v = cx.base.velocity;
-                m.yaw = -(sunrise_core::geometry::trig::atan2(v.x, v.z) as f32) * ghast_deg();
-                m.body_yaw = m.yaw;
+                cx.base.yaw = -(sunrise_core::geometry::trig::atan2(v.x, v.z) as f32) * ghast_deg();
+                m.body_yaw = cx.base.yaw;
             }
             Some(t) => {
                 if m.distance_sqr(cx.base, t.position) < 4096.0 {
                     let pos = cx.base.position();
                     let (dx, dz) = (t.position.x - pos.x, t.position.z - pos.z);
-                    m.yaw = -(sunrise_core::geometry::trig::atan2(dx, dz) as f32) * ghast_deg();
-                    m.body_yaw = m.yaw;
+                    cx.base.yaw =
+                        -(sunrise_core::geometry::trig::atan2(dx, dz) as f32) * ghast_deg();
+                    m.body_yaw = cx.base.yaw;
                 }
             }
         }
@@ -405,7 +406,7 @@ impl Goal for GhastShoot {
                 }
             }
             if self.charge == 20 {
-                let yaw = m.yaw * sunrise_core::geometry::trig::DEG_TO_RAD;
+                let yaw = cx.base.yaw * sunrise_core::geometry::trig::DEG_TO_RAD;
                 let view = [-f64::from(yaw.msin()), f64::from(yaw.mcos())];
                 let half = f64::from(m.height()) * 0.5;
                 let ty = (t.bounds.min_position().y + t.bounds.max_position().y) * 0.5;
@@ -439,7 +440,7 @@ impl Goal for GhastShoot {
                     dir,
                     &mut velocity,
                 )
-                .facing_shooter(m.yaw, m.head_pitch);
+                .facing_shooter(cx.base.yaw, cx.base.pitch);
                 cx.events.push(MobEvent::Projectile {
                     projectile: Box::new(projectile),
                     velocity,

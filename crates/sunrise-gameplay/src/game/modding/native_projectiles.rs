@@ -343,7 +343,12 @@ impl crate::game::ServerGame<'_> {
         id: u32,
     ) -> bool {
         let target = Target::Projectile(id);
-        self.removal_pending(lp, &target) || lp.common.lv.persist.removals.contains(&target)
+        self.removal_pending(lp, &target)
+            || sunrise_gameplay_common::game::resident_memory::is_removal_pending(
+                &lp.common.lv.store,
+                &lp.common.lv.persist,
+                &target,
+            )
     }
 
     pub(in crate::game::server_side) fn native_projectile_impact_canceled(

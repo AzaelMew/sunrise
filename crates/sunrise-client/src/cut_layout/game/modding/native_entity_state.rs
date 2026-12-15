@@ -262,7 +262,10 @@ pub(crate) mod tests {
                     .unwrap()
                     .clone();
                 admit_mob(game, lp, 42, kind, Vec3::ZERO);
-                mob_of_mut(lp, 42).age = 2401;
+                game.with_mob_turn(lp, entity_key(lp, 42).unwrap(), |t| {
+                    t.base.tick_count = 2401
+                })
+                .unwrap();
                 mob_of_mut(lp, 42).extra.age = -24000;
                 let mob = game.entity(lp, 42).unwrap();
                 assert_eq!(
@@ -635,7 +638,7 @@ pub(crate) mod tests {
                     size_answer: None,
                     ground: Default::default(),
                     fire_ticks: 0,
-                    sync_velocity: false,
+                    sync_delta: sunrise_sim::store::entity_store::SyncBits::EMPTY,
                     attachment_lifetime: Default::default(),
                     rotation: [0.0, 0.0],
                     state,
@@ -805,7 +808,8 @@ pub(crate) mod tests {
                 ] {
                     let kind = g.res.mob_types().get(kind).unwrap().clone();
                     admit_mob(g, lp, id, kind, sunrise_core::geometry::Vec3::ZERO);
-                    mob_of_mut(lp, id).fire_ticks = 20;
+                    g.with_mob_turn(lp, entity_key(lp, id).unwrap(), |t| t.base.fire_ticks = 20)
+                        .unwrap();
                     assert_eq!(
                         g.entity(lp, id).unwrap().is_on_fire(
                             &sunrise_gameplay::game::server_side::ServerAtRef { g: &*g, lp: &*lp }
@@ -948,6 +952,7 @@ pub(crate) mod tests {
                             .key_by_wire(mod_api::EntityId::new(15).unwrap())
                             .unwrap();
                         let stand_fire = g.client.replica_store.base(stand_key).unwrap().fire_ticks;
+                        let zombie_base = g.client.replica_store.base(zombie_key).unwrap();
                         assert_eq!(
                             lp.common
                                 .lv
@@ -955,7 +960,7 @@ pub(crate) mod tests {
                                 .mobs
                                 .get(zombie_key)
                                 .unwrap()
-                                .is_on_fire_with_synced(g.tracked_entity_on_fire(16)),
+                                .is_on_fire_with_synced(zombie_base, g.tracked_entity_on_fire(16)),
                             burning
                         );
                         assert_eq!(

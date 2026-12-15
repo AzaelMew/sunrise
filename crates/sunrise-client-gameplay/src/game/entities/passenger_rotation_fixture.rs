@@ -60,7 +60,14 @@ impl crate::game::ClientGame<'_> {
                     .player_model
                     .as_mut()
                     .expect("fixture player model");
-                (model.head_pitch, model.previous_head_pitch) = (pitch, pitch_old);
+                model.previous_head_pitch = pitch_old;
+                if let Some((local, _)) = self.client.replicas.local() {
+                    let mut edit = self.client.replica_store.edit();
+                    if let Some((mut live, _)) = edit.turn_view(local) {
+                        live.set_rotation(yaw, pitch);
+                    }
+                    edit.commit();
+                }
             }
             "boat" => {
                 let boat = key
@@ -71,12 +78,17 @@ impl crate::game::ClientGame<'_> {
             }
             _ => {
                 if let Some(m) = key.and_then(|key| lp.common.lv.bodies.mobs.get_mut(key)) {
-                    m.yaw = yaw;
                     m.previous_yaw = yaw_old;
-                    m.head_pitch = pitch;
                     m.previous_head_pitch = pitch_old;
                     m.head_yaw = head;
                     m.previous_head_yaw = head_old;
+                    if let Some(key) = key {
+                        let mut edit = self.client.replica_store.edit();
+                        if let Some((mut live, _)) = edit.turn_view(key) {
+                            live.set_rotation(yaw, pitch);
+                        }
+                        edit.commit();
+                    }
                 }
             }
         }
@@ -90,6 +102,12 @@ impl crate::game::ClientGame<'_> {
                 .player_model
                 .as_ref()
                 .expect("fixture player model");
+            let model_pitch = self
+                .client
+                .replicas
+                .local()
+                .and_then(|(k, _)| self.client.replica_store.view().base(k))
+                .map_or(lp.common.pl.pitch, |base| base.pitch);
             out.insert(
                 "player".into(),
                 json!({
@@ -98,24 +116,22 @@ impl crate::game::ClientGame<'_> {
                     "xRot": hex(lp.common.pl.pitch),
                     "xRotO": hex(self.client.rope_rot_old.1),
                     "yHeadRot": hex(player.head_yaw),
-                    "modelPitch": hex(model.head_pitch),
+                    "modelPitch": hex(model_pitch),
                     "modelPitchO": hex(model.previous_head_pitch),
                 }),
             );
         }
         for (name, id) in [("zombie", 2), ("horse", 3)] {
-            let mob = self
-                .client
-                .replicas
-                .key_by_wire_i32(id)
-                .and_then(|key| lp.common.lv.bodies.mobs.get(key));
-            if let Some(m) = mob {
+            let key = self.client.replicas.key_by_wire_i32(id);
+            let mob = key.and_then(|key| lp.common.lv.bodies.mobs.get(key));
+            let base = key.and_then(|key| self.client.replica_store.view().base(key).copied());
+            if let (Some(m), Some(base)) = (mob, base) {
                 out.insert(
                     name.into(),
                     json!({
-                        "yRot": hex(m.yaw),
+                        "yRot": hex(base.yaw),
                         "yRotO": hex(m.previous_yaw),
-                        "xRot": hex(m.head_pitch),
+                        "xRot": hex(base.pitch),
                         "xRotO": hex(m.previous_head_pitch),
                         "yHeadRot": hex(m.head_yaw),
                         "yHeadRotO": hex(m.previous_head_yaw),

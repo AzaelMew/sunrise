@@ -95,9 +95,18 @@ fn silence_replica(game: &mut ClientGame<'_>, lp: &ClientTurn, key: EntityKey) {
     .unwrap();
     work.set_silent(true);
     let m = lp.common.lv.bodies.mobs.get(key).unwrap();
+    let base = *game.client.replica_store.base(key).unwrap();
     let mut edit = game.client.replica_store.edit();
     if let Some(mut synced) = edit.synced(ClientOccupant(key)) {
-        work.write_back(m, &mut synced);
+        work.write_back(m, &base, &mut synced);
+    }
+    edit.commit();
+}
+
+fn set_replica_age(game: &mut ClientGame<'_>, key: EntityKey, age: u32) {
+    let mut edit = game.client.replica_store.edit();
+    if let Some((mut live, _)) = edit.turn_view(key) {
+        *live.tick_count_mut() = age;
     }
     edit.commit();
 }
@@ -121,9 +130,10 @@ fn digging_posts_entity_action_every_ten_ticks_outside_the_dust_window() {
             // after it; 25 is not a tenth tick.
             for age in [0_u32, 20, 40, 130, 25] {
                 let key = entity_key(lp, id).unwrap();
-                let m = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
-                m.age = age;
-                m.anim.states[3].start(0.0);
+                game.with_mob_turn(lp, key, |t| {
+                    t.base.tick_count = age;
+                    t.mob.anim.states[3].start(0.0);
+                });
                 TEST_POSTED_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
                 game.tick_sniffer_server(lp);
                 let events = posted();
@@ -173,8 +183,8 @@ fn a_silent_sniffer_still_plays_the_local_searching_and_hit_sounds() {
             lp.common.lv.bodies.mobs = Default::default();
             let key = digging_sniffer_replica(game, lp);
             silence_replica(game, lp, key);
+            set_replica_age(game, key, 20);
             let m = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
-            m.age = 20;
             sniffer::set_state(m, sniffer::SEARCHING);
             game.client.audio.0.heard.clear();
             game.tick_sniffer_client(lp);
@@ -186,9 +196,9 @@ fn a_silent_sniffer_still_plays_the_local_searching_and_hit_sounds() {
                     .get("minecraft:entity.sniffer.searching"),
                 Some(&1)
             );
+            set_replica_age(game, key, 40);
             let m = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
             sniffer::set_state(m, sniffer::DIGGING);
-            m.age = 40;
             m.anim.states[3].start(0.0);
             game.client.audio.0.heard.clear();
             game.tick_sniffer_client(lp);

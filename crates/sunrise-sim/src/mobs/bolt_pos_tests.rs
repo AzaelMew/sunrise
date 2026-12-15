@@ -47,7 +47,7 @@ fn horse(seed: i64, types: &crate::mobs::MobTypes) -> TestMob {
     let kind = Arc::new(types.types["minecraft:horse"].clone());
     let mut m = TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
     m.random = LegacyRandom::new(seed);
-    m.ground.on_ground = true;
+    m.base.flags.set(BaseFlags::ON_GROUND, true);
     m
 }
 

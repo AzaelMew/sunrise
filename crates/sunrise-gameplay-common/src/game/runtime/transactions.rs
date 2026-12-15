@@ -20,7 +20,7 @@ use sunrise_sim::{
     living_attributes::ModifierChanges,
     menu::QuickCraftDrag,
     mobs::{StoredEffect, gear::Gear},
-    store::key::EntityKey,
+    store::{entity_store::SyncBits, key::EntityKey},
 };
 use sunrise_world::level::flags;
 
@@ -208,11 +208,44 @@ impl crate::game::irrevocable_gate::SettlementProbe for TransactionSettlementPro
     }
 }
 
+pub struct LivingUndoFrame {
+    pub frame: TransactionFrame,
+    // ORDER: first-write rollback order (no vanilla field)
+    pub living: indexmap::IndexMap<
+        (LevelKey, EntityKey),
+        Option<crate::game::resident_state::LivingCold>,
+        sunrise_core::fast_hash::FxBuild,
+    >,
+    pub released_deaths: Vec<(LevelKey, Vec<crate::game::resident_memory::ReleasedDeath>)>,
+}
+
+impl LivingUndoFrame {
+    pub fn new(frame: TransactionFrame) -> Self {
+        Self {
+            frame,
+            living: Default::default(),
+            released_deaths: Vec::new(),
+        }
+    }
+
+    pub fn merge_child(&mut self, child: Self) {
+        for (key, was) in child.living {
+            self.living.entry(key).or_insert(was);
+        }
+        for (level, snapshot) in child.released_deaths {
+            if !self.released_deaths.iter().any(|(at, _)| *at == level) {
+                self.released_deaths.push((level, snapshot));
+            }
+        }
+    }
+}
+
 /// The open transactions, innermost last, and which close is running, if any: what
 /// `transaction_lifecycle` reads.
 #[derive(Default)]
 pub struct OpenTransactions {
     pub frames: Vec<Box<Frame>>,
+    pub living_undo: Vec<LivingUndoFrame>,
     /// The stacks `suspend` moved aside, outermost first; their journals still count as open.
     #[allow(clippy::vec_box)]
     pub suspended: Vec<Vec<Box<Frame>>>,
@@ -603,6 +636,88 @@ impl OpenTransactions {
         )
     }
 
+    pub fn journal_living_cold(
+        &mut self,
+        level: LevelKey,
+        key: EntityKey,
+        before: impl FnOnce() -> Option<crate::game::resident_state::LivingCold>,
+    ) {
+        let Some(frame) = self.frames.last_mut() else {
+            return;
+        };
+        let Some(token) = frame.frame else {
+            return;
+        };
+        frame.levels.entry(level);
+        let undo = match self.living_undo.iter().rposition(|u| u.frame == token) {
+            Some(at) => &mut self.living_undo[at],
+            None => {
+                self.living_undo.push(LivingUndoFrame::new(token));
+                self.living_undo
+                    .last_mut()
+                    .expect("living undo frame just pushed")
+            }
+        };
+        undo.living.entry((level, key)).or_insert_with(before);
+    }
+
+    pub fn journal_released_deaths(
+        &mut self,
+        level: LevelKey,
+        before: impl FnOnce() -> Vec<crate::game::resident_memory::ReleasedDeath>,
+    ) {
+        let Some(frame) = self.frames.last_mut() else {
+            return;
+        };
+        let Some(token) = frame.frame else {
+            return;
+        };
+        frame.levels.entry(level);
+        let undo = match self.living_undo.iter().rposition(|u| u.frame == token) {
+            Some(at) => &mut self.living_undo[at],
+            None => {
+                self.living_undo.push(LivingUndoFrame::new(token));
+                self.living_undo
+                    .last_mut()
+                    .expect("living undo frame just pushed")
+            }
+        };
+        if !undo.released_deaths.iter().any(|(at, _)| *at == level) {
+            undo.released_deaths.push((level, before()));
+        }
+    }
+
+    pub fn take_living_undo(&mut self, frame: Option<TransactionFrame>) -> Option<LivingUndoFrame> {
+        let token = frame?;
+        let at = self.living_undo.iter().rposition(|u| u.frame == token)?;
+        Some(self.living_undo.remove(at))
+    }
+
+    pub fn merge_living_undo_into(
+        &mut self,
+        outer: Option<TransactionFrame>,
+        mut child: LivingUndoFrame,
+    ) {
+        let Some(token) = outer else {
+            return;
+        };
+        if let Some(at) = self.living_undo.iter().rposition(|u| u.frame == token) {
+            self.living_undo[at].merge_child(child);
+        } else {
+            child.frame = token;
+            self.living_undo.push(child);
+        }
+    }
+
+    pub(in crate::game) fn prune_living_undo(&mut self) {
+        if self.living_undo.is_empty() {
+            return;
+        }
+        let live: Vec<TransactionFrame> =
+            self.open_frames().filter_map(|frame| frame.frame).collect();
+        self.living_undo.retain(|u| live.contains(&u.frame));
+    }
+
     /// The journaled-write epoch.
     pub fn writes(&self) -> u64 {
         self.writes
@@ -666,6 +781,7 @@ impl<'g, S: crate::game::SideGame<'g>> Drop for Suspended<'_, 'g, S> {
                     // A close that panicked before popping its frame would loop forever.
                     if self.game.transactions.len() >= open {
                         self.game.transactions.frames.truncate(open - 1);
+                        self.game.transactions.prune_living_undo();
                     }
                     let depth = self.game.transactions.len();
                     self.game.score.truncate_frames(depth);
@@ -1007,7 +1123,7 @@ pub struct KeptPlayerHealth {
 pub struct KeptMobHealth {
     pub absorption: f32,
     pub health: f32,
-    pub needs_sync: bool,
+    pub sync: SyncBits,
     pub death_time: i32,
     pub death_canceled: bool,
     pub processed: bool,
@@ -1622,7 +1738,12 @@ pub trait TransactionsGameExt<'g>: crate::game::SideGame<'g> {
         let Some(entity) = crate::game::commands_common::entity_key_of(&level.store, id) else {
             return;
         };
-        if let Some(mob) = level.bodies.mobs.get(entity).filter(|m| !m.removed) {
+        if let Some(mob) = level.bodies.mobs.get(entity).filter(|_| {
+            level
+                .store
+                .base(entity)
+                .is_some_and(|base| !base.is_removed())
+        }) {
             journal.keep_equipment(id, &mob.extra.equipment, Some(&mob.extra.gear));
         } else if let Some(stand) = level.bodies.armor_stands.get(entity) {
             journal.keep_equipment(id, &stand.equipment, None);

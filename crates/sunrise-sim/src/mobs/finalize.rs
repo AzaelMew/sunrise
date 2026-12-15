@@ -436,10 +436,13 @@ pub fn base_value_with(m: &Mob, a: Attr, default: impl FnOnce() -> Option<f64>) 
 ///   when the load finds no owner (a wolf that is tamed in game makes it too).
 /// - `attack_damage`: `Rabbit.setVariant`, and a baby Goat or Hoglin, whose load's
 ///   `setAge` crosses the baby boundary (`ageBoundaryReached`).
-pub(crate) fn made_at_load(m: &Mob) -> Vec<Attr> {
+pub(crate) fn made_at_load(m: &Mob, base: &EntityBase) -> Vec<Attr> {
     let s = m.species();
     let mut made = Vec::new();
-    if super::doors::is_zombie(s) || matches!(s, Species::Piglin | Species::Enderman) || m.age > 0 {
+    if super::doors::is_zombie(s)
+        || matches!(s, Species::Piglin | Species::Enderman)
+        || base.tick_count > 0
+    {
         made.push(Attr::MovementSpeed);
     }
     if s == Species::Wolf {
@@ -2287,18 +2290,18 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
         &mut self,
         kind: &str,
         reason: Reason,
-        at: &Mob,
+        _at: &Mob,
         at_base: &EntityBase,
     ) -> Option<(EntityBase, ColdBase, Mob, MobSyncedWork)> {
         let (mut base, cold, mut j, synced) = self.level.create(kind, reason)?;
         // snapTo(x, y, z, yRot, 0).
         super::set_base_position(&mut base, at_base.position());
         j.previous = at_base.position();
-        j.yaw = at.yaw;
-        j.previous_yaw = at.yaw;
-        j.body_yaw = at.yaw;
-        j.head_yaw = at.yaw;
-        j.head_pitch = 0.0;
+        base.yaw = at_base.yaw;
+        j.previous_yaw = at_base.yaw;
+        j.body_yaw = at_base.yaw;
+        j.head_yaw = at_base.yaw;
+        base.pitch = 0.0;
         Some((base, cold, j, synced))
     }
     /// The finalizeSpawn event for a rider one of the classes above created:
@@ -2653,12 +2656,12 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
     /// `Strider.spawnJockey`.
     fn strider_jockey(
         &mut self,
-        m: &mut Mob,
+        _m: &mut Mob,
         base: &EntityBase,
         jockey: &mut (EntityBase, ColdBase, Mob, MobSyncedWork),
     ) -> Group {
         super::set_base_position(&mut jockey.0, base.position());
-        jockey.2.yaw = m.yaw;
+        jockey.0.yaw = base.yaw;
         self.ride(&mut jockey.2, &jockey.0, base.id.get());
         Group::Ageable(Ageable::chance(0.0))
     }
@@ -2991,7 +2994,7 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             S::Camel | S::CamelHusk => {
                 let now = self.level.game_time();
                 m.extra.pose_change_tick = (now - 52 - 1).max(0);
-                super::camel::stand_up_instantly(m);
+                super::camel::stand_up_instantly(m, base);
                 self.horse(m, base, synced, g)
             }
             S::Goat => {
@@ -3083,7 +3086,7 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             ),
             S::Dolphin => {
                 synced.set_air(4800);
-                m.head_pitch = 0.0;
+                base.pitch = 0.0;
                 self.ageable(
                     m,
                     base,
@@ -3251,7 +3254,7 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
                 self.mob(m, synced, g)
             }
             S::Shulker => {
-                m.yaw = 0.0;
+                base.yaw = 0.0;
                 m.head_yaw = 0.0;
                 m.previous_yaw = 0.0;
                 m.previous_head_yaw = 0.0;

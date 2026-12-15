@@ -712,15 +712,16 @@ pub(crate) mod hopper_cart_transfer_tests {
                 let id = game.server.next_entity;
                 let at = Vec3::new(8.5, 65.0, 8.5);
                 let boat_key = admit_boat(game, lp, id, at, Boat::new("oak".into(), at, 0.0).with_chest());
-                lp.common.lv.persist.raw.insert(
+                game.replace_persist_raw(
+                    lp,
                     id,
-                    Tag::compound([
+                    Some(Tag::compound([
                         (
                             "LootTable",
                             Tag::String("minecraft:chests/spawn_bonus_chest".into()),
                         ),
                         ("LootTableSeed", Tag::Long(73)),
-                    ]),
+                    ])),
                 );
                 game.as_player(lp, 12, |game, lp| {
                     game.unpack_boat_loot(lp, boat_key, player);
@@ -772,15 +773,16 @@ pub(crate) mod hopper_cart_transfer_tests {
                             boat.items.fill(None);
                         }
                         let boat_key = admit_boat(game, lp, id, at, boat);
-                        lp.common.lv.persist.raw.insert(
+                        game.replace_persist_raw(
+                            lp,
                             id,
-                            Tag::compound([
+                            Some(Tag::compound([
                                 (
                                     "LootTable",
                                     Tag::String("minecraft:chests/spawn_bonus_chest".into()),
                                 ),
                                 ("LootTableSeed", Tag::Long(73)),
-                            ]),
+                            ])),
                         );
                         let items = game
                             .with_entity_container(lp, id, |_g, lp, _| {
@@ -803,8 +805,20 @@ pub(crate) mod hopper_cart_transfer_tests {
                                 .flatten()
                                 .all(|item| Some(item) == sentinel.as_ref())
                         );
-                        assert!(lp.common.lv.persist.raw[&id].get("LootTable").is_none());
-                        assert!(lp.common.lv.persist.raw[&id].get("LootTableSeed").is_none());
+                        assert!(
+                            game.common
+                                .persist_raw(&lp.common, id)
+                                .unwrap()
+                                .get("LootTable")
+                                .is_none()
+                        );
+                        assert!(
+                            game.common
+                                .persist_raw(&lp.common, id)
+                                .unwrap()
+                                .get("LootTableSeed")
+                                .is_none()
+                        );
                         assert_eq!(
                             lp.common.lv.bodies.boats.get(boat_key).unwrap().items,
                             items

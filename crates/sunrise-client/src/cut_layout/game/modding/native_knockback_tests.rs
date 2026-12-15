@@ -1164,7 +1164,8 @@ fn borrowed_rider_environmental_damage_never_dispatches_a_living_push() {
         game.with_turn(|game, lp| {
             credit_pig(game, lp);
             let pig = entity_key(lp, 100).unwrap();
-            lp.common.lv.bodies.mobs.get_mut(pig).unwrap().fire_ticks = 40;
+            game.with_mob_turn(lp, pig, |t| t.base.fire_ticks = 40)
+                .unwrap();
             let health = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, pig)
                 .unwrap()
                 .health();

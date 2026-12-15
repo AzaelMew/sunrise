@@ -76,6 +76,8 @@ pub trait CustomSpawnerLevel {
         leader: bool,
         reason: raider::Reason,
     ) -> Option<u32>;
+    /// Turns the base of event mob `id` to `yaw`, keeping its pitch.
+    fn set_event_mob_yaw(&mut self, id: u32, yaw: f32);
     /// The entries of a structure tag.
     fn structure_tag(&self, tag: &str) -> Vec<String>;
     /// The structures with a piece at a block position.

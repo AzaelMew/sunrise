@@ -564,13 +564,10 @@ pub trait EntitySectionsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             if write.delivered {
                 continue;
             }
-            if lp
-                .common
-                .lv
-                .bodies
-                .mobs
-                .get(write.key)
-                .is_none_or(|mob| mob.removed)
+            if lp.common.lv.bodies.mobs.get(write.key).is_none()
+                || self
+                    .side_entity_base(lp, write.key)
+                    .is_none_or(|base| base.is_removed())
             {
                 self.entity_section_forget(lp, write.id);
                 continue;

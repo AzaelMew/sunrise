@@ -249,8 +249,7 @@ impl FinalizeLevel for Level<'_> {
             (crate::mobs::entity_random(self.next_id, Vec3::ZERO), [0; 4])
         };
         let mut mob = Mob::with_random(t, 0.0, random);
-        let mut base = EntityBase::new(id, mob.kind.type_key, uuid, Vec3::ZERO, DEFAULT_MAX_AIR);
-        base.yaw = mob.yaw;
+        let base = EntityBase::new(id, mob.kind.type_key, uuid, Vec3::ZERO, DEFAULT_MAX_AIR);
         mob.init_positioned(&base);
         let synced = MobSyncedWork::for_mob(&mob, Some(&self.data.variants));
         Some((base, ColdBase::new(), mob, synced))

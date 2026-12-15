@@ -11,7 +11,6 @@ use sunrise_gameplay_common::game::Dim;
 use sunrise_gameplay_common::game::SideGame as _;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use sunrise_level::chunk::Chunk;
-use sunrise_sim::mobs::Mob;
 
 /// A dedicated server's game with the column at (0, 0) loaded and forced.
 fn server_level(game: &mut ServerGame<'_>, lp: &mut crate::game::server_side::ServerTurn) {
@@ -53,14 +52,17 @@ fn floats(values: [f32; 2]) -> Tag {
     Tag::List(values.map(|v| Tag::Float(v.to_bits())).to_vec())
 }
 
-/// The mob `id` of the level's mob column.
-fn mob<'a>(
-    game: &ServerGame<'_>,
-    lp: &'a mut crate::game::server_side::ServerTurn,
+/// Turns the mob `id` in the store as its travel would.
+fn rotate_mob(
+    game: &mut ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
     id: u32,
-) -> &'a mut Mob {
+    yaw: f32,
+    pitch: f32,
+) {
     let key = game.mob_key_by_id(lp, id).expect("the mob");
-    lp.common.lv.bodies.mobs.get_mut(key).expect("the mob")
+    game.edit_actor(lp, key, |actor| actor.set_rotation(yaw, pitch))
+        .expect("the mob");
 }
 
 /// Moves the mob `id` in the store as its travel would.
@@ -103,9 +105,7 @@ fn a_walking_villagers_previous_tick_on_the_server() {
                 game.tick_mobs(lp).unwrap();
                 // Its walk this tick, as its travel leaves it.
                 move_mob(game, lp, id, Vec3::new(1.75, 70.0, 1.25));
-                let m = mob(game, lp, id);
-                m.yaw = 40.0;
-                m.head_pitch = 5.0;
+                rotate_mob(game, lp, id, 40.0, 5.0);
                 let at = game.at_ref(lp);
                 let host: &dyn mod_api::Host = &at;
                 assert_eq!(entity.previous_position(host), Some([1.5, 70.0, 1.5]));

@@ -15,11 +15,20 @@ impl crate::game::ServerGame<'_> {
         reset_parent: bool,
     ) {
         let parent_id = parent_base.id.get();
+        let partner_key = self.mob_key_by_id(lp, partner);
+        let cause = breeding_credit(
+            |key| {
+                let had = lp.common.lv.bodies.living(key).and_then(|c| c.love);
+                if had.is_some() {
+                    self.set_living_love(lp, key, None);
+                }
+                had
+            },
+            Some(parent_key),
+            partner_key,
+        );
         let parent_synced = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, parent_key);
-        if let (Some(cause), Some(parent_synced)) = (
-            breeding_credit(&mut self.server.love_cause, parent_id, partner),
-            parent_synced,
-        ) {
+        if let (Some(cause), Some(parent_synced)) = (cause, parent_synced) {
             let parent_view = self.mob_entity(lp, parent, parent_base, parent_synced);
             let partner_view = self
                 .mob_key_by_id(lp, partner)

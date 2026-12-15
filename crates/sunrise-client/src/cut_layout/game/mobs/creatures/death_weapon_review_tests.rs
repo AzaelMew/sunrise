@@ -232,7 +232,9 @@ fn death_weapon_dispenser_arrow_without_recorded_weapon_is_none() {
             let (shot, projectile) = arrow(game, lp, Some(ItemStack::new("minecraft:bow", 1)));
             assert!(hit(game, lp, shot, &projectile, 1.0));
             mob_body_mut(lp, 70).invulnerable = 0;
-            mob_body_mut(lp, 70).age += 1;
+            let victim_key = entity_key(lp, 70).unwrap();
+            game.with_mob_turn(lp, victim_key, |t| t.base.tick_count += 1)
+                .unwrap();
             let (shot, projectile) = arrow(game, lp, None);
             assert!(hit(game, lp, shot, &projectile, 100.0));
         });
@@ -344,7 +346,10 @@ fn death_weapon_different_killing_source_discards_projectile() {
             assert!(hit(game, lp, shot, &projectile, 1.0));
             assert!(mob_body(lp, 70).accepted_hit.is_some());
             let mut dead = mob_body(lp, 70).clone();
-            dead.last_damage = Some((Damage::of(DamageKind::Fall), i64::from(dead.age) + 1));
+            dead.last_damage = Some((
+                Damage::of(DamageKind::Fall),
+                i64::from(base_of(lp, 70).tick_count) + 1,
+            ));
             let mut dead_synced = owned_synced(lp, 70);
             dead_synced.set_health(0.0);
             let base = base_of(lp, 70);

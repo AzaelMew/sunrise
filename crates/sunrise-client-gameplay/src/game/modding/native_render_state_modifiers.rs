@@ -28,6 +28,7 @@ use std::{
 };
 use sunrise_level::fast_hash::FxHashMap;
 use sunrise_sim::mobs::{Mob, MobSyncedRef};
+use sunrise_sim::store::base::EntityBase;
 
 const PLAYER: &str = "minecraft:player";
 
@@ -371,6 +372,7 @@ impl ClientGame<'_> {
         &self,
         lp: &crate::game::ClientTurn,
         mob: &Mob,
+        base: &EntityBase,
         synced: MobSyncedRef<'_>,
         id: u32,
         pose: &OwnedPose,
@@ -381,6 +383,7 @@ impl ClientGame<'_> {
         let riding = self.mob_riding(id);
         let mut state = entity_render_state(
             mob,
+            base,
             synced,
             id,
             riding.vehicle,

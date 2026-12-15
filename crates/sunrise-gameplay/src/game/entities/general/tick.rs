@@ -116,7 +116,13 @@ impl ServerGame<'_> {
                     EntityRef::new(epoch, id, Incarnation::ENTITY),
                     target,
                 ),
-                None => lp.common.lv.persist.removals.push(target),
+                None => {
+                    self.edit_server(lp).set_life_bits(
+                        key,
+                        sunrise_sim::store::entity_store::RuntimeBits::REMOVAL_PENDING,
+                    );
+                    lp.common.lv.persist.push_removal(target, Some(key));
+                }
             }
             return false;
         }

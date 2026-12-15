@@ -4,6 +4,8 @@ use super::clock_sync::ClockBinding;
 use super::{LevelSync, Waiters};
 use crate::chunk::LevelShape;
 use crate::lan::entity::Entities;
+use crate::lan::player_record::PlayerBody;
+use crate::lan::track::{TrackOrder, TrackOutput};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -69,6 +71,8 @@ pub struct HubLevel {
     pub(in crate::lan) row_gen: u32,
     pub(in crate::lan) state: HubRowState,
     pub(in crate::lan) entities: Entities,
+    pub(in crate::lan) standalone_order: TrackOrder<PlayerBody>,
+    pub(in crate::lan) standalone_stream: Vec<TrackOutput>,
     pub(in crate::lan) store_backed: bool,
     pub(in crate::lan) pending_k9_removals: Vec<(crate::lan::track::ConnIncarnation, Option<u32>)>,
     pub(in crate::lan) held: Waiters,
@@ -92,6 +96,8 @@ impl HubLevel {
             row_gen: 0,
             state,
             entities: Entities::default(),
+            standalone_order: TrackOrder::new(),
+            standalone_stream: Vec::new(),
             store_backed: false,
             pending_k9_removals: Vec::new(),
             held: Waiters::default(),
@@ -114,6 +120,10 @@ impl HubLevel {
         self.instance
     }
 
+    pub(in crate::lan) fn is_store_backed(&self) -> bool {
+        self.store_backed || self.instance.is_some()
+    }
+
     /// Rebinds the row to a new instance: a new `row_gen` and fresh per-instance state.
     pub(super) fn rebind(&mut self, dimension_type: i32, shape: LevelShape, state: HubRowState) {
         self.row_gen = self
@@ -127,6 +137,8 @@ impl HubLevel {
         self.clock = None;
         self.binding = None;
         self.entities = Entities::default();
+        self.standalone_order = TrackOrder::new();
+        self.standalone_stream.clear();
         self.store_backed = false;
         self.pending_k9_removals.clear();
         self.held = Waiters::default();

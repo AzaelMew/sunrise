@@ -2,6 +2,7 @@
 use sunrise_core::geometry::{Aabb, Vec3};
 pub use sunrise_gameplay_common::lan::mob_players::{GuestViews, acts_on_player};
 use sunrise_sim::mobs::{Mob, PlayerView, Species, Who};
+use sunrise_sim::store::base::EntityBase;
 
 /// The player a mob sees this tick: `None` for the host, else a guest.
 /// A mob's target is one player (`Mob.getTarget` is an entity): while it has
@@ -14,11 +15,12 @@ use sunrise_sim::mobs::{Mob, PlayerView, Species, Who};
 /// nearest one that is not a spectator if none qualifies.
 pub fn player_for(
     m: &Mob,
-    at: Vec3,
+    base: &EntityBase,
     host: Option<&PlayerView>,
     guests: &GuestViews,
     bound: Option<u32>,
 ) -> Option<u32> {
+    let at = base.position();
     // A tame cat reads its owner wherever they are while they sleep, or just
     // woke up (`CatRelaxOnOwnerGoal` uses `getOwner`, not the nearest player).
     if m.species() == Species::Cat
@@ -39,7 +41,8 @@ pub fn player_for(
     let angry = m.species() == Species::IronGolem && m.extra.angry_at == Some(Who::Player);
     let targeting = m.ai.target == Some(Who::Player)
         || angry
-        || m.ai.last_hurt_by == Some(Who::Player) && m.age as i32 - m.ai.last_hurt_by_time <= 100;
+        || m.ai.last_hurt_by == Some(Who::Player)
+            && base.tick_count as i32 - m.ai.last_hurt_by_time <= 100;
     // A tame wolf, cat or parrot sees its owner (`TamableAnimal.getOwner`), while they
     // are in play, whoever is nearer. Not while it targets or was just hurt by
     // a player: then `Who::Player` is that attacker, whoever it is, and the

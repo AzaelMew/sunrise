@@ -41,11 +41,12 @@ impl ClientGame<'_> {
                     continue;
                 };
                 work.set_health(work.health().min(m.attrs.max_health));
+                let base = *base;
                 let mut edit = self.client.replica_store.edit();
                 if let Some(mut synced) =
                     edit.synced(sunrise_sim::store::occupant::ClientOccupant(key))
                 {
-                    work.write_back(m, &mut synced);
+                    work.write_back(m, &base, &mut synced);
                 }
             }
         }

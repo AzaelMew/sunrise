@@ -220,11 +220,8 @@ impl crate::game::ServerGame<'_> {
             | Target::Bolt(id)
             | Target::Knot(id)
             | Target::Eye(id) => Some(
-                lp.common
-                    .lv
-                    .persist
-                    .raw
-                    .get(&id)
+                entity_key(lp, id)
+                    .and_then(|key| lp.common.lv.store.raw(key))
                     .and_then(|raw| raw.get("Passengers"))
                     .cloned(),
             ),
@@ -336,15 +333,21 @@ impl crate::game::ServerGame<'_> {
                     // LivingEntity.lastEquipmentItems is runtime state Entity.load
                     // keeps: the next tick swaps the archetype modifiers.
                     slot.extra.adopted_body = old.extra.adopted_body;
-                    slot.age = old.age;
+                    let old_age = key
+                        .and_then(|k| lp.common.lv.store.base(k))
+                        .map_or(0, |b| b.tick_count);
                     slot.previous = loaded_base.position();
                     // Wolf.readAdditionalSaveData initializes persistent anger at
                     // the live level clock, just as load_mob does on admission.
                     if slot.species() == sunrise_sim::mobs::Species::Wolf {
-                        sunrise_sim::mobs::adopt_anger_end(slot, self.level_data.game_time);
+                        sunrise_sim::mobs::adopt_anger_end(
+                            slot,
+                            &loaded_base,
+                            self.level_data.game_time,
+                        );
                     } else {
                         // `readPersistentAngerSaveData` set the end time as written.
-                        slot.extra.anger_stamp = Some((slot.extra.anger, slot.age));
+                        slot.extra.anger_stamp = Some((slot.extra.anger, old_age));
                     }
                 }
                 if let Some(key) = key {
@@ -964,9 +967,8 @@ impl crate::game::ServerGame<'_> {
                 let old_raw = lp
                     .common
                     .lv
-                    .persist
-                    .raw
-                    .get(&id)
+                    .store
+                    .raw(key)
                     .and_then(|tag| match tag {
                         Tag::Compound(raw) => Some(raw.clone()),
                         _ => None,
@@ -1144,7 +1146,9 @@ impl crate::game::ServerGame<'_> {
                 }
             }
             entity_nbt::sanitize_custom_name(&mut tag);
-            lp.common.lv.persist.raw.insert(id, tag);
+            if let Some(key) = entity_key(lp, id) {
+                self.edit_server(lp).replace_raw(key, Some(tag));
+            }
             if let (Some(from), Some(to)) = (before, self.target_position(lp, t)) {
                 self.entity_section_moved(lp, id, Some(from), to);
             }
@@ -1224,7 +1228,7 @@ impl crate::game::ServerGame<'_> {
                 let mut tag = entity_nbt::item_entity_to_nbt(
                     e,
                     lp.common.lv.store.base(key)?,
-                    lp.common.lv.persist.raw.get(&id),
+                    lp.common.lv.store.raw(key),
                     self.items(),
                 );
                 self.save_portal_cooldown(lp, id, &mut tag);
@@ -1236,7 +1240,7 @@ impl crate::game::ServerGame<'_> {
                 let mut tag = entity_nbt::armor_stand_tag(
                     a,
                     lp.common.lv.store.base(key)?,
-                    lp.common.lv.persist.raw.get(&id),
+                    lp.common.lv.store.raw(key),
                     self.common.res.items(),
                     include_id,
                 );
@@ -1245,25 +1249,27 @@ impl crate::game::ServerGame<'_> {
             }
             Target::Frame(id) => {
                 let uuid = self.uuid_for(lp, id);
-                let f = lp.common.lv.bodies.item_frames.get(entity_key(lp, id)?)?;
+                let key = entity_key(lp, id)?;
+                let f = lp.common.lv.bodies.item_frames.get(key)?;
                 entity_nbt::item_frame_to_nbt(
                     f,
                     uuid,
-                    lp.common.lv.persist.raw.get(&id),
+                    lp.common.lv.store.raw(key),
                     self.common.res.items(),
                 )
             }
             Target::Painting(id) => {
                 let uuid = self.uuid_for(lp, id);
-                let p = lp.common.lv.bodies.paintings.get(entity_key(lp, id)?)?;
-                entity_nbt::painting_to_nbt(p, uuid, lp.common.lv.persist.raw.get(&id))
+                let key = entity_key(lp, id)?;
+                let p = lp.common.lv.bodies.paintings.get(key)?;
+                entity_nbt::painting_to_nbt(p, uuid, lp.common.lv.store.raw(key))
             }
             Target::Boat(id) => {
                 let key = entity_key(lp, id)?;
                 let b = lp.common.lv.bodies.boats.get(key)?;
                 let mut tag = b.to_nbt(
                     lp.common.lv.store.base(key)?,
-                    lp.common.lv.persist.raw.get(&id),
+                    lp.common.lv.store.raw(key),
                     self.common.res.items(),
                 );
                 // Entity.saveWithoutId: the actual runtime passenger tree.
@@ -1281,7 +1287,7 @@ impl crate::game::ServerGame<'_> {
                 let mut tag = c.to_nbt(
                     (base.position(), base.velocity),
                     uuid,
-                    lp.common.lv.persist.raw.get(&id),
+                    lp.common.lv.store.raw(key),
                     self.common.res.items(),
                 );
                 self.put_passengers(lp, &mut tag, id);
@@ -1306,7 +1312,7 @@ impl crate::game::ServerGame<'_> {
                 // Entity.saveWithoutId: the live fire, air and portal cooldown.
                 let mut tag = crate::game::persist::with_raw_over(
                     tag,
-                    lp.common.lv.persist.raw.get(&id),
+                    lp.common.lv.store.raw(key),
                     crate::game::persist::ORB_LIVE,
                 );
                 self.save_portal_cooldown(lp, id, &mut tag);
@@ -1342,7 +1348,7 @@ impl crate::game::ServerGame<'_> {
                     .as_ref()
                     .and_then(|a| a.last_state)
                     .map(|s| self.common.state_to_nbt(s));
-                let raw = lp.common.lv.persist.raw.get(&id);
+                let raw = lp.common.lv.store.raw(key);
                 // Projectile.addAdditionalSaveData stores the retained EntityReference,
                 // including an owner that is not currently resolved to a live entity,
                 // for every subclass, as chunk persistence already passes it (#6768).
@@ -1373,7 +1379,8 @@ impl crate::game::ServerGame<'_> {
                 self.crystal_nbt(lp, c)
             }
             Target::Dragon(id) => {
-                let d = lp.common.lv.bodies.dragons.get(entity_key(lp, id)?)?;
+                let key = entity_key(lp, id)?;
+                let d = lp.common.lv.bodies.dragons.get(key)?;
                 let raw = self.persist_anon(lp, "minecraft:ender_dragon", d.position);
                 let uuid = self.entity_uuid_in_level(lp, id);
                 let tag = d.to_nbt(
@@ -1381,7 +1388,7 @@ impl crate::game::ServerGame<'_> {
                     raw,
                     self.common.res.items(),
                 );
-                crate::game::persist::with_raw(tag, lp.common.lv.persist.raw.get(&id))
+                crate::game::persist::with_raw(tag, lp.common.lv.store.raw(key))
             }
             Target::Tnt(id) => {
                 let key =
@@ -1394,7 +1401,7 @@ impl crate::game::ServerGame<'_> {
                 entity_nbt::cushion_to_nbt(
                     c,
                     lp.common.lv.store.base(key)?,
-                    lp.common.lv.persist.raw.get(&id),
+                    lp.common.lv.store.raw(key),
                 )
             }
             Target::Falling(id) => {
@@ -1454,14 +1461,15 @@ impl crate::game::ServerGame<'_> {
                     uuid,
                     (base.position(), base.velocity),
                     owner_uuid,
-                    lp.common.lv.persist.raw.get(&id),
+                    lp.common.lv.store.raw(key),
                     self.common.res.items(),
                 )
             }
             Target::Cloud(id) => {
                 let uuid = self.uuid_for(lp, id);
-                let cloud = lp.common.lv.bodies.clouds.get(entity_key(lp, id)?)?;
-                area_effect_cloud_to_nbt(cloud, uuid, lp.common.lv.persist.raw.get(&id))
+                let key = entity_key(lp, id)?;
+                let cloud = lp.common.lv.bodies.clouds.get(key)?;
+                area_effect_cloud_to_nbt(cloud, uuid, lp.common.lv.store.raw(key))
             }
             Target::Trident(id) => {
                 let uuid = self.uuid_for(lp, id);
@@ -1472,7 +1480,7 @@ impl crate::game::ServerGame<'_> {
                     uuid,
                     (base.position(), base.velocity),
                     self.common.pack.assets.registry,
-                    lp.common.lv.persist.raw.get(&id),
+                    lp.common.lv.store.raw(key),
                     self.common.res.items(),
                 )
             }

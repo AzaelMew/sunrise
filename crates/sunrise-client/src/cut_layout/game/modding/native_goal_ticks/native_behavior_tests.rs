@@ -14,7 +14,10 @@ use std::sync::Mutex;
 use sunrise_gameplay_common::game::creatures;
 use sunrise_sim::health::DamageLevel;
 use sunrise_sim::mobs::{self, Mob, MobSyncedWork, MobWorld};
-use sunrise_sim::store::{base::EntityBase, key::EntityKey};
+use sunrise_sim::store::{
+    base::{BaseFlags, EntityBase},
+    key::EntityKey,
+};
 
 // The journals and registration plan below are shared across these tests.
 static TEST: Mutex<()> = Mutex::new(());
@@ -469,15 +472,15 @@ fn villager(
         .get("minecraft:villager")
         .unwrap()
         .clone();
-    let base = EntityBase::new(
+    let mut base = EntityBase::new(
         mod_api::EntityId::new(id).unwrap(),
         kind.type_key,
         [0, 0, 0, id as i32],
         Vec3::new(at[0], at[1], at[2]),
         sunrise_sim::store::base::DEFAULT_MAX_AIR,
     );
-    let mut m = Mob::new(kind, 0.0);
-    m.ground.on_ground = true;
+    base.flags.set(BaseFlags::ON_GROUND, true);
+    let m = Mob::new(kind, 0.0);
     game.admit_new_mob(lp, base, sunrise_sim::store::cold::ColdBase::new(), m);
     game.flush_resident_mob_parts(lp, id);
 }
@@ -880,15 +883,15 @@ fn mob_of(
 ) {
     use sunrise_core::geometry::Vec3;
     let kind = game.res.mob_types().get(kind).unwrap().clone();
-    let base = EntityBase::new(
+    let mut base = EntityBase::new(
         mod_api::EntityId::new(id).unwrap(),
         kind.type_key,
         [0, 0, 0, id as i32],
         Vec3::new(at[0], at[1], at[2]),
         sunrise_sim::store::base::DEFAULT_MAX_AIR,
     );
-    let mut m = Mob::new(kind, 0.0);
-    m.ground.on_ground = true;
+    base.flags.set(BaseFlags::ON_GROUND, true);
+    let m = Mob::new(kind, 0.0);
     game.admit_new_mob(lp, base, sunrise_sim::store::cold::ColdBase::new(), m);
     game.flush_resident_mob_parts(lp, id);
 }

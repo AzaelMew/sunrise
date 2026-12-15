@@ -2088,18 +2088,19 @@ impl crate::game::ServerGame<'_> {
             return None;
         };
         let levels = &self.server.levels.0;
-        let ServerTarget::Entity(entry) = levels.directory().resolve(id)? else {
+        let level = levels.directory().route(id)?;
+        let store = if lp.common.lv.store.lifetime().instance == level {
+            &lp.common.lv.store
+        } else {
+            levels
+                .parked_level_by_instance(level)
+                .map(|(common, _)| &common.store)?
+        };
+        let ServerTarget::Entity(entry) = store.resolve_in(level, id)? else {
             return None;
         };
         let ServerOccupant::Entity(key) = entry.occupant else {
             return None;
-        };
-        let store = if lp.common.lv.store.lifetime().instance == entry.level {
-            &lp.common.lv.store
-        } else {
-            levels
-                .parked_stores()
-                .find(|store| store.lifetime().instance == entry.level)?
         };
         store.base(key).filter(|base| !base.is_removed())
     }

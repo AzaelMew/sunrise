@@ -33,7 +33,7 @@ LivingEntity.<init>	port	crates/sunrise-sim/src/mobs.rs::Mob::new	box, health, r
 LivingEntity.canFreeze	port	crates/sunrise-sim/src/mobs/ai/freezing.rs::can_freeze	the freeze_immune_entity_types tag and the freeze_immune_wearables on every armour slot, with the class answers below
 Skeleton.canFreeze	port	crates/sunrise-sim/src/mobs/ai/freezing.rs::can_freeze	false: a skeleton never freezes; the bogged, parched and wither skeleton extend AbstractSkeleton and are not affected, the stray is immune through the freeze_immune_entity_types tag
 SulfurCube.canFreeze	port	crates/sunrise-sim/src/mobs/ai/freezing.rs::can_freeze	`!hasBodyItem() && super`: a cube carrying a block never freezes
-LivingEntity.canBreatheUnderwater	port	crates/sunrise-sim/src/mobs/ai.rs::can_breathe_under_water	the can_breathe_under_water tag, then the baby happy ghast and the sulfur cube with a block in its body
+LivingEntity.canBreatheUnderwater	port	crates/sunrise-sim/src/mobs/ai/base_tick.rs::can_breathe_under_water	the can_breathe_under_water tag, then the baby happy ghast and the sulfur cube with a block in its body
 LivingEntity.canBeAffected	port	crates/sunrise-sim/src/mobs.rs::Mob::can_be_affected	the three tags (immune_to_infested, immune_to_oozing, ignores_poison_and_regen which is #minecraft:undead) then the class overrides below; asked by addEffect before anything is stored
 LivingEntity.defineSynchedData	port	crates/sunrise-sim/src/store/classes_generated.rs::class_spec	the class's synched slots are generated from the vanilla class (store/classes_generated.rs, LivingEntityC)
 LivingEntity.hasLandedInLiquid	port	crates/sunrise-world/src/living_fall.rs::ImpulseContext::landed_in_liquid	water or lava with getDeltaMovement().y below 9.9999997E-6, from the guest move loop; the grace time still defers it
@@ -90,8 +90,8 @@ LivingEntity.rememberStabbedEntity	inline	crates/sunrise-gameplay/src/game/items
 LivingEntity.stabbedEntities	port	crates/sunrise-gameplay/src/game/items/spear_server.rs::Game::spear_tick	the living entities stabbed in one use feed the minecraft:spear_mobs trigger
 LivingEntity.stabAttack	port	crates/sunrise-gameplay/src/game/items/spear_server.rs::Game::stab_mob	the player's spear; a mob's is spear_use.rs stab_attack, settled by Game::mob_weapon_attack at Pause::Stab before its aiStep
 LivingEntity.handleHandSwap	skip:other		the LAN server sends both changed slots in one SetEquipment instead of entity event 55; clients end in the same state
-LivingEntity.handleEquipmentChanges	port	crates/sunrise-sim/src/lan/entity.rs::ServerEntity::send_equipment	changed slots as one SetEquipment
-LivingEntity.updatePlayersWithNewEquipment	inline	crates/sunrise-sim/src/lan/entity.rs::ServerEntity::send_equipment	the packet is built there
+LivingEntity.handleEquipmentChanges	port	crates/sunrise-sim/src/lan/entity.rs::emit_k9_equipment	changed slots as one SetEquipment
+LivingEntity.updatePlayersWithNewEquipment	inline	crates/sunrise-sim/src/lan/entity.rs::emit_k9_equipment	the packet is built there
 LivingEntity.tickHeadTurn	port	crates/sunrise-gameplay-common/src/game/network/remote/mod.rs::remote_player_head_turn	another player's body turn; mobs use Mob::body_rotation_tick in control.rs
 LivingEntity.canGlide	inline	crates/sunrise-sim/src/motion/integrate.rs::MotionWorld::player_movement_tick_with_fluids	gap: minor: the player only (airborne, not flying, a worn glider, no Levitation); mobs never glide
 LivingEntity.onItemPickup	port	crates/sunrise-gameplay/src/game/mobs/sulfur_cubes.rs::Game::sulfur_cube_pickups	gap: player: only a sulfur cube's pickup fires thrown_item_picked_up_by_entity; a piglin picking up gold you threw does not, so Oh Shiny never unlocks
@@ -149,11 +149,11 @@ Mob.swingForAttack	port	crates/sunrise-sim/src/mobs/ai.rs::Mob::swing_hand_modif
 NeutralMob.addPersistentAngerSaveData	port	crates/sunrise-sim/src/mobs/bee.rs::to_nbt	gap: minor: anger_end_time only; angry_at (the target's UUID) is not saved, and wolves and polar bears keep a tick counter instead
 NeutralMob.readPersistentAngerSaveData	port	crates/sunrise-sim/src/mobs/bee.rs::from_nbt	gap: minor: anger_end_time only; angry_at is not read, so a reloaded angry bee picks its target again
 NeutralMob.isAngryAtAllPlayers	inline	crates/sunrise-sim/src/mobs/tame.rs::angry_at_player	the universal_anger rule on, anger left and no persistent target angers the mob at any player
-NeutralMob.playerDied	port	crates/sunrise-sim/src/mobs/ai.rs::forgive_dead_player	ticked in #3514; `NeutralMob.playerDied` is cited at crates/sunrise-client/src/mobs/ai.rs:2334
+NeutralMob.playerDied	port	crates/sunrise-sim/src/mobs/ai/social.rs::forgive_dead_player	ticked in #3514; `NeutralMob.playerDied` is cited at crates/sunrise-client/src/mobs/ai.rs:2334
 OminousItemSpawner.tick	port	crates/sunrise-gameplay/src/game/mobs/ominous_item_spawner/mod.rs::tick_ominous_spawner_body	count, then server and client parts
 OminousItemSpawner.tickServer	inline	crates/sunrise-gameplay/src/game/mobs/ominous_item_spawner/mod.rs::tick_ominous_spawner_body	the about-to-spawn sound 36 ticks ahead, then the item
 OminousItemSpawner.tickClient	inline	crates/sunrise-gameplay/src/game/mobs/ominous_item_spawner/mod.rs::tick_ominous_spawner_body	particles every 5 game ticks
 OminousItemSpawner.spawnItem	port	crates/sunrise-gameplay/src/game/mobs/ominous_item_spawner/mod.rs::Game::spawn_ominous_item	item entity or projectile, level event 3021 and entity_place game event
 OminousItemSpawner.spawnProjectile	inline	crates/sunrise-gameplay/src/game/mobs/ominous_item_spawner/mod.rs::Game::spawn_ominous_item	gap: minor: power and uncertainty come from projectile(); the spawner is not set as the projectile's owner
-PathfinderMob.checkSpawnRules	port	crates/sunrise-sim/src/mobs/ai.rs::walk_target_value	natural spawning needs a walk target value of 0 or more
+PathfinderMob.checkSpawnRules	port	crates/sunrise-sim/src/mobs/ai/social.rs::walk_target_value	natural spawning needs a walk target value of 0 or more
 LivingEntity.isBaby	port	crates/sunrise-sim/src/mobs/living.rs::Mob::is_baby	false for every species the table cannot make a baby (the point of can_be_a_baby); getVoicePitch's 1.5 and getAgeScale's 0.5 hang off it

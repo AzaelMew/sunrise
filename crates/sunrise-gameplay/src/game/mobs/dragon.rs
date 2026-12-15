@@ -24,7 +24,7 @@ pub(in crate::game) mod save_lending;
 pub(in crate::game) mod walls;
 use super::commands::Target;
 use crate::game::server_side::creatures_server::borrowed_tick::{lend_mob_synced, mob_read};
-use crate::game::server_side::lan_entities::{candidate_entity_id, commit_next_entity_id};
+use crate::game::server_side::lan_entities::commit_next_entity_id;
 use crate::game::server_side::levels::LevelId;
 use mod_api::{DragonRespawnStage, EntityId};
 use residency::{dragon_in_mut, dragon_key, dragon_mut, dragon_ref};
@@ -38,7 +38,7 @@ use sunrise_core::{
 use sunrise_gameplay_common::game::creatures::SpawnSite;
 use sunrise_gameplay_common::game::dragon_common::{
     BREATH_WAIT, Breath, Crystal, Dragon, FightWho, MAX_HEALTH, Path, PathBox, Phase, SPECIAL,
-    breath_expired, dragon_part_id,
+    breath_expired,
 };
 use sunrise_sim::store::{
     base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase, RemovalReason},
@@ -62,8 +62,25 @@ use {
 };
 
 #[inline(always)]
-pub(in crate::game::server_side) fn commit_dragon_and_part_ids(next: &mut u32) {
-    *next += 9;
+pub(in crate::game::server_side) fn checked_dragon_part_ids(id: u32) -> Option<[EntityId; 8]> {
+    let mut parts = [EntityId::new(1)?; 8];
+    for (index, slot) in parts.iter_mut().enumerate() {
+        let offset = (index as u32) + 1;
+        *slot = EntityId::new(id.checked_add(offset)?)?;
+    }
+    Some(parts)
+}
+
+#[inline(always)]
+pub(in crate::game::server_side) fn try_reserve_dragon_and_part_ids(
+    next: &mut u32,
+) -> Option<(u32, [EntityId; 8])> {
+    let advanced = next.checked_add(9)?;
+    let id = next.checked_add(1)?;
+    let _ = EntityId::new(id)?;
+    let parts = checked_dragon_part_ids(id)?;
+    *next = advanced;
+    Some((id, parts))
 }
 
 /// The key of the live End crystal with entity id `id`.
@@ -2270,10 +2287,10 @@ impl crate::game::ServerGame<'_> {
         });
         let dim = lp.common.lv.dim();
         let (id, DragonHurt { hurt, lethal }) = {
-            let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
-            let Some(d) = dragon_in_mut(&mut lp.common.lv.bodies) else {
+            let Some((dragon_key, d)) = lp.common.lv.bodies.dragons.iter_mut().next() else {
                 return Hurt::Refused;
             };
+            let mut credit = plan.lend(dragon_key, &mut lp.common.lv.bodies.living);
             let id = d.id;
             let (cooldown, last_hurt) = (d.invulnerable, d.last_hurt);
             let attack = hit_attack
@@ -3373,7 +3390,7 @@ impl crate::game::ServerGame<'_> {
                         Some(Who::Mob(frame.dragon_id)),
                         lp.pl.combat.0.attack(),
                     );
-                    let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
+                    let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
                     let Some(mut synced) = lend_mob_synced(&lp.common.lv.store, key) else {
                         continue;
                     };
@@ -3419,9 +3436,7 @@ impl crate::game::ServerGame<'_> {
     /// `Entity.isSilent` of the dragon: its `Silent`, kept with the fields
     /// Sunrise models nowhere (`remember_tags`: `/summon`, a load).
     pub fn dragon_silent(&self, lp: &crate::game::server_side::ServerTurn) -> bool {
-        let raw = dragon_ref(lp)
-            .filter(|d| d.id != 0)
-            .and_then(|d| lp.common.lv.persist.raw.get(&d.id));
+        let raw = dragon_key(lp).and_then(|key| lp.common.lv.store.raw(key));
         saved_silent(raw)
     }
 
@@ -3937,7 +3952,7 @@ impl crate::game::ServerGame<'_> {
             self.note_dragon_attacker(lp, "minecraft:mob_attack");
         }
         let before = lp.common.pl.player.as_mut().map(|p| {
-            let before = (p.velocity, std::mem::take(&mut p.health.sync_velocity));
+            let before = (p.velocity, p.health.take_sync_velocity());
             p.velocity = p.velocity.add_vector(push);
             before
         });
@@ -3974,10 +3989,13 @@ impl crate::game::ServerGame<'_> {
         if let Some((velocity, marked)) = before
             && let Some(p) = lp.common.pl.player.as_mut()
         {
-            if !p.health.sync_velocity {
+            if !p.health.sync_velocity_pending() {
                 p.velocity = velocity;
             }
-            p.health.sync_velocity |= marked;
+            if marked {
+                p.health
+                    .request_sync(sunrise_sim::store::entity_store::SyncBits::VELOCITY);
+            }
         }
         self.finish_guest_damage(lp);
         if !sitting
@@ -4770,14 +4788,14 @@ impl crate::game::ServerGame<'_> {
         // The fight's snapTo sets only the view yaw, not the new living angles.
         dragon.body_yaw = 0.0;
         dragon.head_yaw = 0.0;
-        dragon.id = candidate_entity_id(self.server.next_entity);
+        let (id, _) = try_reserve_dragon_and_part_ids(&mut self.server.next_entity)
+            .expect("dragon entity id range exhausted");
+        dragon.id = id;
         dragon.phase = Phase::Holding {
             path: None,
             target: None,
             clockwise: false,
         };
-        commit_dragon_and_part_ids(&mut self.server.next_entity);
-        let id = dragon.id;
         assert!(self.admit_dragon(lp, dragon, None).is_some());
         lp.lv.fight.dragon_uuid = Some(self.uuid_for(lp, id));
         lp.lv.fight.dirty = true;
@@ -4997,9 +5015,8 @@ impl crate::game::ServerGame<'_> {
         // The dragon's own random (`Entity.random`), not the level's.
         let mut dragon = Dragon::new(position, yaw, random_source::fresh_entity_random());
         dragon.left_handed = left_handed;
-        dragon.id = candidate_entity_id(self.server.next_entity);
-        commit_dragon_and_part_ids(&mut self.server.next_entity);
-        let id = dragon.id;
+        let (id, _) = try_reserve_dragon_and_part_ids(&mut self.server.next_entity)?;
+        dragon.id = id;
         // Finalization listeners can install another dragon after the initial
         // refusal check. Keep the constructor's existing replacement order.
         self.replace_resident_dragon(lp, dragon)?;

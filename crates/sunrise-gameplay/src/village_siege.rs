@@ -137,9 +137,10 @@ impl VillageSiege {
             .and_then(|o| o.entity_key())
             && let Some(m) = parts.mobs.get_mut(key)
         {
-            (m.yaw, m.previous_yaw, m.body_yaw, m.previous_body_yaw) = (yaw, yaw, yaw, yaw);
+            (m.previous_yaw, m.body_yaw, m.previous_body_yaw) = (yaw, yaw, yaw);
             (m.head_yaw, m.previous_head_yaw) = (yaw, yaw);
         }
+        l.set_event_mob_yaw(id, yaw);
     }
 
     /// `VillageSiege.findRandomSpawnPos`: ten tries within 8 blocks of the
@@ -278,6 +279,7 @@ mod tests {
             self.spawned += 1;
             Some(self.spawned as u32)
         }
+        fn set_event_mob_yaw(&mut self, _: u32, _: f32) {}
         fn structure_tag(&self, _: &str) -> Vec<String> {
             vec![]
         }

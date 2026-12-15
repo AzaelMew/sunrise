@@ -12,7 +12,7 @@ use super::*;
 /// wear, the mob posts `GameEvent.ELYTRA_GLIDE` at its position.
 pub(super) fn update_fall_flying(
     m: &mut Mob,
-    base: &EntityBase,
+    base: &mut EntityBase,
     synced: &mut MobSyncedWork,
     w: &MobWorld,
     events: &mut Vec<MobEvent>,
@@ -33,7 +33,7 @@ pub(super) fn update_fall_flying(
             .collect(),
         None => Vec::new(),
     };
-    if m.ground.on_ground
+    if base.flags.contains(BaseFlags::ON_GROUND)
         || w.rides.vehicle(base.id.get()).is_some()
         || m.has_effect("minecraft:levitation")
         || gliders.is_empty()

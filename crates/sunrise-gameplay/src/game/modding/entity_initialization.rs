@@ -11,7 +11,6 @@ use crate::game::ServerGame;
 use mod_api::Holder;
 use std::collections::HashSet;
 use sunrise_gameplay_common::game::entity_initialization_common::Construction;
-use sunrise_sim::store::owner::ServerTarget;
 
 impl ServerGame<'_> {
     pub(in crate::game) fn server_bind_constructed_entity_attachments(
@@ -46,11 +45,8 @@ impl ServerGame<'_> {
                 Holder::Entity(id) => {
                     retained.contains(id)
                         || mod_api::EntityId::new(*id)
-                            .and_then(|eid| dir.resolve(eid))
-                            .is_some_and(|target| match target {
-                                ServerTarget::Entity(entry) => entry.level.get() != here,
-                                ServerTarget::Part(alias) => alias.level.get() != here,
-                            })
+                            .and_then(|eid| dir.route(eid))
+                            .is_some_and(|level| level.get() != here)
                 }
                 _ => true,
             });
@@ -153,8 +149,29 @@ impl ServerGame<'_> {
         let accepted_hit = self
             .mob_object_mut(lp, id)
             .and_then(|mob| mob.accepted_hit.take());
-        let died = self.server.died.remove(&id);
-        let raw = lp.common.lv.persist.raw.remove(&id);
+        let key = sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+            &lp.common.lv.store,
+            id,
+        );
+        let died = self.entity_died(lp, id);
+        if died {
+            self.clear_living_died(lp, id);
+        }
+        let raw = key.and_then(|k| self.edit_server(lp).replace_raw(k, None));
+        let transient = key.is_some_and(|k| {
+            let was = sunrise_gameplay_common::game::resident_memory::is_transient(
+                &lp.common.lv.store,
+                k,
+            );
+            if was {
+                sunrise_gameplay_common::game::resident_memory::set_transient(
+                    &mut self.edit_server(lp),
+                    k,
+                    false,
+                );
+            }
+            was
+        });
         let scored_uuid = lp
             .common
             .lv
@@ -170,7 +187,7 @@ impl ServerGame<'_> {
             attachments,
             accepted_hit,
             died,
-            transient: lp.common.lv.persist.transient.remove(&id),
+            transient,
             raw,
             scored_uuid,
             journaled,
@@ -202,29 +219,35 @@ impl ServerGame<'_> {
         }
         let now = self.level_data.game_time;
         self.server.levels.0.note_travel(state.source, id, now);
-        if let Some(raw) = state.raw.take() {
-            lp.common.lv.persist.raw.insert(id, raw);
-        }
         if let Some(uuid) = state.scored_uuid {
             lp.common.lv.persist.track_scored(id, uuid);
         }
         if let Some(key) = super::commands::entity_key_of(&lp.common.lv.store, id) {
-            let lv = &mut lp.common.lv;
-            if let Some(mob) = lv.bodies.mobs.get_mut(key)
-                && let Some(synced) = lv.store.base(key).and_then(|base| {
-                    let cold = lv.store.cold(key)?;
-                    let body = lv.store.body(key)?;
-                    sunrise_sim::mobs::MobSyncedWork::lend(base, cold, body)
-                })
-            {
-                state.restore_mob(mob, &synced);
+            if let Some(raw) = state.raw.take() {
+                self.edit_server(lp).replace_raw(key, Some(raw));
             }
-        }
-        if state.died {
-            self.server.died.insert(id);
-        }
-        if state.transient {
-            lp.common.lv.persist.transient.insert(id);
+            {
+                let lv = &mut lp.common.lv;
+                if let Some(mob) = lv.bodies.mobs.get_mut(key)
+                    && let Some(synced) = lv.store.base(key).and_then(|base| {
+                        let cold = lv.store.cold(key)?;
+                        let body = lv.store.body(key)?;
+                        sunrise_sim::mobs::MobSyncedWork::lend(base, cold, body)
+                    })
+                {
+                    state.restore_mob(mob, &synced);
+                }
+            }
+            if state.died {
+                self.latch_entity_died(lp, key);
+            }
+            if state.transient {
+                sunrise_gameplay_common::game::resident_memory::set_transient(
+                    &mut self.edit_server(lp),
+                    key,
+                    true,
+                );
+            }
         }
         // Even an empty map marks this as runtime state for `remember_uuid`.
         let mut map = state.attachments.unwrap_or_default();

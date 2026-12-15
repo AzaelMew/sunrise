@@ -1,4 +1,6 @@
 //! Boats, minecarts, armor stands, item frames and paintings on a server's client: placed where it says and interpolated like a mob.
+#[cfg(feature = "client")]
+use super::replicas::{ReplicaColumn, ReplicaId};
 use crate::game::ClientGame;
 #[cfg(feature = "client")]
 use mod_api::{__private::entity_types as vt, EntityId, EntityTypeKey};
@@ -20,7 +22,6 @@ use sunrise_sim::store::{
     classes_generated::{
         AbstractBoatC, AbstractMinecartC, CushionC, HangingEntityC, InteractionC, ItemFrameC,
         MinecartCommandBlockC, MinecartFurnaceC, OminousItemSpawnerC, PaintingC, VehicleEntityC,
-        kind_spec,
     },
     cold::ColdBase,
     entity_store::FamilyBody,
@@ -105,12 +106,30 @@ fn is_object_family(family: Family) -> bool {
     )
 }
 
+#[cfg(feature = "client")]
+fn is_remote_object_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "minecraft:leash_knot"
+            | "minecraft:ominous_item_spawner"
+            | "minecraft:interaction"
+            | "minecraft:armor_stand"
+            | "minecraft:item_frame"
+            | "minecraft:glow_item_frame"
+            | "minecraft:cushion"
+            | "minecraft:lightning_bolt"
+            | "minecraft:painting"
+    ) || super::text_displays::Shows::from_kind(kind).is_some()
+        || super::minecarts::CartKind::from_id(kind).is_some()
+        || sunrise_gameplay_common::game::boats_common::any_boat_wood(kind).is_some()
+}
+
 /// The replica a family places its body on.
 #[cfg(feature = "client")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::game) enum Slot {
     /// The replica `AddEntity` admitted: refined in place, never retired.
-    Added(EntityKey),
+    Added(ReplicaId, EntityKey),
     /// A fresh admission that retires the wire id's previous occupant.
     Fresh,
 }
@@ -148,6 +167,30 @@ impl ClientGame<'_> {
 
 #[cfg(feature = "client")]
 impl ClientGame<'_> {
+    fn finish_object_placement(
+        &mut self,
+        replica: ReplicaId,
+        key: EntityKey,
+        col: ReplicaColumn,
+    ) -> bool {
+        match self.client.replicas.finish_placement_for(replica, key, col) {
+            Ok(()) => true,
+            Err(err) => {
+                log::warn!("Sunrise: remote object placement failed for {col:?}: {err}");
+                false
+            }
+        }
+    }
+
+    pub(in crate::game) fn is_constructing_replica(
+        &self,
+        replica: ReplicaId,
+        key: EntityKey,
+    ) -> bool {
+        self.client.replicas.resolve_exact(replica) == Some(key)
+            && self.client.replicas.is_constructing(key)
+    }
+
     fn object_key(&self, id: u32) -> Option<EntityKey> {
         self.client.replicas.key_by_wire_i32(id as i32)
     }
@@ -221,11 +264,12 @@ impl ClientGame<'_> {
     ) -> EntityKey {
         let uuid = self.announced_entity_uuid(id as i32);
         self.admit_object_replica_with_uuid(lp, id, uuid, kind, at, [yaw, pitch], bounds)
+            .1
     }
 
     /// `admit_object_replica` with the UUID given, so the store carries it from the first tick.
     #[allow(clippy::too_many_arguments)]
-    pub fn admit_object_replica_with_uuid(
+    fn admit_object_replica_with_uuid(
         &mut self,
         lp: &mut crate::game::ClientTurn,
         id: u32,
@@ -234,7 +278,7 @@ impl ClientGame<'_> {
         at: Vec3,
         [yaw, pitch]: [f32; 2],
         bounds: Aabb,
-    ) -> EntityKey {
+    ) -> (ReplicaId, EntityKey) {
         let wire = EntityId::from_wire(id as i32).expect("object wire id");
         self.retire_replica(lp, id as i32);
         let mut base = EntityBase::new(wire, kind, uuid, at, DEFAULT_MAX_AIR);
@@ -262,7 +306,7 @@ impl ClientGame<'_> {
             key,
             super::replica_facts::EndpointFact::new(kind),
         );
-        key
+        (replica, key)
     }
 
     /// `slot_replica_with_uuid` with the UUID the server announced for `id`.
@@ -276,12 +320,12 @@ impl ClientGame<'_> {
         at: Vec3,
         rotation: [f32; 2],
         bounds: Aabb,
-    ) -> EntityKey {
+    ) -> Option<(ReplicaId, EntityKey)> {
         let uuid = self.announced_entity_uuid(id as i32);
         self.slot_replica_with_uuid(lp, slot, id, uuid, kind, at, rotation, bounds)
     }
 
-    /// The replica a family places on: the added one with its base position, rotation and box refined, or a fresh admission.
+    /// The replica a family places on: a live constructing added one with its base refined, or a fresh admission.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn slot_replica_with_uuid(
         &mut self,
@@ -293,14 +337,59 @@ impl ClientGame<'_> {
         at: Vec3,
         rotation: [f32; 2],
         bounds: Aabb,
-    ) -> EntityKey {
+    ) -> Option<(ReplicaId, EntityKey)> {
         match slot {
-            Slot::Added(key) => {
+            Slot::Added(replica, key) => {
+                if !self.is_constructing_replica(replica, key) {
+                    return None;
+                }
                 self.refine_added_base(key, at, rotation, bounds);
-                key
+                Some((replica, key))
             }
             Slot::Fresh => {
-                self.admit_object_replica_with_uuid(lp, id, uuid, kind, at, rotation, bounds)
+                Some(self.admit_object_replica_with_uuid(lp, id, uuid, kind, at, rotation, bounds))
+            }
+        }
+    }
+
+    /// Validates a constructing added replica without touching its stage-1 pose, or admits a fresh one.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::game) fn constructing_slot_replica(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        slot: Slot,
+        id: u32,
+        uuid: [i32; 4],
+        kind: EntityTypeKey,
+        at: Vec3,
+        rotation: [f32; 2],
+    ) -> Option<(ReplicaId, EntityKey)> {
+        match slot {
+            Slot::Added(replica, key) => self
+                .is_constructing_replica(replica, key)
+                .then_some((replica, key)),
+            Slot::Fresh => {
+                if let Some(wire) = EntityId::from_wire(id as i32)
+                    && let Some(replica) = self.client.replicas.mint_by_wire(wire)
+                    && let Some(key) = self.client.replicas.resolve_exact(replica)
+                    && self.client.replicas.is_constructing(key)
+                    && self
+                        .client
+                        .replica_store
+                        .base(key)
+                        .is_some_and(|base| base.kind == kind)
+                {
+                    return Some((replica, key));
+                }
+                Some(self.admit_object_replica_with_uuid(
+                    lp,
+                    id,
+                    uuid,
+                    kind,
+                    at,
+                    rotation,
+                    Aabb::new(at, at),
+                ))
             }
         }
     }
@@ -349,6 +438,9 @@ impl ClientGame<'_> {
         rotation: [f32; 3],
         data: i32,
     ) -> bool {
+        if !is_remote_object_kind(kind) {
+            return false;
+        }
         self.remove_remote_object(lp, id as u32);
         let slot = Slot::Fresh;
         let placed = self.place_remote_object(lp, slot, id, uuid, kind, position, rotation, data);
@@ -371,10 +463,6 @@ impl ClientGame<'_> {
         let id = id as u32;
         let at = Vec3::new(position[0], position[1], position[2]);
         let block = position.map(|v| v.floor() as i32);
-        let slot_key = match slot {
-            Slot::Added(key) => Some(key),
-            Slot::Fresh => self.object_key(id),
-        };
         if kind == "minecraft:leash_knot" {
             // A lead that came before its knot waits as a mob holder with the knot's id.
             let knot = sunrise_sim::mobs::leash::knot_state(block);
@@ -391,7 +479,7 @@ impl ClientGame<'_> {
                     knot.position.z + half,
                 ),
             );
-            let key = self.slot_replica_with_uuid(
+            let Some((replica, key)) = self.slot_replica_with_uuid(
                 lp,
                 slot,
                 id,
@@ -400,7 +488,9 @@ impl ClientGame<'_> {
                 knot.position,
                 [0.0, 0.0],
                 knot_bounds,
-            );
+            ) else {
+                return Placement::Refused;
+            };
             lp.common.lv.bodies.knots.insert(
                 key,
                 sunrise_gameplay_common::leash_knot::Knot {
@@ -414,6 +504,10 @@ impl ClientGame<'_> {
                     glowing: false,
                 },
             );
+            if !self.finish_object_placement(replica, key, ReplicaColumn::Body(Family::Knot)) {
+                lp.common.lv.bodies.knots.remove(key);
+                return Placement::Refused;
+            }
             for (_, m) in lp.common.lv.bodies.mobs.iter_mut() {
                 if m.extra.leash == Some(Holder::Mob(id)) {
                     m.extra.leash = Some(Holder::Knot(block));
@@ -425,26 +519,67 @@ impl ClientGame<'_> {
                 }
             }
         } else if let Some(shows) = super::text_displays::Shows::from_kind(kind) {
-            // The display's replica came with the entity (`spawn_entity_with_uuid`); its render state joins it.
-            if let Some(key) = slot_key {
-                self.admit_display(key, shows);
+            let display_kind = match shows {
+                super::text_displays::Shows::Block => vt::BLOCK_DISPLAY,
+                super::text_displays::Shows::Item => vt::ITEM_DISPLAY,
+                super::text_displays::Shows::Text => vt::TEXT_DISPLAY,
+            };
+            let Some((replica, key)) =
+                self.constructing_slot_replica(lp, slot, id, uuid, display_kind, at, [yaw, pitch])
+            else {
+                return Placement::Refused;
+            };
+            if !self.admit_display_for(replica, key, shows) {
+                return Placement::Refused;
             }
         } else if kind == "minecraft:ominous_item_spawner" {
-            if let Some(key) = slot_key {
-                self.common
-                    .add_remote_ominous_item_spawner(&mut lp.common, key);
+            let Some((replica, key)) = self.constructing_slot_replica(
+                lp,
+                slot,
+                id,
+                uuid,
+                vt::OMINOUS_ITEM_SPAWNER,
+                at,
+                [yaw, pitch],
+            ) else {
+                return Placement::Refused;
+            };
+            self.common
+                .add_remote_ominous_item_spawner(&mut lp.common, key);
+            if !self.finish_object_placement(
+                replica,
+                key,
+                ReplicaColumn::Body(Family::OminousSpawner),
+            ) {
+                lp.common.lv.bodies.ominous_spawners.remove(key);
+                return Placement::Refused;
             }
         } else if kind == "minecraft:interaction" {
             // The width, height and response follow in SetEntityData.
+            let Some((replica, key)) = self.constructing_slot_replica(
+                lp,
+                slot,
+                id,
+                uuid,
+                vt::INTERACTION,
+                at,
+                [yaw, pitch],
+            ) else {
+                return Placement::Refused;
+            };
             self.client.interactions.insert(
                 id as i32,
                 sunrise_gameplay_common::game::interactions_common::RemoteInteraction::new_with_rotation(
                     position, yaw, pitch,
                 ),
             );
+            if !self.finish_object_placement(replica, key, ReplicaColumn::Interaction) {
+                self.client.interactions.remove(&(id as i32));
+                return Placement::Refused;
+            }
         } else if let Some(cart) = super::minecarts::CartKind::from_id(kind) {
             let c = super::minecarts::Minecart::new(cart, at);
-            let key = self.slot_replica_with_uuid(
+            let Some((replica, key)) = self.slot_replica_with_uuid(
                 lp,
                 slot,
                 id,
@@ -453,8 +588,14 @@ impl ClientGame<'_> {
                 at,
                 [yaw, pitch],
                 c.bounds_at(at),
-            );
+            ) else {
+                return Placement::Refused;
+            };
             lp.common.lv.bodies.carts.insert(key, c);
+            if !self.finish_object_placement(replica, key, ReplicaColumn::Body(Family::Cart)) {
+                lp.common.lv.bodies.carts.remove(key);
+                return Placement::Refused;
+            }
         } else if let Some((wood, chest)) =
             sunrise_gameplay_common::game::boats_common::any_boat_wood(kind)
         {
@@ -466,7 +607,7 @@ impl ClientGame<'_> {
             }
             let boat_kind = sunrise_gameplay_common::game::boats_common::boat_keys(wood)
                 .expect("boat wood from any_boat_wood")[usize::from(chest)];
-            let key = self.slot_replica_with_uuid(
+            let Some((replica, key)) = self.slot_replica_with_uuid(
                 lp,
                 slot,
                 id,
@@ -475,8 +616,14 @@ impl ClientGame<'_> {
                 at,
                 [yaw, pitch],
                 b.bounds_at(at),
-            );
+            ) else {
+                return Placement::Refused;
+            };
             lp.common.lv.bodies.boats.insert(key, b);
+            if !self.finish_object_placement(replica, key, ReplicaColumn::Body(Family::Boat)) {
+                lp.common.lv.bodies.boats.remove(key);
+                return Placement::Refused;
+            }
         } else if kind == "minecraft:armor_stand" {
             // LivingEntity.recreateFromPacket seeds the body and head from the packet's head yaw.
             let mut stand = ArmorStand::new(at, yaw);
@@ -486,7 +633,7 @@ impl ClientGame<'_> {
             stand.previous_head_yaw = head_yaw;
             // fallback: Entity.setXRot clamps the rotation to the vertical range
             let clamped = (pitch % 360.0).clamp(-90.0, 90.0);
-            let key = self.slot_replica_with_uuid(
+            let Some((replica, key)) = self.slot_replica_with_uuid(
                 lp,
                 slot,
                 id,
@@ -495,11 +642,18 @@ impl ClientGame<'_> {
                 at,
                 [yaw, clamped],
                 stand.bounds_at(at),
-            );
+            ) else {
+                return Placement::Refused;
+            };
+            lp.common.lv.bodies.armor_stands.insert(key, stand);
+            if !self.finish_object_placement(replica, key, ReplicaColumn::Body(Family::ArmorStand))
+            {
+                lp.common.lv.bodies.armor_stands.remove(key);
+                return Placement::Refused;
+            }
             if let Some(pose) = self.client.replicas.live_pose_mut(key) {
                 (pose.head_yaw, pose.old_head_yaw) = (head_yaw, head_yaw);
             }
-            lp.common.lv.bodies.armor_stands.insert(key, stand);
         } else if kind == "minecraft:item_frame" || kind == "minecraft:glow_item_frame" {
             let glow = kind == "minecraft:glow_item_frame";
             let frame = ItemFrame {
@@ -522,7 +676,7 @@ impl ClientGame<'_> {
                 vt::ITEM_FRAME
             };
             let [yaw, pitch] = frame.entity_rotation();
-            let key = self.slot_replica_with_uuid(
+            let Some((replica, key)) = self.slot_replica_with_uuid(
                 lp,
                 slot,
                 id,
@@ -531,10 +685,16 @@ impl ClientGame<'_> {
                 at,
                 [yaw, pitch],
                 aabb_of(frame.bounds()),
-            );
+            ) else {
+                return Placement::Refused;
+            };
+            lp.common.lv.bodies.item_frames.insert(key, frame);
+            if !self.finish_object_placement(replica, key, ReplicaColumn::Body(Family::ItemFrame)) {
+                lp.common.lv.bodies.item_frames.remove(key);
+                return Placement::Refused;
+            }
             // `ItemFrame.setDirection`: the previous rotation is the facing's too.
             self.face_hanging(key, yaw, Some(pitch));
-            lp.common.lv.bodies.item_frames.insert(key, frame);
         } else if kind == "minecraft:cushion" {
             // BlockAttachedEntity.pos: `BlockPos.containing` of the spawn.
             let yaw = sunrise_gameplay_common::game::cushions_common::snap_yaw(yaw);
@@ -546,7 +706,7 @@ impl ClientGame<'_> {
                 check_interval: 0,
                 custom_name: None,
             };
-            let key = self.slot_replica_with_uuid(
+            let Some((replica, key)) = self.slot_replica_with_uuid(
                 lp,
                 slot,
                 id,
@@ -555,12 +715,28 @@ impl ClientGame<'_> {
                 at,
                 [yaw, pitch],
                 aabb_of(cushion.bounds_at(at)),
-            );
+            ) else {
+                return Placement::Refused;
+            };
             lp.common.lv.bodies.cushions.insert(key, cushion);
+            if !self.finish_object_placement(replica, key, ReplicaColumn::Body(Family::Cushion)) {
+                lp.common.lv.bodies.cushions.remove(key);
+                return Placement::Refused;
+            }
         } else if kind == "minecraft:lightning_bolt" {
             match slot {
-                Slot::Added(key) => self.place_remote_bolt(lp, key),
-                Slot::Fresh => self.spawn_remote_bolt(lp, id, position),
+                Slot::Added(replica, key) => {
+                    if !self.is_constructing_replica(replica, key)
+                        || !self.place_remote_bolt(lp, key)
+                    {
+                        return Placement::Refused;
+                    }
+                }
+                Slot::Fresh => {
+                    if !self.spawn_remote_bolt(lp, id, position) {
+                        return Placement::Refused;
+                    }
+                }
             }
         } else if kind == "minecraft:painting" {
             // The variant comes with the entity data; until then the registry's first one.
@@ -587,7 +763,7 @@ impl ClientGame<'_> {
                 check_interval: 0,
                 ticks: 0,
             };
-            let key = self.slot_replica_with_uuid(
+            let Some((replica, key)) = self.slot_replica_with_uuid(
                 lp,
                 slot,
                 id,
@@ -596,10 +772,16 @@ impl ClientGame<'_> {
                 at,
                 [f32::from(facing) * 90.0, pitch],
                 aabb_of(painting.bounds()),
-            );
+            ) else {
+                return Placement::Refused;
+            };
+            lp.common.lv.bodies.paintings.insert(key, painting);
+            if !self.finish_object_placement(replica, key, ReplicaColumn::Body(Family::Painting)) {
+                lp.common.lv.bodies.paintings.remove(key);
+                return Placement::Refused;
+            }
             // `HangingEntity.setDirection`: the previous yaw is the facing's too.
             self.face_hanging(key, f32::from(facing) * 90.0, None);
-            lp.common.lv.bodies.paintings.insert(key, painting);
         } else {
             return Placement::NotFamily;
         }
@@ -1107,17 +1289,16 @@ impl ClientGame<'_> {
     }
 
     pub fn remove_remote_object(&mut self, lp: &mut crate::game::ClientTurn, id: u32) {
-        self.remove_display_render(id as i32);
-        self.client.interactions.remove(&(id as i32));
-        if let Some(key) = self.object_key(id)
-            && self
-                .client
-                .replica_store
-                .view()
-                .base(key)
-                .and_then(|base| kind_spec(base.kind))
-                .is_some_and(|spec| is_object_family(spec.family))
-        {
+        let Some(key) = self.object_key(id) else {
+            self.client.interactions.remove(&(id as i32));
+            return;
+        };
+        let retire = match self.client.replicas.column_of(key) {
+            Some(ReplicaColumn::Display | ReplicaColumn::Interaction) => true,
+            Some(ReplicaColumn::Body(family)) => is_object_family(family),
+            _ => false,
+        };
+        if retire {
             // `Entity.setRemoved`: the cushion's rider gets off where it sat, not inside the block below.
             let rides = self.client.replicas.local().is_some_and(|(local, _)| {
                 self.client
@@ -1300,6 +1481,10 @@ mod tests {
                     cart.bounds_at(cart_at),
                 );
                 lp.common.lv.bodies.carts.insert(key, cart);
+                game.client
+                    .replicas
+                    .finish_placement(key, ReplicaColumn::Body(Family::Cart))
+                    .unwrap();
                 // Capture what the level is asked for, ahead of the camera-distance limiter.
                 game.client.particles.0.requested = Some(Vec::new());
                 let mut smoke = || {

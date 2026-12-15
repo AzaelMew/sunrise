@@ -10,6 +10,7 @@ use sunrise_sim::mobs::{Damage, DamageKind, Mob, MobSyncedWork, Who, finalize as
 use sunrise_sim::store::{
     base::{DEFAULT_MAX_AIR, EntityBase},
     cold::ColdBase,
+    entity_store::SyncBits,
 };
 use {crate::game::*, sunrise_gameplay_common::game::execution_role};
 use {
@@ -170,14 +171,14 @@ fn dragon_takes_player_thorns_through_its_body() {
             let before = d.health;
             g.server.pending_sounds.clear();
             let p = lp.common.pl.player.as_mut().unwrap();
-            p.health.sync_velocity = false;
+            p.health.ack_sync(SyncBits::VELOCITY);
             let velocity = Vec3::new(0.25, -0.125, 0.75);
             p.velocity = velocity;
             g.dragon_wing_knock_back(lp, Vec3::new(0.5, 0.2, -0.25), false);
             let p = lp.common.pl.player.as_ref().unwrap();
             assert_eq!(p.health.health(), health);
             assert_eq!(p.velocity, velocity);
-            assert!(!p.health.sync_velocity);
+            assert!(!p.health.sync_velocity_pending());
             assert_eq!(lp.common.pl.armor[1].as_ref().unwrap().damage, 7);
             let d = dragon_body(lp).unwrap();
             assert!(d.health < before);

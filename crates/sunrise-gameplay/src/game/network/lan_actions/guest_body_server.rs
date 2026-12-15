@@ -774,7 +774,7 @@ impl crate::game::ServerGame<'_> {
             events.append(&mut player.events);
             // A hurt since the last tick marked the velocity (Entity.markHurt):
             // ServerEntity.sendChanges sends it as it is after this travel.
-            let marked = std::mem::take(&mut player.health.sync_velocity);
+            let marked = player.health.take_sync_velocity();
             let velocity = marked.then_some(player.velocity);
             game.record_guest_motion_combat(lp, &events);
             (events, velocity)

@@ -62,7 +62,7 @@ fn bobbing_hook() -> Hook {
         previous_yaw: 0.0,
         previous_pitch: 0.0,
         last_deflected_by: None,
-        needs_sync: false,
+        sync_delta: sunrise_sim::store::entity_store::SyncBits::EMPTY,
         tick_count: 0,
         life: 0,
         ground: Default::default(),

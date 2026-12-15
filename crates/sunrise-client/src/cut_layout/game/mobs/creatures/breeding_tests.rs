@@ -6,6 +6,7 @@ use sunrise_sim::mobs::{
     goals::{Breed, Cx, Goal},
 };
 use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
+use sunrise_sim::store::key::EntityKey;
 
 /// Isolate the goal's stream from earlier tick work, but leave the actual
 /// Breed, subsequent aiStep and queued Game event handling in the route.
@@ -321,18 +322,29 @@ fn empty_mod_never_defers_breeding_xp() {
 
 #[test]
 fn the_player_who_fed_either_animal_is_credited() {
+    let parent = EntityKey::from_parts(1, 0);
+    let partner = EntityKey::from_parts(2, 0);
     let mut love = sunrise_level::fast_hash::FxHashMap::default();
-    love.insert(1, Some(7));
-    love.insert(2, Some(9));
+    love.insert(parent, Some(7));
+    love.insert(partner, Some(9));
     // The parent's feeder first, and both animals are spent.
-    assert_eq!(breeding_credit(&mut love, 1, 2), Some(Some(7)));
+    assert_eq!(
+        breeding_credit(|key| love.remove(&key), Some(parent), Some(partner)),
+        Some(Some(7))
+    );
     assert!(love.is_empty());
     // Only the partner was fed: still credited.
     let mut love = sunrise_level::fast_hash::FxHashMap::default();
-    love.insert(2, None);
-    assert_eq!(breeding_credit(&mut love, 1, 2), Some(None));
+    love.insert(partner, None);
+    assert_eq!(
+        breeding_credit(|key| love.remove(&key), Some(parent), Some(partner)),
+        Some(None)
+    );
     // Neither was fed by a player (a bred pair loaded from a save).
-    assert_eq!(breeding_credit(&mut love, 1, 2), None);
+    assert_eq!(
+        breeding_credit(|key| love.remove(&key), Some(parent), Some(partner)),
+        None
+    );
 }
 
 use sunrise_gameplay_common::game::tables::GameItems as _;

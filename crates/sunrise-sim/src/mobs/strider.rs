@@ -12,7 +12,7 @@ use super::{
     path::PathType,
 };
 use crate::blocks::Fluid;
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use sunrise_core::random::RandomSource;
 
 /// `SUFFOCATING_MODIFIER`: `-0.34F`, `ADD_MULTIPLIED_BASE`.
@@ -83,8 +83,8 @@ pub fn pre_tick(
 }
 /// `Strider.floatStrider`, after the living tick: standing on the surface of
 /// lava, or bobbing up through it.
-pub fn float(m: &mut Mob, base: &mut EntityBase, w: &MobWorld) {
-    if !m.fluids.in_lava {
+pub fn float(_m: &mut Mob, base: &mut EntityBase, w: &MobWorld) {
+    if !base.flags.contains(BaseFlags::IN_LAVA) {
         return;
     }
     let position = base.position();
@@ -97,17 +97,17 @@ pub fn float(m: &mut Mob, base: &mut EntityBase, w: &MobWorld) {
     // the column is half a block tall.
     let above = position.y > f64::from(y) + 0.5 - f64::from(1.0e-5_f32);
     if above && w.fluid(x, y + 1, z) != Fluid::Lava {
-        m.ground.on_ground = true;
+        base.flags.insert(BaseFlags::ON_GROUND);
     } else {
         let v = base.velocity;
         base.velocity = sunrise_core::geometry::Vec3::new(v.x * 0.5, v.y * 0.5 + 0.05, v.z * 0.5);
     }
 }
 /// `Strider.getWalkTargetValue`.
-pub fn walk_target_value(m: &Mob, w: &MobWorld, p: [i32; 3]) -> f32 {
+pub fn walk_target_value(_m: &Mob, base: &EntityBase, w: &MobWorld, p: [i32; 3]) -> f32 {
     if w.fluid(p[0], p[1], p[2]) == Fluid::Lava {
         10.0
-    } else if m.fluids.in_lava {
+    } else if base.flags.contains(BaseFlags::IN_LAVA) {
         f32::NEG_INFINITY
     } else {
         0.0
@@ -141,7 +141,7 @@ impl Goal for GoToLava {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if m.fluids.in_lava {
+        if cx.base.flags.contains(BaseFlags::IN_LAVA) {
             return false;
         }
         if self.0.next_start > 0 {
@@ -152,8 +152,8 @@ impl Goal for GoToLava {
         self.0.find_nearest(m, cx.base, cx.w, lava_target)
     }
     #[inline]
-    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        !m.fluids.in_lava && lava_target(cx.w, self.0.block)
+    fn can_continue(&mut self, _m: &mut Mob, cx: &mut Cx) -> bool {
+        !cx.base.flags.contains(BaseFlags::IN_LAVA) && lava_target(cx.w, self.0.block)
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {

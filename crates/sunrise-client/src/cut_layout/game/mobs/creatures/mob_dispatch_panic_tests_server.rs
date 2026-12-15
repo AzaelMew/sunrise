@@ -131,7 +131,7 @@ fn mob_despawn_listener_panic_preserves_owned_rows_and_lent_random() {
                         if id == 71 && case == Case::PendingDeath {
                             // Alive at the initial death sweep; the base tick's burn kills it before listener 2.
                             t.synced.set_health(0.5);
-                            t.mob.fire_ticks = 20;
+                            t.base.fire_ticks = 20;
                         }
                         if id == 74 {
                             // A notified corpse is a valid retained death marker, unlike an orphan ID.
@@ -139,7 +139,7 @@ fn mob_despawn_listener_panic_preserves_owned_rows_and_lent_random() {
                         }
                     });
                     if id == 74 {
-                        game.server.died.insert(id);
+                        lp.common.lv.bodies.ensure_living_mut(key).died = true;
                     }
                 }
                 let joined: Vec<u32> = lp
@@ -192,9 +192,14 @@ fn mob_despawn_listener_panic_preserves_owned_rows_and_lent_random() {
                     Some(Vec::new()),
                     "the first pass did not consume collision writes"
                 );
-                assert_eq!(game.server.died.contains(&71), case == Case::PendingDeath);
+                let is_died = |lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32| {
+                    entity_key(lp, id)
+                        .and_then(|k| lp.common.lv.bodies.living(k))
+                        .is_some_and(|c| c.died)
+                };
+                assert_eq!(is_died(lp, 71), case == Case::PendingDeath);
                 assert_eq!(
-                    game.server.died.contains(&74),
+                    is_died(lp, 74),
                     case != Case::NormalRemoval,
                     "prior death notification was forgotten or a removed corpse retained"
                 );
@@ -223,7 +228,8 @@ fn mob_despawn_listener_panic_preserves_owned_rows_and_lent_random() {
                         "real burning death was not reached"
                     );
                     assert!(
-                        game.creatures.ticked.contains(&71),
+                        lp.lv
+                            .was_ticked(&lp.common.lv.bodies, entity_key(lp, 71).unwrap()),
                         "prior real tick was lost"
                     );
                 }

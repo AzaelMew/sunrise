@@ -9,6 +9,7 @@ use super::{
 };
 use mod_api::{DragonFightState, DragonPhase, DragonRef, EntityRef, LevelRef, LivingRef, MobRef};
 use sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1 as _;
+use sunrise_sim::store::base::BaseFlags;
 
 impl crate::game::ServerGame<'_> {
     /// The dragon an entity handle names now.
@@ -184,12 +185,9 @@ impl crate::game::ServerGame<'_> {
             Target::Mob(id) => {
                 let lv = &lp.common.lv;
                 entity_key_of(&lv.store, id).is_some_and(|key| {
-                    lv.store.base(key).is_some_and(|base| !base.is_removed())
-                        && lv
-                            .bodies
-                            .mobs
-                            .get(key)
-                            .is_some_and(|m| !m.invulnerable_flag)
+                    lv.store.base(key).is_some_and(|base| {
+                        !base.is_removed() && !base.flags.contains(BaseFlags::INVULNERABLE)
+                    }) && lv.bodies.mobs.get(key).is_some()
                         && sunrise_sim::mobs::mob_synced_ref(&lv.store, key)
                             .is_some_and(|s| s.alive())
                 })

@@ -6,7 +6,7 @@ use super::{
         Breed, EatBlock, Float, FollowParent, LookAtPlayer, Panic, RandomLookAround, Stroll, Tempt,
     },
 };
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::sync::Arc;
 use sunrise_core::random::RandomSource;
 
@@ -78,8 +78,8 @@ pub fn chicken_ai_step(
     _w: &MobWorld,
     events: &mut Vec<MobEvent>,
 ) {
-    chicken_flap(m);
-    if !m.ground.on_ground && base.velocity.y < 0.0 {
+    chicken_flap(m, base);
+    if !base.flags.contains(BaseFlags::ON_GROUND) && base.velocity.y < 0.0 {
         base.velocity.y *= 0.6;
     }
     chicken_egg_step(m, base, synced, events);
@@ -111,13 +111,13 @@ pub fn chicken_egg_step(
 /// ground, `flapping` restarts at 1 in the air and decays, and `flap` turns
 /// by it. It runs on a client too, for the chickens it only displays (the
 /// falling slowdown and the eggs are the server's).
-pub fn chicken_flap(m: &mut Mob) {
+pub fn chicken_flap(m: &mut Mob, base: &EntityBase) {
+    let on_ground = base.flags.contains(BaseFlags::ON_GROUND);
     let a = &mut m.anim;
     a.flap_o = a.flap;
     a.flap_speed_o = a.flap_speed;
-    a.flap_speed =
-        (a.flap_speed + if m.ground.on_ground { -1.0 } else { 4.0 } * 0.3).clamp(0.0, 1.0);
-    if !m.ground.on_ground && a.flapping < 1.0 {
+    a.flap_speed = (a.flap_speed + if on_ground { -1.0 } else { 4.0 } * 0.3).clamp(0.0, 1.0);
+    if !on_ground && a.flapping < 1.0 {
         a.flapping = 1.0;
     }
     a.flapping *= 0.9;
@@ -227,24 +227,24 @@ mod tests {
     #[test]
     fn a_falling_chicken_flaps_and_a_landed_one_folds_its_wings() {
         let mut m = chicken();
-        m.ground.on_ground = true;
-        chicken_flap(&mut m);
+        m.base.flags.set(BaseFlags::ON_GROUND, true);
+        chicken_flap(&mut m.mob, &m.base);
         assert_eq!(m.anim.flap_speed, 0.0);
         assert_eq!(m.anim.flap, 0.0);
         // In the air flapSpeed rises by 1.2 (clamped to 1), flapping restarts
         // at 1 and decays by 0.9, and flap turns by twice flapping.
-        m.ground.on_ground = false;
-        chicken_flap(&mut m);
+        m.base.flags.set(BaseFlags::ON_GROUND, false);
+        chicken_flap(&mut m.mob, &m.base);
         assert_eq!(m.anim.flap_speed, 1.0);
         assert_eq!(m.anim.flapping, 0.9);
         assert_eq!(m.anim.flap, 1.8);
-        chicken_flap(&mut m);
+        chicken_flap(&mut m.mob, &m.base);
         assert_eq!(m.anim.flap_o, 1.8);
         assert_eq!(m.anim.flap_speed_o, 1.0);
         assert_eq!(m.anim.flap, 3.6);
         // Landed, flapSpeed falls by 0.3 a tick and flapping decays.
-        m.ground.on_ground = true;
-        chicken_flap(&mut m);
+        m.base.flags.set(BaseFlags::ON_GROUND, true);
+        chicken_flap(&mut m.mob, &m.base);
         assert!((m.anim.flap_speed - 0.7).abs() < 1.0e-6);
         assert!((m.anim.flapping - 0.81).abs() < 1.0e-6);
     }

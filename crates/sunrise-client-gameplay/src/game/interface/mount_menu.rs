@@ -534,8 +534,9 @@ impl crate::game::ClientGame<'_> {
         m.previous_body_yaw = m.body_yaw;
         m.head_yaw = m.body_yaw + x_angle * 20.0;
         m.previous_head_yaw = m.head_yaw;
-        m.head_pitch = -y_angle * 20.0;
-        m.previous_head_pitch = m.head_pitch;
+        let mut posed = *base;
+        posed.pitch = -y_angle * 20.0;
+        m.previous_head_pitch = posed.pitch;
         m.hurt_time = 0;
         m.death_time = 0;
         let camera = glam::DVec3::new(at.x, at.y, at.z);
@@ -546,7 +547,7 @@ impl crate::game::ClientGame<'_> {
         sunrise_client::mobs::cem_anim::in_gui(|| {
             sunrise_client::mobs::render::render_with(
                 &m,
-                base,
+                &posed,
                 synced,
                 1.0,
                 camera,

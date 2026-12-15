@@ -262,7 +262,7 @@ mod tests {
                 size_answer: None,
                 ground: Default::default(),
                 fire_ticks: 0,
-                sync_velocity: false,
+                sync_delta: Default::default(),
                 attachment_lifetime: Default::default(),
                 rotation: [0.0; 2],
                 state,

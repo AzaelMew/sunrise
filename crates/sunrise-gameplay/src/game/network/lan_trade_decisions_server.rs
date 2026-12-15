@@ -549,7 +549,7 @@ impl TakeReads {
                 .and_then(|key| {
                     sunrise_sim::mobs::mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, key)
                 })
-                .is_some_and(|r| r.synced.alive() && !r.mob.removed)
+                .is_some_and(|r| r.synced.alive() && !r.base.is_removed())
             && guest.menu_generation == self.hub_generation
             && mode_record_view(&game.server.players, lp, guest.player).creative() == self.creative
             && self.map_id.is_none_or(|id| game.peek_map_id() == id)

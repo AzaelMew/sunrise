@@ -1,5 +1,6 @@
 //! Server-side transaction close: nested merge, commit in place, physical restore, and journal handlers.
 use super::{BlockEntity, lan_menu_data::MountClickWindow};
+use crate::game::server_side::ServerTurn;
 use crate::game::server_side::creatures_server::borrowed_tick::{lend_mob_synced, mob_synced_ref};
 use crate::game::server_side::levels::{NotEntered, PhysicalLevel};
 use crate::game::server_side::players::{Home, Players, ServerPlayers, turn_view};
@@ -9,18 +10,22 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, atomic::Ordering};
 use sunrise_core::fast_hash::{FxBuild, FxHashMap};
 use sunrise_core::position::BlockPos;
+use sunrise_gameplay_common::game::Dim;
+use sunrise_gameplay_common::game::combat_common::PlayerCredit;
 use sunrise_gameplay_common::game::commands_common::Target;
 use sunrise_gameplay_common::game::commands_common::entity_key_of;
 use sunrise_gameplay_common::game::irrevocable_gate::{
     Affects, LevelInstance as GateInstance, Refusal, SharedResources,
 };
 use sunrise_gameplay_common::game::native_entity_refs_common::store_family;
+use sunrise_gameplay_common::game::resident_memory::{self, ReleasedDeath};
+use sunrise_gameplay_common::game::resident_state::LivingCold;
 use sunrise_gameplay_common::game::transactions::{
     After, AfterAt, BlockReplay, BlockStep, BodyGuard, ClosingPhase, DeferredEffect, Frame, Kept,
     KeptAttachments, KeptBlock, KeptClick, KeptEnergy, KeptEquipment, KeptMenus, KeptMobEffects,
-    KeptMobHealth, KeptPlayer, KeptPlayerHealth, KeptSlot, LevelJournal, LevelKey, MenuDataJournal,
-    PlayerKey, Pos, QuickMoveNotice, QuickMoveNoticeOutcome, QuickMoveSkip, RemovedRow,
-    StorageSettlement, Tagged, WindowGuard, entities, entities::TellState,
+    KeptMobHealth, KeptPlayer, KeptPlayerHealth, KeptSlot, LevelJournal, LevelKey, LivingUndoFrame,
+    MenuDataJournal, PlayerKey, Pos, QuickMoveNotice, QuickMoveNoticeOutcome, QuickMoveSkip,
+    RemovedRow, StorageSettlement, Tagged, WindowGuard, entities, entities::TellState,
 };
 use sunrise_items::items::ItemStack;
 use sunrise_level::{
@@ -31,8 +36,9 @@ use sunrise_sim::{
     lan::{PlayerData, PlayerPartsRef, PlayerRecords as _, guest::Guest},
     mobs::{Mob, MobSyncedWork},
     store::{
-        base::RemovalReason, classes_generated::LivingEntityC, key::EntityKey,
-        level_lifetime::LevelRegistryPin as _, occupant::ServerOccupant,
+        base::RemovalReason, classes_generated::LivingEntityC, entity_store::SyncBits,
+        family::Family, key::EntityKey, level_lifetime::LevelRegistryPin as _,
+        occupant::ServerOccupant,
     },
 };
 use sunrise_world::registry::BlockStateId;
@@ -184,20 +190,31 @@ fn mob_mut(
     live: bool,
 ) -> Option<&mut Mob> {
     let key = entity_key_of(&level.store, id)?;
-    level
-        .bodies
-        .mobs
-        .get_mut(key)
-        .filter(|mob| !live || !mob.removed)
+    if live && level.store.base(key).is_none_or(|b| b.is_removed()) {
+        return None;
+    }
+    level.bodies.mobs.get_mut(key)
+}
+
+fn find_released_death_for_key(
+    persist: &sunrise_gameplay_common::game::entity_memory::EntityMemory,
+    key: EntityKey,
+    id: u32,
+) -> Option<&ReleasedDeath> {
+    persist
+        .released_deaths
+        .iter()
+        .rev()
+        .find(|entry| entry.key == key && entry.id == id)
 }
 
 fn apply_body_rows(
     level: &mut sunrise_gameplay_common::game::CommonLevel,
-    died: &mut FxHashSet<u32>, // LOOKUP
     catalog: &Arc<sunrise_world::attributes::entity::Catalog>,
     id: u32,
     rows: BodyRows,
-    health: &mut Vec<(sunrise_sim::store::key::EntityKey, f32)>,
+    health: &mut Vec<(EntityKey, f32, SyncBits)>,
+    boat_loot: &mut Vec<(EntityKey, Option<sunrise_sim::save::PendingContainerLoot>)>,
 ) {
     if let Some(kept) = rows.equipment {
         match kept {
@@ -236,12 +253,17 @@ fn apply_body_rows(
         super::living_attributes::undo_mob_modifiers(catalog, mob, changes);
     }
     if let Some(kept) = rows.slots {
-        crate::game::entity_server::raw_entity_slots_mut(level, id, |slots, loot| {
-            for (slot, kept) in slots.iter_mut().zip(kept.slots) {
-                *slot = kept;
-            }
-            *loot = kept.loot;
-        });
+        crate::game::entity_server::raw_entity_slots_mut(
+            level,
+            id,
+            Some(boat_loot),
+            |slots, loot| {
+                for (slot, kept) in slots.iter_mut().zip(kept.slots) {
+                    *slot = kept;
+                }
+                *loot = kept.loot;
+            },
+        );
     }
     if let Some(len) = rows.length
         && let Some(mob) = mob_mut(level, id, false)
@@ -250,17 +272,23 @@ fn apply_body_rows(
     }
     if let Some(kept) = rows.health
         && let Some(key) = entity_key_of(&level.store, id)
-        && let Some(mob) = mob_mut(level, id, false)
+        && level.bodies.mobs.contains(key)
     {
-        health.push((key, kept.health));
-        mob.absorption = kept.absorption;
-        mob.needs_sync = kept.needs_sync;
-        mob.death_time = kept.death_time;
-        mob.death_canceled = kept.death_canceled;
+        health.push((key, kept.health, kept.sync));
+        if let Some(mob) = level.bodies.mobs.get_mut(key) {
+            mob.absorption = kept.absorption;
+            mob.death_time = kept.death_time;
+            mob.death_canceled = kept.death_canceled;
+        }
         if kept.processed {
-            died.insert(id);
-        } else {
-            died.remove(&id);
+            level.bodies.ensure_living_mut(key).died = true;
+        } else if let Some(cold) = level.bodies.living_mut(key) {
+            cold.died = false;
+        }
+        for entry in &mut level.persist.released_deaths {
+            if entry.key == key && entry.id == id {
+                entry.died = kept.processed;
+            }
         }
     }
 }
@@ -269,7 +297,7 @@ fn write_restored_health(
     level: &mut sunrise_gameplay_common::game::CommonLevel,
     directory: &mut sunrise_sim::store::owner::ServerDirectory,
     lives: &sunrise_sim::store::level_lifetime::LevelLives,
-    health: &[(sunrise_sim::store::key::EntityKey, f32)],
+    health: &[(EntityKey, f32, SyncBits)],
 ) {
     if health.is_empty() {
         return;
@@ -277,17 +305,66 @@ fn write_restored_health(
     match lives.pin(level.store.lifetime()) {
         Ok(pin) => {
             let mut edit = level.store.edit_server_direct(directory, pin);
-            for &(key, value) in health {
+            for &(key, value, sync) in health {
                 if let Some(mut synced) = edit.synced(ServerOccupant::Entity(key))
                     && let Some(mut living) = synced.view::<LivingEntityC>()
                 {
                     let _ = living.set(LivingEntityC::DATA_HEALTH_ID, value.max(0.0));
+                }
+                if !sync.is_empty() {
+                    edit.request_sync(key, sync);
+                }
+            }
+            drop(edit);
+            if let Some(rest) = level.store.level_at_rest() {
+                for &(key, _, sync) in health {
+                    if let Some(current) = level.store.sync(key) {
+                        let extra = current.difference(sync);
+                        if !extra.is_empty() {
+                            level.store.ack_sync(&rest, key, extra);
+                        }
+                    }
                 }
             }
         }
         Err(why) => {
             log::error!(
                 "Sunrise: an aborted transaction could not pin its level to restore mob health: {why}"
+            );
+        }
+    }
+}
+
+fn write_restored_boat_loot(
+    level: &mut sunrise_gameplay_common::game::CommonLevel,
+    directory: &mut sunrise_sim::store::owner::ServerDirectory,
+    lives: &sunrise_sim::store::level_lifetime::LevelLives,
+    boat_loot: &[(EntityKey, Option<sunrise_sim::save::PendingContainerLoot>)],
+) {
+    if boat_loot.is_empty() {
+        return;
+    }
+    match lives.pin(level.store.lifetime()) {
+        Ok(pin) => {
+            let mut edit = level.store.edit_server_direct(directory, pin);
+            for (key, loot) in boat_loot {
+                let _ = edit.mutate_raw(*key, |slot| {
+                    if let Some(sunrise_core::nbt::Tag::Compound(map)) = slot {
+                        map.remove(&"LootTable".into());
+                        map.remove(&"LootTableSeed".into());
+                        if let Some(loot) = loot {
+                            map.insert("LootTable".into(), loot.table.clone());
+                            if let Some(seed) = &loot.seed {
+                                map.insert("LootTableSeed".into(), seed.clone());
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        Err(why) => {
+            log::error!(
+                "Sunrise: an aborted transaction could not pin its level to restore boat loot: {why}"
             );
         }
     }
@@ -392,6 +469,7 @@ impl crate::game::ServerGame<'_> {
         mut frame: Box<Frame>,
         commit: bool,
     ) {
+        let living_undo = self.common.transactions.take_living_undo(frame.frame);
         if let Some(scope) = frame.packets.take()
             && commit
             && let Some(packets) = scope.finish()
@@ -402,7 +480,7 @@ impl crate::game::ServerGame<'_> {
         if commit {
             self.common.score.commit_frame();
         }
-        if frame.is_lightweight() {
+        if frame.is_lightweight() && living_undo.is_none() {
             if commit {
                 self.common
                     .transactions
@@ -462,13 +540,14 @@ impl crate::game::ServerGame<'_> {
         let snapshot_journals = std::mem::take(&mut frame.snapshot_journals);
         let snapshot_panic = match (commit, root) {
             (true, false) => {
-                self.merge_into_outer(lp, *frame);
+                self.merge_into_outer(lp, *frame, living_undo);
                 if let Some(outer) = self.common.transactions.last_mut() {
                     outer.snapshot_journals.merge_child(snapshot_journals);
                 }
                 None
             }
             (true, true) => {
+                drop(living_undo);
                 self.server_root_commit(lp, frame);
                 self.common
                     .transactions
@@ -476,7 +555,7 @@ impl crate::game::ServerGame<'_> {
                     .enqueue_root_commit(snapshot_journals);
                 None
             }
-            (false, _) => self.server_roll_back(lp, frame, root, snapshot_journals),
+            (false, _) => self.server_roll_back(lp, frame, root, snapshot_journals, living_undo),
         };
         self.common.close_departures(departed);
         if let Some(outer) = self.common.transactions.last_mut() {
@@ -495,6 +574,7 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         mut child: Frame,
+        living_undo: Option<LivingUndoFrame>,
     ) {
         let mut nested_commits = Vec::new();
         if let Some(outer) = self.common.transactions.frames.last() {
@@ -595,6 +675,10 @@ impl crate::game::ServerGame<'_> {
         outer.new_maps.append(&mut child.new_maps);
         outer.after.append(&mut child.after);
         outer.armed_caches.append(&mut child.armed_caches);
+        let outer_frame = outer.frame;
+        if let Some(child_living) = living_undo {
+            transactions.merge_living_undo_into(outer_frame, child_living);
+        }
     }
 
     /// Capability caches armed inside an aborted frame must not answer from its tentative state again.
@@ -1083,32 +1167,344 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
+    pub(in crate::game) fn journal_living(&mut self, lp: &mut ServerTurn, key: EntityKey) {
+        if self.common.transactions.is_empty() {
+            return;
+        }
+        let level = LevelKey::of(&lp.common.lv);
+        let bodies = &lp.common.lv.bodies;
+        self.common
+            .transactions
+            .journal_living_cold(level, key, || bodies.snapshot_living(key));
+    }
+
+    pub(in crate::game) fn journal_released_deaths(&mut self, lp: &mut ServerTurn) {
+        if self.common.transactions.is_empty() {
+            return;
+        }
+        let level = LevelKey::of(&lp.common.lv);
+        let released = &lp.common.lv.persist.released_deaths;
+        self.common
+            .transactions
+            .journal_released_deaths(level, || released.clone());
+    }
+
+    pub(in crate::game) fn edit_living<R>(
+        &mut self,
+        lp: &mut ServerTurn,
+        key: EntityKey,
+        f: impl FnOnce(&mut LivingCold) -> R,
+    ) -> R {
+        self.journal_living(lp, key);
+        f(lp.common.lv.bodies.ensure_living_mut(key))
+    }
+
+    pub(in crate::game) fn latch_entity_died(
+        &mut self,
+        lp: &mut ServerTurn,
+        key: EntityKey,
+    ) -> bool {
+        if lp.common.lv.bodies.living(key).is_some_and(|c| c.died) {
+            return false;
+        }
+        self.edit_living(lp, key, |c| c.died = true);
+        true
+    }
+
+    pub(in crate::game) fn entity_died(&self, lp: &ServerTurn, id: u32) -> bool {
+        if let Some(key) = resident_memory::resolve_entity_key(&lp.common.lv.store, id) {
+            if let Some(cold) = lp.common.lv.bodies.living(key) {
+                return cold.died;
+            }
+            return find_released_death_for_key(&lp.common.lv.persist, key, id)
+                .is_some_and(|r| r.died);
+        }
+        lp.common
+            .lv
+            .persist
+            .find_released_death(id)
+            .is_some_and(|r| r.died)
+    }
+
+    pub(in crate::game) fn release_living_departure(
+        &mut self,
+        lp: &mut ServerTurn,
+        key: EntityKey,
+        id: u32,
+    ) {
+        let Some(cold) = lp.common.lv.bodies.living(key) else {
+            return;
+        };
+        if !(cold.died
+            || cold.credit.is_some()
+            || cold.lead_killer.is_some()
+            || cold.love.is_some())
+        {
+            return;
+        }
+        let record = ReleasedDeath {
+            level: lp.common.lv.store.instance(),
+            key,
+            id,
+            died: cold.died,
+            credit: cold.credit,
+            lead_killer: cold.lead_killer,
+            love: cold.love,
+        };
+        self.journal_released_deaths(lp);
+        lp.common.lv.persist.record_released_death(record);
+    }
+
+    pub(in crate::game) fn living_credit(&self, lp: &ServerTurn, id: u32) -> Option<PlayerCredit> {
+        if let Some(key) = resident_memory::resolve_entity_key(&lp.common.lv.store, id) {
+            if let Some(cold) = lp.common.lv.bodies.living(key) {
+                return cold.credit;
+            }
+            return find_released_death_for_key(&lp.common.lv.persist, key, id)
+                .and_then(|r| r.credit);
+        }
+        lp.common
+            .lv
+            .persist
+            .find_released_death(id)
+            .and_then(|r| r.credit)
+    }
+
+    pub(in crate::game) fn set_living_credit(
+        &mut self,
+        lp: &mut ServerTurn,
+        key: EntityKey,
+        credit: Option<PlayerCredit>,
+    ) {
+        if credit.is_none() && lp.common.lv.bodies.living(key).is_none() {
+            return;
+        }
+        if lp
+            .common
+            .lv
+            .bodies
+            .living(key)
+            .is_some_and(|c| c.credit.map(|p| p.0) == credit.map(|p| p.0))
+        {
+            return;
+        }
+        self.edit_living(lp, key, |c| c.credit = credit);
+    }
+
+    #[cfg(test)]
+    pub(in crate::game) fn living_lead_killer(
+        &self,
+        lp: &ServerTurn,
+        id: u32,
+    ) -> Option<(u128, Dim)> {
+        if let Some(key) = resident_memory::resolve_entity_key(&lp.common.lv.store, id) {
+            if let Some(cold) = lp.common.lv.bodies.living(key) {
+                return cold.lead_killer;
+            }
+            return find_released_death_for_key(&lp.common.lv.persist, key, id)
+                .and_then(|r| r.lead_killer);
+        }
+        lp.common
+            .lv
+            .persist
+            .find_released_death(id)
+            .and_then(|r| r.lead_killer)
+    }
+
+    pub(in crate::game) fn set_living_lead_killer(
+        &mut self,
+        lp: &mut ServerTurn,
+        key: EntityKey,
+        killer: Option<(u128, Dim)>,
+    ) {
+        if killer.is_none() && lp.common.lv.bodies.living(key).is_none() {
+            return;
+        }
+        if lp
+            .common
+            .lv
+            .bodies
+            .living(key)
+            .is_some_and(|c| c.lead_killer == killer)
+        {
+            return;
+        }
+        self.edit_living(lp, key, |c| c.lead_killer = killer);
+    }
+
+    pub(in crate::game) fn take_living_lead_killer(
+        &mut self,
+        lp: &mut ServerTurn,
+        id: u32,
+    ) -> Option<(u128, Dim)> {
+        if let Some(key) = resident_memory::resolve_entity_key(&lp.common.lv.store, id) {
+            if lp
+                .common
+                .lv
+                .bodies
+                .living(key)
+                .is_some_and(|c| c.lead_killer.is_some())
+            {
+                let taken = self.edit_living(lp, key, |c| c.lead_killer.take());
+                if lp
+                    .common
+                    .lv
+                    .persist
+                    .released_deaths
+                    .iter()
+                    .any(|r| r.key == key && r.id == id && r.lead_killer.is_some())
+                {
+                    self.journal_released_deaths(lp);
+                    for r in &mut lp.common.lv.persist.released_deaths {
+                        if r.key == key && r.id == id {
+                            r.lead_killer = None;
+                        }
+                    }
+                }
+                return taken;
+            }
+            if lp.common.lv.bodies.living(key).is_some() {
+                return None;
+            }
+            let pos = lp
+                .common
+                .lv
+                .persist
+                .released_deaths
+                .iter()
+                .rposition(|r| r.key == key && r.id == id)?;
+            lp.common.lv.persist.released_deaths[pos].lead_killer?;
+            self.journal_released_deaths(lp);
+            return lp.common.lv.persist.released_deaths[pos].lead_killer.take();
+        }
+        let pos = lp
+            .common
+            .lv
+            .persist
+            .released_deaths
+            .iter()
+            .rposition(|r| r.id == id)?;
+        lp.common.lv.persist.released_deaths[pos].lead_killer?;
+        self.journal_released_deaths(lp);
+        lp.common.lv.persist.released_deaths[pos].lead_killer.take()
+    }
+
+    pub(in crate::game) fn clear_living_died(&mut self, lp: &mut ServerTurn, id: u32) {
+        let resolved = resident_memory::resolve_entity_key(&lp.common.lv.store, id);
+        if let Some(key) = resolved
+            && lp.common.lv.bodies.living(key).is_some_and(|c| c.died)
+        {
+            self.edit_living(lp, key, |c| c.died = false);
+        }
+        let has_released = match resolved {
+            Some(key) => lp
+                .common
+                .lv
+                .persist
+                .released_deaths
+                .iter()
+                .any(|r| r.key == key && r.id == id && r.died),
+            None => lp
+                .common
+                .lv
+                .persist
+                .released_deaths
+                .iter()
+                .any(|r| r.id == id && r.died),
+        };
+        if has_released {
+            self.journal_released_deaths(lp);
+            for r in &mut lp.common.lv.persist.released_deaths {
+                let matches = match resolved {
+                    Some(key) => r.key == key && r.id == id,
+                    None => r.id == id,
+                };
+                if matches {
+                    r.died = false;
+                }
+            }
+        }
+    }
+
+    pub(in crate::game) fn living_love(&self, lp: &ServerTurn, id: u32) -> Option<Option<u32>> {
+        if let Some(key) = resident_memory::resolve_entity_key(&lp.common.lv.store, id) {
+            if let Some(cold) = lp.common.lv.bodies.living(key) {
+                return cold.love;
+            }
+            return find_released_death_for_key(&lp.common.lv.persist, key, id)
+                .and_then(|r| r.love);
+        }
+        lp.common
+            .lv
+            .persist
+            .find_released_death(id)
+            .and_then(|r| r.love)
+    }
+
+    pub(in crate::game) fn set_living_love(
+        &mut self,
+        lp: &mut ServerTurn,
+        key: EntityKey,
+        love: Option<Option<u32>>,
+    ) {
+        if love.is_none() && lp.common.lv.bodies.living(key).is_none() {
+            return;
+        }
+        if lp
+            .common
+            .lv
+            .bodies
+            .living(key)
+            .is_some_and(|c| c.love == love)
+        {
+            return;
+        }
+        self.edit_living(lp, key, |c| c.love = love);
+    }
+
     pub(in crate::game) fn journal_mob_health(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
     ) {
         let key = LevelKey::of(&lp.common.lv);
-        let Some(journal) = self.common.transactions.level_mut(key) else {
+        if self.common.transactions.last().is_none_or(|frame| {
+            frame
+                .levels
+                .get(key)
+                .is_some_and(|journal| journal.mob_health.contains_key(&id))
+        }) {
             return;
-        };
-        if let Some((mob, synced)) = entity_key_of(&lp.common.lv.store, id)
-            .and_then(|key| {
-                let mob = lp.common.lv.bodies.mobs.get(key)?;
-                Some((mob, mob_synced_ref(&lp.common.lv.store, key)?))
-            })
-            .filter(|(mob, _)| !mob.removed)
-        {
-            journal.mob_health.entry(id).or_insert(
-                sunrise_gameplay_common::game::transactions::KeptMobHealth {
+        }
+        let Some(kept) = entity_key_of(&lp.common.lv.store, id).and_then(|mob_key| {
+            let base = lp.common.lv.store.base(mob_key)?;
+            let mob = lp.common.lv.bodies.mobs.get(mob_key)?;
+            let synced = mob_synced_ref(&lp.common.lv.store, mob_key)?;
+            (!base.is_removed()).then(|| {
+                let sync = lp.common.lv.store.sync(mob_key).unwrap_or_default();
+                let processed = lp
+                    .common
+                    .lv
+                    .bodies
+                    .living(mob_key)
+                    .is_some_and(|cold| cold.died)
+                    || find_released_death_for_key(&lp.common.lv.persist, mob_key, id)
+                        .is_some_and(|r| r.died);
+                KeptMobHealth {
                     health: synced.health(),
                     absorption: mob.absorption,
-                    needs_sync: mob.needs_sync,
+                    sync,
                     death_time: mob.death_time,
                     death_canceled: mob.death_canceled,
-                    processed: self.server.died.contains(&id),
-                },
-            );
+                    processed,
+                }
+            })
+        }) else {
+            return;
+        };
+        self.ensure_host_store_scope(lp);
+        if let Some(journal) = self.common.transactions.level_mut(key) {
+            journal.mob_health.entry(id).or_insert(kept);
         }
     }
 
@@ -1997,34 +2393,54 @@ impl crate::game::ServerGame<'_> {
                         _ => None,
                     })
                     .collect();
-                if !mob_keys.is_empty() {
+                let mut pending_targets = Vec::new();
+                for target in &targets {
+                    match *target {
+                        Target::Mob(_)
+                        | Target::Player
+                        | Target::Guest(_)
+                        | Target::DragonPart(_) => {}
+                        target => {
+                            let target_key =
+                                resident_memory::resolve_target_key(&level.store, &target);
+                            pending_targets.push((target, target_key));
+                        }
+                    }
+                }
+                if !mob_keys.is_empty() || !pending_targets.is_empty() {
                     match lives.pin(level.store.lifetime()) {
                         Ok(pin) => {
                             let mut edit = level.store.edit_server_direct(directory, pin);
                             for &mob_key in &mob_keys {
                                 edit.remove(mob_key, RemovalReason::Discarded);
                             }
+                            for &(target, target_key) in &pending_targets {
+                                resident_memory::mark_removal_pending(
+                                    &mut edit,
+                                    &mut level.persist,
+                                    target,
+                                    target_key,
+                                );
+                            }
                             drop(edit);
                             for mob_key in mob_keys {
-                                level.bodies.mobs.remove(mob_key);
+                                level.bodies.remove(Family::Mob, mob_key);
                             }
                         }
                         Err(why) => {
                             log::error!(
                                 "Sunrise: an unwound commit could not pin its level: {why}"
                             );
+                            for (target, target_key) in pending_targets {
+                                level.persist.push_removal(target, target_key);
+                            }
                         }
                     }
                 }
                 for target in targets {
-                    match target {
-                        Target::Mob(id) => {
-                            super::persist::forget_entity_in_level(level, id);
-                            gone.push(id);
-                        }
-                        Target::Player | Target::Guest(_) | Target::DragonPart(_) => {}
-                        target if level.persist.removals.contains(&target) => {}
-                        target => level.persist.removals.push(target),
+                    if let Target::Mob(id) = target {
+                        super::persist::forget_entity_in_level(level, id);
+                        gone.push(id);
                     }
                 }
             }
@@ -2044,6 +2460,7 @@ impl crate::game::ServerGame<'_> {
         mut frame: Box<Frame>,
         root: bool,
         snapshot_journals: mod_api::__private::SnapshotJournalFrame,
+        living_undo: Option<LivingUndoFrame>,
     ) -> Option<Box<dyn std::any::Any + Send>> {
         self.common.roll_back_in_flight(&mut frame);
         self.common
@@ -2054,6 +2471,9 @@ impl crate::game::ServerGame<'_> {
         let mut restored = Vec::with_capacity(journals.len());
         for journal in &mut journals {
             restored.push(self.restore_level(lp, journal, &frame.travelled_ids, &mut carried));
+        }
+        if let Some(undo) = living_undo {
+            self.restore_living_undo(lp, undo);
         }
         let gone: Vec<u32> = restored
             .iter()
@@ -2069,15 +2489,10 @@ impl crate::game::ServerGame<'_> {
                 self.server.levels.0.physical_level_edit(lp, target)
             {
                 let mut health = Vec::new();
-                apply_body_rows(
-                    level,
-                    &mut self.server.died,
-                    &catalog,
-                    id,
-                    rows,
-                    &mut health,
-                );
+                let mut boat_loot = Vec::new();
+                apply_body_rows(level, &catalog, id, rows, &mut health, &mut boat_loot);
                 write_restored_health(level, directory, lives, &health);
+                write_restored_boat_loot(level, directory, lives, &boat_loot);
             }
         }
         for (journal, out) in journals.iter_mut().zip(&mut restored) {
@@ -2116,6 +2531,34 @@ impl crate::game::ServerGame<'_> {
         match shapes {
             Ok(()) => snapshot_panic,
             Err(payload) => Some(payload),
+        }
+    }
+
+    fn restore_living_undo(&mut self, lp: &mut ServerTurn, undo: LivingUndoFrame) {
+        for ((level_key, entity_key), was) in undo.living {
+            if let Some(PhysicalLevel { level, .. }) =
+                self.server.levels.0.physical_level(lp, level_key)
+            {
+                match was {
+                    Some(living) => {
+                        if level.store.base(entity_key).is_some()
+                            || level.bodies.living(entity_key).is_some()
+                        {
+                            level.bodies.restore_living(entity_key, Some(living));
+                        }
+                    }
+                    None => {
+                        level.bodies.restore_living(entity_key, None);
+                    }
+                }
+            }
+        }
+        for (level_key, released) in undo.released_deaths {
+            if let Some(PhysicalLevel { level, .. }) =
+                self.server.levels.0.physical_level(lp, level_key)
+            {
+                level.persist.released_deaths = released;
+            }
         }
     }
 
@@ -2284,19 +2727,8 @@ impl crate::game::ServerGame<'_> {
                 super::persist::forget_entity_in_level(level, id);
                 out.gone.push(id);
             }
-            for entity_key in aborted.restored_removals {
-                if let Some(mob) = level.bodies.mobs.get_mut(entity_key) {
-                    mob.removed = false;
-                }
-            }
         }
-        for removal in journal.lifetimes.removals.drain(..) {
-            if let entities::Removal::Mob { id, .. } = removal
-                && let Some(mob) = mob_mut(level, id, false)
-            {
-                mob.removed = false;
-            }
-        }
+        journal.lifetimes.removals.clear();
         for kept in journal.lifetimes.anon.drain(..) {
             level.persist.put_back_anon(kept);
         }
@@ -2323,23 +2755,18 @@ impl crate::game::ServerGame<'_> {
             rows.entry(id).or_default().health = Some(kept);
         }
         let mut health = Vec::new();
+        let mut boat_loot = Vec::new();
         for (id, body) in rows {
             if !has_body(level, id)
                 && let Some(&(target, arrived)) = travelled_ids.get(&id)
             {
                 carried.push((target, arrived, body));
             } else {
-                apply_body_rows(
-                    level,
-                    &mut self.server.died,
-                    &catalog,
-                    id,
-                    body,
-                    &mut health,
-                );
+                apply_body_rows(level, &catalog, id, body, &mut health, &mut boat_loot);
             }
         }
         write_restored_health(level, directory, lives, &health);
+        write_restored_boat_loot(level, directory, lives, &boat_loot);
         let mut velocities = Vec::new();
         for (key, kept) in journal.item_entities.drain() {
             if let Some(item) = level.bodies.items.get_mut(key) {
@@ -2865,8 +3292,17 @@ impl crate::game::ServerGame<'_> {
                 }
             }
             After::EquipmentSync(id) => {
-                if let Some(mob) = mob_mut(&mut lp.common.lv, id, true) {
-                    mob.needs_sync = true;
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && lp
+                        .common
+                        .lv
+                        .bodies
+                        .mobs
+                        .get(key)
+                        .zip(lp.common.lv.store.base(key))
+                        .is_some_and(|(_, base)| !base.is_removed())
+                {
+                    self.edit_server(lp).request_sync(key, SyncBits::NEEDS);
                 }
             }
             After::Equip {
@@ -3219,7 +3655,7 @@ mod tests {
                 assert_eq!(lp.common.lv.store.journal().depth(), 0);
                 assert!(lp.common.lv.store.base(spawned_key).is_none());
                 assert!(lp.common.lv.store.by_id(spawn_id).is_none());
-                assert!(game.server.levels.0.directory().entry(spawn_id).is_none());
+                assert!(game.server.levels.0.directory().route(spawn_id).is_none());
                 assert!(
                     lp.common
                         .lv
@@ -3363,6 +3799,71 @@ mod tests {
                         .tags()
                         .contains(&JavaString::from("committed"))
                 );
+
+                let living_raw_id = game.server.next_entity.saturating_add(300);
+                let living_id = EntityId::new(living_raw_id).unwrap();
+                let living_key = game
+                    .edit_server(lp)
+                    .spawn(
+                        test_base(living_id.get()),
+                        ColdBase::new(),
+                        test_bounds(),
+                        true,
+                    )
+                    .unwrap();
+                game.set_living_credit(lp, living_key, Some(PlayerCredit(11)));
+                game.set_living_love(lp, living_key, Some(None));
+                assert!(!game.entity_died(lp, living_raw_id));
+                assert_eq!(game.living_credit(lp, living_raw_id).map(|c| c.0), Some(11));
+                assert_eq!(game.living_love(lp, living_raw_id), Some(None));
+                assert!(lp.common.lv.persist.released_deaths.is_empty());
+
+                game.storage_scope(lp, |game, lp, _| {
+                    assert!(game.latch_entity_died(lp, living_key));
+                    assert!(!game.latch_entity_died(lp, living_key));
+                    game.storage_scope(lp, |game, lp, _| {
+                        game.set_living_credit(lp, living_key, Some(PlayerCredit(22)));
+                        game.set_living_lead_killer(lp, living_key, Some((99, Dim::Overworld)));
+                        game.set_living_love(lp, living_key, Some(Some(5)));
+                        game.release_living_departure(lp, living_key, living_raw_id);
+                        assert!(game.entity_died(lp, living_raw_id));
+                        assert_eq!(game.living_credit(lp, living_raw_id).map(|c| c.0), Some(22));
+                        assert_eq!(
+                            game.living_lead_killer(lp, living_raw_id),
+                            Some((99, Dim::Overworld))
+                        );
+                        assert_eq!(game.living_love(lp, living_raw_id), Some(Some(5)));
+                        assert_eq!(lp.common.lv.persist.released_deaths.len(), 1);
+                        ((), true)
+                    });
+                    assert_eq!(
+                        game.take_living_lead_killer(lp, living_raw_id),
+                        Some((99, Dim::Overworld))
+                    );
+                    assert_eq!(game.living_lead_killer(lp, living_raw_id), None);
+                    ((), false)
+                });
+
+                assert!(!game.entity_died(lp, living_raw_id));
+                assert_eq!(game.living_credit(lp, living_raw_id).map(|c| c.0), Some(11));
+                assert_eq!(game.living_lead_killer(lp, living_raw_id), None);
+                assert_eq!(game.living_love(lp, living_raw_id), Some(None));
+                assert!(lp.common.lv.persist.released_deaths.is_empty());
+
+                game.storage_scope(lp, |game, lp, _| {
+                    assert!(game.latch_entity_died(lp, living_key));
+                    game.set_living_lead_killer(lp, living_key, Some((77, Dim::Nether)));
+                    game.release_living_departure(lp, living_key, living_raw_id);
+                    ((), true)
+                });
+                assert!(game.entity_died(lp, living_raw_id));
+                assert_eq!(
+                    game.take_living_lead_killer(lp, living_raw_id),
+                    Some((77, Dim::Nether))
+                );
+                assert_eq!(game.living_lead_killer(lp, living_raw_id), None);
+                game.clear_living_died(lp, living_raw_id);
+                assert!(!game.entity_died(lp, living_raw_id));
             });
         });
     }

@@ -296,7 +296,7 @@ impl ServerGame<'_> {
                 {
                     continue;
                 }
-                let fall_distance = mob.fall_distance.max(base.fall_distance);
+                let fall_distance = base.fall_distance;
                 // Entity.checkFallDistanceAccumulation.
                 lowers_fall = velocity_y > -0.5 && fall_distance > 1.0;
                 !lp.common
@@ -326,9 +326,6 @@ impl ServerGame<'_> {
                 actor.velocity_mut().y += push;
             }
             drop(edit);
-            if lowers_fall && let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) {
-                mob.fall_distance = 1.0;
-            }
         }
     }
 }

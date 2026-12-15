@@ -460,11 +460,9 @@ impl crate::game::ClientGame<'_> {
         use sunrise_sim::entity_nbt::loaded_rotation;
         let bodies = &lp.common.lv.bodies;
         let saved_rotation = |id| {
-            lp.common
-                .lv
-                .persist
-                .raw
-                .get(&id)
+            let store = &lp.common.lv.store;
+            sunrise_gameplay_common::game::commands_common::entity_key_of(store, id)
+                .and_then(|key| store.raw(key))
                 .map_or([0.0; 2], loaded_rotation)
         };
         let tracked_rotation = |id: u32| {
@@ -482,7 +480,7 @@ impl crate::game::ClientGame<'_> {
             Target::Guest(_) => [0.0; 2],
             Target::Mob(id) => self
                 .client_pick_body(&bodies.mobs, id)
-                .and_then(|(key, mob)| Some([self.client_pick_angles(key)?[0], mob.head_pitch]))
+                .and_then(|(key, _)| self.client_pick_angles(key))
                 .unwrap_or([0.0; 2]),
             Target::Item(id) => self.client_pick_turn(&bodies.items, id).unwrap_or([0.0; 2]),
             Target::Orb(id) => self.client_pick_turn(&bodies.orbs, id).unwrap_or([0.0; 2]),

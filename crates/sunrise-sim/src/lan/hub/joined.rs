@@ -52,14 +52,12 @@ impl Hub {
         >,
         players: &mut impl PlayerBodies,
     ) {
-        if entities.is_empty() {
+        if entities.is_empty() || self.levels[level].is_store_backed() {
             return;
         }
-        let mut order = TrackOrder::default();
-        let mut stream = Vec::new();
+        let mut order = std::mem::take(&mut self.levels[level].standalone_order);
+        let mut stream = std::mem::take(&mut self.levels[level].standalone_stream);
         let rest = LevelAtRest::assert_at_rest(0).expect("hub level tracker at rest");
-        let include_world = !self.levels[level].store_backed;
-        self.seed_transient_k9_order(level, &mut order, &rest, players, include_world);
         self.note_joined_with_order(
             level,
             &mut order,
@@ -70,6 +68,8 @@ impl Hub {
             entity_attachments,
             players,
         );
+        self.levels[level].standalone_order = order;
+        self.levels[level].standalone_stream = stream;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -86,9 +86,7 @@ impl Hub {
         >,
         players: &mut impl PlayerBodies,
     ) {
-        if store_read.is_some() || !self.levels[level].store_backed {
-            self.apply_pending_k9_removals(level, order, rest);
-        }
+        self.apply_pending_k9_removals(level, order, rest);
         let mut riders = std::mem::take(&mut self.track_riders);
         self.fill_rider_wires(&*players, &mut riders);
         let wire = store_read.map(|read| RidingWire::new(read, riders.as_slice()));
@@ -159,6 +157,7 @@ impl Hub {
         );
         drop(viewers);
         drop(player_attachments);
+        self.drain_retired_k9(level, order);
         self.track_riders = riders;
         self.track_viewer_conns = viewer_meta;
         let hold = tracking_pass::tracking_listened();

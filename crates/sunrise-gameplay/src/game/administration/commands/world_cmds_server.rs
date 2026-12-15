@@ -652,8 +652,8 @@ impl crate::game::ServerGame<'_> {
         let plan =
             self.prepare_knockback_credit(lp, id as i32, damage.attacker, lp.pl.combat.0.attack());
         let attack = lp.pl.combat.0.attack();
-        let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
         let hit_dim = lp.common.lv.dim();
+        let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
         let Some(mut base) = lp.common.lv.store.base(key).copied() else {
             return false;
         };
@@ -694,15 +694,13 @@ impl crate::game::ServerGame<'_> {
             self.flush_mob_death_protection(lp, id);
             if damage.attacker == Some(Who::Player) {
                 self.remember_mob_player_credit(lp, id);
-                if let Some(host) = self.server.lan.as_mut() {
-                    match self.server.players.actor_conn() {
-                        Some(conn) => {
-                            host.mob_players.insert(id, conn);
-                        }
-                        None => {
-                            host.mob_players.remove(&id);
-                        }
-                    }
+                if let Some(host) = self.server.lan.as_ref() {
+                    let selected = self
+                        .server
+                        .players
+                        .actor_conn()
+                        .and_then(|conn| host.hub.conn_incarnation(conn));
+                    self.edit_living(lp, key, |c| c.selected = selected);
                 }
             }
             if health_changed {
@@ -915,8 +913,12 @@ impl crate::game::ServerGame<'_> {
                             })
                         })
                         .unwrap_or(false);
-                    if hurt && let Some(host) = self.server.lan.as_mut() {
-                        host.mob_players.insert(id, conn);
+                    if hurt
+                        && let Some(key) = self.mob_key_by_id(lp, id)
+                        && let Some(host) = self.server.lan.as_ref()
+                    {
+                        let selected = host.hub.conn_incarnation(conn);
+                        self.edit_living(lp, key, |c| c.selected = selected);
                     }
                     hurt
                 } else {

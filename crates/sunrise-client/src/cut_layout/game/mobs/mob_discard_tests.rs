@@ -209,7 +209,7 @@ pub(crate) fn run_discarded_mob_leaves_selectors_and_saves_while_frozen() {
         "after_uuid": game.target_with_uuid(lp, removed_uuid).is_some(),
         "after_enumeration": after_enumeration,
         "after_save": saved_ids(&saved).contains(&42),
-        "removed": lp.common.lv.bodies.mobs.get(k42).unwrap().removed,
+        "removed": lp.common.lv.store.base(k42).unwrap().is_removed(),
     });
     if let Some(path) = std::env::var_os("SUNRISE_DISCARD_REPORT") {
         std::fs::write(path, serde_json::to_vec(&report).unwrap()).unwrap();

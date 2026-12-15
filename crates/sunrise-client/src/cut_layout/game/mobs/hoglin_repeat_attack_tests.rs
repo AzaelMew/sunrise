@@ -51,6 +51,31 @@ fn mob_mut(lp: &mut ServerTurn, id: u32) -> &mut Mob {
     lp.common.lv.bodies.mobs.get_mut(key).unwrap()
 }
 
+/// The guest on LAN that mob `id` is bound to, from its selected incarnation.
+fn selected_conn(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &ServerTurn,
+    id: u32,
+) -> Option<u32> {
+    let key = entity_key_of(&lp.common.lv.store, id)?;
+    let hub = &game.server.lan.as_ref()?.hub;
+    let incarnation = lp.common.lv.bodies.living(key)?.selected?;
+    hub.guests
+        .by_incarnation(incarnation)
+        .map(|guest| guest.conn)
+}
+
+fn select_guest(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut ServerTurn,
+    id: u32,
+    conn: u32,
+) {
+    let key = entity_key_of(&lp.common.lv.store, id).unwrap();
+    let incarnation = game.server.lan.as_ref().unwrap().hub.conn_incarnation(conn);
+    lp.common.lv.bodies.ensure_living_mut(key).selected = incarnation;
+}
+
 fn entity_ref(epoch: mod_api::WorldEpoch, id: u32) -> mod_api::EntityRef {
     mod_api::EntityRef::new(
         epoch,
@@ -279,7 +304,14 @@ fn deferred_stronger_hits_do_not_count_hurt_timers_down_twice() {
         let first = mob_id(game, lp, NEAR_HOGLIN);
         let second = mob_id(game, lp, HOGLIN);
         let target = mob_id(game, lp, PIG);
-        game.creatures.ticked.extend([first, second, target]);
+        for id in [first, second, target] {
+            let key = sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                &lp.common.lv.store,
+                id,
+            )
+            .unwrap();
+            lp.common.lv.bodies.mark_ticked(key, lp.lv.tick_pass);
+        }
         game.creatures.deferred_hits = true;
         assert!(game.mob_hits_mob(lp, target, 4.0, Damage::mob(first, [0.0; 3])));
         assert!(game.mob_hits_mob(lp, target, 6.0, Damage::mob(second, [0.0; 3])));
@@ -533,12 +565,7 @@ fn hoglin_broadcast_obeys_target_cancellation_and_redirection() {
                 let attacker_id = game.guest_identity(12).unwrap().1;
                 let attacker = mod_api::LivingRef::new(entity_ref(epoch, attacker_id));
                 mob_mut(lp, 9001).extra.ints[0] = 0;
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .mob_players
-                    .insert(9001, 13);
+                select_guest(game, lp, 9001, 13);
                 let broadcast_player = || {
                     vec![MobEvent::HoglinAttackTarget {
                         mob: 9001,
@@ -550,12 +577,12 @@ fn hoglin_broadcast_obeys_target_cancellation_and_redirection() {
                 game.handle_mob_events(lp, broadcast_player()).unwrap();
                 assert_eq!(state.lock().unwrap().2, Some(attacker));
                 assert_eq!(mob(lp, 9001).ai.target, None);
-                assert_eq!(game.server.lan.as_ref().unwrap().mob_players[&9001], 13);
+                assert_eq!(selected_conn(game, lp, 9001), Some(13));
                 state.lock().unwrap().1 = Some(attacker);
                 game.handle_mob_events(lp, broadcast_player()).unwrap();
                 assert_eq!(state.lock().unwrap().2, Some(attacker));
                 assert_eq!(mob(lp, 9001).ai.target, Some(Who::Player));
-                assert_eq!(game.server.lan.as_ref().unwrap().mob_players[&9001], 12);
+                assert_eq!(selected_conn(game, lp, 9001), Some(12));
                 // Concrete players must be compared, not the shared Who::Player tag.
                 let nearer_mob = mod_api::LivingRef::new(entity_ref(epoch, 9003));
                 state.lock().unwrap().1 = Some(nearer_mob);
@@ -590,17 +617,12 @@ fn hoglin_broadcast_obeys_target_cancellation_and_redirection() {
                     .unwrap();
                 assert_eq!(state.lock().unwrap().0, before + 2);
                 assert_eq!(mob(lp, 9001).ai.target, Some(Who::Player));
-                assert_eq!(game.server.lan.as_ref().unwrap().mob_players[&9001], 13);
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .mob_players
-                    .insert(9001, 12);
+                assert_eq!(selected_conn(game, lp, 9001), Some(13));
+                select_guest(game, lp, 9001, 12);
                 game.handle_mob_events(lp, broadcast_nearer_player())
                     .unwrap();
                 assert_eq!(state.lock().unwrap().0, before + 3);
-                assert_eq!(game.server.lan.as_ref().unwrap().mob_players[&9001], 13);
+                assert_eq!(selected_conn(game, lp, 9001), Some(13));
             });
         });
     });
@@ -614,11 +636,7 @@ fn broadcast(
     from: u32,
     target: sunrise_sim::mobs::Who,
 ) {
-    let player = game
-        .server
-        .lan
-        .as_ref()
-        .and_then(|h| h.mob_players.get(&from).copied());
+    let player = selected_conn(game, lp, from);
     let event = sunrise_sim::mobs::MobEvent::HoglinAttackTarget {
         mob,
         target,
@@ -808,9 +826,8 @@ fn a_guest_broadcast_is_placed_as_the_guest() {
         let receiver = mob_id(game, lp, HOGLIN);
         let from = mob_id(game, lp, NEAR_HOGLIN);
         let other_pig = mob_id(game, lp, NEAR_PIG);
-        let bound = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-            let host = game.server.lan.as_ref().unwrap();
-            host.mob_players.get(&receiver).copied()
+        let bound = |game: &sunrise_gameplay::game::ServerGame<'_>, lp: &ServerTurn| {
+            selected_conn(game, lp, receiver)
         };
         // From a hoglin that sees the host: the host is farther than the pig 15 blocks away.
         set_target(game, lp, receiver, Some(Who::Mob(other_pig)));
@@ -820,22 +837,17 @@ fn a_guest_broadcast_is_placed_as_the_guest() {
             Some(Who::Mob(other_pig)),
             "the host is farther"
         );
-        assert_eq!(bound(game), None);
+        assert_eq!(bound(game, lp), None);
         // From a hoglin bound to the guest: the guest is nearer, and the receiver
         // now sees that guest.
-        game.server
-            .lan
-            .as_mut()
-            .unwrap()
-            .mob_players
-            .insert(from, 2);
+        select_guest(game, lp, from, 2);
         broadcast(game, lp, receiver, from, Who::Player);
         assert_eq!(
             target_of(game, lp, receiver),
             Some(Who::Player),
             "the guest is nearer"
         );
-        assert_eq!(bound(game), Some(2), "bound to the guest");
+        assert_eq!(bound(game, lp), Some(2), "bound to the guest");
     });
 }
 

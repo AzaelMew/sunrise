@@ -111,15 +111,16 @@ mod tests {
                     DEFAULT_MAX_AIR,
                 );
                 game.admit_new_mob(lp, base, ColdBase::new(), mob);
-                let mut shielded = Mob::new(kind, 0.0);
-                shielded.invulnerable_flag = true;
-                let base = EntityBase::new(
+                let shielded = Mob::new(kind, 0.0);
+                let mut base = EntityBase::new(
                     EntityId::new(13).unwrap(),
                     shielded.kind.type_key,
                     [0, 0, 0, 13],
                     Vec3::ZERO,
                     DEFAULT_MAX_AIR,
                 );
+                base.flags
+                    .insert(sunrise_sim::store::base::BaseFlags::INVULNERABLE);
                 game.admit_new_mob(lp, base, ColdBase::new(), shielded);
                 let base = EntityBase::new(
                     EntityId::new(14).unwrap(),
@@ -258,13 +259,13 @@ mod tests {
                     }),
                     Some(zombie)
                 );
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get_mut(entity_key(&lp.common, 12).unwrap())
-                    .unwrap()
-                    .invulnerable_flag = true;
+                let target_key = entity_key(&lp.common, 12).unwrap();
+                game.with_mob_turn(lp, target_key, |t| {
+                    t.base
+                        .flags
+                        .set(sunrise_sim::store::base::BaseFlags::INVULNERABLE, true)
+                })
+                .unwrap();
                 assert_eq!(
                     mob.target(&sunrise_gameplay::game::server_side::ServerAtRef {
                         g: game,
@@ -272,13 +273,12 @@ mod tests {
                     }),
                     None
                 );
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get_mut(entity_key(&lp.common, 12).unwrap())
-                    .unwrap()
-                    .invulnerable_flag = false;
+                game.with_mob_turn(lp, target_key, |t| {
+                    t.base
+                        .flags
+                        .set(sunrise_sim::store::base::BaseFlags::INVULNERABLE, false)
+                })
+                .unwrap();
                 assert_eq!(
                     mob.target(&sunrise_gameplay::game::server_side::ServerAtRef {
                         g: game,

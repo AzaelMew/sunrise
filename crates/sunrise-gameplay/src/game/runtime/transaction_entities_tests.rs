@@ -484,7 +484,7 @@ fn a_removal_then_commit_runs_each_effect_once() {
         assert_eq!(game.entity_vehicle(lp, cow), None, "the rider got off");
         let boat_target = Target::Boat(boat.id().get());
         let queued = lp.common.lv.persist.removals.iter();
-        assert_eq!(queued.filter(|t| **t == boat_target).count(), 1);
+        assert_eq!(queued.filter(|(t, _)| *t == boat_target).count(), 1);
         game.native_leaves_flush(lp);
         assert!(!boat_row(lp, boat.id().get()));
         assert_eq!(heard().left, [boat.id().get()], "told once");
@@ -517,12 +517,10 @@ fn a_killed_mobs_oozing_spawns_only_at_commit() {
         });
         assert_eq!(slimes(lp), 2);
         let lv = &lp.common.lv;
-        assert!(lv.bodies.mobs.iter().any(|(key, m)| {
-            m.removed
-                && lv
-                    .store
-                    .base(key)
-                    .is_some_and(|base| base.id == zombie.id())
+        assert!(lv.bodies.mobs.iter().any(|(key, _)| {
+            lv.store
+                .base(key)
+                .is_some_and(|base| base.is_removed() && base.id == zombie.id())
         }));
     });
 }

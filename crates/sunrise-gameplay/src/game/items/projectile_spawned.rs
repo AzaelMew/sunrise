@@ -314,14 +314,15 @@ impl crate::game::ServerGame<'_> {
                 };
                 let impulse = self.enchant_look_impulse(effect, level, yaw, pitch);
                 if let Some(p) = lp.common.lv.bodies.projectiles.get_mut(key) {
-                    p.needs_sync = true;
+                    p.request_sync(sunrise_sim::store::entity_store::SyncBits::NEEDS);
                 }
-                if impulse.is_finite() {
-                    let mut edit = self.edit_server(lp);
-                    if let Some((mut actor, _)) = edit.turn_view(key) {
-                        let velocity = actor.velocity_mut();
-                        *velocity = velocity.add_vector(impulse);
-                    }
+                let mut edit = self.edit_server(lp);
+                edit.request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
+                if impulse.is_finite()
+                    && let Some((mut actor, _)) = edit.turn_view(key)
+                {
+                    let velocity = actor.velocity_mut();
+                    *velocity = velocity.add_vector(impulse);
                 }
                 None
             }

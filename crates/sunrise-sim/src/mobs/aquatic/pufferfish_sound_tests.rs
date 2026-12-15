@@ -93,13 +93,14 @@ fn a_flopping_fish_plays_at_its_voice_pitch_or_in_silence() {
             for silent in [false, true] {
                 let mut m = fish(types, name, silent);
                 // `!isInWater() && onGround() && verticalCollision`.
-                m.fluids.in_water = false;
-                (m.ground.on_ground, m.vertical_collision_below) = (true, true);
+                m.base.flags.remove(BaseFlags::IN_WATER);
+                m.base.flags.insert(BaseFlags::ON_GROUND);
+                m.vertical_collision_below = true;
                 let (_, hop) = pitch_then(&m.random);
                 let mut events = Vec::new();
-                abstract_fish_ai_step(&mut m.mob, &mut m.base, m.synced.read(), &mut events);
+                abstract_fish_ai_step(&mut m.mob, &mut m.base, &mut m.synced, &mut events);
                 assert!(
-                    !m.ground.on_ground && m.base.velocity.y > 0.0,
+                    !m.base.flags.contains(BaseFlags::ON_GROUND) && m.base.velocity.y > 0.0,
                     "{name} hops"
                 );
                 let played = sounds(&events);

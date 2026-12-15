@@ -17,7 +17,7 @@ pub(super) fn flower_contact_effects(
     if !synced.alive() {
         return;
     }
-    let want_rose = w.difficulty.base != 0 && !m.invulnerable_flag;
+    let want_rose = w.difficulty.base != 0 && !base.flags.contains(BaseFlags::INVULNERABLE);
     let want_blossom = m.species() == Species::Bee && !m.has_effect("minecraft:poison");
     if !want_rose && !want_blossom {
         return;
@@ -52,7 +52,7 @@ pub(super) fn flower_contact_effects(
             return;
         }
     }
-    let mut flowers = FlowerInside { m, synced, w };
+    let mut flowers = FlowerInside { m, base, synced, w };
     // The whole path in one pass, as this pass always swept it: no 16-iteration
     // budget, a fresh visited set, nothing queued.
     let _ = crate::block_contact::sweep_inside_blocks(
@@ -76,6 +76,7 @@ impl crate::block_contact::StepCollector for NoEffects {
 /// block the whole block, and the two flowers' `entityInside`.
 struct FlowerInside<'a, 'w> {
     m: &'a mut Mob,
+    base: &'a crate::store::base::EntityBase,
     synced: &'a mut MobSyncedWork,
     w: &'a MobWorld<'w>,
 }
@@ -117,7 +118,7 @@ impl crate::block_contact::InsideWalk for FlowerInside<'_, '_> {
                 // isInvulnerableTo(wither) (the invulnerable flag, not the hit
                 // timer); a wither and a wither skeleton refuse the effect in
                 // `addEffect`.
-                if w.difficulty.base != 0 && !m.invulnerable_flag {
+                if w.difficulty.base != 0 && !self.base.flags.contains(BaseFlags::INVULNERABLE) {
                     m.add_effect(synced, "minecraft:wither", 40, 0);
                 }
             }

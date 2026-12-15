@@ -23,7 +23,7 @@ fn a_camel_husk_never_breeds() {
             if in_love {
                 m.extra.in_love = 600;
             }
-            m.ground.on_ground = true;
+            m.base.flags.insert(BaseFlags::ON_GROUND);
             m
         };
         mobs = Some((
@@ -121,9 +121,9 @@ fn an_unsaddled_camel_sits_down_under_its_rider() {
             "vanilla data is missing"
         );
         let mut m = camel?;
-        m.age = 1000;
+        m.base.tick_count = 1000;
         m.extra.egg_time = 0;
-        m.ground.on_ground = true;
+        m.base.flags.insert(BaseFlags::ON_GROUND);
         let mut started = false;
         assert!(
             with_test_world(&[], |w, _| {

@@ -520,8 +520,8 @@ impl ServerGame<'_> {
                 let causing = self.causer_id(lp, source.attacker);
                 let decision =
                     crate::game::server_side::entity_server::causer_decision!(lp; self, causing);
-                let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
                 let hit_dim = lp.common.lv.dim();
+                let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
                 let Some(mut synced) =
                     crate::game::server_side::creatures_server::borrowed_tick::lend_mob_synced(
                         &lp.common.lv.store,

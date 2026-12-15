@@ -6,7 +6,7 @@ use super::{
     path::{Evaluator, Finder, Path, PathMob, PathNode, PathType},
 };
 use crate::items::BlockTagFlags;
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use sunrise_core::geometry::Vec3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -156,8 +156,8 @@ impl Mob {
             position: base.position(),
             width: self.width(),
             height: self.height(),
-            on_ground: self.ground.on_ground,
-            in_water: self.fluids.in_water,
+            on_ground: base.flags.contains(BaseFlags::ON_GROUND),
+            in_water: base.flags.contains(BaseFlags::IN_WATER),
             max_up_step: self.kind.step_height as f32,
             max_fall_distance: self.max_fall_distance(synced),
             malus: self.ai.malus,
@@ -200,11 +200,13 @@ impl Mob {
             .as_ref()
             .map_or_else(|| self.height(), |r| r.body.height)
     }
-    fn navigation_in_water(&self) -> bool {
+    fn navigation_in_water(&self, base: &EntityBase) -> bool {
         self.ai
             .navigation_redirect
             .as_ref()
-            .map_or(self.fluids.in_water, |r| r.body.in_water)
+            .map_or(base.flags.contains(BaseFlags::IN_WATER), |r| {
+                r.body.in_water
+            })
     }
     /// PathNavigation.getMaxPathLength.
     fn max_path_length(&self) -> f32 {
@@ -224,7 +226,7 @@ impl Mob {
         self.ai.nav.required_path_length = length;
         self.update_max_visited_nodes();
     }
-    fn can_update_path(&self, passenger: bool) -> bool {
+    fn can_update_path(&self, base: &EntityBase, passenger: bool) -> bool {
         match self.ai.nav.kind {
             // GroundPathNavigation.canUpdatePath: onGround() || isInLiquid() ||
             // isPassenger(). A mob riding a vehicle keeps making and following
@@ -232,7 +234,11 @@ impl Mob {
             // without this).
             NavKind::Ground | NavKind::WallClimber => {
                 self.ai.navigation_redirect.as_ref().map_or_else(
-                    || self.ground.on_ground || self.is_in_liquid() || passenger,
+                    || {
+                        base.flags.contains(BaseFlags::ON_GROUND)
+                            || self.is_in_liquid(base)
+                            || passenger
+                    },
                     |r| r.body.on_ground || r.in_liquid || r.passenger,
                 )
             }
@@ -242,7 +248,7 @@ impl Mob {
                         .ai
                         .navigation_redirect
                         .as_ref()
-                        .map_or_else(|| self.is_in_liquid(), |r| r.in_liquid)
+                        .map_or_else(|| self.is_in_liquid(base), |r| r.in_liquid)
             }
             NavKind::Flying | NavKind::Amphibious { .. } => true,
         }
@@ -267,7 +273,7 @@ impl Mob {
             self.navigation_position(base).x.floor() as i32,
             self.navigation_position(base).z.floor() as i32,
         );
-        if self.navigation_in_water() && self.ai.nav.can_float {
+        if self.navigation_in_water(base) && self.ai.nav.can_float {
             let mut y = self.navigation_position(base).y.floor() as i32;
             let start = y;
             let mut steps = 0;
@@ -326,7 +332,7 @@ impl Mob {
     ) -> Option<Path> {
         if targets.is_empty()
             || self.navigation_position(base).y < f64::from(w.world.bottom_y())
-            || !self.can_update_path(w.rides.vehicle(base.id.get()).is_some())
+            || !self.can_update_path(base, w.rides.vehicle(base.id.get()).is_some())
         {
             return None;
         }
@@ -535,7 +541,7 @@ impl Mob {
     /// `PathNavigation.recomputePath`.
     fn recompute_path(&mut self, base: &EntityBase, synced: MobSyncedRef<'_>, w: &MobWorld) {
         if w.game_time - self.ai.nav.time_last_recompute <= 20
-            || !self.can_update_path(w.rides.vehicle(base.id.get()).is_some())
+            || !self.can_update_path(base, w.rides.vehicle(base.id.get()).is_some())
         {
             self.ai.nav.delayed_recompute = true;
         } else if let Some(t) = self.ai.nav.target_pos {
@@ -647,7 +653,7 @@ impl Mob {
         if self.ai.nav.is_done() {
             return;
         }
-        if self.can_update_path(w.rides.vehicle(base.id.get()).is_some()) {
+        if self.can_update_path(base, w.rides.vehicle(base.id.get()).is_some()) {
             self.follow_the_path(base, w);
         } else if let Some(path) = &self.ai.nav.path
             && !path.is_done()
@@ -662,7 +668,7 @@ impl Mob {
                 }
                 _ => {
                     mob.y > pos.y
-                        && !self.ground.on_ground
+                        && !base.flags.contains(BaseFlags::ON_GROUND)
                         && mob.x.floor() == pos.x.floor()
                         && mob.z.floor() == pos.z.floor()
                 }
@@ -715,7 +721,8 @@ impl Mob {
         let zd = (base.position().z - (f64::from(n.z) + 0.5)).abs();
         let max = f64::from(self.ai.nav.max_distance_to_waypoint);
         let close = xd < max && zd < max && yd < vertical;
-        if (close || Navigation::can_cut_corner(n.kind) && self.should_target_next_node(w, mob_pos))
+        if (close
+            || Navigation::can_cut_corner(n.kind) && self.should_target_next_node(base, w, mob_pos))
             && let Some(p) = &mut self.ai.nav.path
         {
             p.advance();
@@ -724,7 +731,7 @@ impl Mob {
     }
     // Vanilla's NaN-sensitive `!(a < b)` form.
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    fn should_target_next_node(&self, w: &MobWorld, mob: Vec3) -> bool {
+    fn should_target_next_node(&self, base: &EntityBase, w: &MobWorld, mob: Vec3) -> bool {
         let Some(path) = &self.ai.nav.path else {
             return false;
         };
@@ -737,7 +744,7 @@ impl Mob {
         if d(mob, current) >= 4.0 {
             return false;
         }
-        if self.can_move_directly(w, mob, path.entity_pos_at(path.next, self.width())) {
+        if self.can_move_directly(base, w, mob, path.entity_pos_at(path.next, self.width())) {
             return true;
         }
         let m = path.nodes[path.next + 1];
@@ -752,7 +759,7 @@ impl Mob {
         let b = to_next.normalize();
         a.x * b.x + a.y * b.y + a.z * b.z < 0.0
     }
-    fn can_move_directly(&self, w: &MobWorld, from: Vec3, to: Vec3) -> bool {
+    fn can_move_directly(&self, base: &EntityBase, w: &MobWorld, from: Vec3, to: Vec3) -> bool {
         match self.ai.nav.kind {
             NavKind::Flying => w.clear_between(
                 from,
@@ -764,7 +771,7 @@ impl Mob {
                 Vec3::new(to.x, to.y + f64::from(self.height()) * 0.5, to.z),
                 false,
             ),
-            NavKind::Amphibious { .. } if self.is_in_liquid() => w.clear_between(
+            NavKind::Amphibious { .. } if self.is_in_liquid(base) => w.clear_between(
                 from,
                 Vec3::new(to.x, to.y + f64::from(self.height()) * 0.5, to.z),
                 false,
@@ -1030,16 +1037,19 @@ mod tests {
         let mut kind = crate::mobs::sensor_scan_tests::kind();
         std::sync::Arc::make_mut(&mut kind).species = crate::mobs::Species::Pig;
         let mut m = crate::mobs::TestMob::new(1, kind, Vec3::ZERO, 0.0);
-        m.ground.on_ground = true;
-        assert!(m.can_update_path(false), "standing on the ground");
-        m.ground.on_ground = false;
+        m.base.flags.insert(BaseFlags::ON_GROUND);
+        assert!(m.can_update_path(&m.base, false), "standing on the ground");
+        m.base.flags.remove(BaseFlags::ON_GROUND);
         assert!(
-            !m.can_update_path(false),
+            !m.can_update_path(&m.base, false),
             "in the air with no vehicle: no path is made or followed"
         );
-        assert!(m.can_update_path(true), "riding a vehicle: isPassenger()");
-        m.fluids.in_water = true;
-        assert!(m.can_update_path(false), "in a liquid");
+        assert!(
+            m.can_update_path(&m.base, true),
+            "riding a vehicle: isPassenger()"
+        );
+        m.base.flags.insert(BaseFlags::IN_WATER);
+        assert!(m.can_update_path(&m.base, false), "in a liquid");
     }
 }
 
@@ -1061,7 +1071,7 @@ mod supplied_path_tests {
     fn a_supplied_path_is_followed_and_finishes_at_its_node_count() {
         with_test_world(&[], |w, types| {
             let mut m = crate::mobs::TestMob::new(1, cow(types), Vec3::new(0.5, 64.0, 0.5), 0.0);
-            m.ground.on_ground = true;
+            m.base.flags.insert(BaseFlags::ON_GROUND);
             assert!(m.ai.nav.is_done(), "no path");
             assert!(m.mob.nav_move_to_supplied(
                 &m.base,
@@ -1105,7 +1115,7 @@ mod supplied_path_tests {
     fn unloaded_and_out_of_world_nodes_are_accepted_without_loading_chunks() {
         with_test_world(&[], |w, types| {
             let mut m = crate::mobs::TestMob::new(1, cow(types), Vec3::new(0.5, 64.0, 0.5), 0.0);
-            m.ground.on_ground = true;
+            m.base.flags.insert(BaseFlags::ON_GROUND);
             assert!(m.mob.nav_move_to_supplied(
                 &m.base,
                 m.synced.read(),
@@ -1149,7 +1159,7 @@ mod supplied_path_tests {
             |w, types| {
                 let mut m =
                     crate::mobs::TestMob::new(1, cow(types), Vec3::new(0.5, 64.0, 0.5), 0.0);
-                m.ground.on_ground = true;
+                m.base.flags.insert(BaseFlags::ON_GROUND);
                 assert!(m.mob.nav_move_to_supplied(
                     &m.base,
                     m.synced.read(),
@@ -1186,7 +1196,7 @@ mod supplied_path_tests {
             |w, types| {
                 let mut m =
                     crate::mobs::TestMob::new(1, cow(types), Vec3::new(0.5, 63.0, 0.5), 0.0);
-                m.ground.on_ground = true;
+                m.base.flags.insert(BaseFlags::ON_GROUND);
                 assert!(m.mob.nav_move_to_supplied(
                     &m.base,
                     m.synced.read(),
@@ -1236,7 +1246,7 @@ mod supplied_path_tests {
                 assert!(w.can_see_sky(2, 64, 0));
                 let mut m =
                     crate::mobs::TestMob::new(1, cow(types), Vec3::new(0.5, 64.0, 0.5), 0.0);
-                m.ground.on_ground = true;
+                m.base.flags.insert(BaseFlags::ON_GROUND);
                 m.ai.nav.avoid_sun = true;
                 assert!(m.mob.nav_move_to_supplied(
                     &m.base,
@@ -1271,7 +1281,7 @@ mod supplied_path_tests {
     fn a_block_change_keeps_a_supplied_path_with_no_searched_target() {
         with_test_world(&[], |w, types| {
             let mut m = crate::mobs::TestMob::new(1, cow(types), Vec3::new(0.5, 64.0, 0.5), 0.0);
-            m.ground.on_ground = true;
+            m.base.flags.insert(BaseFlags::ON_GROUND);
             let nodes: Vec<[f64; 3]> = (0..20).map(|x| [f64::from(x) + 0.5, 64.0, 0.5]).collect();
             assert!(
                 m.mob
@@ -1310,7 +1320,7 @@ mod supplied_path_tests {
             |w, types| {
                 let mut m =
                     crate::mobs::TestMob::new(1, cow(types), Vec3::new(0.5, 64.0, 0.5), 0.0);
-                m.ground.on_ground = true;
+                m.base.flags.insert(BaseFlags::ON_GROUND);
                 assert!(
                     m.mob
                         .nav_move_to(&m.base, m.synced.read(), w, [10.5, 64.0, 0.5], 1.0),
@@ -1341,7 +1351,7 @@ mod supplied_path_tests {
     fn the_stuck_check_stops_a_supplied_path() {
         with_test_world(&[], |w, types| {
             let mut m = crate::mobs::TestMob::new(1, cow(types), Vec3::new(0.5, 64.0, 0.5), 0.0);
-            m.ground.on_ground = true;
+            m.base.flags.insert(BaseFlags::ON_GROUND);
             m.ai.speed = 0.3;
             let nodes: Vec<[f64; 3]> = (0..200).map(|x| [f64::from(x) + 0.5, 64.0, 0.5]).collect();
             assert!(
@@ -1365,7 +1375,7 @@ mod supplied_path_tests {
     fn the_per_node_timeout_stops_a_supplied_path() {
         with_test_world(&[], |w, types| {
             let mut m = crate::mobs::TestMob::new(1, cow(types), Vec3::new(0.5, 64.0, 0.5), 0.0);
-            m.ground.on_ground = true;
+            m.base.flags.insert(BaseFlags::ON_GROUND);
             m.ai.speed = 0.5;
             assert!(m.mob.nav_move_to_supplied(
                 &m.base,
@@ -1411,7 +1421,7 @@ mod supplied_path_tests {
             |w, types| {
                 let mut m =
                     crate::mobs::TestMob::new(1, cow(types), Vec3::new(0.5, 64.0, 0.5), 0.0);
-                m.ground.on_ground = true;
+                m.base.flags.insert(BaseFlags::ON_GROUND);
                 assert!(
                     m.mob.nav_move_to_supplied(
                         &m.base,
@@ -1451,7 +1461,7 @@ mod supplied_path_tests {
         with_test_world(&[], |w, types| {
             let mut m = crate::mobs::TestMob::new(1, cow(types), Vec3::new(0.5, 64.0, 0.5), 0.0);
             m.ai.nav.kind = NavKind::Flying;
-            m.ground.on_ground = true;
+            m.base.flags.insert(BaseFlags::ON_GROUND);
             assert!(
                 m.mob.nav_move_to_supplied(
                     &m.base,

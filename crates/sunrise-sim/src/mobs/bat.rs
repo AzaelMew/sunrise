@@ -107,9 +107,9 @@ pub fn server_ai_step(
     );
     base.velocity = v;
     let y_rot = trig::atan2_degrees(v.z, v.x) - 90.0;
-    let diff = wrap(y_rot - m.yaw);
+    let diff = wrap(y_rot - base.yaw);
     m.ai.zza = 0.5;
-    m.yaw += diff;
+    base.yaw += diff;
     if m.random.next_int_bound(100).unwrap_or(1) == 0 && conductor(above) {
         set_resting(m, true);
     }
@@ -134,11 +134,11 @@ pub fn tick(m: &mut Mob, base: &mut EntityBase) {
     } else {
         base.velocity.y *= 0.6;
     }
-    setup_animation_states(m);
+    setup_animation_states(m, base);
 }
 /// `Bat.setupAnimationStates`: client visuals, without changing server motion.
-pub fn setup_animation_states(m: &mut Mob) {
-    let age = m.age as f32;
+pub fn setup_animation_states(m: &mut Mob, base: &EntityBase) {
+    let age = base.tick_count as f32;
     if resting(m) {
         m.anim.states[0].stop();
         m.anim.states[1].start_if_stopped(age);

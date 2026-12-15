@@ -92,7 +92,7 @@ pub fn breed_pair_credited(
     );
     game.native_joins_skip(lp);
     if credited {
-        game.server.love_cause.insert(base + 1, None);
+        game.set_living_love(lp, parent_key, Some(None));
     }
     let parent = lp.common.lv.bodies.mobs.get_mut(parent_key).unwrap();
     parent.random = LegacyRandom::new(0);

@@ -35,7 +35,6 @@ pub fn tnt_cart(
         DEFAULT_MAX_AIR,
     );
     game.admit_new_cart(lp, base, ColdBase::new(), Minecart::new(CartKind::Tnt, at));
-    lp.common.lv.persist.raw.remove(&id);
     lp.lv.lan_queues.entity_events.clear();
     if silent {
         let updated = game.update_entity_base(

@@ -773,7 +773,7 @@ impl crate::game::ServerGame<'_> {
                 wave: s.wave,
                 health: synced.health(),
                 position,
-                tick_count: m.age as i32,
+                tick_count: base.tick_count as i32,
                 no_action_time: m.ai.no_action_time,
                 ticks_outside: s.ticks_outside_raid,
                 removed: false,
@@ -1919,14 +1919,13 @@ impl crate::game::ServerGame<'_> {
         }
         let observe = |r: MobRead<'_>| -> sunrise_game_data::Result<serde_json::Value> {
             let (m, base) = (r.mob, r.base);
-            let mob_id = base.id.get();
             let uuid = base.uuid;
             let at = base.position();
             let tag = sunrise_sim::entity_nbt::mob_to_nbt(
                 m,
                 base,
                 r.synced,
-                lp.common.lv.persist.raw.get(&mob_id),
+                lp.common.lv.store.raw(base.key()),
                 Some(self.common.pack.assets.registry),
                 |other| {
                     sunrise_gameplay_common::game::commands_common::entity_uuid_of(

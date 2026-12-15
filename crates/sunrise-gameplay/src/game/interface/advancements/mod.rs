@@ -942,7 +942,7 @@ impl crate::game::ServerGame<'_> {
             .chain(self.rider_entity(lp, id))
             .collect();
         let nbt = self.common.adv.tree.tests_nbt().then(|| {
-            let raw = lp.common.lv.persist.raw.get(&id);
+            let raw = lp.common.lv.store.raw(base.key());
             let registry = Some(self.common.pack.assets.registry);
             let mut tag = sunrise_sim::entity_nbt::mob_to_nbt(
                 m,
@@ -953,7 +953,7 @@ impl crate::game::ServerGame<'_> {
                 |other| entity_uuid_of(&lp.common.lv.store, other),
                 self.common.res.items(),
             );
-            self.put_last_hurt_by_mob(lp, m, &mut tag);
+            self.put_last_hurt_by_mob(lp, m, base, &mut tag);
             let riders = passengers.iter().filter_map(|r| r.nbt.clone()).collect();
             super::persist::add_passengers(&mut tag, riders);
             tag
@@ -975,16 +975,18 @@ impl crate::game::ServerGame<'_> {
             }))
         .then_some(adv::MovementView {
             per_tick: [base.velocity.x, base.velocity.y, base.velocity.z],
-            fall_distance: m.fall_distance,
+            fall_distance: base.fall_distance,
         });
         let at = base.position();
         EntityView {
             movement,
             kind: m.kind.id.clone(),
             position: [at.x, at.y, at.z],
-            on_fire: m.fire_ticks > 0 && !m.mod_fire_immune,
+            on_fire: base.fire_ticks > 0 && !m.mod_fire_immune,
             baby: m.is_baby(),
-            on_ground: m.ground.on_ground,
+            on_ground: base
+                .flags
+                .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND),
             equipment,
             // LivingEntity.getActiveEffectsMap supplies the active predicate instances.
             effects: m
@@ -1867,7 +1869,10 @@ impl crate::game::ServerGame<'_> {
         let lava = self
             .server_acting_vehicle_id(lp)
             .and_then(|id| mob_ref(lp, id))
-            .is_some_and(|(m, _)| m.fluids.in_lava);
+            .is_some_and(|(_, base)| {
+                base.flags
+                    .contains(sunrise_sim::store::base::BaseFlags::IN_LAVA)
+            });
         match (falling, lp.pl.adv_marks.fall) {
             (true, None) => {
                 lp.pl.adv_marks.fall = Some(at);

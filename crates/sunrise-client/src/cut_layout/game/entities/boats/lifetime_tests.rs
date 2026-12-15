@@ -123,11 +123,10 @@ fn bound_boat_server_case(tick: impl Fn(&mut sunrise_gameplay::game::ServerGame<
             assert_eq!(after.len(), 1);
             assert_eq!(after[0].holder, holder);
             assert_eq!(after[0].entry.read(&VALUE), Ok(&20));
-            lp.common
-                .lv
-                .persist
-                .removals
-                .push(sunrise_gameplay_common::game::commands_common::Target::Boat(71));
+            lp.common.lv.persist.push_removal(
+                sunrise_gameplay_common::game::commands_common::Target::Boat(71),
+                None,
+            );
             let boat_key = entity_key(lp, 71).unwrap();
             let clone = lp.common.lv.bodies.boats.get(boat_key).unwrap().clone();
             assert!(!game.store_boat_back(&mut lp.common, boat_key, 71, clone));

@@ -57,10 +57,12 @@ impl<'a> ServerMobRides<'a> {
         {
             return Some(ServerOccupant::Entity(known_key));
         }
-        match self
-            .directory
-            .resolve_in(self.store.instance(), EntityId::new(id)?)?
-        {
+        let id = EntityId::new(id)?;
+        let instance = self.store.instance();
+        if self.directory.route(id)? != instance {
+            return None;
+        }
+        match self.store.resolve_in(instance, id)? {
             ServerTarget::Entity(entry) => Some(entry.occupant),
             ServerTarget::Part(_) => None,
         }

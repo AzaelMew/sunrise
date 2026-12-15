@@ -13,7 +13,7 @@ use super::{
     nav::NavKind,
 };
 use crate::projectiles::{Projectile, ProjectileKind};
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
 use sunrise_core::{geometry::Vec3, random::RandomSource};
 use sunrise_game_data::tags::{DamageTypeTag, EntityTypeTag, TagGeneration};
@@ -128,7 +128,7 @@ fn shoot(
         dir,
         &mut velocity,
     )
-    .facing_shooter(m.yaw, m.head_pitch);
+    .facing_shooter(base.yaw, base.pitch);
     events.push(MobEvent::Projectile {
         projectile: Box::new(projectile),
         velocity,
@@ -157,7 +157,7 @@ pub fn steer(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>) {
     base.velocity = v;
     if v.x * v.x + v.z * v.z > 0.05 {
         // (float)Mth.atan2(z, x) * (180.0F / (float)Math.PI) - 90.0F
-        m.yaw = (sunrise_core::geometry::trig::atan2(v.z, v.x) as f32)
+        base.yaw = (sunrise_core::geometry::trig::atan2(v.z, v.x) as f32)
             * (180.0_f32 / std::f32::consts::PI)
             - 90.0;
     }
@@ -344,7 +344,7 @@ pub fn custom_server_ai_step(
                 mob: base.id.get(),
                 charged: false,
                 name,
-                in_water: m.fluids.in_water,
+                in_water: base.flags.contains(BaseFlags::IN_WATER),
                 kind: m.kind.id.clone(),
             });
             events.push(MobEvent::Explode(
@@ -364,7 +364,7 @@ pub fn custom_server_ai_step(
             }
         }
         m.extra.counter = left;
-        if m.age.is_multiple_of(10) {
+        if base.tick_count.is_multiple_of(10) {
             m.heal(base, synced, w.loop_context, &|| w.side.hit_reads(), 10.0);
         }
         return;
@@ -375,7 +375,7 @@ pub fn custom_server_ai_step(
         .target_info(w)
         .map(|t| [t.position.x, t.position.y, t.position.z]);
     // The side heads pick targets and fire on their own.
-    let age = m.age as i32;
+    let age = base.tick_count as i32;
     for i in 1..3 {
         let k = i - 1;
         if age < m.extra.ints[2 + k] {
@@ -503,7 +503,7 @@ pub fn custom_server_ai_step(
             }
         }
     }
-    if m.age.is_multiple_of(20) {
+    if base.tick_count.is_multiple_of(20) {
         m.heal(base, synced, w.loop_context, &|| w.side.hit_reads(), 1.0);
     }
 }
@@ -737,7 +737,7 @@ mod upstream_sync_tests {
                 let mut m = crate::mobs::TestMob::new(1, kind, Vec3::new(0.5, 80.0, 0.5), 0.0);
                 let mut events = Vec::new();
                 for age in 0..600 {
-                    m.age = age;
+                    m.base.tick_count = age;
                     custom_server_ai_step(&mut m.mob, &m.base, &mut m.synced, &world, &mut events);
                 }
                 volleys.push(

@@ -106,9 +106,10 @@ fn game_with_open_donkey<'a>(
         let mob = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
         mob.extra.tame = true;
         assert_eq!(mob.species(), Species::Donkey);
+        let base = *game.client.replica_store.base(key).unwrap();
         let mut edit = game.client.replica_store.edit();
         let mut synced = edit.synced(ClientOccupant(key)).unwrap();
-        work.write_back(mob, &mut synced);
+        work.write_back(mob, &base, &mut synced);
         edit.flush();
         drop(edit);
         let tags = TagGeneration::bind_with_rows(std::iter::empty(), &TagSources::default());

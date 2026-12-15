@@ -285,7 +285,7 @@ pub(in crate::game) mod tests {
                 let armor = (2.0_f32 - damage / 2.0).max(2.0 * 0.2);
                 let zombie = mob(lp, 5000);
                 assert_eq!(zombie.synced.health(), 20.0 - damage * (1.0 - armor / 25.0));
-                assert_eq!(zombie.mob.fire_ticks, 80);
+                assert_eq!(zombie.base.fire_ticks, 80);
                 assert!(zombie.base.velocity.z > 0.0 && zombie.base.velocity.x == 0.0);
                 let guest = game.server.lan.as_ref().unwrap().hub.guest(conn).unwrap();
                 let record = game.server.players.get(guest.player).unwrap().view();

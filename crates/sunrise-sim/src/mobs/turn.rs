@@ -8,9 +8,10 @@ use super::variants::{
 use super::{MannequinDescription, Mob, Species, spear_use, sync, villager};
 use crate::lan::data::RegistryRef;
 use crate::store::base::{
-    DEFAULT_MAX_AIR, EntityBase, EntityPose, SHARED_FLAG_FALL_FLYING, SHARED_FLAG_GLOWING,
-    SHARED_FLAG_INVISIBLE, SHARED_FLAG_ON_FIRE, SHARED_FLAG_SHIFT_KEY_DOWN, SHARED_FLAG_SPRINTING,
-    SHARED_FLAG_SWIMMING, SYNCED_BIT_CUSTOM_NAME_VISIBLE, SYNCED_BIT_NO_GRAVITY, SYNCED_BIT_SILENT,
+    BaseFlags, DEFAULT_MAX_AIR, EntityBase, EntityPose, RemovalReason, SHARED_FLAG_FALL_FLYING,
+    SHARED_FLAG_GLOWING, SHARED_FLAG_INVISIBLE, SHARED_FLAG_ON_FIRE, SHARED_FLAG_SHIFT_KEY_DOWN,
+    SHARED_FLAG_SPRINTING, SHARED_FLAG_SWIMMING, SYNCED_BIT_CUSTOM_NAME_VISIBLE,
+    SYNCED_BIT_NO_GRAVITY, SYNCED_BIT_SILENT,
 };
 use crate::store::classes_generated::{
     AbstractChestedHorseC, AbstractFishC, AgeableMobC, AvatarC, AxolotlC, BatC, BoggedC, CatC,
@@ -19,7 +20,7 @@ use crate::store::classes_generated::{
     ZombieNautilusC,
 };
 use crate::store::cold::{ColdBase, CustomName};
-use crate::store::entity_store::{FamilyBody, MobSpeciesSlots};
+use crate::store::entity_store::{FamilyBody, MobSpeciesSlots, SyncBits};
 use crate::store::key::Occupant;
 use crate::store::synced::family_slots::default_living_slots;
 use crate::store::synced::types::{
@@ -92,6 +93,8 @@ pub struct MobSyncedWork {
     species: Option<Arc<MobSpeciesSlots>>,
     avatar: Option<Box<AvatarWork>>,
     dirty: u16,
+    sync_requests: SyncBits,
+    pending_removal: Option<RemovalReason>,
 }
 
 fn avatar_parts(body: &FamilyBody) -> Option<(SlotHumanoidArm, i8)> {
@@ -152,6 +155,8 @@ impl MobSyncedWork {
             species: body.mob_species_arc().cloned(),
             avatar: avatar_of(body),
             dirty: 0,
+            sync_requests: SyncBits::EMPTY,
+            pending_removal: None,
         })
     }
 
@@ -175,6 +180,8 @@ impl MobSyncedWork {
             species: body.mob_species_arc().cloned(),
             avatar: avatar_of(&body),
             dirty: D_ALL,
+            sync_requests: SyncBits::EMPTY,
+            pending_removal: None,
         }
     }
 
@@ -200,9 +207,14 @@ impl MobSyncedWork {
     }
 
     /// Whether [`Self::write_back`] with a clean work set would change a derived slot of `m`'s stored body.
-    pub fn derived_needs_sync(m: &Mob, base: &EntityBase, body: &FamilyBody) -> bool {
-        let synced = base.synced();
-        if (synced.shared_flags & !HELD_SHARED) != derived_shared(m)
+    pub fn derived_needs_sync(
+        m: &Mob,
+        working: &EntityBase,
+        stored: &EntityBase,
+        body: &FamilyBody,
+    ) -> bool {
+        let synced = stored.synced();
+        if (synced.shared_flags & !HELD_SHARED) != derived_shared(m, working)
             || synced.pose != EntityPose::from_id(pose_id(m))
         {
             return true;
@@ -223,8 +235,14 @@ impl MobSyncedWork {
     }
 
     /// Whether [`Self::write_back`] would change any stored slot: a setter ran or a derived slot moved.
-    pub fn needs_sync(&self, m: &Mob, base: &EntityBase, body: &FamilyBody) -> bool {
-        self.is_dirty() || Self::derived_needs_sync(m, base, body)
+    pub fn needs_sync(
+        &self,
+        m: &Mob,
+        working: &EntityBase,
+        stored: &EntityBase,
+        body: &FamilyBody,
+    ) -> bool {
+        self.is_dirty() || Self::derived_needs_sync(m, working, stored, body)
     }
 
     /// A read view of the working slots.
@@ -237,6 +255,38 @@ impl MobSyncedWork {
     #[inline]
     pub fn is_dirty(&self) -> bool {
         self.dirty != 0
+    }
+
+    #[inline]
+    pub const fn sync_requests(&self) -> SyncBits {
+        self.sync_requests
+    }
+
+    #[inline]
+    pub fn request_sync(&mut self, bits: SyncBits) {
+        self.sync_requests.insert(bits);
+    }
+
+    #[inline]
+    pub fn take_sync_requests(&mut self) -> SyncBits {
+        std::mem::replace(&mut self.sync_requests, SyncBits::EMPTY)
+    }
+
+    #[inline]
+    pub const fn pending_removal(&self) -> Option<RemovalReason> {
+        self.pending_removal
+    }
+
+    #[inline]
+    pub fn set_pending_removal(&mut self, reason: Option<RemovalReason>) {
+        self.pending_removal = reason;
+    }
+
+    #[inline]
+    pub fn mark_removed(&mut self, reason: RemovalReason) {
+        if self.pending_removal.is_none() {
+            self.pending_removal = Some(reason);
+        }
     }
 
     fn mark(&mut self, bit: u16, changed: bool) {
@@ -445,8 +495,13 @@ impl MobSyncedWork {
     }
 
     /// Sets the changed slots and every derived base slot of `m` through `synced` (vanilla `set`: unchanged values stay clean).
-    pub fn write_back<O: Occupant>(&self, m: &Mob, synced: &mut SyncedMut<'_, O>) {
-        write_mob(Some(self), m, synced);
+    pub fn write_back<O: Occupant>(
+        &self,
+        m: &Mob,
+        base: &EntityBase,
+        synced: &mut SyncedMut<'_, O>,
+    ) {
+        write_mob(Some(self), m, base, synced);
     }
 
     /// Writes these slots into an unpublished body before admission, with `m`'s derived bits.
@@ -457,8 +512,9 @@ impl MobSyncedWork {
         cold: &mut ColdBase,
         body: &mut FamilyBody,
     ) {
+        let derived = derived_shared(m, base);
         let synced = base.synced_mut();
-        synced.shared_flags = (self.shared_flags & HELD_SHARED) | derived_shared(m);
+        synced.shared_flags = (self.shared_flags & HELD_SHARED) | derived;
         synced.air = self.air;
         synced.bits = self.base_bits;
         synced.ticks_frozen = self.ticks_frozen;
@@ -640,7 +696,7 @@ impl<'a> MobSyncedRef<'a> {
     pub fn fall_flying(self) -> bool {
         self.shared_flags() & SHARED_FLAG_FALL_FLYING != 0
     }
-    /// Shared flag 0 as last written (derived from `Mob.fire_ticks` at write-back).
+    /// Shared flag 0 as last written (derived from `EntityBase::fire_ticks` at write-back).
     pub fn on_fire_flag(self) -> bool {
         self.shared_flags() & SHARED_FLAG_ON_FIRE != 0
     }
@@ -791,6 +847,14 @@ impl<'a> MobSyncedRef<'a> {
             MannequinDescription::from_component(m.data_description.as_ref().map(|c| &c.0))
         })
     }
+
+    #[inline]
+    pub const fn pending_removal(&self) -> Option<RemovalReason> {
+        match self {
+            Self::Working(w) => w.pending_removal(),
+            Self::Stored { .. } => None,
+        }
+    }
 }
 
 /// One mob's turn: its unsynced row, its working base and its working synced slots.
@@ -820,6 +884,156 @@ impl MobTurn<'_> {
             synced: &mut *self.synced,
         }
     }
+
+    #[inline]
+    pub fn yaw(&self) -> f32 {
+        self.base.yaw
+    }
+
+    #[inline]
+    pub fn pitch(&self) -> f32 {
+        self.base.pitch
+    }
+
+    #[inline]
+    pub fn on_ground(&self) -> bool {
+        self.base.flags.contains(BaseFlags::ON_GROUND)
+    }
+
+    #[inline]
+    pub fn in_water(&self) -> bool {
+        self.base.flags.contains(BaseFlags::IN_WATER)
+    }
+
+    #[inline]
+    pub fn in_lava(&self) -> bool {
+        self.base.flags.contains(BaseFlags::IN_LAVA)
+    }
+
+    #[inline]
+    pub fn no_physics(&self) -> bool {
+        self.base.flags.contains(BaseFlags::NO_PHYSICS)
+    }
+
+    #[inline]
+    pub fn invulnerable(&self) -> bool {
+        self.base.flags.contains(BaseFlags::INVULNERABLE)
+    }
+
+    #[inline]
+    pub fn fire_ticks(&self) -> i32 {
+        self.base.fire_ticks
+    }
+
+    #[inline]
+    pub fn fall_distance(&self) -> f64 {
+        self.base.fall_distance
+    }
+
+    #[inline]
+    pub fn tick_count(&self) -> u32 {
+        self.base.tick_count
+    }
+
+    #[inline]
+    pub fn is_removed(&self) -> bool {
+        self.base.is_removed() || self.synced.pending_removal().is_some()
+    }
+
+    #[inline]
+    pub fn removal_reason(&self) -> Option<RemovalReason> {
+        self.base
+            .removal()
+            .or_else(|| self.synced.pending_removal())
+    }
+
+    #[inline]
+    pub fn set_yaw(&mut self, v: f32) {
+        self.base.yaw = v;
+    }
+
+    #[inline]
+    pub fn set_pitch(&mut self, v: f32) {
+        self.base.pitch = v;
+    }
+
+    #[inline]
+    pub fn set_rotation(&mut self, yaw: f32, pitch: f32) {
+        self.base.yaw = yaw;
+        self.base.pitch = pitch;
+    }
+
+    #[inline]
+    pub fn set_on_ground(&mut self, v: bool) {
+        self.base.flags.set(BaseFlags::ON_GROUND, v);
+    }
+
+    #[inline]
+    pub fn set_in_water(&mut self, v: bool) {
+        self.base.flags.set(BaseFlags::IN_WATER, v);
+    }
+
+    #[inline]
+    pub fn set_in_lava(&mut self, v: bool) {
+        self.base.flags.set(BaseFlags::IN_LAVA, v);
+    }
+
+    #[inline]
+    pub fn set_no_physics(&mut self, v: bool) {
+        self.base.flags.set(BaseFlags::NO_PHYSICS, v);
+    }
+
+    #[inline]
+    pub fn set_invulnerable(&mut self, v: bool) {
+        self.base.flags.set(BaseFlags::INVULNERABLE, v);
+    }
+
+    #[inline]
+    pub fn set_fire_ticks(&mut self, v: i32) {
+        self.base.fire_ticks = v;
+    }
+
+    #[inline]
+    pub fn set_fall_distance(&mut self, v: f64) {
+        self.base.fall_distance = v;
+    }
+
+    #[inline]
+    pub fn set_tick_count(&mut self, v: u32) {
+        self.base.tick_count = v;
+    }
+
+    #[inline]
+    pub fn advance_tick_count(&mut self) {
+        self.base.tick_count = self.base.tick_count.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn mark_removed(&mut self, reason: RemovalReason) {
+        if !self.base.is_removed() {
+            self.synced.mark_removed(reason);
+        }
+    }
+
+    #[inline]
+    pub fn clear_pending_removal(&mut self) {
+        self.synced.set_pending_removal(None);
+    }
+
+    #[inline]
+    pub fn request_sync(&mut self, bits: SyncBits) {
+        self.synced.request_sync(bits);
+    }
+
+    #[inline]
+    pub fn request_needs_sync(&mut self) {
+        self.synced.request_sync(SyncBits::NEEDS);
+    }
+
+    #[inline]
+    pub fn request_sync_position(&mut self) {
+        self.synced.request_sync(SyncBits::POSITION);
+    }
 }
 
 /// Read-only view of a mob for AI scans (`LiveMobs`), sourced from the store or a held working set.
@@ -830,9 +1044,74 @@ pub struct MobRead<'a> {
     pub synced: MobSyncedRef<'a>,
 }
 
-fn derived_shared(m: &Mob) -> u8 {
+impl MobRead<'_> {
+    #[inline]
+    pub const fn yaw(&self) -> f32 {
+        self.base.yaw
+    }
+
+    #[inline]
+    pub const fn pitch(&self) -> f32 {
+        self.base.pitch
+    }
+
+    #[inline]
+    pub const fn on_ground(&self) -> bool {
+        self.base.flags.contains(BaseFlags::ON_GROUND)
+    }
+
+    #[inline]
+    pub const fn in_water(&self) -> bool {
+        self.base.flags.contains(BaseFlags::IN_WATER)
+    }
+
+    #[inline]
+    pub const fn in_lava(&self) -> bool {
+        self.base.flags.contains(BaseFlags::IN_LAVA)
+    }
+
+    #[inline]
+    pub const fn no_physics(&self) -> bool {
+        self.base.flags.contains(BaseFlags::NO_PHYSICS)
+    }
+
+    #[inline]
+    pub const fn invulnerable(&self) -> bool {
+        self.base.flags.contains(BaseFlags::INVULNERABLE)
+    }
+
+    #[inline]
+    pub const fn fire_ticks(&self) -> i32 {
+        self.base.fire_ticks
+    }
+
+    #[inline]
+    pub const fn fall_distance(&self) -> f64 {
+        self.base.fall_distance
+    }
+
+    #[inline]
+    pub const fn tick_count(&self) -> u32 {
+        self.base.tick_count
+    }
+
+    #[inline]
+    pub const fn is_removed(&self) -> bool {
+        self.base.is_removed() || self.synced.pending_removal().is_some()
+    }
+
+    #[inline]
+    pub const fn removal_reason(&self) -> Option<RemovalReason> {
+        match self.base.removal() {
+            Some(reason) => Some(reason),
+            None => self.synced.pending_removal(),
+        }
+    }
+}
+
+fn derived_shared(m: &Mob, base: &EntityBase) -> u8 {
     let mut flags = 0;
-    if m.is_on_fire() {
+    if m.is_on_fire(base) {
         flags |= SHARED_FLAG_ON_FIRE;
     }
     if m.species() == Species::Drowned && m.extra.flag {
@@ -861,11 +1140,16 @@ fn using_item(m: &Mob) -> u8 {
 }
 
 /// Sets every derived base slot of `m` (on-fire, swimming, glowing, pose, using-item, a villager's bed, baby).
-pub fn write_mob_derived<O: Occupant>(m: &Mob, synced: &mut SyncedMut<'_, O>) {
-    write_mob(None, m, synced);
+pub fn write_mob_derived<O: Occupant>(m: &Mob, base: &EntityBase, synced: &mut SyncedMut<'_, O>) {
+    write_mob(None, m, base, synced);
 }
 
-fn write_mob<O: Occupant>(work: Option<&MobSyncedWork>, m: &Mob, synced: &mut SyncedMut<'_, O>) {
+fn write_mob<O: Occupant>(
+    work: Option<&MobSyncedWork>,
+    m: &Mob,
+    base: &EntityBase,
+    synced: &mut SyncedMut<'_, O>,
+) {
     let dirty = work.map_or(0, |w| w.dirty);
     let held = |bit: u16| dirty & bit != 0;
     if let Some(mut v) = synced.view::<EntityC>() {
@@ -874,7 +1158,7 @@ fn write_mob<O: Occupant>(work: Option<&MobSyncedWork>, m: &Mob, synced: &mut Sy
             Some(w) if held(D_SHARED) => w.shared_flags,
             _ => stored as u8,
         } & HELD_SHARED;
-        let want_shared = (kept | derived_shared(m)) as i8;
+        let want_shared = (kept | derived_shared(m, base)) as i8;
         if stored != want_shared {
             let _ = v.set(EntityC::DATA_SHARED_FLAGS_ID, want_shared);
         }
@@ -1566,6 +1850,7 @@ mod tests {
         }
 
         fn write_back(&mut self, key: EntityKey, mob: &Mob, work: &MobSyncedWork) {
+            let base = *self.store.base(key).expect("the mob is live");
             let pin = self
                 .lives
                 .pin(self.store.lifetime())
@@ -1574,7 +1859,7 @@ mod tests {
             let mut synced = edit
                 .synced(ServerOccupant::Entity(key))
                 .expect("the mob is live");
-            work.write_back(mob, &mut synced);
+            work.write_back(mob, &base, &mut synced);
         }
 
         fn dirty_slots(&self, key: EntityKey) -> Vec<u8> {
@@ -1650,5 +1935,62 @@ mod tests {
         }
         let shulker = cow_as(Species::Shulker, vt::SHULKER);
         assert!(MobSyncedWork::for_mob(&shulker, None).no_gravity());
+    }
+
+    #[test]
+    fn turn_accessors_route_base_sync_requests_and_pending_removal() {
+        let mut rig = Rig::new();
+        let mut mob = cow();
+        let key = rig.admit(&mob);
+        rig.clean(key);
+        let mut base = *rig.store.base(key).expect("the mob is live");
+        let mut work = rig.lend(key);
+        assert_eq!(work.sync_requests(), SyncBits::EMPTY);
+        assert_eq!(work.pending_removal(), None);
+        {
+            let mut turn = MobTurn {
+                mob: &mut mob,
+                base: &mut base,
+                synced: &mut work,
+            };
+            turn.set_rotation(45.0, -15.0);
+            turn.set_on_ground(true);
+            turn.set_in_water(true);
+            turn.set_in_lava(true);
+            turn.set_no_physics(true);
+            turn.set_invulnerable(true);
+            turn.set_fire_ticks(80);
+            turn.set_fall_distance(3.5);
+            turn.set_tick_count(u32::MAX);
+            turn.advance_tick_count();
+            turn.request_needs_sync();
+            turn.request_sync_position();
+            turn.mark_removed(RemovalReason::Discarded);
+            turn.mark_removed(RemovalReason::Killed);
+            let read = turn.read();
+            assert_eq!((read.yaw(), read.pitch()), (45.0, -15.0));
+            assert!(read.on_ground() && read.in_water() && read.in_lava());
+            assert!(read.no_physics() && read.invulnerable());
+            assert_eq!(read.fire_ticks(), 80);
+            assert_eq!(read.fall_distance(), 3.5);
+            assert_eq!(read.tick_count(), 0);
+            assert!(read.is_removed());
+            assert_eq!(read.removal_reason(), Some(RemovalReason::Discarded));
+            turn.clear_pending_removal();
+            assert!(!turn.is_removed());
+            assert_eq!(turn.removal_reason(), None);
+        }
+        assert!(!work.is_dirty());
+        assert_eq!(work.sync_requests(), SyncBits::NEEDS | SyncBits::POSITION);
+        let stored = rig.store.base(key).expect("the mob is live");
+        let body = rig.store.body(key).expect("the mob is live");
+        assert!(work.needs_sync(&mob, &base, stored, body));
+        assert_eq!(
+            work.take_sync_requests(),
+            SyncBits::NEEDS | SyncBits::POSITION
+        );
+        assert_eq!(work.sync_requests(), SyncBits::EMPTY);
+        work.set_pending_removal(Some(RemovalReason::Killed));
+        assert_eq!(work.read().pending_removal(), Some(RemovalReason::Killed));
     }
 }

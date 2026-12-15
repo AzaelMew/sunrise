@@ -16,6 +16,7 @@ use sunrise_protocol::{
     packets::play::{self, Clientbound as C, SpawnInfo},
 };
 use sunrise_sim::motion::PlayerMotion;
+use sunrise_sim::store::base::BaseFlags;
 
 /// The local player's entity id.
 pub(crate) const OWN: i32 = 7;
@@ -539,13 +540,10 @@ fn effects_count_down_on_the_ticks_their_entity_ticks() {
             lp.common.lv.world.set(3, 64, 3, water.unwrap()).unwrap();
             game.tick_remote_entities(lp, false);
             assert_eq!(left(game, lp), [99, 98, 97, 98, 98]);
-            let pig = game
-                .client
-                .replicas
-                .key_by_wire_i32(PIG)
-                .and_then(|k| lp.common.lv.bodies.mobs.get(k))
-                .unwrap();
-            assert!(pig.fluids.in_water);
+            let key = game.client.replicas.key_by_wire_i32(PIG).unwrap();
+            assert!(lp.common.lv.bodies.mobs.get(key).is_some());
+            let base = game.client.replica_store.base(key).unwrap();
+            assert!(base.flags.contains(BaseFlags::IN_WATER));
             game.tick_remote_entities(lp, true);
             assert_eq!(left(game, lp), [98, 97, 96, 97, 97]);
         });

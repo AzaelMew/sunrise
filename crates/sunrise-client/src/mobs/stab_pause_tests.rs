@@ -30,7 +30,7 @@ const MOB_WORLD_INPUTS: &[&str] = &[
 fn base_of(m: &Mob, id: u32, at: Vec3) -> EntityBase {
     let id = EntityId::new(id).expect("a test mob's id is not zero");
     let mut base = EntityBase::new(id, m.kind.type_key, [0; 4], at, DEFAULT_MAX_AIR);
-    base.yaw = m.yaw;
+    base.yaw = m.previous_yaw;
     base
 }
 
@@ -248,7 +248,7 @@ fn a_mob_tick_stops_at_its_stabs_before_the_mob_moves() {
             // Settling the stab discarded the attacker (an `EntityMount` callback of a target
             // it dismounted can): its tick ends without moving, alone or with a vehicle loan.
             let (mut m, mut base, mut synced) = paused.clone();
-            m.removed = true;
+            synced.mark_removed(sunrise_sim::store::base::RemovalReason::Discarded);
             let mut events = Vec::new();
             assert!(!ai::resume_hostless_after_stab(
                 &mut MobTurn {

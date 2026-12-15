@@ -260,7 +260,7 @@ impl crate::game::ServerGame<'_> {
             self.settle_hurt_teleports(lp)?;
             lp.pl.attack_ticks = lp.pl.attack_ticks.wrapping_add(1);
             self.refresh_gear_knockback_resistance(lp);
-            self.common.creatures.ticked.clear();
+            lp.lv.advance_tick_pass(&mut lp.common.lv.bodies);
             if !lp.common.lv.bodies.mobs.is_empty() {
                 primable = self.sulfur_cubes_adopted_explosive(lp);
             }
@@ -322,15 +322,8 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
     ) -> Result<()> {
-        let level_id = lp.common.lv.dim().id();
-        let queued = self
-            .common
-            .creatures
-            .pending
-            .get(level_id)
-            .is_some_and(|pending| !pending.batches.is_empty() || !pending.pushes.is_empty());
-        if queued {
-            self.deliver_pending_mob_actions(lp, level_id)?;
+        if !lp.lv.mob_outputs.is_empty() {
+            self.deliver_pending_mob_actions(lp)?;
         }
         Ok(())
     }

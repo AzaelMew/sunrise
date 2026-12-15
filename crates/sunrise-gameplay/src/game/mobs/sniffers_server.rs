@@ -23,7 +23,6 @@ impl ServerGame<'_> {
         {
             m.extra.age = sniffer::BABY_START_AGE;
             let yaw = lp.common.lv.world.random.get_mut().next_float() * 360.0 - 180.0;
-            m.yaw = yaw;
             m.body_yaw = yaw;
             m.head_yaw = yaw;
             base.yaw = yaw;
@@ -75,7 +74,7 @@ impl ServerGame<'_> {
                 }
                 let id = base.id.get();
                 let at = pos.components();
-                let age = m.age;
+                let age = base.tick_count;
                 if let Some(ms) = m.anim.states[3].millis(age as f32)
                     && ms == 0
                 {

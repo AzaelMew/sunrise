@@ -210,7 +210,7 @@ pub(in crate::game::server_side) fn run_a_loaded_sulfur_cube_fuse_matches_the_pi
                 let loaded = (
                     sulfur_cube::fuse(&cube),
                     sulfur_cube::max_fuse(&cube),
-                    cube.invulnerable_flag,
+                    base.flags.contains(sunrise_sim::store::base::BaseFlags::INVULNERABLE),
                     sulfur_cube::primed(&cube),
                 );
                 let tag = sunrise_sim::entity_nbt::mob_to_nbt(
@@ -234,7 +234,7 @@ pub(in crate::game::server_side) fn run_a_loaded_sulfur_cube_fuse_matches_the_pi
                 let (first, _) = cube_wire(lp, key);
                 for _ in 0..3 {
                     game.with_mob_turn(lp, key, |t| {
-                        sulfur_cube::tick_fuse(t.mob, &base, t.synced.read(), &mut Vec::new())
+                        sulfur_cube::tick_fuse(t.mob, &base, t.synced, &mut Vec::new())
                     })
                     .unwrap();
                 }

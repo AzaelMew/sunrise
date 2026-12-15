@@ -97,10 +97,10 @@ pub(super) fn from_memory<'a>(
     pushed: &Hurting<'_>,
     attack: &'a Attack,
 ) -> (i32, Option<&'a ItemStack>) {
-    let Hurting::Mob(mob, _, _, _) = pushed else {
+    let Hurting::Mob(mob, base, _, _) = pushed else {
         return (0, None);
     };
-    let credited = match mob.recent_hurt_by() {
+    let credited = match mob.recent_hurt_by(base) {
         Some(Who::Player) => attack.player_uuid.is_some(),
         Some(Who::Mob(id)) => mob.ai.last_hurt_by_player <= 0 && id as i32 == attack.attacker,
         None => false,

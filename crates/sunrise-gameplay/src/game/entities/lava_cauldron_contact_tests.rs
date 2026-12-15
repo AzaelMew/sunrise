@@ -16,7 +16,7 @@ use sunrise_gameplay_common::game::{
     boats_common::Boat, chat_common::ChatCommonGameExt1 as _, minecarts::Minecart,
     native_entity_refs_common::NativeEntityRefsCommonGameExt2 as _,
 };
-use sunrise_sim::store::{base::EntityBase, key::EntityKey};
+use sunrise_sim::store::{base::EntityBase, entity_store::SyncBits, key::EntityKey};
 
 const CASE: &str = "SUNRISE_LAVA_CAULDRON_CONTACT_CASE";
 /// The cauldron's cell: inside the forceloaded chunk, away from the origin.
@@ -134,7 +134,10 @@ fn orb_state(lp: &ServerTurn) -> (i32, i32) {
 /// The first falling block's fire ticks and whether its velocity is due to be sent.
 fn falling_state(lp: &ServerTurn) -> (i32, bool) {
     let block = lp.common.lv.bodies.falling.get(falling(lp)[0]).unwrap();
-    (block.fire_ticks, block.sync_velocity)
+    (
+        block.fire_ticks,
+        block.sync_delta.contains(SyncBits::VELOCITY),
+    )
 }
 
 /// The level's walk over its entities, where orbs and falling blocks tick.

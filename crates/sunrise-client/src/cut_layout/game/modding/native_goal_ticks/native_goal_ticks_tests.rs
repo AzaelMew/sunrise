@@ -14,7 +14,7 @@ use sunrise_gameplay_common::game::creatures;
 use sunrise_gameplay_common::game::test_fixtures::fixture_resident_column;
 use sunrise_sim::mobs::{self, Mob, goals::Cx};
 use sunrise_sim::store::{
-    base::{DEFAULT_MAX_AIR, EntityBase},
+    base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
     cold::ColdBase,
     key::EntityKey,
 };
@@ -176,15 +176,15 @@ pub(crate) fn zombie(
         .get("minecraft:zombie")
         .unwrap()
         .clone();
-    let mut m = Mob::new(kind, 0.0);
-    m.ground.on_ground = true;
-    let base = EntityBase::new(
+    let m = Mob::new(kind, 0.0);
+    let mut base = EntityBase::new(
         EntityId::new(id).unwrap(),
         m.kind.type_key,
         [0, 0, 0, id as i32],
         Vec3::new(at[0], at[1], at[2]),
         DEFAULT_MAX_AIR,
     );
+    base.flags.set(BaseFlags::ON_GROUND, true);
     game.admit_new_mob(lp, base, ColdBase::new(), m);
     game.flush_resident_mob_parts(lp, id);
 }
@@ -698,15 +698,15 @@ fn mob_of(
     at: [f64; 3],
 ) {
     let kind = game.res.mob_types().get(kind).unwrap().clone();
-    let mut m = Mob::new(kind, 0.0);
-    m.ground.on_ground = true;
-    let base = EntityBase::new(
+    let m = Mob::new(kind, 0.0);
+    let mut base = EntityBase::new(
         EntityId::new(id).unwrap(),
         m.kind.type_key,
         [0, 0, 0, id as i32],
         Vec3::new(at[0], at[1], at[2]),
         DEFAULT_MAX_AIR,
     );
+    base.flags.set(BaseFlags::ON_GROUND, true);
     game.admit_new_mob(lp, base, ColdBase::new(), m);
     game.flush_resident_mob_parts(lp, id);
 }
@@ -1516,7 +1516,6 @@ fn leap_trace(mod_goal: bool) -> Vec<[u64; 7]> {
                 game.level_data.game_time += 1;
                 game.tick_mobs(lp).unwrap();
                 let key = entity_key(lp, 70).unwrap();
-                let wolf = lp.common.lv.bodies.mobs.get(key).unwrap();
                 let base = lp.common.lv.store.base(key).unwrap();
                 let (p, v) = (base.position(), base.velocity);
                 trace.push([
@@ -1526,7 +1525,7 @@ fn leap_trace(mod_goal: bool) -> Vec<[u64; 7]> {
                     v.x.to_bits(),
                     v.y.to_bits(),
                     v.z.to_bits(),
-                    u64::from(wolf.ground.on_ground),
+                    u64::from(base.flags.contains(BaseFlags::ON_GROUND)),
                 ]);
             }
         })

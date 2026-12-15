@@ -377,8 +377,8 @@ impl crate::game::ClientGame<'_> {
         {
             let Live { mobs, poses, .. } = &mut *l;
             poses.clear();
-            for (index, ((_, mob, _), e)) in (0u32..).zip(mobs.iter_mut().zip(&scene.entities)) {
-                poses.push(pose(mob, e, clock).ok_or(SceneError::UnknownType { index })?);
+            for (index, ((base, mob, _), e)) in (0u32..).zip(mobs.iter_mut().zip(&scene.entities)) {
+                poses.push(pose(base, mob, e, clock).ok_or(SceneError::UnknownType { index })?);
             }
         }
         self.draw_live(lp, batch, rect, blocks, annotations, view, l, clock.partial)
@@ -606,16 +606,21 @@ impl crate::game::ClientGame<'_> {
 
 /// `mob` placed and turned as `e` says, at the clock's tick (its age, which idle
 /// animations read): no tick moves it. Returns its render pose, None for an unknown type.
-fn pose(mob: &mut Mob, e: &mod_api::SceneEntity, clock: SceneClock) -> Option<OwnedPose> {
+fn pose(
+    base: &mut EntityBase,
+    mob: &mut Mob,
+    e: &mod_api::SceneEntity,
+    clock: SceneClock,
+) -> Option<OwnedPose> {
     let kind = mod_api::__private::resolved_entity_type_key(&mob.kind.id)?;
     let [x, y, z] = e.pos;
     let at = Position::new(x, y, z);
     mob.previous = at;
-    (mob.yaw, mob.previous_yaw) = (e.yaw, e.yaw);
+    (base.yaw, mob.previous_yaw) = (e.yaw, e.yaw);
     (mob.body_yaw, mob.previous_body_yaw) = (e.yaw, e.yaw);
     (mob.head_yaw, mob.previous_head_yaw) = (e.head_yaw, e.head_yaw);
-    (mob.head_pitch, mob.previous_head_pitch) = (e.head_pitch, e.head_pitch);
-    mob.age = clock.tick as u32;
+    (base.pitch, mob.previous_head_pitch) = (e.head_pitch, e.head_pitch);
+    base.tick_count = clock.tick as u32;
     Some(OwnedPose {
         pos: at,
         old_pos: at,

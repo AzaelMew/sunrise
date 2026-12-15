@@ -403,12 +403,7 @@ impl crate::game::ServerGame<'_> {
                 LeashHolder::Entity(entity)
             }
             Some(Holder::Player) => {
-                let holder = self
-                    .server
-                    .levels
-                    .0
-                    .directory()
-                    .by_uuid(lp.common.lv.store.instance(), ints_uuid(player?))?;
+                let holder = lp.common.lv.store.by_uuid(ints_uuid(player?))?;
                 LeashHolder::Entity(self.riding_entity_ref(lp, holder)?)
             }
         })

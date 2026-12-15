@@ -596,7 +596,7 @@ fn a_listener_discarded_row_gets_no_callback() {
             assert_eq!(*l.trace.lock().unwrap(), [first]);
             // Still in the list — no sweep has run — but its removal is queued.
             assert_eq!(lp.common.lv.bodies.general.iter().len(), 2);
-            assert!(lp.common.lv.persist.removals.contains(
+            assert!(lp.common.lv.persist.contains_removal(
                 &sunrise_gameplay_common::game::commands_common::Target::General(second)
             ));
             assert_eq!(counter(game, lp, second), 0, "no callback ran for it");

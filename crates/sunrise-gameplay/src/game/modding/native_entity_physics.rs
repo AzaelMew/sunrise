@@ -1,6 +1,6 @@
 //! An entity's `Entity.noPhysics` for native server mods, through an `EntityRef`.
 use super::commands::{Target, body_by_id, body_by_id_mut, entity_key_of};
-use super::native_mob_refs::{mob_body, mob_body_mut};
+use super::native_mob_refs::mob_body;
 use mod_api::EntityRef;
 use sunrise_sim::mobs::Species;
 use sunrise_sim::projectiles::{Projectile, ProjectileKind};
@@ -23,7 +23,7 @@ impl crate::game::ServerGame<'_> {
                     .motion()?
                     .spectator,
             ),
-            Target::Mob(id) => Some(mob_body(lp, id)?.no_physics),
+            Target::Mob(id) => self.stored_no_physics(lp, id),
             Target::General(id) => {
                 Some(body_by_id(&lp.common.lv.store, &lp.common.lv.bodies.general, id)?.no_physics)
             }
@@ -46,11 +46,8 @@ impl crate::game::ServerGame<'_> {
                 Some(stand.no_physics.unwrap_or(stand.marker || stand.no_gravity))
             }
             Target::Other(id) => Some(
-                lp.common
-                    .lv
-                    .persist
-                    .raw
-                    .get(&id)
+                self.common
+                    .persist_raw(&lp.common, id)
                     .is_some_and(|tag| sunrise_sim::entity_nbt::flag(tag, "NoPhysics")),
             ),
             _ => None,
@@ -98,13 +95,12 @@ impl crate::game::ServerGame<'_> {
         }
         match self.native_entity_target(lp, entity) {
             Some(Target::Mob(id)) => {
-                let Some(mob) = mob_body_mut(lp, id) else {
+                let Some(mob) = mob_body(lp, id) else {
                     return false;
                 };
                 if mob.species() == Species::Vex {
                     return false;
                 }
-                mob.no_physics = no_physics;
                 self.set_stored_no_physics(lp, id, no_physics)
             }
             Some(Target::General(id)) => {
@@ -152,7 +148,10 @@ impl crate::game::ServerGame<'_> {
                     return false;
                 }
                 use sunrise_core::nbt::Tag;
-                let mut compound = match lp.common.lv.persist.raw.get(&id) {
+                let Some(key) = entity_key_of(&lp.common.lv.store, id) else {
+                    return false;
+                };
+                let mut compound = match lp.common.lv.store.raw(key) {
                     Some(Tag::Compound(map)) => map.clone(),
                     _ => sunrise_core::nbt::Compound::new(),
                 };
@@ -161,7 +160,8 @@ impl crate::game::ServerGame<'_> {
                 } else {
                     compound.remove(&sunrise_core::nbt::JavaString::from("NoPhysics"));
                 }
-                lp.common.lv.persist.raw.insert(id, Tag::Compound(compound));
+                self.edit_server(lp)
+                    .replace_raw(key, Some(Tag::Compound(compound)));
                 self.set_stored_no_physics(lp, id, no_physics)
             }
             _ => false,
@@ -669,7 +669,8 @@ mod tests {
                             .projectiles
                             .get(arrow_key)
                             .unwrap()
-                            .needs_sync
+                            .sync_delta()
+                            .contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
                     );
 
                     let (trident_id, trident_key) =
@@ -688,7 +689,8 @@ mod tests {
                             .tridents
                             .get(trident_key)
                             .unwrap()
-                            .needs_sync
+                            .sync_delta()
+                            .contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
                     );
 
                     // An armor stand takes it, and recomputes it on a load.

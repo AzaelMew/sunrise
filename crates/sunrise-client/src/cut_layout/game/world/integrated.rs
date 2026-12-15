@@ -1170,8 +1170,18 @@ pub(crate) mod tests {
                             .last_hurt_by_ref
                             .is_none()
                     );
-                    let m = lp.common.lv.bodies.mobs.get_mut(victim_key).unwrap();
-                    m.age = (m.ai.last_hurt_by_time + ticks_since_hurt) as u32;
+                    let hurt_at = lp
+                        .common
+                        .lv
+                        .bodies
+                        .mobs
+                        .get(victim_key)
+                        .unwrap()
+                        .ai
+                        .last_hurt_by_time;
+                    let mut aged = *lp.common.lv.store.base(victim_key).unwrap();
+                    aged.tick_count = (hurt_at + ticks_since_hurt) as u32;
+                    game.commit_base(lp, victim_key, &aged);
                     // The victim joined first, but re-enters the bystander's section last.
                     let at = lp.common.lv.store.base(victim_key).unwrap().position();
                     let outside = sunrise_core::geometry::Vec3::new(at.x, 50.0, at.z);

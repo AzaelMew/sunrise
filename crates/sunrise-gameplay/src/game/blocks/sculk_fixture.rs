@@ -847,7 +847,6 @@ impl crate::game::ServerGame<'_> {
                         &attack,
                     );
                     let victim_key = self.mob_key_by_id(lp, id);
-                    let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
                     let hit_dim = lp.common.lv.dim();
                     if let Some(key) = victim_key
                         && let Some(mut base) = lp.common.lv.store.base(key).copied()
@@ -858,6 +857,7 @@ impl crate::game::ServerGame<'_> {
                                 key,
                             )
                     {
+                        let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
                         let victim = lp
                             .common
                             .lv

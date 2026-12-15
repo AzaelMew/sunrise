@@ -442,7 +442,15 @@ mod boat_callback_review_tests {
                         lp,
                         sunrise_gameplay_common::game::commands_common::Target::Boat(71)
                     ));
-                    assert!(game.mob_object(lp, 72).unwrap().removed);
+                    assert!(game.mob_object(lp, 72).is_some());
+                    assert!(
+                        lp.common
+                            .lv
+                            .store
+                            .base(entity_key(lp, 72).unwrap())
+                            .unwrap()
+                            .is_removed()
+                    );
                     let position = |lp: &sunrise_gameplay::game::server_side::ServerTurn, id| {
                         lp.common
                             .lv

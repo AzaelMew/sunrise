@@ -145,9 +145,7 @@ fn a_kills_loot_uses_the_level_a_mod_answers() {
                 let (key, mut victim, synced) = zombie(game, lp, by_player);
                 victim.ai.last_hurt_by_player = 100;
                 let base = base_of(lp, key);
-                game.server
-                    .last_hurt_by_player
-                    .insert(base.id.get(), PlayerCredit(127));
+                lp.common.lv.bodies.ensure_living_mut(key).credit = Some(PlayerCredit(127));
                 game.mob_die(lp, &victim, &base, synced.read());
                 let looted = |level| {
                     heard(
@@ -176,9 +174,7 @@ fn a_kills_loot_uses_the_level_a_mod_answers() {
                 let (key, mut victim, synced) = zombie(game, lp, by_player);
                 victim.ai.last_hurt_by_player = 100;
                 let base = base_of(lp, key);
-                game.server
-                    .last_hurt_by_player
-                    .insert(base.id.get(), PlayerCredit(127));
+                lp.common.lv.bodies.ensure_living_mut(key).credit = Some(PlayerCredit(127));
                 game.as_player(lp, 5, |g, lp| g.mob_die(lp, &victim, &base, synced.read()))
                     .unwrap();
                 assert_eq!(*seen.lock().unwrap(), [looted(2), looted(2)]);
@@ -368,9 +364,7 @@ fn the_hosts_kill_hands_the_host_as_the_attacker() {
                 let (key, mut victim, synced) = zombie(game, lp, by_player);
                 victim.ai.last_hurt_by_player = 100;
                 let base = base_of(lp, key);
-                game.server
-                    .last_hurt_by_player
-                    .insert(base.id.get(), PlayerCredit(99));
+                lp.common.lv.bodies.ensure_living_mut(key).credit = Some(PlayerCredit(99));
                 game.mob_die(lp, &victim, &base, synced.read());
                 let looted = || {
                     heard(

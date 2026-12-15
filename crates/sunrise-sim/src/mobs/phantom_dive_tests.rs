@@ -39,10 +39,10 @@ fn dive_ages(ticks: i32) -> Option<(i32, Vec<i32>)> {
                 };
                 crate::mobs::ai::tick(&mut turn, &w, &mut test_level.level(), &mut events);
                 if started.is_none() && m.ai.goals.is_running("AttackStrategy") {
-                    started = Some(m.age as i32);
+                    started = Some(base.tick_count as i32);
                 }
                 if m.extra.flag && !was {
-                    swoops.push(m.age as i32);
+                    swoops.push(base.tick_count as i32);
                 }
                 was = m.extra.flag;
             }

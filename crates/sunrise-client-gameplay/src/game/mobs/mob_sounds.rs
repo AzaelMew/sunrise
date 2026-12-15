@@ -7,7 +7,7 @@ use crate::game::ClientGame;
 use sunrise_client::sound_engine::{MobSound, RiddenSound, SoundInstance};
 use sunrise_level::random_source;
 use sunrise_sim::mobs::{Species, bee, guardian, nautilus::is_nautilus, sniffer};
-use sunrise_sim::store::key::EntityKey;
+use sunrise_sim::store::{base::BaseFlags, key::EntityKey};
 
 /// A species whose ridden mob carries a riding sound loop.
 fn has_riding_loop(species: Species) -> bool {
@@ -38,7 +38,7 @@ impl ClientGame<'_> {
             speed: base.velocity.length(),
             silent: base.synced().silent(),
             // Entity.isUnderWater: wasEyeInWater && isInWater.
-            underwater: m.was_eye_in_water && m.fluids.in_water,
+            underwater: m.was_eye_in_water && base.flags.contains(BaseFlags::IN_WATER),
         };
         Some((m.species(), sound))
     }

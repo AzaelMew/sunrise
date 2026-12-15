@@ -7,6 +7,7 @@ use crate::mobs::TestMob;
 use crate::mobs::goals::Cx;
 use crate::mobs::guardian::{elder_server_ai_step, register};
 use crate::mobs::world::{with_built_test_world, with_test_world};
+use crate::store::base::BaseFlags;
 use std::sync::Arc;
 use sunrise_core::geometry::Vec3;
 
@@ -64,7 +65,7 @@ fn a_still_guardian_spikes_whoever_hits_it() {
             register(&mut m);
             // DATA_ID_MOVING, which `GuardianMoveControl` sets while it swims.
             m.extra.flag2 = moving;
-            m.invulnerable_flag = invulnerable;
+            m.base.flags.set(BaseFlags::INVULNERABLE, invulnerable);
             let mut test_level = crate::health::TestLevel::new(0);
             let landed = m.damage(&mut test_level.level(), 2.0, source);
             out.push((case, landed, std::mem::take(&mut m.outbox)));

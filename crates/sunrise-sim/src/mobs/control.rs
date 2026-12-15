@@ -1,7 +1,7 @@
 //! Mob controls: `MoveControl` (with the flying and smooth-swimming
 //! variants), `LookControl`, `JumpControl` and `BodyRotationControl`.
 use super::{Mob, MobSyncedRef, MobSyncedWork, MobWorld, Species};
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use sunrise_core::geometry::trig;
 pub use sunrise_core::mth::rotate_if_necessary;
 use sunrise_core::mth::{degrees_difference, wrap_degrees_f32};
@@ -130,14 +130,14 @@ impl Mob {
         self.ai.look.set_look_at(at, y_speed, x_max);
     }
     /// Mob.lookAt(entity, yMax, xMax): rotate the body yaw/pitch directly.
-    pub fn turn_to(&mut self, base: &EntityBase, at: [f64; 3], y_max: f32, x_max: f32) {
+    pub fn turn_to(&mut self, base: &mut EntityBase, at: [f64; 3], y_max: f32, x_max: f32) {
         let (dx, dz) = (at[0] - base.position().x, at[2] - base.position().z);
         let dy = at[1] - self.eye_y(base);
         let sd = (dx * dx + dz * dz).sqrt();
         let y_rot = trig::atan2_degrees(dz, dx) - 90.0;
         let x_rot = -trig::atan2_degrees(dy, sd);
-        self.head_pitch = rotate_towards(self.head_pitch, x_rot, x_max);
-        self.yaw = rotate_towards(self.yaw, y_rot, y_max);
+        base.pitch = rotate_towards(base.pitch, x_rot, x_max);
+        base.yaw = rotate_towards(base.yaw, y_rot, y_max);
     }
     /// MoveControl.tick (and the flying / smooth-swimming variants).
     pub fn move_control_tick(
@@ -187,9 +187,9 @@ impl Mob {
                         return;
                     }
                     let y_rot = trig::atan2_degrees(zd, xd) - 90.0;
-                    self.yaw = rotlerp(self.yaw, y_rot, 90.0);
+                    base.yaw = rotlerp(base.yaw, y_rot, 90.0);
                     let speed = (self.ai.mov.speed_modifier
-                        * if self.ground.on_ground {
+                        * if base.flags.contains(BaseFlags::ON_GROUND) {
                             attr_speed
                         } else {
                             // getAttributeValue(FLYING_SPEED): a summon's base counts.
@@ -200,8 +200,8 @@ impl Mob {
                     if yd.abs() > EPSILON || sd.abs() > EPSILON {
                         let x_rot = -trig::atan2_degrees(yd, sd);
                         // Entity.setXRot clamps: a pitch rotlerp wraps to 359 becomes 90.
-                        self.head_pitch =
-                            (rotlerp(self.head_pitch, x_rot, max_turn) % 360.0).clamp(-90.0, 90.0);
+                        base.pitch =
+                            (rotlerp(base.pitch, x_rot, max_turn) % 360.0).clamp(-90.0, 90.0);
                         self.ai.yya = if yd > 0.0 { speed } else { -speed };
                     }
                 } else {
@@ -219,7 +219,7 @@ impl Mob {
                 outside,
                 gravity,
             } => {
-                if gravity && self.fluids.in_water {
+                if gravity && base.flags.contains(BaseFlags::IN_WATER) {
                     base.velocity.y += 0.005;
                 }
                 if self.ai.mov.operation == Operation::MoveTo && !self.ai.nav.is_done() {
@@ -230,24 +230,24 @@ impl Mob {
                         self.ai.zza = 0.0;
                     } else {
                         let y_rot = trig::atan2_degrees(zd, xd) - 90.0;
-                        self.yaw = rotlerp(self.yaw, y_rot, max_turn_y);
-                        self.body_yaw = self.yaw;
-                        self.head_yaw = self.yaw;
+                        base.yaw = rotlerp(base.yaw, y_rot, max_turn_y);
+                        self.body_yaw = base.yaw;
+                        self.head_yaw = base.yaw;
                         let speed = (self.ai.mov.speed_modifier * attr_speed) as f32;
-                        if self.fluids.in_water {
+                        if base.flags.contains(BaseFlags::IN_WATER) {
                             self.ai.speed = speed * in_water;
                             let sd = (xd * xd + zd * zd).sqrt();
                             if yd.abs() > EPSILON || sd.abs() > EPSILON {
                                 let x_rot = -trig::atan2_degrees(yd, sd);
                                 let x_rot = wrap_degrees_f32(x_rot).clamp(-max_turn_x, max_turn_x);
-                                self.head_pitch = rotate_towards(self.head_pitch, x_rot, 5.0);
+                                base.pitch = rotate_towards(base.pitch, x_rot, 5.0);
                             }
-                            let angle = f64::from(self.head_pitch * trig::DEG_TO_RAD);
+                            let angle = f64::from(base.pitch * trig::DEG_TO_RAD);
                             let (c, s) = (trig::cos(angle), trig::sin(angle));
                             self.ai.zza = c * speed;
                             self.ai.yya = -s * speed;
                         } else {
-                            let left = degrees_difference(y_rot, self.yaw).abs();
+                            let left = degrees_difference(y_rot, base.yaw).abs();
                             let factor = 1.0 - ((left - 10.0) / 50.0).clamp(0.0, 1.0);
                             self.set_speed(speed * outside * factor);
                         }
@@ -266,7 +266,12 @@ impl Mob {
         self.ai.speed = speed;
         self.ai.zza = speed;
     }
-    pub(crate) fn ground_move_tick(&mut self, base: &EntityBase, w: &MobWorld, attr_speed: f64) {
+    pub(crate) fn ground_move_tick(
+        &mut self,
+        base: &mut EntityBase,
+        w: &MobWorld,
+        attr_speed: f64,
+    ) {
         match self.ai.mov.operation {
             Operation::Strafe => {
                 let speed = self.ai.mov.speed_modifier as f32 * attr_speed as f32;
@@ -278,7 +283,7 @@ impl Mob {
                 dist = speed / dist;
                 xa *= dist;
                 za *= dist;
-                let angle = f64::from(self.yaw * trig::DEG_TO_RAD);
+                let angle = f64::from(base.yaw * trig::DEG_TO_RAD);
                 let (s, c) = (trig::sin(angle), trig::cos(angle));
                 let dx = xa * c - za * s;
                 let dz = za * c + xa * s;
@@ -301,7 +306,7 @@ impl Mob {
                     return;
                 }
                 let y_rot = trig::atan2_degrees(zd, xd) - 90.0;
-                self.yaw = rotlerp(self.yaw, y_rot, 90.0);
+                base.yaw = rotlerp(base.yaw, y_rot, 90.0);
                 self.set_speed((self.ai.mov.speed_modifier * attr_speed) as f32);
                 let position = base.position();
                 let (bx, by, bz) = (
@@ -326,7 +331,7 @@ impl Mob {
             }
             Operation::Jumping => {
                 self.set_speed((self.ai.mov.speed_modifier * attr_speed) as f32);
-                if self.ground.on_ground || self.is_in_liquid() {
+                if base.flags.contains(BaseFlags::ON_GROUND) || self.is_in_liquid(base) {
                     self.ai.mov.operation = Operation::Wait;
                 }
             }
@@ -341,7 +346,7 @@ impl Mob {
         w.path_type_static(x, y, z) == super::path::PathType::Walkable
     }
     /// LookControl.tick (and SmoothSwimmingLookControl).
-    pub fn look_control_tick(&mut self, base: &EntityBase) {
+    pub fn look_control_tick(&mut self, base: &mut EntityBase) {
         // Phantom.PhantomLookControl.tick is empty: the pitch the move control
         // sets from the flight stays.
         if self.species() == super::Species::Phantom {
@@ -367,12 +372,11 @@ impl Mob {
                             rotate_towards(self.head_yaw, y + 20.0, look.y_max_rot_speed);
                     }
                     if let Some(x) = x_d {
-                        self.head_pitch =
-                            rotate_towards(self.head_pitch, x + 10.0, look.x_max_rot_angle);
+                        base.pitch = rotate_towards(base.pitch, x + 10.0, look.x_max_rot_angle);
                     }
                 } else {
                     if self.ai.nav.is_done() {
-                        self.head_pitch = rotate_towards(self.head_pitch, 0.0, 5.0);
+                        base.pitch = rotate_towards(base.pitch, 0.0, 5.0);
                     }
                     self.head_yaw =
                         rotate_towards(self.head_yaw, self.body_yaw, look.y_max_rot_speed);
@@ -387,7 +391,7 @@ impl Mob {
             LookKind::Shulker => {
                 // ShulkerLookControl: resetXRotOnTick, getXRotD 0, and the
                 // yaw worked out in the attach face's plane (getYRotD).
-                self.head_pitch = 0.0;
+                base.pitch = 0.0;
                 if look.cooldown > 0 {
                     self.ai.look.cooldown -= 1;
                     if let Some(y) = super::shulker::look_yaw(self, base, look.wanted) {
@@ -401,7 +405,7 @@ impl Mob {
             LookKind::Default | LookKind::Fixed => {
                 // FoxLookControl.resetXRotOnTick keeps a stalking or pouncing pitch.
                 if look.kind == LookKind::Default && (!fox || super::fox::resets_x_rot(self)) {
-                    self.head_pitch = 0.0;
+                    base.pitch = 0.0;
                 }
                 if look.cooldown > 0 {
                     self.ai.look.cooldown -= 1;
@@ -409,7 +413,7 @@ impl Mob {
                         self.head_yaw = rotate_towards(self.head_yaw, y, look.y_max_rot_speed);
                     }
                     if let Some(x) = x_d {
-                        self.head_pitch = rotate_towards(self.head_pitch, x, look.x_max_rot_angle);
+                        base.pitch = rotate_towards(base.pitch, x, look.x_max_rot_angle);
                     }
                 } else {
                     self.head_yaw = rotate_towards(self.head_yaw, self.body_yaw, 10.0);
@@ -463,7 +467,7 @@ impl Mob {
         let dz = position.z - self.previous.z;
         self.ai.body.tick(
             dx * dx + dz * dz,
-            self.yaw,
+            base.yaw,
             &mut self.body_yaw,
             &mut self.head_yaw,
             self.kind.max_head_y_rot,
@@ -529,7 +533,7 @@ mod goat_head_tests {
             m.ai.look.y_max_rot_speed = 1000.0;
             m.ai.look.x_max_rot_angle = 40.0;
             m.ai.look.cooldown = 20;
-            m.mob.look_control_tick(&m.base);
+            m.mob.look_control_tick(&mut m.base);
             degrees_difference(m.body_yaw, m.head_yaw)
         };
         let goat = turned(Species::Goat);

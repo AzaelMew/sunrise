@@ -612,7 +612,7 @@ impl crate::game::ServerGame<'_> {
         t: ThrownTrident,
         pose: (Vec3, Vec3),
     ) -> bool {
-        if lp.common.lv.persist.removals.contains(&Target::Trident(id))
+        if lp.common.lv.persist.contains_removal(&Target::Trident(id))
             || lp
                 .common
                 .lv
@@ -670,7 +670,7 @@ impl crate::game::ServerGame<'_> {
             .base(key)
             .is_none_or(|base| base.is_removed());
         if !gone
-            && !lp.common.lv.persist.removals.contains(&Target::Trident(id))
+            && !lp.common.lv.persist.contains_removal(&Target::Trident(id))
             && let Some(live) = lp.common.lv.bodies.tridents.remove(key)
             && let Some(pose) = stored_pose(lp, key)
         {
@@ -716,7 +716,7 @@ impl crate::game::ServerGame<'_> {
         };
         let (id, mut pos, mut vel) = (base.id.get(), base.position(), base.velocity);
         let target = Target::Trident(id);
-        if self.removal_pending(lp, &target) || lp.common.lv.persist.removals.contains(&target) {
+        if self.removal_pending(lp, &target) || lp.common.lv.persist.contains_removal(&target) {
             return;
         }
         let Some(mut t) = lp.common.lv.bodies.tridents.remove(key) else {
@@ -1022,9 +1022,10 @@ impl crate::game::ServerGame<'_> {
                                 let decision = crate::game::entity_server::causer_decision!(lp;
                                     self, causing
                                 );
-                                let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
-                                let from_pos = Some([pos.x, pos.y, pos.z]);
                                 let hit_dim = lp.common.lv.dim();
+                                let mut credit =
+                                    plan.lend(mob_key, &mut lp.common.lv.bodies.living);
+                                let from_pos = Some([pos.x, pos.y, pos.z]);
                                 crate::game::entity_server::victim_and_causer!(lp;
                                     self, mob_key, causing, decision => victim, lend
                                 );

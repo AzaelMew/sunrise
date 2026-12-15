@@ -454,7 +454,6 @@ impl crate::game::ServerGame<'_> {
         if let sunrise_core::nbt::Tag::Compound(map) = &mut raw {
             map.remove(&"UUID".into());
         }
-        lp.common.lv.persist.raw.insert(id, raw);
         // EntityType.create's spawn yaw, `level.getRandom().nextFloat() * 360`, before
         // ArmorStandItem.useOn turns the stand to face the player.
         lp.common.lv.world.random.get_mut().next_float();
@@ -483,12 +482,13 @@ impl crate::game::ServerGame<'_> {
         base.yaw = yaw;
         base.velocity = velocity;
         base.fall_distance = fall;
-        self.admit_new_armor_stand(
+        let stand_key = self.admit_new_armor_stand(
             lp,
             base,
             sunrise_sim::store::cold::ColdBase::with_random(random),
             stand,
         );
+        self.edit_server(lp).replace_raw(stand_key, Some(raw));
         if !lp.common.pl.creative {
             self.consume_held(lp);
         }
@@ -1181,12 +1181,12 @@ impl crate::game::ServerGame<'_> {
         {
             death = Some(Some(damage_type));
         }
-        if fire > 0
-            && fire >= prev_fire
-            && let Some(sunrise_core::nbt::Tag::Compound(map)) =
-                lp.common.lv.persist.raw.get_mut(&id)
-        {
-            map.remove(&"TicksFrozen".into());
+        if fire > 0 && fire >= prev_fire {
+            let _ = self.edit_server(lp).mutate_raw(key, |slot| {
+                if let Some(sunrise_core::nbt::Tag::Compound(map)) = slot {
+                    map.remove(&"TicksFrozen".into());
+                }
+            });
         }
         self.commit_stand_motion(lp, key, (pos, vel, fall, fire), on_ground);
         // ArmorStand.tickHeadTurn copies the view angle to its body after aiStep.
@@ -1698,11 +1698,11 @@ impl crate::game::ServerGame<'_> {
                 if let Some((mut actor, _)) = self.edit_server(lp).turn_view(key) {
                     actor.set_fire_ticks(ticks);
                 }
-                if let Some(sunrise_core::nbt::Tag::Compound(map)) =
-                    lp.common.lv.persist.raw.get_mut(&id)
-                {
-                    map.remove(&"TicksFrozen".into());
-                }
+                let _ = self.edit_server(lp).mutate_raw(key, |slot| {
+                    if let Some(sunrise_core::nbt::Tag::Compound(map)) = slot {
+                        map.remove(&"TicksFrozen".into());
+                    }
+                });
                 self.sync_stand_vitals(lp, key);
             }
             return false;

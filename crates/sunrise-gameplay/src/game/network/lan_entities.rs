@@ -1,7 +1,6 @@
 //! The entities beyond mobs and items that a server tracks to its clients, and who rides what.
 use crate::game::ServerGame;
 use crate::game::server_side::players::ServerPlayersRef;
-use mod_api::EntityId;
 use sunrise_gameplay_common::game::minecarts::MinecartRailGameExt as _;
 use sunrise_protocol::packets::play;
 use sunrise_sim::{
@@ -12,7 +11,7 @@ use sunrise_sim::{
         track::{entity_has_dirty_data, entity_pairing_snapshot, pack_entity_dirty},
     },
     store::{
-        base::{BaseFlags, EntityBase},
+        base::{BaseFlags, EntityBase, SHARED_FLAG_FALL_FLYING},
         classes_generated::kind_spec,
         entity_store::EntityStore,
         family::Family,
@@ -92,6 +91,8 @@ pub(in crate::game::server_side) fn pack_synced(
     tracked: bool,
     e: &mut EntityState,
 ) {
+    e.key = Some(key);
+    e.sync = store.sync(key).expect("live entity has runtime bits");
     let dirty = entity_has_dirty_data(store, key);
     if dirty {
         pack_entity_dirty(store, key, &mut e.dirty_meta);
@@ -322,12 +323,6 @@ impl ServerGame<'_> {
             .map(|g| (g.uuid, g.entity_id))
             .collect();
         let improvements = self.minecart_improvements();
-        let tracked = |id: u32| {
-            self.server
-                .lan
-                .as_ref()
-                .is_some_and(|host| host.hub.tracks(level, id as i32))
-        };
         let owner_data = |guest: Option<u32>, who: Option<sunrise_sim::mobs::Who>| match guest
             .and_then(|conn| {
                 self.server
@@ -341,8 +336,8 @@ impl ServerGame<'_> {
                 Some(sunrise_sim::mobs::Who::Player) | None => 0,
             },
         };
-        let mut carts: Vec<(EntityKey, usize)> = Vec::new();
         let mut stands: Vec<(EntityKey, usize, bool)> = Vec::new();
+        let levels = lp.lv.chunk_ticking.tickets.levels();
         let lv = &lp.common.lv;
         for (key, base) in lv.store.iter_live_bases() {
             let id = base.id.get();
@@ -364,8 +359,11 @@ impl ServerGame<'_> {
                 _ => None,
             };
             let at = out.as_slice().len();
-            let is_tracked = tracked(id);
+            let is_tracked = lv.store.tracker().contains(id);
             let e = base_state(out, base, custom);
+            let pos = base.position();
+            e.idle = !levels
+                .in_entity_ticking_range((pos.x.floor() as i32) >> 4, (pos.z.floor() as i32) >> 4);
             pack_synced(&lv.store, key, is_tracked, e);
             match family {
                 Family::Boat => {
@@ -377,13 +375,20 @@ impl ServerGame<'_> {
                 }
                 Family::Cart => {
                     if improvements {
-                        e.minecart_steps = Some(Vec::new());
-                        carts.push((key, at));
+                        e.minecart_steps = Some(if drain_minecart_steps {
+                            lv.bodies
+                                .carts
+                                .get(key)
+                                .map_or_else(Vec::new, |c| c.lerp_steps.clone())
+                        } else {
+                            Vec::new()
+                        });
                     }
                 }
                 Family::ArmorStand => {
                     if let Some(a) = lv.bodies.armor_stands.get(key) {
                         e.head_yaw = a.head_yaw;
+                        e.fall_flying = (base.synced().shared_flags & SHARED_FLAG_FALL_FLYING) != 0;
                         e.equipment_managed = is_tracked;
                         stands.push((key, at, is_tracked));
                     }
@@ -419,21 +424,17 @@ impl ServerGame<'_> {
                 }
                 Family::Projectile => {
                     if let Some(p) = lv.bodies.projectiles.get(key) {
-                        e.needs_sync = p.needs_sync;
-                        e.sync_velocity = p.sync_velocity;
                         e.acceleration = p.is_hurting().then_some(p.acceleration);
                         e.data = owner_data(p.guest, p.owner);
                     }
                 }
                 Family::Trident => {
                     if let Some(t) = lv.bodies.tridents.get(key) {
-                        e.needs_sync = t.needs_sync;
                         e.data = owner_data(t.guest, Some(sunrise_sim::mobs::Who::Player));
                     }
                 }
                 Family::Falling => {
                     if let Some(f) = lv.bodies.falling.get(key) {
-                        e.sync_velocity = f.sync_velocity;
                         e.data = f.state.0 as i32;
                     }
                 }
@@ -441,6 +442,7 @@ impl ServerGame<'_> {
                 Family::Dragon => {
                     e.pitch = 0.0;
                     e.head_yaw = base.yaw;
+                    e.fall_flying = (base.synced().shared_flags & SHARED_FLAG_FALL_FLYING) != 0;
                     e.stepped = true;
                     e.equipment_managed = is_tracked;
                 }
@@ -449,23 +451,15 @@ impl ServerGame<'_> {
             }
         }
         self.collect_lan_general_states(lp, out, after);
-        let lv = &mut lp.common.lv;
-        for (key, at) in carts {
-            if let Some(c) = lv.bodies.carts.get_mut(key) {
-                // Joining another dimension only takes a spawn snapshot; its tracking tick owns the steps.
-                if drain_minecart_steps {
-                    out.as_mut_slice()[at].minecart_steps = Some(std::mem::take(&mut c.lerp_steps));
-                }
-            }
-        }
+        let lv = &lp.common.lv;
         for (key, at, is_tracked) in stands {
-            let Some(a) = lv.bodies.armor_stands.get_mut(key) else {
+            let Some(a) = lv.bodies.armor_stands.get(key) else {
                 continue;
             };
             let e = &mut out.as_mut_slice()[at];
             self.stand_attributes(&a.live, &mut e.attributes);
-            if let Some(live) = a.live.built_mut() {
-                e.dirty_attributes = sunrise_sim::lan::attributes::take_dirty(live);
+            if let Some(live) = a.live.built() {
+                e.dirty_attributes = super::lan_attributes::snapshot_dirty_attributes(live);
             }
             if is_tracked {
                 continue;
@@ -484,101 +478,82 @@ impl ServerGame<'_> {
 }
 
 impl ServerGame<'_> {
-    /// The level's pending sync marks, put on each state that is not bare.
-    pub fn lan_entity_sync_marks(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-        states: &mut States,
-    ) {
-        let lv = &lp.common.lv;
-        if lv.persist.sync_body_position.is_empty()
-            && lv.persist.needs_sync_entities.is_empty()
-            && lv.persist.sync_velocity_entities.is_empty()
-        {
-            return;
-        }
-        for e in states.as_mut_slice().iter_mut().filter(|e| !e.bare) {
-            let id = e.id as u32;
-            if !lv.persist.sync_body_position.is_empty() {
-                e.sync_position |= lv.persist.sync_body_position.contains(&id);
-            }
-            if !lv.persist.needs_sync_entities.is_empty() {
-                e.needs_sync |= lv.persist.needs_sync_entities.contains(&id);
-            }
-            if !lv.persist.sync_velocity_entities.is_empty() {
-                e.sync_velocity |= lv.persist.sync_velocity_entities.contains(&id);
-            }
-        }
-    }
-
-    /// `ServerEntity.sendChanges` and `SteppedInterpolationTracker.updateTracking` clear their marks once looked.
+    /// Acknowledges only the sync bits, dirty data, dirty attributes and cart steps consumed by the last K9 pass.
     pub(in crate::game::server_side) fn lan_syncs_looked(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
     ) {
-        let lv = &mut lp.common.lv;
-        lv.persist.sync_body_position.clear();
-        lv.persist.needs_sync_entities.clear();
-        lv.persist.sync_velocity_entities.clear();
-        for (_, m) in lv.bodies.mobs.iter_mut() {
-            m.needs_sync = false;
-            m.sync_position = false;
-        }
-        for (_, p) in lv.bodies.projectiles.iter_mut() {
-            p.needs_sync = false;
-            p.sync_velocity = false;
-        }
-        for (_, f) in lv.bodies.falling.iter_mut() {
-            f.sync_velocity = false;
-        }
-        for (_, d) in lv.bodies.items.iter_mut() {
-            d.needs_sync = false;
-        }
-        for (_, t) in lv.bodies.tridents.iter_mut() {
-            t.needs_sync = false;
-        }
-        let drained = self.server.lan.as_mut().map(|host| {
-            let ids = host.hub.take_drained_dirty(lp.lv.hub_level());
-            let players: Vec<sunrise_sim::lan::PlayerKey> = ids
-                .iter()
-                .filter_map(|&id| {
-                    host.hub
-                        .guests
-                        .as_slice()
-                        .iter()
-                        .find(|g| g.entity_id == id)
-                        .map(|g| g.player)
-                })
-                .collect();
-            (ids, players)
-        });
-        let Some((ids, players)) = drained.filter(|(ids, _)| !ids.is_empty()) else {
+        let Some(acks) = self
+            .server
+            .lan
+            .as_mut()
+            .map(|host| host.hub.take_track_acks(lp.lv.hub_level()))
+            .filter(|acks| !acks.is_empty())
+        else {
             return;
         };
         let Some(rest) = lp.common.lv.store.level_at_rest() else {
             return;
         };
-        for id in ids {
-            if let Some(eid) = EntityId::new(id as u32)
-                && let Some(occupant) = lp.common.lv.store.by_id(eid)
+        for ack in acks {
+            if let Some(body) = ack.player_body {
+                if ack.drained_data {
+                    if let Ok(mut view) = self.view_player_mut(lp, body.key)
+                        && let Some(mut parts) = view.body_mut()
+                        && parts.body.current_guard() == Some(body.guard)
+                    {
+                        parts.body.clear_synced_dirty_at_rest(&rest);
+                    }
+                    lp.common
+                        .lv
+                        .store
+                        .clear_synced_dirty_at_rest(ServerOccupant::Player(body), &rest);
+                }
+                continue;
+            }
+            let Some(key) = ack.key else {
+                continue;
+            };
+            if lp
+                .common
+                .lv
+                .store
+                .base(key)
+                .is_none_or(|base| base.id.get() != ack.id)
             {
+                continue;
+            }
+            if ack.drained_data {
                 lp.common
                     .lv
                     .store
-                    .clear_synced_dirty_at_rest(occupant, &rest);
+                    .clear_synced_dirty_at_rest(ServerOccupant::Entity(key), &rest);
             }
-        }
-        for key in players {
-            if let Ok(mut view) = self.view_player_mut(lp, key)
-                && let Some(mut parts) = view.body_mut()
-            {
-                parts.body.clear_synced_dirty_at_rest(&rest);
-            }
-            if let Some(body) = self.server.players.player_body_of(key) {
-                lp.common
+            if ack.drained_attributes {
+                if let Some(live) = lp
+                    .common
                     .lv
-                    .store
-                    .clear_synced_dirty_at_rest(ServerOccupant::Player(body), &rest);
+                    .bodies
+                    .mobs
+                    .get_mut(key)
+                    .and_then(|m| m.extra.live.built_mut())
+                {
+                    super::lan_attributes::clear_dirty_attributes(live);
+                } else if let Some(live) = lp
+                    .common
+                    .lv
+                    .bodies
+                    .armor_stands
+                    .get_mut(key)
+                    .and_then(|a| a.live.built_mut())
+                {
+                    super::lan_attributes::clear_dirty_attributes(live);
+                }
+            }
+            if ack.drained_cart_steps
+                && let Some(cart) = lp.common.lv.bodies.carts.get_mut(key)
+            {
+                cart.lerp_steps.clear();
             }
         }
     }
@@ -591,6 +566,7 @@ impl ServerGame<'_> {
         after: u32,
     ) {
         let catalog = super::general::general_type_catalog();
+        let levels = lp.lv.chunk_ticking.tickets.levels();
         let lv = &lp.common.lv;
         for (key, base) in lv.store.iter_live_bases() {
             let id = base.id.get();
@@ -600,15 +576,13 @@ impl ServerGame<'_> {
             let Some(row) = lv.bodies.general.get(key) else {
                 continue;
             };
-            let tracked = self
-                .server
-                .lan
-                .as_ref()
-                .is_some_and(|host| host.hub.tracks(lp.lv.hub_level(), id as i32));
+            let tracked = lv.store.tracker().contains(id);
             let e = base_state(out, base, Some(catalog.key(row.type_slot)));
+            let pos = base.position();
+            e.idle = !levels
+                .in_entity_ticking_range((pos.x.floor() as i32) >> 4, (pos.z.floor() as i32) >> 4);
             pack_synced(&lv.store, key, tracked, e);
             e.head_yaw = base.yaw;
-            e.sync_velocity = lv.persist.sync_velocity_entities.contains(&id);
             e.general = Some(catalog.tracking(row.type_slot));
         }
     }
@@ -627,6 +601,7 @@ impl ServerGame<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mod_api::EntityId;
     use sunrise_core::geometry::Vec3;
     use sunrise_sim::store::base::uuid_to_u128;
 
@@ -781,7 +756,6 @@ mod tests {
                                  tracker: &mut Tracker| {
                     let mut rows = States::default();
                     game.lan_object_states(lp, &mut rows, false, 0);
-                    game.lan_entity_sync_marks(lp, &mut rows);
                     let mut out = Vec::new();
                     let mut viewers = [Viewer {
                         entity_id: 12,

@@ -23,7 +23,9 @@ pub(in crate::game) fn acting_player_incarnation(
         .map(|home| home.body.guard)
         .or_else(|| {
             let id = EntityId::new(players.actor_entity()?)?;
-            match levels.directory().resolve(id)? {
+            let level = levels.directory().route(id)?;
+            let (common, _) = levels.parked_level_by_instance(level)?;
+            match common.store.resolve_in(level, id)? {
                 sunrise_sim::store::owner::ServerTarget::Entity(entry) => {
                     Some(entry.occupant.player()?.guard)
                 }
@@ -206,6 +208,7 @@ impl crate::game::ServerGame<'_> {
         let Some(kept) = crate::game::entity_server::raw_entity_slots_mut(
             &mut lp.common.lv,
             id,
+            None,
             |slots, loot| sunrise_gameplay_common::game::transactions::KeptEntitySlots {
                 slots: slots.clone(),
                 loot: loot.clone(),

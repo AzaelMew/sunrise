@@ -468,7 +468,7 @@ fn a_placement_listener_discarding_the_enderman_refuses_the_attempt() {
                 .unwrap();
                 // Discard does not set health to zero: alive() alone is not enough.
                 assert!(mob.synced.alive());
-                assert!(mob.mob.removed);
+                assert!(mob.base.is_removed());
                 assert_eq!(carried_state(lp, key), Some(stone));
                 assert_eq!(lp.common.lv.world.block(3, 4, 3), air);
                 // An already removed enderman cannot start another placement either.

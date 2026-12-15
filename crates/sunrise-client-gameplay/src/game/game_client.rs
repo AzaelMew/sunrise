@@ -1031,7 +1031,7 @@ impl crate::game::ClientGame<'_> {
             }
             // Blaze.isOnFire: a charged blaze burns.
             let blazing = m.species() == sunrise_sim::mobs::Species::Blaze && m.extra.flag;
-            if (m.is_on_fire_with_synced(self.tracked_entity_on_fire(id)) || blazing)
+            if (m.is_on_fire_with_synced(base, self.tracked_entity_on_fire(id)) || blazing)
                 && !base.is_removed()
             {
                 let at = m.previous.lerp(base.position(), alpha);

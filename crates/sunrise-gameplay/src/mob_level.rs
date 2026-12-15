@@ -21,7 +21,6 @@ pub struct MobParts<'a> {
     pub mobs: &'a mut SlotColumn<Mob>,
     pub dropped: &'a mut SlotColumn<ItemEntity>,
     pub next_entity: u32,
-    pub ticked: &'a sunrise_level::fast_hash::FxHashSet<u32>, // LOOKUP
     pub items: &'a Items,
     pub facts: &'a sunrise_items::blocks::BlockFacts,
     pub world: &'a mut sunrise_level::world::World,
@@ -68,6 +67,8 @@ impl MobParts<'_> {
 pub trait MobLevel {
     /// The level's data, borrowed for no longer than one statement run between services.
     fn parts(&mut self) -> MobParts<'_>;
+    /// Whether mob `key` already ticked this pass (`LivingEntity` ticked mark).
+    fn was_ticked(&self, key: EntityKey) -> bool;
     /// `GameRules.RULE_MOBGRIEFING` as `ServerLevel.getGameRules().getBoolean` reads it.
     fn mob_griefing(&self) -> bool;
     /// `EntityMobGriefingEvent`: `ServerLevel.getGameRules` with `rule` read, mods may change it.
@@ -215,7 +216,7 @@ pub(crate) mod test_store {
             pickup_delay: 0,
             bob_offset: 0.0,
             stack_revision: 0,
-            needs_sync: false,
+            sync_delta: sunrise_sim::store::entity_store::SyncBits::EMPTY,
             stuck: Vec3::ZERO,
             was_touching_water: false,
             no_gravity: false,

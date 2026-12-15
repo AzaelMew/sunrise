@@ -7,7 +7,7 @@ use super::{
     anim::{Poses, State},
     keyframes::Animation,
 };
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::collections::HashMap;
 use sunrise_core::geometry::trig;
 
@@ -29,8 +29,8 @@ pub const BABY_START_AGE: i32 = -48000;
 pub fn state(m: &Mob) -> u8 {
     m.extra.variant
 }
-fn now(m: &Mob) -> i32 {
-    m.age as i32
+fn now(base: &EntityBase) -> i32 {
+    base.tick_count as i32
 }
 /// `Sniffer.getDefaultDimensions`: lower while digging.
 pub fn digging(m: &Mob) -> bool {
@@ -62,12 +62,12 @@ pub fn on_pos(_m: &Mob, base: &EntityBase) -> [i32; 3] {
 }
 /// `Sniffer.getHeadBlock`: 2.25 blocks along `getForward()`, at its feet
 /// plus 0.2.
-pub fn head_block(m: &Mob, base: &EntityBase) -> [i32; 3] {
+pub fn head_block(_m: &Mob, base: &EntityBase) -> [i32; 3] {
     use sunrise_core::geometry::trig::Mth;
     // Vec3.directionFromRotation(xRot, yRot).
     let to_rad = std::f32::consts::PI / 180.0;
-    let y = -m.yaw * to_rad - std::f32::consts::PI;
-    let x = -m.head_pitch * to_rad;
+    let y = -base.yaw * to_rad - std::f32::consts::PI;
+    let x = -base.pitch * to_rad;
     let (y_cos, y_sin) = (y.mcos(), y.msin());
     let x_cos = -x.mcos();
     let forward = [f64::from(y_sin * x_cos), f64::from(y_cos * x_cos)];
@@ -88,8 +88,8 @@ pub fn ai_step(
 ) {
     use super::path::PathType;
     let current = state(m);
-    animate(m);
-    if current == DIGGING && now(m) == m.extra.ints[3] {
+    animate(m, base);
+    if current == DIGGING && now(base) == m.extra.ints[3] {
         let h = head_block(m, base);
         events.push(MobEvent::GiftLoot {
             mob: base.id.get(),
@@ -109,13 +109,13 @@ pub fn ai_step(
     }
     // The searching sound is the client's (`playSearchingSound`).
     // onPathfindingStart / Done: water only blocks the way while it is dry.
-    let wet = m.fluids.in_water || m.fire_ticks > 0;
+    let wet = base.flags.contains(BaseFlags::IN_WATER) || base.fire_ticks > 0;
     m.set_malus(PathType::Water, if wet { 0.0 } else { -1.0 });
 }
 /// `Sniffer.onSyncedDataUpdated(DATA_STATE)`: the animation states of the
 /// state it changed to (on a client, each tick for the state it has).
-pub fn animate(m: &mut Mob) {
-    let age = m.age as f32;
+pub fn animate(m: &mut Mob, base: &EntityBase) {
+    let age = base.tick_count as f32;
     let current = state(m);
     if current != m.extra.scratch[0] as u8 {
         // resetAnimations, then the state's own.

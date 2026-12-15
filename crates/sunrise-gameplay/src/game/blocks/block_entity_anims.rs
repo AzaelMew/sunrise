@@ -698,7 +698,8 @@ impl ServerGame<'_> {
                 let at = base.position();
                 Some((
                     base.id.get(),
-                    m.fluids.in_water,
+                    base.flags
+                        .contains(sunrise_sim::store::base::BaseFlags::IN_WATER),
                     at,
                     at.y + f64::from(m.height()),
                 ))
@@ -894,14 +895,11 @@ pub mod conduit_target_tests {
             .max()
             .expect("the summoned mob is in the store");
         let key = super::mob_key(lp, id).expect("the summoned mob is a live mob");
-        lp.common
-            .lv
-            .bodies
-            .mobs
-            .get_mut(key)
-            .expect("the summoned mob has a body")
-            .fluids
-            .in_water = true;
+        let mut edit = game.edit_server(lp);
+        let (mut actor, _) = edit
+            .turn_view(key)
+            .expect("the summoned mob is in the store");
+        actor.set_in_water(true);
         id
     }
 

@@ -136,8 +136,7 @@ impl ServerGame<'_> {
                         .common
                         .lv
                         .persist
-                        .removals
-                        .contains(&super::commands::Target::Cart(id)))
+                        .contains_removal(&super::commands::Target::Cart(id)))
             {
                 return (false, vertical);
             }

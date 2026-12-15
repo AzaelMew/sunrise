@@ -563,7 +563,7 @@ mod golem_heads_tests {
     fn built(lp: &crate::game::server_side::ServerTurn, kind: &str) -> bool {
         let lv = &lp.common.lv;
         lv.bodies.mobs.iter().any(|(key, m)| {
-            m.kind.id == kind && !m.removed && lv.store.base(key).is_some_and(|b| !b.is_removed())
+            m.kind.id == kind && lv.store.base(key).is_some_and(|b| !b.is_removed())
         })
     }
 

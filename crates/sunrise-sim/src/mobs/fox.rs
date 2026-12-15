@@ -21,7 +21,7 @@ use super::{
     riders,
     villager_brain::{closer_to_center, sections_to_village, village_sections},
 };
-use crate::store::base::{EntityBase, u128_to_uuid, uuid_to_u128};
+use crate::store::base::{BaseFlags, EntityBase, u128_to_uuid, uuid_to_u128};
 use std::convert::Infallible;
 use sunrise_core::position::BlockPos;
 use sunrise_core::{
@@ -379,7 +379,8 @@ impl Consumption {
     fn same_item_use(&self, m: &Mob, base: &EntityBase, synced: MobSyncedRef<'_>) -> bool {
         base.id.get() == self.mob
             && synced.alive()
-            && !m.removed
+            && !base.is_removed()
+            && synced.pending_removal().is_none()
             && m.extra.main_hand_stack() == Some(&self.stack)
             && m.extra.ints[TICKS_SINCE_EATEN] == self.ticks_since_eaten
     }
@@ -401,7 +402,7 @@ impl Consumption {
             && !synced.no_ai()
             && base.position() == expected
             && m.ai.target.is_none()
-            && m.ground.on_ground
+            && base.flags.contains(BaseFlags::ON_GROUND)
             && !flag(m, SLEEPING)
     }
     /// Finish the original item use after its own effects have moved the actor.
@@ -442,13 +443,14 @@ pub fn decide_consumption(
 ) -> Option<Consumption> {
     let stack = m.extra.main_hand_stack()?;
     if !synced.alive()
-        || m.removed
+        || base.is_removed()
+        || synced.pending_removal().is_some()
         || synced.no_ai()
         || m.species() != Species::Fox
         || m.extra.ints[TICKS_SINCE_EATEN] <= 600
         || !eats(w, stack)
         || m.ai.target.is_some()
-        || !m.ground.on_ground
+        || !base.flags.contains(BaseFlags::ON_GROUND)
         || flag(m, SLEEPING)
     {
         return None;
@@ -517,7 +519,7 @@ pub fn ai_step_until_consumption(
     if let Some(stack) = m.extra.main_hand_stack()
         && eats(w, stack)
         && m.ai.target.is_none()
-        && m.ground.on_ground
+        && base.flags.contains(BaseFlags::ON_GROUND)
         && !flag(m, SLEEPING)
     {
         let eaten = m.extra.ints[TICKS_SINCE_EATEN];
@@ -566,7 +568,7 @@ pub fn finish_ai_step(
         client_tick(m);
         return;
     }
-    let in_water = m.fluids.in_water;
+    let in_water = base.flags.contains(BaseFlags::IN_WATER);
     if in_water || m.ai.target.is_some() || w.thundering {
         set_flag(m, SLEEPING, false);
     }
@@ -736,7 +738,7 @@ impl EmissionWorld for Eater<'_> {
     ) -> Result<(), Infallible> {
         let m = &mut *self.m;
         let (at, eye) = (self.base.position().components(), m.eye_y(self.base));
-        let (pitch, yaw) = (m.head_pitch, m.yaw);
+        let (pitch, yaw) = (self.base.pitch, self.base.yaw);
         sunrise_level::particle_options::item_use_particles(
             &mut m.random,
             pitch,
@@ -855,7 +857,7 @@ impl TeleportConsumeWorld for Teleporter<'_, '_> {
         Ok(())
     }
     fn reset_fall_distance(&mut self) -> Result<(), Infallible> {
-        self.mob.fall_distance = 0.0;
+        self.base.fall_distance = 0.0;
         Ok(())
     }
     fn reset_impulse(&mut self) -> Result<(), Infallible> {
@@ -871,7 +873,7 @@ fn has_shelter(m: &Mob, base: &EntityBase, w: &MobWorld) -> bool {
         m.bounds(base).max(Axis::Y).floor() as i32,
         base.position().z.floor() as i32,
     ];
-    !w.can_see_sky(at[0], at[1], at[2]) && m.walk_target_value(w, at) >= 0.0
+    !w.can_see_sky(at[0], at[1], at[2]) && m.walk_target_value(base, w, at) >= 0.0
 }
 /// `Fox.FoxBehaviorGoal.alertable`: someone within 12 blocks the fox would
 /// keep watch over (`FoxAlertableEntitiesSelector`).
@@ -1320,7 +1322,9 @@ impl Goal for Pounce {
             return false;
         }
         let yd = cx.base.velocity.y;
-        (yd * yd >= f64::from(0.05f32) || m.head_pitch.abs() >= 15.0 || !m.ground.on_ground)
+        (yd * yd >= f64::from(0.05f32)
+            || cx.base.pitch.abs() >= 15.0
+            || !cx.base.flags.contains(BaseFlags::ON_GROUND))
             && !flag(m, FACEPLANTED)
     }
     #[inline]
@@ -1356,8 +1360,8 @@ impl Goal for Pounce {
         }
         if !flag(m, FACEPLANTED) {
             let v = cx.base.velocity;
-            if v.y * v.y < f64::from(0.03f32) && m.head_pitch != 0.0 {
-                m.head_pitch += 0.2 * wrap(-m.head_pitch);
+            if v.y * v.y < f64::from(0.03f32) && cx.base.pitch != 0.0 {
+                cx.base.pitch += 0.2 * wrap(-cx.base.pitch);
             } else {
                 let horizontal = v.horizontal_distance();
                 let bias = if m.ai.jumping && v.y > 0.0 { 6.5 } else { 1.0 };
@@ -1365,7 +1369,7 @@ impl Goal for Pounce {
                 let len = (horizontal * horizontal + y * y).sqrt();
                 if len > f64::from(1.0e-5f32) {
                     let pitch = pounce_pitch(horizontal, y, len);
-                    m.head_pitch = (pitch as f32 % 360.0).clamp(-90.0, 90.0);
+                    cx.base.pitch = (pitch as f32 % 360.0).clamp(-90.0, 90.0);
                 }
             }
         }
@@ -1373,8 +1377,8 @@ impl Goal for Pounce {
             && m.distance_sqr(cx.base, t.position) <= 4.0
         {
             super::ai::do_hurt_target(m, who, cx);
-        } else if m.head_pitch > 0.0
-            && m.ground.on_ground
+        } else if cx.base.pitch > 0.0
+            && cx.base.flags.contains(BaseFlags::ON_GROUND)
             && cx.base.velocity.y as f32 != 0.0
             && cx.w.block_name(
                 cx.base.position().x.floor() as i32,
@@ -1382,7 +1386,7 @@ impl Goal for Pounce {
                 cx.base.position().z.floor() as i32,
             ) == "minecraft:snow"
         {
-            m.head_pitch = 60.0;
+            cx.base.pitch = 60.0;
             m.set_ai_target(cx.base, cx.synced.read(), cx.w, None);
             set_flag(m, FACEPLANTED, true);
         }
@@ -1667,7 +1671,7 @@ impl Goal for EatBerries {
 /// `FoxRenderState` as the renderer reads it: the flags, `getHeadRollAngle`
 /// and `getCrouchAmount` at the partial tick. `FoxModel.legMotionPos` gains
 /// 0.67 a frame; this takes 60 frames a second.
-pub fn pose(m: &Mob, partial: f32) -> super::body_anim::Fox {
+pub fn pose(m: &Mob, base: &EntityBase, partial: f32) -> super::body_anim::Fox {
     super::body_anim::Fox {
         crouching: flag(m, CROUCHING),
         sleeping: flag(m, SLEEPING),
@@ -1676,7 +1680,7 @@ pub fn pose(m: &Mob, partial: f32) -> super::body_anim::Fox {
         faceplanted: flag(m, FACEPLANTED),
         head_roll_angle: m.anim.lerp(INTERESTED_ANGLE, partial) * 0.11 * std::f32::consts::PI,
         crouch_amount: m.anim.lerp(CROUCH_AMOUNT, partial),
-        leg_motion_pos: (m.age as f32 + partial) * 0.67 * 3.0,
+        leg_motion_pos: (base.tick_count as f32 + partial) * 0.67 * 3.0,
     }
 }
 
@@ -1857,10 +1861,10 @@ mod pickup_tests {
     #[ignore = "daily"]
     fn carry_no_ai_keeps_sleeping_in_water_and_animates() {
         assert!(crate::mobs::world::with_test_world(&[], |w, _| {
-            let (mut f, f_base) = fox();
+            let (mut f, mut f_base) = fox();
             let mut synced = MobSyncedWork::for_mob(&f, None);
             synced.set_no_ai(true);
-            f.fluids.in_water = true;
+            f_base.flags.insert(BaseFlags::IN_WATER);
             set_flag(&mut f, SLEEPING | SITTING | CROUCHING | FACEPLANTED, true);
             let mut events = Vec::new();
             finish_ai_step(&mut f, &f_base, synced.read(), w, &mut events);
@@ -1918,7 +1922,7 @@ mod consume_tests {
                     let mut fox = Mob::new(kind, 0.0);
                     let mut fox_base =
                         crate::mobs::living::test_base(&fox, 1, Vec3::new(0.5, 64.0, 0.5));
-                    fox.ground.on_ground = true;
+                    fox_base.flags.insert(BaseFlags::ON_GROUND);
                     let mut synced = MobSyncedWork::for_mob(&fox, None);
                     fox.extra.ints[TICKS_SINCE_EATEN] = 601;
                     for removed in ["!minecraft:food", "!minecraft:consumable"] {
@@ -2032,7 +2036,7 @@ mod consume_tests {
                     let mut fox = Mob::new(kind, 0.0);
                     let mut fox_base =
                         crate::mobs::living::test_base(&fox, 1, Vec3::new(-1.2, 64.25, 3.75));
-                    fox.ground.on_ground = true;
+                    fox_base.flags.insert(BaseFlags::ON_GROUND);
                     let mut synced = MobSyncedWork::for_mob(&fox, None);
                     synced.set_silent(true);
                     fox.extra.ints[TICKS_SINCE_EATEN] = 601;
@@ -2122,7 +2126,7 @@ mod consume_tests {
                 let kind = std::sync::Arc::new(types.types["minecraft:fox"].clone());
                 let mut m = Mob::new(kind, 0.0);
                 let mut base = crate::mobs::living::test_base(&m, 1, Vec3::new(0.5, 1.0, 0.5));
-                m.ground.on_ground = true;
+                base.flags.insert(BaseFlags::ON_GROUND);
                 let velocity = Vec3::new(0.2, 0.0, -0.1);
                 base.velocity = velocity;
                 m.extra.set_main_hand(Some("minecraft:chorus_fruit".into()));
@@ -2228,7 +2232,7 @@ mod consume_tests {
                 let kind = std::sync::Arc::new(types.types["minecraft:fox"].clone());
                 let mut m = Mob::new(kind, 0.0);
                 let mut base = crate::mobs::living::test_base(&m, 1, Vec3::new(0.5, 64.0, 0.5));
-                m.ground.on_ground = true;
+                base.flags.insert(BaseFlags::ON_GROUND);
                 m.extra.set_main_hand(Some("minecraft:golden_apple".into()));
                 m.extra.ints[TICKS_SINCE_EATEN] = 601;
                 let mut synced = MobSyncedWork::for_mob(&m, None);
@@ -2638,7 +2642,7 @@ mod pounce_turn_tests {
                             crate::mobs::living::test_base(&m, 1, Vec3::new(2.5, 64.0, 2.5));
                         let mut synced = MobSyncedWork::for_mob(&m, None);
                         base.velocity = Vec3::new(v[0], v[1], v[2]);
-                        m.head_pitch = pitch;
+                        base.pitch = pitch;
                         m.ai.jumping = jump;
                         let mut test_level = crate::health::TestLevel::new(0);
                         let level = &mut test_level.level();
@@ -2657,7 +2661,7 @@ mod pounce_turn_tests {
                             bits(v[1]),
                             bits(v[2]),
                             pitch.to_bits(),
-                            m.head_pitch.to_bits()
+                            base.pitch.to_bits()
                         ));
                     }
                 }

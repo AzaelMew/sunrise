@@ -217,10 +217,7 @@ fn a_mannequin_reads_and_saves_from_its_own_state() {
             "{pose:\"sleeping\",main_hand:\"right\",hidden_layers:[\"jacket\"],NoAI:1b,PersistenceRequired:1b,LeftHanded:1b,drop_chances:{},keep:1b}",
         );
         for raw in [None, Some(stale)] {
-            match &raw {
-                Some(raw) => lp.common.lv.persist.raw.insert(id, raw.clone()),
-                None => lp.common.lv.persist.raw.remove(&id),
-            };
+            game.replace_persist_raw(lp, id, raw.clone());
             let tag = game
                 .command_target_nbt(
                     lp,

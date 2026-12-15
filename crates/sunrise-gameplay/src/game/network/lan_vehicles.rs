@@ -589,8 +589,8 @@ impl crate::game::ServerGame<'_> {
                         .mob_world_base(&[]),
                     )
                 });
-            if climbing && let Some(m) = lp.common.lv.bodies.mobs.get_mut(root_key) {
-                m.fall_distance = 0.0;
+            if climbing {
+                self.set_vehicle_fall(lp, root_key, 0.0);
             }
         }
         // vehicle.move(PLAYER, target - lastGood) with the vehicle's collisions: where it can't follow the client (a quarter block off, the height aside), it moved wrongly.
@@ -638,15 +638,10 @@ impl crate::game::ServerGame<'_> {
             }
             self.set_vehicle_fall(lp, root_key, fall);
         } else {
-            let fall = lp.common.lv.bodies.mobs.get(root_key).map(|m| {
+            let fall =
                 self.common
-                    .vehicle_fall_reset(&lp.common, m.fall_distance, old, resolved)
-            });
-            if let Some(fall) = fall
-                && let Some(m) = lp.common.lv.bodies.mobs.get_mut(root_key)
-            {
-                m.fall_distance = fall;
-            }
+                    .vehicle_fall_reset(&lp.common, base.fall_distance, old, resolved);
+            self.set_vehicle_fall(lp, root_key, fall);
         }
         // An overridden decision is put back from wherever the vehicle starts: the free-old-box exemption is the distance test's.
         if overridden || (free_before && (wrongly || !free_after)) {
@@ -754,12 +749,12 @@ impl crate::game::ServerGame<'_> {
         let mut events = Vec::new();
         let mut resume = None;
         while let Some(live) = lp.common.lv.bodies.mobs.get(key) {
-            if live.removed {
-                break;
-            }
             let Some(mut b) = lp.common.lv.store.base(key).copied() else {
                 break;
             };
+            if b.is_removed() {
+                break;
+            }
             let mut m = live.clone();
             let Some(mut synced) = lend_mob_synced(&lp.common.lv.store, key) else {
                 break;
@@ -807,8 +802,8 @@ impl crate::game::ServerGame<'_> {
                     )
                 } else {
                     // The store already holds absSnapTo's position; the fall runs with the client's ground and move, and the rider's tick seats it.
-                    m.yaw = p.yaw;
-                    m.head_pitch = p.pitch;
+                    b.yaw = p.yaw;
+                    b.pitch = p.pitch;
                     m.client_moved_fall(
                         &mut b,
                         &mut synced,

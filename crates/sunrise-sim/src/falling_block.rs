@@ -528,6 +528,7 @@ mod tests {
         let mut test_level = crate::health::TestLevel::new(0);
         let level = &mut test_level.level();
         use crate::mobs::{MobTypes, TestMob};
+        use crate::store::base::BaseFlags;
         use std::{path::Path, sync::Arc};
         let root = std::env::var_os("SUNRISE_TEST_RESOURCES").expect("SUNRISE_TEST_RESOURCES");
         let types = MobTypes::load(Path::new(&root)).unwrap();
@@ -538,7 +539,7 @@ mod tests {
             TestMob::new(3, cow.clone(), Vec3::ZERO, 0.0),
             TestMob::new(4, cow, Vec3::ZERO, 0.0),
         ];
-        mobs[2].invulnerable_flag = true;
+        mobs[2].base.flags.set(BaseFlags::INVULNERABLE, true);
         mobs[3].extra.set_slot_id(
             sunrise_items::equipment::HEAD,
             Some("minecraft:carved_pumpkin".into()),

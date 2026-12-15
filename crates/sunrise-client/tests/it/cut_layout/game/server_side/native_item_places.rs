@@ -701,7 +701,13 @@ pub(crate) mod tests {
                 first_mob(lp).first_tick = false;
                 // Track once to pair, again to cache a full idle state, then confirm it can go bare.
                 for _ in 0..3 {
-                    first_mob(lp).needs_sync = false;
+                    let mob_key = lp.common.lv.bodies.mobs.iter().next().unwrap().0;
+                    let rest = lp.common.lv.store.level_at_rest().unwrap();
+                    lp.common.lv.store.ack_sync(
+                        &rest,
+                        mob_key,
+                        sunrise_sim::store::entity_store::SyncBits::NEEDS,
+                    );
                     game.tick_lan(lp, false);
                 }
                 let host = game.server.lan.as_ref().unwrap();
@@ -2639,7 +2645,7 @@ pub(crate) mod tests {
                     &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
                 let entity = host.entity(500).unwrap();
                 let items = entity.capability(host, &ENTITY_ITEMS, ()).unwrap();
-                lp.common.lv.persist.removals.push(Target::Cart(500));
+                lp.common.lv.persist.push_removal(Target::Cart(500), None);
                 assert!(
                     entity
                         .capability(
@@ -4207,15 +4213,16 @@ pub(crate) mod tests {
                     sunrise_sim::store::cold::ColdBase::new(),
                     read_boat,
                 );
-                lp.common.lv.persist.raw.insert(
+                game.replace_persist_raw(
+                    lp,
                     601,
-                    Tag::compound([
+                    Some(Tag::compound([
                         (
                             "LootTable",
                             Tag::String("minecraft:chests/simple_dungeon".into()),
                         ),
                         ("LootTableSeed", Tag::Long(42)),
-                    ]),
+                    ])),
                 );
                 let _ = ItemPlace::EntitySlot {
                     entity: 601,
@@ -4225,7 +4232,7 @@ pub(crate) mod tests {
                     &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
                     |stack| stack.count(),
                 );
-                let read_raw = lp.common.lv.persist.raw.get(&601);
+                let read_raw = game.common.persist_raw(&lp.common, 601);
                 assert!(read_raw.and_then(|tag| tag.get("LootTable")).is_none());
                 assert!(read_raw.and_then(|tag| tag.get("LootTableSeed")).is_none());
                 let (boat_slot, boat_rolled) = first_boat(lp)
@@ -4257,21 +4264,22 @@ pub(crate) mod tests {
                     sunrise_sim::store::cold::ColdBase::new(),
                     write_boat,
                 );
-                lp.common.lv.persist.raw.insert(
+                game.replace_persist_raw(
+                    lp,
                     602,
-                    Tag::compound([
+                    Some(Tag::compound([
                         (
                             "LootTable",
                             Tag::String("minecraft:chests/simple_dungeon".into()),
                         ),
                         ("LootTableSeed", Tag::Long(42)),
-                    ]),
+                    ])),
                 );
                 let saw_loot_before_edit = game
                     .edit_entity_slots(lp, 602, |slots, _| slots.iter().any(Option::is_some))
                     .expect("chest boat slots exist");
                 assert!(saw_loot_before_edit);
-                let write_raw = lp.common.lv.persist.raw.get(&602);
+                let write_raw = game.common.persist_raw(&lp.common, 602);
                 assert!(write_raw.and_then(|tag| tag.get("LootTable")).is_none());
                 assert!(write_raw.and_then(|tag| tag.get("LootTableSeed")).is_none());
             });

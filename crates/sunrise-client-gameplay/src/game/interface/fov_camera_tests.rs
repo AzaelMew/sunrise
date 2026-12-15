@@ -184,11 +184,16 @@ fn spectated_player_fov_uses_their_own_attributes_and_item_use() {
         .unwrap();
         work.set_sprinting(true);
         work.set_using_off_hand(true);
+        let base = *game.client.replica_store.base(key).unwrap();
         let mut edit = game.client.replica_store.edit();
         let mut synced = edit
             .synced(sunrise_sim::store::occupant::ClientOccupant(key))
             .unwrap();
-        work.write_back(lp.common.lv.bodies.mobs.get(key).unwrap(), &mut synced);
+        work.write_back(
+            lp.common.lv.bodies.mobs.get(key).unwrap(),
+            &base,
+            &mut synced,
+        );
         edit.commit();
 
         game.client.view.fov_modifier = 1.0;

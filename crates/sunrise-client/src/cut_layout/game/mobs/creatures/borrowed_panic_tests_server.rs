@@ -31,8 +31,6 @@ use sunrise_core::random::LegacyRandom;
 use sunrise_core::random::RandomSource;
 use sunrise_gameplay::game::native_entity_refs::tests::with_game;
 use sunrise_gameplay_common::game::Dim;
-use sunrise_gameplay_common::game::creatures::MobOutputBatch;
-use sunrise_gameplay_common::game::creatures::NormalMobActions;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use sunrise_level::chunk::Chunk;
 use sunrise_mod_runtime::attachments::Holder;
@@ -218,11 +216,8 @@ fn retained_stale_push_target() {
                 .world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.common
-                .creatures
-                .pending
-                .entry(lp.common.lv.dim().id())
-                .or_default()
+            lp.lv
+                .mob_outputs
                 .pushes
                 .push(999, Vec3::new(0.25, 0.0, 0.0));
             game.tick_creature_entities(lp).unwrap();
@@ -356,23 +351,13 @@ pub(crate) fn run_fixture(family: Family, output: Output, dim: Dim) {
                 }
                 if output == Output::Mixed {
                     // A guest action already queued in an older batch must beat the egg produced by 73.
-                    game.common
-                        .creatures
-                        .pending
-                        .entry(lp.common.lv.dim().id())
-                        .or_default()
-                        .batches
-                        .push_back(MobOutputBatch {
-                            normal: NormalMobActions::default(),
-                            guests: vec![(
-                                12,
-                                71,
-                                MobEvent::AttackPlayer(2.0, [1.0, 80.0, 0.5], None),
-                            )],
-                        });
+                    lp.lv.mob_outputs.append_owned(
+                        Vec::new(),
+                        vec![(12, 71, MobEvent::AttackPlayer(2.0, [1.0, 80.0, 0.5], None))],
+                    );
                 }
-                game.server.last_hurt_by_player.insert(
-                    71,
+                let first = ids.iter().position(|&id| id == 71).unwrap();
+                lp.common.lv.bodies.ensure_living_mut(keys[first]).credit = Some(
                     sunrise_gameplay_common::game::combat_common::PlayerCredit(99),
                 );
                 let rows: Vec<_> = lp.common.lv.bodies.mobs.iter().map(|(k, _)| k).collect();
@@ -519,7 +504,7 @@ pub(crate) fn run_fixture(family: Family, output: Output, dim: Dim) {
                 present.sort();
                 assert_eq!(present, rows);
                 assert!(
-                    game.creatures.ticked.contains(&71),
+                    lp.lv.was_ticked(&lp.common.lv.bodies, keys[first]),
                     "earlier mob progress was lost"
                 );
                 let expected_value = if family.is_goal() || family == Family::Movement {
@@ -534,7 +519,12 @@ pub(crate) fn run_fixture(family: Family, output: Output, dim: Dim) {
                     Some(expected_value)
                 );
                 assert_eq!(
-                    game.server.last_hurt_by_player.get(&71).map(|c| c.0),
+                    lp.common
+                        .lv
+                        .bodies
+                        .living(keys[first])
+                        .and_then(|cold| cold.credit)
+                        .map(|c| c.0),
                     Some(99)
                 );
                 assert_eq!(lp.common.lv.world.attachment_syncs, syncs);
@@ -716,8 +706,10 @@ pub(crate) fn run_fixture(family: Family, output: Output, dim: Dim) {
                         .unwrap();
                 }
 
-                game.with_mob_turn(lp, keys[target], |t| prime_hook(t.mob, t.synced, family))
-                    .unwrap();
+                game.with_mob_turn(lp, keys[target], |t| {
+                    prime_hook(t.mob, t.base, t.synced, family)
+                })
+                .unwrap();
                 tick_in_level(game, lp).unwrap();
                 assert_eq!(
                     probe.calls.load(Ordering::SeqCst),

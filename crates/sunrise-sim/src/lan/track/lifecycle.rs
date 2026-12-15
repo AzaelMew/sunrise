@@ -215,6 +215,12 @@ impl PairingSnapshot {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct GeneralSpawn {
+    pub type_key: String,
+    pub rotation: [f32; 2],
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct PairingInputs {
     pub add: AddEntity,
     pub data: PairingSnapshot,
@@ -223,6 +229,8 @@ pub struct PairingInputs {
     pub passengers: SmallVec<[i32; 4]>,
     pub vehicle: Option<(i32, SmallVec<[i32; 4]>)>,
     pub leash_holder: Option<i32>,
+    pub tracked: Arc<crate::lan::entity::Tracked>,
+    pub general: Option<GeneralSpawn>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -263,9 +271,9 @@ impl TrackClock {
 pub struct SentState {
     pub position: [f64; 3],
     pub velocity: [f64; 3],
-    pub yaw: u8,
-    pub pitch: u8,
-    pub head_yaw: u8,
+    pub yaw: i8,
+    pub pitch: i8,
+    pub head_yaw: i8,
     pub on_ground: bool,
     pub passengers: SmallVec<[i32; 4]>,
 }
@@ -342,16 +350,18 @@ pub struct TrackedRow<P = PlayerBody> {
     pub delivery: Delivery,
     pub pairing: PairingSnapshot,
     pub last_section: u64,
+    pub(crate) aux: crate::lan::entity::ServerEntity,
 }
 
 impl<P> TrackedRow<P> {
-    pub fn new(
+    pub(crate) fn new(
         key: TrackKey<P>,
         last_sent: SentState,
         clock: TrackClock,
         delivery: Delivery,
         pairing: PairingSnapshot,
         last_section: u64,
+        aux: crate::lan::entity::ServerEntity,
     ) -> Self {
         Self {
             key,
@@ -361,11 +371,109 @@ impl<P> TrackedRow<P> {
             delivery,
             pairing,
             last_section,
+            aux,
         }
     }
 
     pub fn seen_by(&self) -> &SeenBy {
         &self.seen_by
+    }
+
+    pub(crate) fn add_viewer_at_rest(
+        &mut self,
+        _rest: &LevelAtRest,
+        conn: ConnIncarnation,
+        caps: ViewerCaps,
+        inputs: Arc<PairingInputs>,
+        out: &mut Vec<TrackOutput>,
+    ) -> bool {
+        if !self.seen_by.insert(conn, caps) {
+            return false;
+        }
+        out.push(TrackOutput::Pair {
+            id: self.key.id(),
+            to: Audience::single(conn, caps),
+            inputs,
+        });
+        true
+    }
+
+    pub(crate) fn remove_viewer_at_rest(
+        &mut self,
+        _rest: &LevelAtRest,
+        conn: ConnIncarnation,
+        out: &mut Vec<TrackOutput>,
+    ) -> bool {
+        let Some(was_caps) = self.seen_by.remove(conn) else {
+            return false;
+        };
+        out.push(TrackOutput::Unpair {
+            id: self.key.id(),
+            to: Audience::single(conn, was_caps),
+        });
+        true
+    }
+
+    pub(crate) fn send_dirty_at_rest(
+        &mut self,
+        _rest: &LevelAtRest,
+        self_caps: Option<ViewerCaps>,
+        dirty_data: Vec<DataEntry>,
+        fill_non_default: impl FnOnce(&mut Vec<DataEntry>),
+        dirty_attributes: Vec<AttributeSnapshot>,
+        out: &mut Vec<TrackOutput>,
+    ) -> (bool, bool) {
+        self.send_dirty_into(
+            self_caps,
+            dirty_data,
+            fill_non_default,
+            dirty_attributes,
+            |output| out.push(output),
+        )
+    }
+
+    fn send_dirty_into(
+        &mut self,
+        self_caps: Option<ViewerCaps>,
+        dirty_data: Vec<DataEntry>,
+        fill_non_default: impl FnOnce(&mut Vec<DataEntry>),
+        dirty_attributes: Vec<AttributeSnapshot>,
+        mut emit: impl FnMut(TrackOutput),
+    ) -> (bool, bool) {
+        let id = self.key.id();
+        let to = self.seen_by.to_audience_with(self.delivery, self_caps);
+        let has_data = !dirty_data.is_empty();
+        let has_attrs = !dirty_attributes.is_empty();
+        if has_data {
+            self.pairing.refresh(fill_non_default);
+        }
+        if !to.is_empty() {
+            if has_data && has_attrs {
+                emit(TrackOutput::DirtyData {
+                    id,
+                    to: to.clone(),
+                    entries: dirty_data,
+                });
+                emit(TrackOutput::DirtyAttributes {
+                    id,
+                    to,
+                    attributes: dirty_attributes,
+                });
+            } else if has_data {
+                emit(TrackOutput::DirtyData {
+                    id,
+                    to,
+                    entries: dirty_data,
+                });
+            } else if has_attrs {
+                emit(TrackOutput::DirtyAttributes {
+                    id,
+                    to,
+                    attributes: dirty_attributes,
+                });
+            }
+        }
+        (has_data, has_attrs)
     }
 }
 
@@ -494,6 +602,10 @@ impl ScopeSegment {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrackerUndo<P = PlayerBody> {
     Map(TrackerMapUndo<TrackedRow<P>>),
+    Row {
+        id: u32,
+        was: Box<TrackedRow<P>>,
+    },
     SeenBy {
         id: u32,
         conn: ConnIncarnation,
@@ -520,6 +632,7 @@ pub enum TrackerUndo<P = PlayerBody> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrackOrder<P = PlayerBody> {
     map: TrackerMap<TrackedRow<P>>,
+    retired: Vec<u32>,
 }
 
 impl<P> Default for TrackOrder<P> {
@@ -532,12 +645,14 @@ impl<P> TrackOrder<P> {
     pub fn new() -> Self {
         Self {
             map: TrackerMap::new(),
+            retired: Vec::new(),
         }
     }
 
     pub fn with_expected(expected: usize, load_factor: f32) -> Self {
         Self {
             map: TrackerMap::with_expected(expected, load_factor),
+            retired: Vec::new(),
         }
     }
 
@@ -590,9 +705,41 @@ impl<P> TrackOrder<P> {
         self.map.iter_mut()
     }
 
+    pub(crate) fn drain_retired(&mut self) -> std::vec::Drain<'_, u32> {
+        self.retired.drain(..)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_row(&mut self, mut row: TrackedRow<P>, viewers: &Audience) {
+        let id = row.key.id();
+        row.seen_by.clear();
+        for &(conn, caps) in viewers.iter() {
+            row.seen_by.insert(conn, caps);
+        }
+        self.map.insert(id, row);
+    }
+
     pub fn apply_undo(&mut self, undo: TrackerUndo<P>) {
         match undo {
-            TrackerUndo::Map(map_undo) => self.map.apply_undo(map_undo),
+            TrackerUndo::Map(map_undo) => {
+                let retired_key = match &map_undo {
+                    TrackerMapUndo::RemovedNull { .. } => Some(0),
+                    TrackerMapUndo::Removed { key, .. }
+                    | TrackerMapUndo::RemovedWithShrink { key, .. } => Some(*key),
+                    _ => None,
+                };
+                if let Some(key) = retired_key
+                    && let Some(pos) = self.retired.iter().rposition(|&rid| rid == key)
+                {
+                    self.retired.remove(pos);
+                }
+                self.map.apply_undo(map_undo);
+            }
+            TrackerUndo::Row { id, was } => {
+                if let Some(slot) = self.map.get_mut(id) {
+                    *slot = *was;
+                }
+            }
             TrackerUndo::SeenBy { id, conn, was } => {
                 if let Some(row) = self.map.get_mut(id) {
                     match was {
@@ -641,6 +788,9 @@ impl<P> TrackOrder<P> {
 pub trait TrackerScopeSink<P = PlayerBody> {
     fn record_tracker_undo(&mut self, undo: TrackerUndo<P>);
     fn push_track_output(&mut self, output: TrackOutput);
+    fn tracker_row_captured(&self, _id: u32) -> bool {
+        false
+    }
 }
 
 enum OutputTarget<'s, P> {
@@ -648,6 +798,7 @@ enum OutputTarget<'s, P> {
     ScopedBuffers {
         scope: &'s mut ScopeSegment,
         undo: &'s mut Vec<TrackerUndo<P>>,
+        undo_start: usize,
     },
     ScopedSink(&'s mut dyn TrackerScopeSink<P>),
 }
@@ -681,9 +832,14 @@ impl<'s, P> TrackingView<'s, P> {
         scope: &'s mut ScopeSegment,
         undo: &'s mut Vec<TrackerUndo<P>>,
     ) -> Self {
+        let undo_start = undo.len();
         Self {
             order,
-            target: OutputTarget::ScopedBuffers { scope, undo },
+            target: OutputTarget::ScopedBuffers {
+                scope,
+                undo,
+                undo_start,
+            },
         }
     }
 
@@ -710,25 +866,37 @@ impl<'s, P> TrackingView<'s, P> {
         }
     }
 
+    pub(crate) fn insert_row(&mut self, mut row: TrackedRow<P>) -> bool {
+        let id = row.key.id();
+        row.seen_by.clear();
+        if self.is_scoped() {
+            let map_undo = self.order.map.insert_journaled(id, row);
+            let inserted = map_undo.replaced_value().is_none();
+            self.record_undo(TrackerUndo::Map(map_undo));
+            inserted
+        } else {
+            self.order.map.insert(id, row).is_none()
+        }
+    }
+
     pub fn admit(
         &mut self,
-        mut row: TrackedRow<P>,
+        row: TrackedRow<P>,
         initial_viewers: Audience,
         inputs: Arc<PairingInputs>,
     ) {
         let id = row.key.id();
-        row.seen_by.clear();
-        let mut emitted = Audience::new();
-        for &(conn, caps) in initial_viewers.iter() {
-            if row.seen_by.insert(conn, caps) {
-                emitted.push(conn, caps);
-            }
+        self.insert_row(row);
+        if initial_viewers.is_empty() {
+            return;
         }
-        if self.is_scoped() {
-            let map_undo = self.order.map.insert_journaled(id, row);
-            self.record_undo(TrackerUndo::Map(map_undo));
-        } else {
-            self.order.map.insert(id, row);
+        let mut emitted = Audience::new();
+        if let Some(inserted) = self.order.map.get_mut(id) {
+            for &(conn, caps) in initial_viewers.iter() {
+                if inserted.seen_by.insert(conn, caps) {
+                    emitted.push(conn, caps);
+                }
+            }
         }
         if !emitted.is_empty() {
             self.emit(TrackOutput::Pair {
@@ -750,10 +918,43 @@ impl<'s, P> TrackingView<'s, P> {
         } else {
             self.order.map.remove(id);
         }
+        self.order.retired.push(id);
         if !audience.is_empty() {
             self.emit(TrackOutput::Unpair { id, to: audience });
         }
         true
+    }
+
+    pub fn change_row<R>(&mut self, id: u32, f: impl FnOnce(&mut TrackedRow<P>) -> R) -> Option<R>
+    where
+        P: Clone,
+    {
+        let row = self.order.map.get_mut(id)?;
+        match &mut self.target {
+            OutputTarget::AtRest(_) => {}
+            OutputTarget::ScopedBuffers {
+                undo, undo_start, ..
+            } => {
+                let captured = undo[*undo_start..]
+                    .iter()
+                    .any(|entry| matches!(entry, TrackerUndo::Row { id: prev, .. } if *prev == id));
+                if !captured {
+                    undo.push(TrackerUndo::Row {
+                        id,
+                        was: Box::new(row.clone()),
+                    });
+                }
+            }
+            OutputTarget::ScopedSink(sink) => {
+                if !sink.tracker_row_captured(id) {
+                    sink.record_tracker_undo(TrackerUndo::Row {
+                        id,
+                        was: Box::new(row.clone()),
+                    });
+                }
+            }
+        }
+        Some(f(row))
     }
 
     pub fn add_viewer(
@@ -853,46 +1054,31 @@ impl<'s, P> TrackingView<'s, P> {
         let Some(row) = self.order.map.get_mut(id) else {
             return false;
         };
-        let to = row.seen_by.to_audience_with(row.delivery, self_caps);
-        let has_data = !dirty_data.is_empty();
-        let has_attrs = !dirty_attributes.is_empty();
-        let pairing_undo = if has_data {
-            let undo = scoped.then(|| row.pairing.clone());
-            row.pairing.refresh(fill_non_default);
-            undo
-        } else {
-            None
-        };
+        let pairing_undo = (scoped && !dirty_data.is_empty()).then(|| row.pairing.clone());
+        let target = &mut self.target;
         if let Some(was) = pairing_undo {
-            self.record_undo(TrackerUndo::Pairing { id, was });
+            match target {
+                OutputTarget::AtRest(_) => {}
+                OutputTarget::ScopedBuffers { undo, .. } => {
+                    undo.push(TrackerUndo::Pairing { id, was });
+                }
+                OutputTarget::ScopedSink(sink) => {
+                    sink.record_tracker_undo(TrackerUndo::Pairing { id, was });
+                }
+            }
         }
-        if to.is_empty() {
-            return true;
-        }
-        if has_data && has_attrs {
-            self.emit(TrackOutput::DirtyData {
-                id,
-                to: to.clone(),
-                entries: dirty_data,
-            });
-            self.emit(TrackOutput::DirtyAttributes {
-                id,
-                to,
-                attributes: dirty_attributes,
-            });
-        } else if has_data {
-            self.emit(TrackOutput::DirtyData {
-                id,
-                to,
-                entries: dirty_data,
-            });
-        } else if has_attrs {
-            self.emit(TrackOutput::DirtyAttributes {
-                id,
-                to,
-                attributes: dirty_attributes,
-            });
-        }
+        let emit = |output: TrackOutput| match target {
+            OutputTarget::AtRest(stream) => stream.push(output),
+            OutputTarget::ScopedBuffers { scope, .. } => scope.push(output),
+            OutputTarget::ScopedSink(sink) => sink.push_track_output(output),
+        };
+        row.send_dirty_into(
+            self_caps,
+            dirty_data,
+            fill_non_default,
+            dirty_attributes,
+            emit,
+        );
         true
     }
 
@@ -946,6 +1132,7 @@ mod tests {
             Delivery::Trackers,
             PairingSnapshot::new(entries),
             0,
+            crate::lan::entity::ServerEntity::fixture(1),
         );
         order.map_mut().insert(1, row);
         let arc_ptr = Arc::as_ptr(&order.get(1).unwrap().pairing.0);
@@ -965,5 +1152,80 @@ mod tests {
             assert_eq!(pairing.0.as_ptr(), buffer_ptr);
             assert_eq!(pairing.as_slice(), [byte_entry(0, value)]);
         }
+    }
+
+    #[test]
+    fn change_row_undo_restores_aux_and_aborted_retire_leaves_retired_empty() {
+        let mut order: TrackOrder<u64> = TrackOrder::new();
+        let mut stream = Vec::new();
+        let row = TrackedRow::new(
+            TrackKey::Entity(TrackTag { id: 7 }),
+            SentState::default(),
+            TrackClock::default(),
+            Delivery::Trackers,
+            PairingSnapshot::default(),
+            0,
+            crate::lan::entity::ServerEntity::fixture(7),
+        );
+        assert!(TrackingView::unscoped(&mut order, &mut stream).insert_row(row));
+        let before = order.clone();
+        let (mut scope, mut undo) = (ScopeSegment::new(), Vec::new());
+        {
+            let mut view = TrackingView::scoped(&mut order, &mut scope, &mut undo);
+            let old = view.change_row(7, |r| {
+                let prev = r.aux.leash_for_test();
+                r.aux.set_leash_for_test(Some(99));
+                r.last_sent.yaw = 12;
+                prev
+            });
+            assert_eq!(old, Some(None));
+            assert_eq!(view.order().get(7).unwrap().aux.leash_for_test(), Some(99));
+            assert!(view.retire(7));
+        }
+        assert!(!order.contains(7));
+        order.unwind(&mut undo, 0);
+        scope.truncate(0);
+        assert_eq!(order, before);
+        assert_eq!(order.get(7).unwrap().aux.leash_for_test(), None);
+        assert_eq!(order.get(7).unwrap().last_sent.yaw, 0);
+        assert_eq!(order.drain_retired().collect::<Vec<_>>(), Vec::<u32>::new());
+        struct CaptureOnceSink {
+            undo: Vec<TrackerUndo<u64>>,
+            captured: Vec<u32>,
+        }
+        impl TrackerScopeSink<u64> for CaptureOnceSink {
+            fn record_tracker_undo(&mut self, undo: TrackerUndo<u64>) {
+                if let TrackerUndo::Row { id, .. } = &undo {
+                    self.captured.push(*id);
+                }
+                self.undo.push(undo);
+            }
+            fn push_track_output(&mut self, _output: TrackOutput) {}
+            fn tracker_row_captured(&self, id: u32) -> bool {
+                self.captured.contains(&id)
+            }
+        }
+        let mut sink = CaptureOnceSink {
+            undo: Vec::new(),
+            captured: Vec::new(),
+        };
+        {
+            let mut view = TrackingView::with_sink(&mut order, &mut sink);
+            assert!(
+                view.change_row(7, |r| r.aux.set_leash_for_test(Some(11)))
+                    .is_some()
+            );
+            assert!(
+                view.change_row(7, |r| r.aux.set_leash_for_test(Some(22)))
+                    .is_some()
+            );
+        }
+        assert_eq!(sink.undo.len(), 1);
+        assert_eq!(order.get(7).unwrap().aux.leash_for_test(), Some(22));
+        order.unwind(&mut sink.undo, 0);
+        assert_eq!(order, before);
+        assert!(TrackingView::unscoped(&mut order, &mut stream).retire(7));
+        assert_eq!(order.drain_retired().collect::<Vec<_>>(), vec![7]);
+        assert_eq!(order.drain_retired().collect::<Vec<_>>(), Vec::<u32>::new());
     }
 }

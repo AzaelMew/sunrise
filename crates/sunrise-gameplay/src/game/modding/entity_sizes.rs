@@ -1017,7 +1017,7 @@ pub(in crate::game) mod tests {
                 fall_distance: 2.0,
                 ground: sunrise_world::ground_support::GroundState::from_ground_flag(true),
                 fire_ticks: 0,
-                sync_velocity: false,
+                sync_delta: sunrise_sim::store::entity_store::SyncBits::EMPTY,
                 stuck: Vec3::ZERO,
                 damage: sunrise_sim::falling_block::Damage::anvil(),
                 saved: None,

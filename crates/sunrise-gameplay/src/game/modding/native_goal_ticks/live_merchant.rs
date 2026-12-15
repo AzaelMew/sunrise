@@ -8,7 +8,7 @@ impl GoalCx<'_, '_> {
     fn lent_merchant(&self, merchant: MerchantRef) -> Option<(&Mob, &EntityBase)> {
         let read = self.entity_row(merchant.entity())?;
         let (mob, base) = (read.mob, read.base);
-        (self.w.goal_host?.merchant_is_live(mob)
+        (self.w.goal_host?.merchant_is_live(base)
             && matches!(mob.species(), Species::Villager | Species::WanderingTrader))
         .then_some((mob, base))
     }

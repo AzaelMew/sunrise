@@ -290,8 +290,8 @@ fn sunlight_ignition_follows_entity_type_tags() {
 
                 if id == "ruby:untagged" {
                     let health = m.synced.health();
-                    m.mob.ignite_for_ticks(&mut m.synced, 20);
-                    assert!(m.fire_ticks > 0);
+                    m.mob.ignite_for_ticks(&mut m.base, &mut m.synced, 20);
+                    assert!(m.base.fire_ticks > 0);
                     m.tick(&day, level, &mut events);
                     assert!(m.is_on_fire());
                     assert!(

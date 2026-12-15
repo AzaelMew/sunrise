@@ -1157,7 +1157,7 @@ pub fn illusioner_mirror_origins(
     camera: glam::DVec3,
 ) -> [glam::Mat4; super::illusioner::COPIES] {
     let origin = origin_transform(m, base, alpha, camera);
-    super::illusioner::mirror_offsets(m, alpha).map(|off| {
+    super::illusioner::mirror_offsets(m, base, alpha).map(|off| {
         origin
             * glam::Mat4::from_translation(glam::Vec3::new(
                 off[0] as f32,
@@ -1176,7 +1176,7 @@ fn drawn_state(
     data: &dyn RenderDataSource,
 ) -> anim::State<'static> {
     let riding = data.riding(base.id.get());
-    anim::state(m, synced, riding.vehicle, riding.ridden, alpha)
+    anim::state(m, base, synced, riding.vehicle, riding.ridden, alpha)
 }
 
 /// The mob's root transform (LivingEntityRenderer.submit + setupRotations).
@@ -1206,7 +1206,7 @@ fn enderman_render_offset(m: &Mob, base: &EntityBase, alpha: f32) -> glam::DVec3
     if m.species() != Species::Enderman || !m.extra.flag {
         return glam::DVec3::ZERO;
     }
-    let frame = (m.age as f32 + alpha).to_bits();
+    let frame = (base.tick_count as f32 + alpha).to_bits();
     let mut random = LegacyRandom::new((i64::from(base.id.get()) << 32) ^ i64::from(frame));
     // `0.02 * state.scale`.
     let d = 0.02 * f64::from(m.model_scale());
@@ -1228,7 +1228,7 @@ pub fn base_transform_at(
     let mut body = anim::body_rot(m, riding.vehicle, alpha);
     if shaking(m, synced) {
         // LivingEntityRenderer.setupRotations: a rapid wobble.
-        let ticks = (m.age as f32 + alpha).floor();
+        let ticks = (base.tick_count as f32 + alpha).floor();
         body += (f64::from(ticks * 3.25).cos() * std::f64::consts::PI * 0.4) as f32;
     }
     // A sleeping villager, or another player lying in their bed.
@@ -1264,7 +1264,7 @@ pub fn base_transform_at(
         }
         None => (
             glam::Mat4::IDENTITY,
-            super::aquatic::rotations(m, alpha, body)
+            super::aquatic::rotations(m, base, alpha, body)
                 .unwrap_or_else(|| glam::Mat4::from_rotation_y((180.0 - body).to_radians())),
         ),
     };
@@ -1276,7 +1276,7 @@ pub fn base_transform_at(
     let mut root = origin
         * sleep_offset
         * glam::Mat4::from_scale(glam::Vec3::splat(entity_scale))
-        * pufferfish_bob(m, alpha)
+        * pufferfish_bob(m, base, alpha)
         * rotation;
     if m.death_time > 0 && !super::creaking::tearing_down(m) {
         let f = ((m.death_time as f32 + alpha - 1.0) / 20.0 * 1.6)
@@ -1285,9 +1285,9 @@ pub fn base_transform_at(
         root *= glam::Mat4::from_rotation_z(f * flip_degrees(m).to_radians());
     } else if synced.auto_spin_attack() {
         // Riptide: lying along the look direction, spinning 75 degrees a tick.
-        let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
+        let pitch = m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * alpha;
         root *= glam::Mat4::from_rotation_x((-90.0 - pitch).to_radians())
-            * glam::Mat4::from_rotation_y(((m.age as f32 + alpha) * -75.0).to_radians());
+            * glam::Mat4::from_rotation_y(((base.tick_count as f32 + alpha) * -75.0).to_radians());
     } else if anim::upside_down(synced) && m.pose() != mod_api::Pose::Sleeping {
         // The box height already includes entity scale. Undo the pose's scale
         // for the whole offset, including the 0.1-block clearance.
@@ -1298,7 +1298,7 @@ pub fn base_transform_at(
     // IronGolemRenderer.setupRotations, after LivingEntityRenderer's: the body
     // tilts side to side while it walks.
     if m.species() == Species::IronGolem {
-        let s = anim::state(m, synced, riding.vehicle, riding.ridden, alpha);
+        let s = anim::state(m, base, synced, riding.vehicle, riding.ridden, alpha);
         if s.speed >= 0.01 {
             let wp = s.pos + 6.0;
             let triangle_wave = ((wp % 13.0 - 6.5).abs() - 3.25) / 3.25;
@@ -1309,7 +1309,7 @@ pub fn base_transform_at(
     if synced.fall_flying() {
         let ticks = m.extra.fall_fly_ticks as f32 + alpha;
         let scale = (ticks * ticks / 100.0).min(1.0);
-        let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
+        let pitch = m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * alpha;
         if !synced.auto_spin_attack() {
             root *= glam::Mat4::from_rotation_x((scale * (-90.0 - pitch)).to_radians());
         }
@@ -1336,7 +1336,7 @@ pub fn base_transform_at(
         // the middle of the box while swimming.
         let amount = m.extra.swim.amount(alpha);
         if amount > 0.0 {
-            let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
+            let pitch = m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * alpha;
             let middle = glam::Vec3::new(0.0, m.height() / 2.0, 0.0);
             root *= glam::Mat4::from_translation(middle)
                 * glam::Mat4::from_rotation_x((amount * (-10.0 - pitch)).to_radians())
@@ -1346,7 +1346,7 @@ pub fn base_transform_at(
         // AvatarRenderer.setupRotations: tip forward with the swim amount,
         // following the pitch in water, then lie along the swimming box.
         let amount = m.extra.swim.amount(alpha);
-        let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
+        let pitch = m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * alpha;
         let target = if m.extra.swim.in_water {
             -90.0 - pitch
         } else {
@@ -1357,20 +1357,20 @@ pub fn base_transform_at(
             root *= glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.0, 0.3));
         }
     }
-    root *= species_rotations(m, alpha);
+    root *= species_rotations(m, base, alpha);
     root *= glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0));
     root *= species_scale(m, alpha);
     root * glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.501, 0.0))
 }
 /// `PufferfishRenderer.setupRotations`: `translate(0, cos(ageInTicks * 0.05) * 0.08, 0)`
 /// before the usual rotations, so a pufferfish bobs up and down.
-fn pufferfish_bob(m: &Mob, alpha: f32) -> glam::Mat4 {
+fn pufferfish_bob(m: &Mob, base: &EntityBase, alpha: f32) -> glam::Mat4 {
     if m.species() != Species::Pufferfish {
         return glam::Mat4::IDENTITY;
     }
     glam::Mat4::from_translation(glam::Vec3::new(
         0.0,
-        pufferfish_bob_y(m.age as f32 + alpha),
+        pufferfish_bob_y(base.tick_count as f32 + alpha),
         0.0,
     ))
 }
@@ -1400,19 +1400,19 @@ fn flip_degrees(m: &Mob) -> f32 {
         _ => 90.0,
     }
 }
-fn species_rotations(m: &Mob, alpha: f32) -> glam::Mat4 {
+fn species_rotations(m: &Mob, base: &EntityBase, alpha: f32) -> glam::Mat4 {
     match m.species() {
         Species::Cat => super::tame::cat_rotations(m, alpha),
-        Species::Panda => super::panda::rotations(m, alpha),
+        Species::Panda => super::panda::rotations(m, base, alpha),
         Species::Shulker => super::shulker::rotations(m),
         // FoxRenderer.setupRotations: the body follows a pounce's pitch.
         Species::Fox if super::fox::flag(m, super::fox::POUNCING | super::fox::FACEPLANTED) => {
-            let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
+            let pitch = m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * alpha;
             glam::Mat4::from_rotation_x((-pitch).to_radians())
         }
         // PhantomRenderer.setupRotations: the body follows its pitch.
         Species::Phantom => {
-            let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
+            let pitch = m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * alpha;
             glam::Mat4::from_rotation_x(pitch.to_radians())
         }
         _ => glam::Mat4::IDENTITY,
@@ -2182,6 +2182,7 @@ pub fn stuck_in_body(
 #[allow(clippy::too_many_arguments)]
 pub fn shoulder_parrot(
     avatar: &Mob,
+    avatar_base: &EntityBase,
     synced: MobSyncedRef<'_>,
     riding: Riding,
     parrot: &ClientMobVisuals,
@@ -2199,7 +2200,14 @@ pub fn shoulder_parrot(
     let model = parrot.layer("parrot#main").unwrap_or(&parrot.model);
     let s = anim::State {
         baby: false,
-        ..anim::state(avatar, synced, riding.vehicle, riding.ridden, alpha)
+        ..anim::state(
+            avatar,
+            avatar_base,
+            synced,
+            riding.vehicle,
+            riding.ridden,
+            alpha,
+        )
     };
     let mut poses = Poses::new(model);
     // ParrotRenderState.flapAngle stays 0.
@@ -2309,6 +2317,7 @@ fn cem_key(model_key: &str) -> &str {
 /// choose a variant for each.
 pub fn drawn_textures(
     m: &Mob,
+    base: &EntityBase,
     synced: MobSyncedRef<'_>,
     data: &dyn RenderDataSource,
 ) -> Vec<String> {
@@ -2332,10 +2341,10 @@ pub fn drawn_textures(
     let cem_key = cem_key(&model_key);
     let mut names = Vec::new();
     push(&mut names, cem.layer(cem_key), texture.into_owned());
-    let mut all_layers = layers(m, synced, m.age as f32);
+    let mut all_layers = layers(m, synced, 0.0);
     all_layers.extend(equipment);
     if m.species() == Species::Warden {
-        for (model, texture, _) in super::warden::emissive_layers(m, 0.0) {
+        for (model, texture, _) in super::warden::emissive_layers(m, base, 0.0) {
             all_layers.push(Layer {
                 equipment_overlay: None,
                 equipment_hidden: false,
@@ -2925,7 +2934,7 @@ fn render_selected(
     all_layers.extend(equipment);
     // WardenRenderer: the translucent emissive layers fade with the animations.
     if m.species() == Species::Warden {
-        for (model, texture, a) in super::warden::emissive_layers(m, alpha) {
+        for (model, texture, a) in super::warden::emissive_layers(m, base, alpha) {
             if a > 0.0 {
                 all_layers.push(Layer {
                     equipment_overlay: None,
@@ -3320,7 +3329,7 @@ pub fn render_single(
     };
     let root = base_transform(m, base, synced, riding, alpha, camera);
     let overlay = body_overlay(m, alpha);
-    let s = anim::state(m, synced, riding.vehicle, riding.ridden, alpha);
+    let s = anim::state(m, base, synced, riding.vehicle, riding.ridden, alpha);
     let model = &visuals.model;
     let mut poses = Poses::new(model);
     anim::setup(
@@ -3615,7 +3624,7 @@ fn fox_item_transform_at(
     let s = drawn_state(m, base, synced, alpha, data).drawn_from(m, base, synced, &data);
     let body = posed_body(m, base, synced, alpha, data, poses)?;
     let head = *poses.get("head");
-    let fox = super::fox::pose(m, alpha);
+    let fox = super::fox::pose(m, base, alpha);
     let baby = m.is_baby();
     let mut t = base_transform_at(m, base, synced, data.riding(base.id.get()), alpha, origin)
         * Mat4::from_translation(Vec3::new(head[0], head[1], head[2]) / 16.0);
@@ -3700,7 +3709,7 @@ pub fn held_item_transforms_at(
     let anchor = held_item_anchor(m);
     // PandaHoldsItemLayer: the main hand's item in its mouth.
     if anchor == HeldItemAnchor::Panda {
-        let Some(offset) = super::panda::item_offset(m, alpha).filter(|_| !left) else {
+        let Some(offset) = super::panda::item_offset(m, base, alpha).filter(|_| !left) else {
             return 0;
         };
         let mut written = 0;
@@ -3910,7 +3919,7 @@ fn render_test_base_at(m: &Mob, id: u32, at: sunrise_core::geometry::Vec3) -> En
     let id = mod_api::EntityId::new(id).expect("a test mob's id is not zero");
     let max_air = sunrise_sim::store::base::DEFAULT_MAX_AIR;
     let mut base = EntityBase::new(id, m.kind.type_key, [0; 4], at, max_air);
-    base.yaw = m.yaw;
+    base.yaw = m.previous_yaw;
     base
 }
 
@@ -3956,8 +3965,7 @@ mod tests {
                 texture: String::new(),
             },
         );
-        let mut mob = Mob::new(std::sync::Arc::new(kind), 0.0);
-        mob.age = 37;
+        let mob = Mob::new(std::sync::Arc::new(kind), 0.0);
         let data = ClientMobData {
             frame_models: BakedFrameModels::bake(models.types.values()),
             ..Default::default()
@@ -4263,7 +4271,7 @@ mod tests {
                         (m.extra.variant, m.extra.villager_level) = (t as u8, 5);
                         m.extra.profession =
                             super::super::villager::ProfessionState::from_index(p as u8);
-                        let layers = layers(&m, render_test_synced(&m).read(), m.age as f32);
+                        let layers = layers(&m, render_test_synced(&m).read(), 0.0);
                         let group = if baby { "/baby/" } else { "/type/" };
                         assert!(
                             layers.iter().any(|l| l.texture.contains(group)),
@@ -4886,8 +4894,8 @@ mod scroll_tests {
                 );
                 let mut m = Mob::new(kinds[i as usize % 8].clone(), 180.0);
                 m.previous = at;
-                m.age = i;
-                let base = render_test_base_at(&m, i + 1, at);
+                let mut base = render_test_base_at(&m, i + 1, at);
+                base.tick_count = i;
                 let work = render_test_synced(&m);
                 (m, base, work)
             })
@@ -4960,7 +4968,7 @@ mod scroll_tests {
                     m,
                     base,
                     work.read(),
-                    &anim::state(m, work.read(), None, false, 0.5),
+                    &anim::state(m, base, work.read(), None, false, 0.5),
                     &mut poses,
                     &client_data.animations,
                 );
@@ -4975,7 +4983,7 @@ mod scroll_tests {
                     m,
                     base,
                     work.read(),
-                    &anim::state(m, work.read(), None, false, 0.5),
+                    &anim::state(m, base, work.read(), None, false, 0.5),
                     &mut poses,
                     &client_data.animations,
                 );
@@ -5154,9 +5162,9 @@ mod emissive_tests {
             "assets/minecraft/textures/entity/silverfish_blink.png",
         ]);
         let uvs = |age: u32| {
-            let (mut m, models) = silverfish();
-            m.age = age;
-            let m_base = render_test_base(&m);
+            let (m, models) = silverfish();
+            let mut m_base = render_test_base(&m);
+            m_base.tick_count = age;
             let source = ClientMobRender {
                 models: &models,
                 data: &data,
@@ -5205,9 +5213,10 @@ mod emissive_tests {
             "assets/minecraft/textures/entity/silverfish_blink.png",
         ];
         let at = |data: &ClientMobData, age: u32| {
-            let (mut m, models) = silverfish();
-            m.age = age;
-            drawn(&m, &models, data, &atlas)
+            let (m, models) = silverfish();
+            let mut base = render_test_base(&m);
+            base.tick_count = age;
+            drawn_with_base(&m, &base, &models, data, &atlas)
         };
         // Age 89 is shut (see above), 0 open.
         let plain = data(&base);
@@ -5231,12 +5240,22 @@ mod emissive_tests {
         data: &ClientMobData,
         atlas: Atlas,
     ) -> Vec<([f32; 2], u32)> {
+        let base = render_test_base(m);
+        drawn_with_base(m, &base, models, data, atlas)
+    }
+
+    fn drawn_with_base(
+        m: &Mob,
+        base: &EntityBase,
+        models: &ClientMobModels,
+        data: &ClientMobData,
+        atlas: Atlas,
+    ) -> Vec<([f32; 2], u32)> {
         let source = ClientMobRender { models, data };
         let mut out = Vec::new();
-        let base = render_test_base(m);
         render_with(
             m,
-            &base,
+            base,
             render_test_synced(m).read(),
             0.0,
             glam::DVec3::ZERO,
@@ -5328,7 +5347,7 @@ mod emissive_tests {
             {
                 let textures = data.random_textures.read().unwrap();
                 let work = render_test_synced(&m);
-                let names = drawn_textures(&m, work.read(), &source);
+                let names = drawn_textures(&m, &render_test_base(&m), work.read(), &source);
                 crate::mobs::random_textures::choose(
                     &mut m,
                     work.read(),
@@ -5492,7 +5511,7 @@ mod random_texture_tests {
                 weather: sunrise_optifine::random::Weather::Clear,
             };
             let work = render_test_synced(&m);
-            let names = drawn_textures(&m, work.read(), &source);
+            let names = drawn_textures(&m, &render_test_base(&m), work.read(), &source);
             crate::mobs::random_textures::choose(
                 &mut m,
                 work.read(),
@@ -6095,8 +6114,7 @@ mod compile_part_tests {
                 texture: String::new(),
             },
         );
-        let mut mob = Mob::new(std::sync::Arc::new(kind), 0.0);
-        mob.age = 37;
+        let mob = Mob::new(std::sync::Arc::new(kind), 0.0);
         (mob, models)
     }
 
@@ -6111,7 +6129,7 @@ mod compile_part_tests {
         let (m, _) = mob(Species::Zombie, model.clone(), &[]);
         let mob_base = render_test_base(&m);
         let work = render_test_synced(&m);
-        let state = anim::state(&m, work.read(), None, false, 0.5);
+        let state = anim::state(&m, &mob_base, work.read(), None, false, 0.5);
         let mut poses = Poses::new(&model);
         setup_installed(
             &m,

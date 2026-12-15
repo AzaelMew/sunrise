@@ -178,11 +178,7 @@ fn the_live_settings_are_what_the_interaction_saves() {
         None,
         Some(parse_snbt("{width:9f,height:9f,response:0b,interaction:{player:[I;9,9,9,9],timestamp:1L},keep:1b}").unwrap().0),
     ] {
-        if let Some(nbt) = raw.as_ref() {
-            lp.common.lv.persist.raw.insert(id, nbt.clone());
-        } else {
-            lp.common.lv.persist.raw.remove(&id);
-        }
+        game.replace_persist_raw(lp, id, raw.clone());
         let tag = game.command_target_nbt(lp, sunrise_gameplay_common::game::commands_common::Target::Other(id)).unwrap();
         assert_eq!(tag.get("width"), Some(&Tag::Float(2.5f32.to_bits())));
         assert_eq!(tag.get("height"), Some(&Tag::Float(1.0f32.to_bits())));

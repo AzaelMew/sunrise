@@ -38,7 +38,7 @@ impl ServerGame<'_> {
             };
             if m.species() != Species::Panda
                 || !synced.alive()
-                || !self.common.creatures.ticked.contains(&base.id.get())
+                || !lp.lv.was_ticked(&lv.bodies, key)
             {
                 continue;
             }
@@ -160,9 +160,7 @@ impl ServerGame<'_> {
             });
         }
         if loved {
-            self.server
-                .love_cause
-                .insert(id, self.server.players.actor_conn());
+            self.set_living_love(lp, key, Some(self.server.players.actor_conn()));
             let kind = lp
                 .common
                 .lv
@@ -202,8 +200,12 @@ impl ServerGame<'_> {
                     let synced = sunrise_sim::mobs::mob_synced_ref(&lv.store, key)?;
                     (m.species() == Species::Panda
                         && !m.is_baby()
-                        && m.ground.on_ground
-                        && !m.fluids.in_water
+                        && base
+                            .flags
+                            .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND)
+                        && !base
+                            .flags
+                            .contains(sunrise_sim::store::base::BaseFlags::IN_WATER)
                         && panda::can_perform_action(m, panda::scared(m))
                         && area.intersects(m.bounds(base)))
                     .then(|| (key, f64::from(m.jump_power(base, synced, &w))))
@@ -212,8 +214,9 @@ impl ServerGame<'_> {
         };
         for (key, power) in jumps {
             // LivingEntity.jumpFromGround.
-            if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
-                m.needs_sync = true;
+            if lp.common.lv.bodies.mobs.contains(key) {
+                self.edit_server(lp)
+                    .request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
             }
             if power > 1.0e-5 {
                 self.edit_mob_velocity(lp, key, |v| Vec3::new(v.x, power.max(v.y), v.z));

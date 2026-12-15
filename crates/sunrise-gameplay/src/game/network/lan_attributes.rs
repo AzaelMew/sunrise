@@ -363,7 +363,7 @@ impl ServerGame<'_> {
     ) {
         let lv = &mut lp.common.lv;
         for (key, m) in lv.bodies.mobs.iter_mut() {
-            if m.removed || lv.store.base(key).is_none_or(|base| base.is_removed()) {
+            if lv.store.base(key).is_none_or(|base| base.is_removed()) {
                 continue;
             }
             let Some(synced) = sunrise_sim::mobs::mob_synced_ref(&lv.store, key) else {
@@ -467,6 +467,31 @@ impl ServerGame<'_> {
     }
 }
 
+/// Nondestructive snapshot of a live attribute map's dirty syncable instances.
+pub(in crate::game) fn snapshot_dirty_attributes(
+    live: &sunrise_sim::living_attributes::Live,
+) -> Vec<AttributeSnapshot> {
+    if live.sync().is_empty() {
+        return Vec::new();
+    }
+    live.sync()
+        .values()
+        .flatten()
+        .filter_map(|handle| {
+            let key = live.attribute(handle).ok()?;
+            Some(sunrise_sim::lan::attributes::snapshot(
+                key.attribute(),
+                live.instance(handle).ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// Clears a live attribute map's dirty sync latch once its tracker row has drained it.
+pub(in crate::game) fn clear_dirty_attributes(live: &mut sunrise_sim::living_attributes::Live) {
+    live.sync_mut().clear();
+}
+
 /// The modifier placed (or moved) before the instance's first `minecraft:effect.<name>` modifier.
 fn add_before_effects(
     out: &mut Vec<AttributeSnapshot>,
@@ -486,7 +511,7 @@ fn add_before_effects(
 
 #[cfg(test)]
 mod tests {
-    use super::slot_in_group;
+    use super::{clear_dirty_attributes, slot_in_group, snapshot_dirty_attributes};
 
     #[test]
     fn slot_groups_cover_their_slots() {
@@ -496,5 +521,36 @@ mod tests {
         assert!(slot_in_group("hand", "offhand"));
         assert!(slot_in_group("any", "feet"));
         assert!(!slot_in_group("mainhand", "offhand"));
+    }
+
+    #[test]
+    fn dirty_attribute_snapshot_keeps_latch_until_cleared() {
+        use std::sync::Arc;
+        use sunrise_world::attributes::{Modifier, Operation, entity::Catalog};
+        let bits = |n: f64| format!("{:016x}", n.to_bits());
+        let catalog = Arc::new(
+            Catalog::from_json(&serde_json::json!({
+                "data_version": sunrise_world::DATA_VERSION,
+                "attributes": [{"id": "minecraft:max_health", "default": bits(20.0), "syncable": true}],
+                "entities": {"minecraft:zombie": {"minecraft:max_health": bits(20.0)}}
+            }))
+            .unwrap(),
+        );
+        let mut live = sunrise_sim::living_attributes::new_live(&catalog, "minecraft:zombie")
+            .expect("zombie attribute map");
+        let key = live.key("minecraft:max_health").unwrap();
+        let handle = live.get_instance(Some(key)).unwrap().unwrap();
+        live.edit(&handle, |instance, observer| {
+            instance.add_transient(
+                Modifier::new("test:health", 4.0, Operation::AddValue).unwrap(),
+                observer,
+            )
+        })
+        .unwrap();
+        let first = snapshot_dirty_attributes(&live);
+        assert_eq!(first.len(), 1);
+        assert_eq!(snapshot_dirty_attributes(&live), first);
+        clear_dirty_attributes(&mut live);
+        assert!(snapshot_dirty_attributes(&live).is_empty());
     }
 }

@@ -46,7 +46,8 @@ use sunrise_game_data::gamerules::{self, Value};
 use sunrise_gameplay_common::game::api_values::block_edit::block_predicate_matches_state;
 use sunrise_protocol::packets::play::{self, Clientbound as C};
 use sunrise_sim::store::{
-    base::BaseFlags, key::EntityKey, occupant::ServerOccupant, owner::ServerTarget,
+    base::BaseFlags, entity_store::SyncBits, key::EntityKey, occupant::ServerOccupant,
+    owner::ServerTarget,
 };
 use sunrise_world::registry::BlockStateId;
 
@@ -320,9 +321,8 @@ impl crate::game::ServerGame<'_> {
             return Some(self.target_level(lp, t));
         };
         let levels = &self.server.levels.0;
-        let instance = match levels
-            .directory()
-            .resolve(mod_api::EntityId::from_wire(id)?)?
+        let instance = match (crate::game::server_side::ServerAtRef { g: self, lp })
+            .target(mod_api::EntityId::from_wire(id)?)?
         {
             ServerTarget::Entity(entry) => entry.level,
             ServerTarget::Part(alias) => alias.level,
@@ -649,26 +649,23 @@ impl crate::game::ServerGame<'_> {
                     m.ai.nav.stop();
                     base.velocity = teleport_velocity(base.velocity, relative, fall_flying);
                     if !fall_flying {
-                        m.ground.on_ground = true;
                         base.flags.set(BaseFlags::ON_GROUND, true);
                     }
                     sunrise_sim::mobs::living::teleports::snap_to(m, &mut base, v);
-                    m.needs_sync = true;
                     if let Some([yaw, pitch]) = rotation {
                         if yaw.is_finite() {
-                            m.yaw = yaw;
+                            base.yaw = yaw;
                             m.body_yaw = yaw;
                             m.head_yaw = yaw;
                         }
                         if !pitch.is_nan() {
-                            m.head_pitch = entity_pitch(pitch);
+                            base.pitch = entity_pitch(pitch);
                         }
-                        m.previous_yaw = m.yaw;
-                        m.previous_head_pitch = m.head_pitch;
-                        base.yaw = m.yaw;
-                        base.pitch = m.head_pitch;
+                        m.previous_yaw = base.yaw;
+                        m.previous_head_pitch = base.pitch;
                     }
                     self.commit_base(lp, key, &base);
+                    self.edit_server(lp).request_sync(key, SyncBits::NEEDS);
                 }
             }
             Target::Item(id) => {

@@ -89,13 +89,13 @@ Cat.getSoundSet	port	crates/sunrise-sim/src/mobs/variants.rs::CatSoundVariant::s
 Cat.defineSynchedData	port	crates/sunrise-sim/src/store/classes_generated.rs::class_spec	the class's synched slots are generated from the vanilla class (store/classes_generated.rs, CatC)
 Cat.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	variant, sound_variant and CollarColor
 Cat.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt
-Cat.getAmbientSound	inline	crates/sunrise-sim/src/mobs/ai.rs::play_ambient	gap: minor: purr when in love and the stray sound are used; a tame cat never plays the purreow variant
+Cat.getAmbientSound	inline	crates/sunrise-sim/src/mobs/ai/social.rs::play_ambient	gap: minor: purr when in love and the stray sound are used; a tame cat never plays the purreow variant
 Cat.createAttributes	skip:data		attributes come from entity-types.json
 Cat.handleLieDown	inline	crates/sunrise-sim/src/mobs/tame.rs::cat_ai_step	gap: minor: purring and the amounts are ported; lying on top of a sleeping player (a 0.15 shift of the pose) is not tracked
 Cat.updateLieDownAmount	port	crates/sunrise-sim/src/mobs/tame.rs::cat_amounts
 Cat.updateRelaxStateOneAmount	port	crates/sunrise-sim/src/mobs/tame.rs::cat_amounts
 Cat.canMate	inline	crates/sunrise-sim/src/mobs/goals.rs::Breed::can_use	both tamed; the seeker's sitting pose does not matter, and only a wolf's partner is refused while it sits
-Cat.removeWhenFarAway	port	crates/sunrise-sim/src/mobs/ai.rs::feline_removed_when_far	`!isTame() && tickCount > 2400`, read by check_despawn's removable flag
+Cat.removeWhenFarAway	port	crates/sunrise-sim/src/mobs/ai/social.rs::feline_removed_when_far	`!isTame() && tickCount > 2400`, read by check_despawn's removable flag
 Cat.reassessTameGoals	inline	crates/sunrise-sim/src/mobs/tame.rs::register_cat	the player avoidance goal is conditioned on being untamed instead of added and removed
 Cat.tryToTame	inline	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::Game::interact_mob	one chance in three, then tame, sitting, event 7 or 6 and the advancement trigger
 Cat.CatAvoidEntityGoal.canContinueToUse	port	crates/sunrise-sim/src/mobs/tame.rs::CatAvoid::can_continue	the untamed check is repeated on continue
@@ -105,7 +105,7 @@ Cat.CatTemptGoal.canScare	port	crates/sunrise-sim/src/mobs/tame.rs::CatTempt::ca
 CatVariants.bootstrap	skip:data		variant registry bootstrap; Sunrise reads cat variants from data
 Ocelot.registerGoals	port	crates/sunrise-sim/src/mobs/tame.rs::register_ocelot
 Ocelot.customServerAiStep	port	crates/sunrise-sim/src/mobs/tame.rs::cat_anim	crouch and sprint pose from the move speed, shared with cats; nothing sets those speeds for an ocelot yet
-Ocelot.removeWhenFarAway	port	crates/sunrise-sim/src/mobs/ai.rs::feline_removed_when_far	`!isTrusting() && tickCount > 2400`, the same rule as the cat's
+Ocelot.removeWhenFarAway	port	crates/sunrise-sim/src/mobs/ai/social.rs::feline_removed_when_far	`!isTrusting() && tickCount > 2400`, the same rule as the cat's
 Ocelot.createAttributes	skip:data		attributes come from entity-types.json
 Ocelot.mobInteract	inline	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::Game::interact_mob
 Ocelot.handleEntityEvent	port	crates/sunrise-level/src/particle_options.rs::entity_event_burst	events 41 and 40: hearts and smoke; nothing sends them without the trust roll

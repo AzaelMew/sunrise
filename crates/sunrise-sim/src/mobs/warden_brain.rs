@@ -21,7 +21,7 @@ use super::{
     warden::{self, Pose},
 };
 use crate::health::DamageLevel;
-use crate::store::base::EntityBase;
+use crate::store::base::{EntityBase, RemovalReason};
 use sunrise_core::{
     geometry::Vec3,
     random::{LegacyRandom, RandomSource},
@@ -798,7 +798,7 @@ impl B {
                 e.try_start(m, cx.base, cx.synced.read(), cx.w, random, cx.now)
             }
             B::Swim(t) => {
-                if !swim_condition(m) {
+                if !swim_condition(m, cx.base) {
                     return false;
                 }
                 cx.begin(t)
@@ -881,7 +881,7 @@ impl B {
                 if !cx.begin(t) {
                     return false;
                 }
-                warden::set_pose(m, Pose::Emerging);
+                warden::set_pose(m, cx.base, Pose::Emerging);
                 sound(
                     cx.base,
                     cx.synced.read(),
@@ -925,7 +925,7 @@ impl B {
                     return false;
                 }
                 if m.ground.on_ground {
-                    warden::set_pose(m, Pose::Digging);
+                    warden::set_pose(m, cx.base, Pose::Digging);
                     sound(
                         cx.base,
                         cx.synced.read(),
@@ -944,7 +944,7 @@ impl B {
                         cx.events,
                     );
                     // `stop` without `doStop`: discarded, still running.
-                    m.removed = true;
+                    cx.synced.mark_removed(RemovalReason::Discarded);
                 }
                 true
             }
@@ -981,7 +981,7 @@ impl B {
                 let mm = mem(m);
                 mm.sniff_cooldown.set_ttl((), i64::from(cooldown));
                 mm.walk_target.clear();
-                warden::set_pose(m, Pose::Sniffing);
+                warden::set_pose(m, cx.base, Pose::Sniffing);
                 true
             }),
             B::RunOne(g) => {
@@ -1085,7 +1085,7 @@ impl B {
                 mm.walk_target.clear();
                 // BehaviorUtils.lookAtEntity
                 mm.look_target.set(Tracker::Entity(target, true));
-                warden::set_pose(m, Pose::Roaring);
+                warden::set_pose(m, cx.base, Pose::Roaring);
                 warden::increase_anger(
                     m,
                     cx.base,
@@ -1190,7 +1190,7 @@ impl B {
                     .set_ttl(true, i64::from(SONIC_DURATION));
                 mm.sonic_boom_sound_delay.set_ttl((), SONIC_SOUND_DELAY);
                 // Entity event 62: the sonic boom keyframes start.
-                m.anim.states[warden::SONIC_BOOM].start(m.age as f32);
+                m.anim.states[warden::SONIC_BOOM].start(cx.base.tick_count as f32);
                 cx.events.push(MobEvent::EntityEvent {
                     mob: cx.base.id.get(),
                     event: 62,
@@ -1240,7 +1240,7 @@ impl B {
         match self {
             B::Mod(e) => e.tick_or_stop(m, cx.base, cx.synced.read(), cx.w, cx.now),
             B::Swim(t) => {
-                if now > t.end || !swim_condition(m) {
+                if now > t.end || !swim_condition(m, cx.base) {
                     self.do_stop(m, cx);
                 } else if m.random.next_float() < 0.8 {
                     m.ai.jumping = true;
@@ -1313,7 +1313,7 @@ impl B {
             // canStillUse is false: it stops in the tick it starts.
             B::ForceUnmount(_) => self.do_stop(m, cx),
             B::Digging(t) => {
-                if now > t.end || m.removed {
+                if now > t.end || cx.base.is_removed() || cx.synced.pending_removal().is_some() {
                     self.do_stop(m, cx);
                 }
             }
@@ -1392,12 +1392,12 @@ impl B {
             B::Emerging(t) => {
                 t.running = false;
                 if warden::pose(m) == Pose::Emerging {
-                    warden::set_pose(m, Pose::Standing);
+                    warden::set_pose(m, cx.base, Pose::Standing);
                 }
             }
             B::Digging(t) => {
                 t.running = false;
-                m.removed = true;
+                cx.synced.mark_removed(RemovalReason::Discarded);
             }
             B::RunOne(g) => {
                 g.running = false;
@@ -1410,7 +1410,7 @@ impl B {
             B::Sniffing(t) => {
                 t.running = false;
                 if warden::pose(m) == Pose::Sniffing {
-                    warden::set_pose(m, Pose::Standing);
+                    warden::set_pose(m, cx.base, Pose::Standing);
                 }
                 mem(m).is_sniffing.clear();
                 let w = cx.w;
@@ -1438,7 +1438,7 @@ impl B {
             B::Roar(t) => {
                 t.running = false;
                 if warden::pose(m) == Pose::Roaring {
-                    warden::set_pose(m, Pose::Standing);
+                    warden::set_pose(m, cx.base, Pose::Standing);
                 }
                 if let Some(target) = mem(m).roar_target.value() {
                     let player_id = cx.w.selected_player_identity().map(|(_, id)| id);
@@ -1480,8 +1480,8 @@ fn one(running: &mut bool, f: impl FnOnce() -> bool) -> bool {
     }
 }
 /// `Swim`: deeper than the jump threshold, or in lava.
-fn swim_condition(m: &Mob) -> bool {
-    m.floats()
+fn swim_condition(m: &Mob, base: &EntityBase) -> bool {
+    m.floats(base)
 }
 /// The `Cx` the mob library's attacks take.
 pub(super) fn cx<'a, 'w, 'l>(
@@ -1902,7 +1902,7 @@ mod warden_owned_memory_tests {
                 let mut events = Vec::new();
                 for tick in 1..=5 {
                     assert!(m.tick(&mut base, &mut synced, w, &mut fixture.level(), &mut events));
-                    assert_eq!(m.age, tick as u32);
+                    assert_eq!(base.tick_count, tick as u32);
                     let expected = if no_ai {
                         [Some(2), Some(17)]
                     } else {

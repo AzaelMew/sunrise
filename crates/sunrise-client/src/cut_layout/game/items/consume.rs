@@ -317,7 +317,7 @@ pub(crate) mod fox_consumption_hook_tests {
                         let id = 60 + u32::from(action);
                         let from = Vec3::new(8.5, 64.0, 8.5);
                         let mut actor = Mob::new(ty.clone(), 0.0);
-                        let base = EntityBase::new(
+                        let mut base = EntityBase::new(
                             EntityId::new(id).unwrap(),
                             actor.kind.type_key,
                             [0, 0, 0, id as i32],
@@ -325,7 +325,7 @@ pub(crate) mod fox_consumption_hook_tests {
                             DEFAULT_MAX_AIR,
                         );
                         actor.ground.on_ground = true;
-                        actor.fall_distance = 9.0;
+                        base.fall_distance = 9.0;
                         actor.extra.ints[1] = 600;
                         let mut stack = ItemStack::new("minecraft:chorus_fruit", 7);
                         stack.data_mut().set_loot_name(
@@ -374,6 +374,9 @@ pub(crate) mod fox_consumption_hook_tests {
                         let position = key
                             .and_then(|key| lp.common.lv.store.base(key))
                             .map(|base| base.position());
+                        let fall_distance = key
+                            .and_then(|key| lp.common.lv.store.base(key))
+                            .map(|base| base.fall_distance);
                         let actor = key.and_then(|key| lp.common.lv.bodies.mobs.get_mut(key));
                         match action {
                             0 => {
@@ -387,7 +390,7 @@ pub(crate) mod fox_consumption_hook_tests {
                                 let m = actor.unwrap();
                                 assert_eq!(position, Some(Vec3::new(4.5, 64.0, 4.5)));
                                 assert_eq!(m.extra.main_hand_stack().unwrap().count, 6);
-                                assert_eq!(m.fall_distance, 0.0);
+                                assert_eq!(fall_distance, Some(0.0));
                                 assert_eq!(m.random.next_long(), expected_random.next_long());
                             }
                             2 => {
@@ -491,7 +494,11 @@ pub(crate) mod fox_consumption_hook_tests {
                     assert!(heard.iter().all(|(_, stack)| stack.count() == 7));
                     let first_key = entity_key(lp, 200).unwrap();
                     let first = lp.common.lv.bodies.mobs.get(first_key).unwrap();
-                    assert_eq!(first.age, 1, "base tick must not repeat after the callback");
+                    assert_eq!(
+                        lp.common.lv.store.base(first_key).unwrap().tick_count,
+                        1,
+                        "base tick must not repeat after the callback"
+                    );
                     assert_eq!(
                         first.previous,
                         Vec3::new(4.5, 64.0, 4.5),
@@ -504,7 +511,7 @@ pub(crate) mod fox_consumption_hook_tests {
                     );
                     let next_key = entity_key(lp, 201).unwrap();
                     let next = lp.common.lv.bodies.mobs.get(next_key).unwrap();
-                    assert_eq!(next.age, 1);
+                    assert_eq!(lp.common.lv.store.base(next_key).unwrap().tick_count, 1);
                     assert_eq!(
                         &*next.extra.main_hand_stack().unwrap().item,
                         "minecraft:stone"
@@ -513,14 +520,14 @@ pub(crate) mod fox_consumption_hook_tests {
                     assert!(entity_key(lp, 202).is_none());
                     let last_key = entity_key(lp, 204).unwrap();
                     let last = lp.common.lv.bodies.mobs.get(last_key).unwrap();
-                    assert_eq!(last.age, 1);
+                    assert_eq!(lp.common.lv.store.base(last_key).unwrap().tick_count, 1);
                     assert_eq!(last.extra.main_hand_stack().unwrap().count, 6);
                     let spawned = spawned.lock().unwrap();
                     assert_eq!(spawned.len(), 1);
                     let cow_key = entity_key(lp, spawned[0]).unwrap();
-                    let cow = lp.common.lv.bodies.mobs.get(cow_key).unwrap();
                     assert_eq!(
-                        cow.age, 0,
+                        lp.common.lv.store.base(cow_key).unwrap().tick_count,
+                        0,
                         "a listener's new entity waits until the next batch"
                     );
                 });

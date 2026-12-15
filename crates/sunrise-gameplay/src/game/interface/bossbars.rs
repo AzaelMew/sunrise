@@ -780,9 +780,9 @@ impl crate::game::ServerGame<'_> {
                 .bodies
                 .mobs
                 .iter()
-                .filter(|(_, m)| m.species() == Species::Wither && !m.removed)
+                .filter(|(_, m)| m.species() == Species::Wither)
             {
-                let Some(base) = lp.common.lv.store.base(key) else {
+                let Some(base) = lp.common.lv.store.base(key).filter(|b| !b.is_removed()) else {
                     continue;
                 };
                 let Some(synced) = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)

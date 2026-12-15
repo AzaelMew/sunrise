@@ -696,25 +696,13 @@ pub(crate) mod controller_tests {
                 "the guest moves the horse"
             );
             assert_eq!(
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get(horse_key)
-                    .unwrap()
-                    .fall_distance,
+                base_of(lp, horse_key).fall_distance,
                 6.0,
                 "each drop adds to the fall"
             );
             game.guest_move_vehicle(lp, 2, &move_to(200.0, true));
             assert_eq!(
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get(horse_key)
-                    .unwrap()
-                    .fall_distance,
+                base_of(lp, horse_key).fall_distance,
                 0.0,
                 "the landing ends the fall"
             );
@@ -752,13 +740,9 @@ pub(crate) mod controller_tests {
                 205.5,
                 "the guest lifts the horse"
             );
-            lp.common
-                .lv
-                .bodies
-                .mobs
-                .get_mut(horse_key)
-                .unwrap()
-                .fall_distance = 4.0;
+            let mut falling = *base_of(lp, horse_key);
+            falling.fall_distance = 4.0;
+            game.commit_base(lp, horse_key, &falling);
             game.guest_move_vehicle(
                 lp,
                 2,
@@ -775,25 +759,15 @@ pub(crate) mod controller_tests {
                 "the guest moves the horse on"
             );
             assert_eq!(
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get(horse_key)
-                    .unwrap()
-                    .fall_distance,
+                base_of(lp, horse_key).fall_distance,
                 0.0,
                 "a long move through a cobweb resets the fall"
             );
             // handleMoveVehicle moves the horse before it checks the move: one
             // into a wall is put back (moved wrongly), and keeps the reset.
-            lp.common
-                .lv
-                .bodies
-                .mobs
-                .get_mut(horse_key)
-                .unwrap()
-                .fall_distance = 4.0;
+            let mut falling = *base_of(lp, horse_key);
+            falling.fall_distance = 4.0;
+            game.commit_base(lp, horse_key, &falling);
             game.guest_move_vehicle(
                 lp,
                 2,
@@ -810,13 +784,7 @@ pub(crate) mod controller_tests {
                 "the move is put back"
             );
             assert_eq!(
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get(horse_key)
-                    .unwrap()
-                    .fall_distance,
+                base_of(lp, horse_key).fall_distance,
                 0.0,
                 "a move put back keeps the cobweb's reset"
             );

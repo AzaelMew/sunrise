@@ -649,6 +649,7 @@ fn a_converted_mob_gets_the_modifier_of_each_copied_effect() {
     let mut to = zombie();
     crate::mobs::conversion::common(
         &from.mob,
+        &from.base,
         from.synced.read(),
         &mut to.mob,
         &mut to.base,

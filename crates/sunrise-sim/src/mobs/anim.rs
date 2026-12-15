@@ -672,6 +672,7 @@ pub fn body_rot(m: &Mob, vehicle: Option<u32>, alpha: f32) -> f32 {
 }
 pub fn state(
     m: &Mob,
+    base: &EntityBase,
     synced: MobSyncedRef<'_>,
     vehicle: Option<u32>,
     ridden: bool,
@@ -697,9 +698,9 @@ pub fn state(
         } else {
             0.0
         },
-        age: m.age as f32 + alpha,
+        age: base.tick_count as f32 + alpha,
         y_rot: wrap(head - body),
-        x_rot: m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha,
+        x_rot: m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * alpha,
         swing,
         baby: m.is_baby(),
         partial: alpha,
@@ -1436,7 +1437,7 @@ pub fn setup(
         Anim::Ravager => super::ravager::anim(m, s, p),
         Anim::Shulker => super::shulker::anim(m, s, p),
         Anim::Horse => {
-            super::equine::anim(m, s, p);
+            super::equine::anim(m, base, s, p);
             // DonkeyModel: the chests show once fitted.
             if synced.species().and_then(|s| s.chested()) != Some(true) {
                 for part in ["left_chest", "right_chest"] {
@@ -2273,7 +2274,7 @@ mod flight_pose_tests {
                     mob.synced.set_left_handed(left);
                     mob.extra.using_item = i32::from(using);
                     mob.synced.set_crouching(crouching);
-                    let state = state(&mob, mob.synced.read(), None, false, 0.5);
+                    let state = state(&mob, &mob.base, mob.synced.read(), None, false, 0.5);
                     let observed =
                         state.observed(&mob.mob, &mob.base, mob.synced.read(), Some(&observer));
                     for _ in 0..2 {
@@ -2327,7 +2328,7 @@ mod flight_pose_tests {
         ] {
             let mut mob = player();
             Arc::make_mut(&mut mob.kind).anim = animation;
-            let state = state(&mob, mob.synced.read(), None, false, 0.5).observed(
+            let state = state(&mob, &mob.base, mob.synced.read(), None, false, 0.5).observed(
                 &mob.mob,
                 &mob.base,
                 mob.synced.read(),
@@ -2368,7 +2369,7 @@ mod flight_pose_tests {
         mob.extra.swim.old = 1.0;
         mob.extra.swim.amount = 1.0;
         mob.extra.swim.visually = true;
-        let state = state(&mob, mob.synced.read(), None, false, 0.5).observed(
+        let state = state(&mob, &mob.base, mob.synced.read(), None, false, 0.5).observed(
             &mob.mob,
             &mob.base,
             mob.synced.read(),

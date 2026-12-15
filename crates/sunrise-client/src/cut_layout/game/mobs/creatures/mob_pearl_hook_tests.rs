@@ -137,10 +137,8 @@ pub(crate) fn run_mob_pearls_use_the_hook_and_recheck_listener_writes_without_pl
                     let from = Vec3::new(0.0, 65.0, 0.0);
                     let ty = game.res.mob_types().get("minecraft:cow").unwrap().clone();
                     let mut mob = Mob::new(ty, 37.0);
-                    mob.head_pitch = -12.0;
                     mob.previous_yaw = -10.0;
                     mob.previous_head_pitch = 20.0;
-                    mob.fall_distance = 9.0;
                     let mut base = EntityBase::new(
                         mod_api::EntityId::new(id).unwrap(),
                         mob.kind.type_key,
@@ -148,6 +146,9 @@ pub(crate) fn run_mob_pearls_use_the_hook_and_recheck_listener_writes_without_pl
                         from,
                         DEFAULT_MAX_AIR,
                     );
+                    base.yaw = 37.0;
+                    base.pitch = -12.0;
+                    base.fall_distance = 9.0;
                     base.velocity = Vec3::new(0.5, -0.25, 0.75);
                     let synced = MobSyncedWork::for_mob(&mob, None);
                     let health = synced.health();
@@ -186,12 +187,13 @@ pub(crate) fn run_mob_pearls_use_the_hook_and_recheck_listener_writes_without_pl
                         "mob pearl handling makes no player endermite draw"
                     );
                     let mob_key = entity_key(lp, id).filter(|&key| {
-                        lp.common
-                            .lv
-                            .bodies
-                            .mobs
-                            .get(key)
-                            .is_some_and(|m| !m.removed)
+                        lp.common.lv.bodies.mobs.get(key).is_some()
+                            && lp
+                                .common
+                                .lv
+                                .store
+                                .base(key)
+                                .is_some_and(|b| !b.is_removed())
                     });
                     let mob = mob_key.and_then(|key| {
                         Some((
@@ -201,16 +203,16 @@ pub(crate) fn run_mob_pearls_use_the_hook_and_recheck_listener_writes_without_pl
                     });
                     match action {
                         0 => {
-                            let (base, m) = mob.unwrap();
+                            let (base, _) = mob.unwrap();
                             assert_eq!(base.position(), from);
-                            assert_eq!(m.fall_distance, 9.0);
+                            assert_eq!(base.fall_distance, 9.0);
                         }
                         1 => {
                             let (base, m) = mob.unwrap();
                             assert_eq!(base.position(), Vec3::new(12.0, 80.0, -4.0));
                             assert_eq!(base.velocity, Vec3::ZERO);
-                            assert_eq!(m.fall_distance, 0.0);
-                            assert_eq!((m.yaw, m.head_pitch), (37.0, -12.0));
+                            assert_eq!(base.fall_distance, 0.0);
+                            assert_eq!((base.yaw, base.pitch), (37.0, -12.0));
                             assert_eq!((m.previous_yaw, m.previous_head_pitch), (37.0, -12.0));
                             assert_eq!(
                                 sunrise_sim::mobs::mob_synced_ref(

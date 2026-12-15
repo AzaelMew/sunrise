@@ -252,8 +252,9 @@ impl ClientGame<'_> {
         let atlas = &self.client.gui.atlas;
         let uv = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
         // BannerRenderer: the flag sways with a per-banner phase.
-        let phase =
-            (((u64::from(wire) * 7 + u64::from(mob.age)) % 100) as f32 + alpha as f32) / 100.0;
+        let phase = (((u64::from(wire) * 7 + u64::from(base.tick_count)) % 100) as f32
+            + alpha as f32)
+            / 100.0;
         let mut flag_poses = Poses::new(flag);
         flag_poses.xrot(
             "flag",
@@ -716,6 +717,7 @@ impl ClientGame<'_> {
                 && mob.extra.using_item > 0
                 && sunrise_sim::mobs::anim::state(
                     mob,
+                    base,
                     synced,
                     rides.vehicle(wire),
                     rides.passenger_count(wire) > 0,
@@ -1048,6 +1050,7 @@ impl ClientGame<'_> {
                         texture: None,
                         animation: worn_head_animation(
                             mob,
+                            base,
                             synced,
                             rides.vehicle(wire),
                             rides.passenger_count(wire) > 0,
@@ -1126,6 +1129,7 @@ impl ClientGame<'_> {
 /// minecart is no mob, so it is not found), else the wearer's own.
 fn worn_head_animation(
     wearer: &Mob,
+    wearer_base: &EntityBase,
     synced: MobSyncedRef<'_>,
     vehicle: Option<u32>,
     ridden: bool,
@@ -1133,7 +1137,7 @@ fn worn_head_animation(
     alpha: f32,
 ) -> f32 {
     mount.map_or_else(
-        || sunrise_sim::mobs::anim::state(wearer, synced, vehicle, ridden, alpha).pos,
+        || sunrise_sim::mobs::anim::state(wearer, wearer_base, synced, vehicle, ridden, alpha).pos,
         |v| sunrise_sim::mobs::anim::walk_position(v, alpha),
     )
 }
@@ -1177,29 +1181,52 @@ mod tests {
             return;
         };
         let mut synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&wearer, None);
+        let base = EntityBase::new(
+            mod_api::EntityId::new(1).unwrap(),
+            wearer.kind.type_key,
+            [0, 0, 0, 1],
+            sunrise_core::geometry::Vec3::ZERO,
+            sunrise_sim::store::base::DEFAULT_MAX_AIR,
+        );
         wearer.limb_position = 1.0;
         wearer.limb_speed = 0.5;
         horse.limb_position = 4.0;
         horse.limb_speed = 1.0;
         // Walking on its own: its own position (1 - 0.5 * 0.5).
         assert_eq!(
-            worn_head_animation(&wearer, synced.read(), None, false, None, 0.5),
+            worn_head_animation(&wearer, &base, synced.read(), None, false, None, 0.5),
             0.75
         );
         // Riding the horse (a passenger's own position is 0): the horse's.
         wearer.extra.passenger = true;
         assert_eq!(
-            worn_head_animation(&wearer, synced.read(), None, false, None, 0.5),
+            worn_head_animation(&wearer, &base, synced.read(), None, false, None, 0.5),
             0.0
         );
         assert_eq!(
-            worn_head_animation(&wearer, synced.read(), Some(7), false, Some(&horse), 0.5),
+            worn_head_animation(
+                &wearer,
+                &base,
+                synced.read(),
+                Some(7),
+                false,
+                Some(&horse),
+                0.5
+            ),
             3.5
         );
         // Dead wearer, living vehicle: the vehicle's.
         synced.set_health(0.0);
         assert_eq!(
-            worn_head_animation(&wearer, synced.read(), Some(7), false, Some(&horse), 0.5),
+            worn_head_animation(
+                &wearer,
+                &base,
+                synced.read(),
+                Some(7),
+                false,
+                Some(&horse),
+                0.5
+            ),
             3.5
         );
     }

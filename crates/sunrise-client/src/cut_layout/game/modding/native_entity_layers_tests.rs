@@ -892,9 +892,14 @@ fn draw_single_mob(
         )
         .unwrap();
         write(&mut work);
+        let base = *game.client.replica_store.base(key).unwrap();
         let mut edit = game.client.replica_store.edit();
         if let Some(mut synced) = edit.synced(ClientOccupant(key)) {
-            work.write_back(lp.common.lv.bodies.mobs.get(key).unwrap(), &mut synced);
+            work.write_back(
+                lp.common.lv.bodies.mobs.get(key).unwrap(),
+                &base,
+                &mut synced,
+            );
         }
         edit.commit();
     }

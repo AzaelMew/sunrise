@@ -4,6 +4,7 @@ use sunrise_entity_data::damage::test_generation;
 use sunrise_game_data::tags::DamageTypeTag;
 use sunrise_gameplay::game::native_entity_refs::tests::with_game;
 use sunrise_gameplay_common::game::GameGameExt1;
+use sunrise_gameplay_common::game::combat_common::PlayerCredit;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use sunrise_sim::mobs::Who;
 #[cfg(test)]
@@ -19,6 +20,21 @@ use sunrise_sim::store::key::EntityKey;
 
 fn entity_key(lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32) -> Option<EntityKey> {
     lp.common.lv.store.by_id(EntityId::new(id)?)?.entity_key()
+}
+
+fn set_credit(
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+    credit: Option<PlayerCredit>,
+) {
+    let key = entity_key(lp, id).unwrap();
+    lp.common.lv.bodies.ensure_living_mut(key).credit = credit;
+}
+
+fn has_credit(lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32) -> bool {
+    entity_key(lp, id)
+        .and_then(|key| lp.common.lv.bodies.living(key))
+        .is_some_and(|cold| cold.credit.is_some())
 }
 
 fn newest_tnt_id(lp: &sunrise_gameplay::game::server_side::ServerTurn) -> u32 {
@@ -618,7 +634,7 @@ pub(crate) fn run_live_damage_and_blast_creaking_reactions_and_timed_player_cred
 
         clear_anim(game, lp);
         game.mob_object_mut(lp, creaking_id).unwrap().ai.last_hurt_by_player = 0;
-        game.server.last_hurt_by_player.remove(&creaking_id);
+        set_credit(lp, creaking_id, None);
         assert!(
             !game.run_command(lp, "damage 00000055-0000-0000-0000-000000000001 1 minecraft:generic")
         );
@@ -641,7 +657,7 @@ pub(crate) fn run_live_damage_and_blast_creaking_reactions_and_timed_player_cred
         // remembered player credit, and player-lit TNT replaces stale offline player credit.
         clear_anim(game, lp);
         clear_emitter(lp);
-        game.server.last_hurt_by_player.remove(&creaking_id);
+        set_credit(lp, creaking_id, None);
         game.native_explode(
             lp, Some((unowned_tnt_id, Target::Tnt(unowned_tnt_id))),
             [4.5, 64.0, 4.5],
@@ -676,9 +692,7 @@ pub(crate) fn run_live_damage_and_blast_creaking_reactions_and_timed_player_cred
         clear_anim(game, lp);
         clear_emitter(lp);
         game.mob_object_mut(lp, creaking_id).unwrap().ai.last_hurt_by_player = 50;
-        game.server
-            .last_hurt_by_player
-            .insert(creaking_id, PlayerCredit(777));
+        set_credit(lp, creaking_id, Some(PlayerCredit(777)));
         game.add_primed_tnt(lp, BlockPos::new(4, 64, 4), 0.0, 80, Some(Who::Player), None);
         let player_tnt_id = newest_tnt_id(lp);
         game.native_explode(

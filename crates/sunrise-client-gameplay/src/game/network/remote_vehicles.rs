@@ -39,9 +39,9 @@ use sunrise_sim::store::{
 
 /// `LivingEntity.getViewYRot(0)` / `getViewXRot(0)`; a previous `-0.0` keeps its sign when the turn is negative.
 #[cfg(feature = "client")]
-fn view_rotation(m: &Mob) -> (f32, f32) {
+fn view_rotation(m: &Mob, base: &EntityBase) -> (f32, f32) {
     let yaw = m.previous_head_yaw + 0.0 * wrap_degrees(m.head_yaw - m.previous_head_yaw);
-    let pitch = m.previous_head_pitch + 0.0 * (m.head_pitch - m.previous_head_pitch);
+    let pitch = m.previous_head_pitch + 0.0 * (base.pitch - m.previous_head_pitch);
     (yaw, pitch)
 }
 
@@ -478,7 +478,13 @@ impl crate::game::ClientGame<'_> {
             .mobs
             .get(vehicle)
             .filter(|m| equine::is_equine(m.species()))
-            .map(view_rotation);
+            .and_then(|m| {
+                self.client
+                    .replica_store
+                    .view()
+                    .base(vehicle)
+                    .map(|base| view_rotation(m, base))
+            });
         if let Some((yaw, pitch)) = view {
             let to = SnapTo::new(yaw, pitch);
             for &passenger in passengers {
@@ -543,10 +549,8 @@ impl crate::game::ClientGame<'_> {
             d.previous_yaw = d.yaw;
             d.pitch = to.pitch(d.pitch);
         } else if let Some(m) = bodies.mobs.get_mut(key) {
-            m.yaw = to.yaw(m.yaw);
-            m.previous_yaw = m.yaw;
-            m.head_pitch = to.pitch(m.head_pitch);
-            m.previous_head_pitch = m.head_pitch;
+            m.previous_yaw = yaw;
+            m.previous_head_pitch = pitch;
         } else if let Some(a) = bodies.armor_stands.get_mut(key) {
             (a.previous_yaw, a.previous_pitch) = (yaw, pitch);
         } else if let Some(b) = bodies.boats.get_mut(key) {
@@ -1086,9 +1090,7 @@ impl crate::game::ClientGame<'_> {
                 b.ground.on_ground = on_ground;
             }
         } else if let Some(m) = lp.common.lv.bodies.mobs.get_mut(vehicle) {
-            m.yaw = yaw;
             m.previous_yaw = yaw;
-            m.head_pitch = pitch;
             m.previous_head_pitch = pitch;
             m.previous = at;
             if let Some(on_ground) = on_ground {
@@ -1368,7 +1370,6 @@ impl crate::game::ClientGame<'_> {
         if let Err(refusal) = lent.give_back(&mut lp.common.lv.world) {
             log::error!("Sunrise: driven mount could not settle the level random: {refusal:?}");
         }
-        mob.removed = false;
         if let Some((position, yaw, pitch)) = old_pose {
             mob.previous = position;
             mob.previous_yaw = yaw;
@@ -1378,7 +1379,7 @@ impl crate::game::ClientGame<'_> {
         let (head_yaw, old_head_yaw) = (mob.head_yaw, mob.previous_head_yaw);
         let mut slots = self.client.replica_store.edit();
         if let Some(mut stored) = slots.synced(ClientOccupant(key)) {
-            synced.write_back(&mob, &mut stored);
+            synced.write_back(&mob, &base, &mut stored);
         }
         slots.commit();
         lp.common.lv.bodies.mobs.insert(key, mob);

@@ -213,7 +213,7 @@ pub(crate) mod vehicle_contact_hurt_tests {
                 for id in [1, 2] {
                     let mut compound = Compound::new();
                     compound.insert("Invulnerable".into(), Tag::Byte(1));
-                    lp.common.lv.persist.raw.insert(id, Tag::Compound(compound));
+                    game.replace_persist_raw(lp, id, Some(Tag::Compound(compound)));
                 }
                 assert!(!game.vehicle_contact_hurt(lp, Target::Boat(1), "minecraft:cactus", 2.0));
                 assert!(!game.vehicle_contact_hurt(lp, Target::Cart(2), "minecraft:cactus", 2.0));

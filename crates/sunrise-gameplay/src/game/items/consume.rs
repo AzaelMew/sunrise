@@ -203,7 +203,7 @@ impl crate::game::ServerGame<'_> {
                     return Ok(false);
                 }
                 if let Some(base) = mob_row(lp, key)
-                    .filter(|r| r.synced.alive() && !r.mob.removed)
+                    .filter(|r| r.synced.alive() && !r.base.is_removed())
                     .map(|r| r.base)
                 {
                     let event = sunrise_sim::mobs::MobEvent::GameEvent {
@@ -296,7 +296,7 @@ impl crate::game::ServerGame<'_> {
                 | ConsumeEffect::RemoveEffects(_) => {
                     if mob_key_of(lp, id)
                         .and_then(|key| mob_row(lp, key))
-                        .is_some_and(|r| r.synced.alive() && !r.mob.removed)
+                        .is_some_and(|r| r.synced.alive() && !r.base.is_removed())
                     {
                         can_finish &= self
                             .apply_consume_effect(
@@ -379,8 +379,8 @@ impl crate::game::ServerGame<'_> {
                 let lv = &mut lp.common.lv;
                 let mut healed = None;
                 if let (Some(mob), Some(base), Some(mut synced)) = (
-                    lv.bodies.mobs.get_mut(key).filter(|m| !m.removed),
-                    lv.store.base(key),
+                    lv.bodies.mobs.get_mut(key),
+                    lv.store.base(key).filter(|b| !b.is_removed()),
                     lend_mob_synced(&lv.store, key),
                 ) {
                     mob.heal(
@@ -545,9 +545,13 @@ impl crate::game::ServerGame<'_> {
         let removed_y = vehicle.and_then(|key| {
             use super::commands::Target;
             let (bodies, persist) = (&lp.common.lv.bodies, &lp.common.lv.persist);
-            let base = lp.common.lv.store.base(key)?;
+            let store = &lp.common.lv.store;
+            let base = store.base(key)?;
             let pending = |t: Target| {
-                persist.removals.contains(&t) || persist.destroying_vehicles.contains(&t)
+                persist.contains_removal(&t)
+                    || sunrise_gameplay_common::game::resident_memory::is_destroying_vehicle(
+                        store, persist, &t,
+                    )
             };
             (base.is_removed()
                 || (bodies.boats.contains(key) && pending(Target::Boat(id)))
@@ -893,11 +897,13 @@ impl MobConsumption<'_> {
             Self::Fox(decision) => decision.still_valid_at(mob, base, synced, from),
             Self::Drink(stack) => {
                 synced.alive()
-                    && !mob.removed
+                    && !base.is_removed()
                     && base.position() == from
                     && mob.extra.main_hand_stack() == Some(stack)
             }
-            Self::DeathProtection => synced.alive() && !mob.removed && base.position() == from,
+            Self::DeathProtection => {
+                synced.alive() && !base.is_removed() && base.position() == from
+            }
         }
     }
 }
@@ -925,7 +931,7 @@ impl MobTeleporter<'_, '_> {
     ) -> Result<Vec3, ()> {
         mob_key_of(lp, self.id)
             .and_then(|key| mob_row(lp, key))
-            .filter(|r| r.synced.alive() && !r.mob.removed)
+            .filter(|r| r.synced.alive() && !r.base.is_removed())
             .map(|r| r.base.position())
             .ok_or(())
     }
@@ -1056,9 +1062,9 @@ impl TeleportConsumeWorld for MobTeleporter<'_, '_> {
     }
     fn reset_fall_distance(&mut self) -> Result<(), ()> {
         let key = mob_key_of(self.lp, self.id).ok_or(())?;
-        let m = self.lp.common.lv.bodies.mobs.get_mut(key).ok_or(())?;
-        m.fall_distance = 0.0;
-        Ok(())
+        self.game
+            .edit_actor(&mut *self.lp, key, |actor| actor.set_fall_distance(0.0))
+            .ok_or(())
     }
     fn reset_impulse(&mut self) -> Result<(), ()> {
         // The existing mob model has no separate CurrentImpulseContext state.

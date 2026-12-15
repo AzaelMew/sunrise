@@ -126,7 +126,7 @@ fn loaded_mob_arrow_predicate_survives_model_and_controls_actual_block_hit() {
                 Vec3::new(2.0, 0.0, 0.0)
             );
             assert!(!p.arrow.as_ref().unwrap().in_ground);
-            lp.common.lv.persist.raw.remove(&p_id);
+            game.replace_persist_raw(lp, p_id, None);
             for (route, raw) in [("no-raw", None), ("stale-raw", Some(&stale))] {
                 let saved = entity_nbt::arrow_to_nbt(
                     &p,

@@ -267,7 +267,7 @@ pub(crate) mod stand_lodestone_inventory_tick_tests {
                     target
                 );
             }
-            assert!(lp.common.lv.persist.raw.remove(&id).is_some());
+            assert!(game.replace_persist_raw(lp, id, None).is_some());
             ids.push((id, n, target));
         }
         for hand in ["mainhand", "offhand"] {

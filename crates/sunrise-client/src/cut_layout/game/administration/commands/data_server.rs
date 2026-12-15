@@ -54,8 +54,8 @@ pub(crate) mod tests {
                     ),
                 );
                 let raw = Tag::Compound(raw);
-                lp.common.lv.persist.raw.insert(12, raw);
                 admit_other_display(game, lp, 12, [1, 2, 3, 4], AT);
+                game.replace_persist_raw(lp, 12, Some(raw));
                 let mut merge = Compound::new();
                 merge.insert(
                     "Pos".into(),
@@ -78,7 +78,13 @@ pub(crate) mod tests {
                     ),
                     Some(2.5)
                 );
-                assert!(lp.common.lv.persist.raw[&12].get("view_range").is_none());
+                assert!(
+                    game.common
+                        .persist_raw(&lp.common, 12)
+                        .unwrap()
+                        .get("view_range")
+                        .is_none()
+                );
                 let ctx = sunrise_command::Context {
                     root: 0,
                     nodes: vec![],
@@ -168,12 +174,8 @@ pub(crate) mod tests {
         lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
         id: u32,
     ) {
-        lp.common
-            .lv
-            .persist
-            .raw
-            .insert(id, Tag::compound([("Pos", at_tag())]));
         admit_other_display(game, lp, id, [1, 2, 3, 4], AT);
+        game.replace_persist_raw(lp, id, Some(Tag::compound([("Pos", at_tag())])));
     }
 
     /// What a fixture pig rides: a non-player entity, or the local player by id.
@@ -305,12 +307,11 @@ pub(crate) mod tests {
                     .unwrap(),
                     1
                 );
+                let display_raw = game.common.persist_raw(&lp.common, DISPLAY).unwrap();
                 assert!(
-                    lp.common.lv.persist.raw[&DISPLAY]
-                        .get("Passengers")
-                        .is_none(),
+                    display_raw.get("Passengers").is_none(),
                     "a merge must not save the live riders: {:?}",
-                    lp.common.lv.persist.raw[&DISPLAY]
+                    display_raw
                 );
                 let tag = game.command_target_nbt(lp, Target::Other(DISPLAY)).unwrap();
                 let passengers = passengers(&tag);

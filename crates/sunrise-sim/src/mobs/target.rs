@@ -22,7 +22,11 @@ impl Mob {
                         .push(MobEvent::LocalSound("entity.enderman.stare", at, 2.5, 1.0));
                 }
                 self.extra.flag = target.is_some();
-                self.extra.counter = if target.is_some() { self.age as i32 } else { 0 };
+                self.extra.counter = if target.is_some() {
+                    base.tick_count as i32
+                } else {
+                    0
+                };
                 if target.is_none() {
                     self.extra.flag2 = false;
                     finalize::remove_modifier(self, Attr::MovementSpeed, "minecraft:attacking");

@@ -9,12 +9,8 @@ use sunrise_sim::mobs::{self, Mob, MobRead};
 impl GoalCx<'_, '_> {
     fn live_mob_row(&self, mob: MobRef) -> Option<MobRead<'_>> {
         match self.resolve(mob.entity())? {
-            Resolved::Own if !self.m.removed => Some(MobRead {
-                mob: &*self.m,
-                base: &*self.base,
-                synced: self.synced,
-            }),
-            Resolved::Live(read) if !read.mob.removed => Some(read),
+            Resolved::Own if !self.own().is_removed() => Some(self.own()),
+            Resolved::Live(read) if !read.is_removed() => Some(read),
             _ => None,
         }
     }

@@ -35,7 +35,7 @@ fn frozen_enderman(types: &crate::mobs::MobTypes, seed: i64, no_ai: bool) -> Tes
     m.ai.ai_paused = !no_ai;
     m.previous = m.base.position();
     m.synced.set_ticks_frozen(140);
-    m.age = 40;
+    m.base.tick_count = 40;
     m
 }
 
@@ -195,10 +195,10 @@ fn a_zombie_out_of_powder_snow_since_last_tick_does_not_burn_yet() {
                         tick(&mut m.turn(), &day, &mut level.level(), &mut Vec::new());
                         tick(&mut was.turn(), &day, &mut level.level(), &mut Vec::new());
                         assert!(
-                            was.fire_ticks <= 0,
+                            was.base.fire_ticks <= 0,
                             "no_ai {no_ai}, seed {seed}: was in powder snow"
                         );
-                        burnt += usize::from(m.fire_ticks > 0);
+                        burnt += usize::from(m.base.fire_ticks > 0);
                     }
                     assert!(burnt > 0, "no_ai {no_ai}: some draw burns");
                 }

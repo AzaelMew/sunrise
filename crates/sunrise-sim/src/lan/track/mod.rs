@@ -6,10 +6,10 @@ pub mod settings;
 
 pub use deliver::{deliver_output, encode_output_for_caps};
 pub use lifecycle::{
-    Audience, ConnIncarnation, DataEntry, Delivery, LevelAtRest, PairingInputs, PairingSnapshot,
-    PlayerTrack, RowMatch, ScopeSegment, SeenBy, SentState, TrackClock, TrackKey, TrackOrder,
-    TrackOutput, TrackTag, TrackedRow, TrackerUndo, TrackingView, ViewerCaps, data_needs_split,
-    project_data_entries,
+    Audience, ConnIncarnation, DataEntry, Delivery, GeneralSpawn, LevelAtRest, PairingInputs,
+    PairingSnapshot, PlayerTrack, RowMatch, ScopeSegment, SeenBy, SentState, TrackClock, TrackKey,
+    TrackOrder, TrackOutput, TrackTag, TrackedRow, TrackerUndo, TrackingView, ViewerCaps,
+    data_needs_split, project_data_entries,
 };
 pub use order::{
     RehashBackup, TrackerMap, TrackerMapIter, TrackerMapIterMut, TrackerMapUndo,

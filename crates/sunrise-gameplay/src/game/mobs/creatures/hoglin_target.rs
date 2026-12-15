@@ -11,10 +11,17 @@ impl crate::game::ServerGame<'_> {
         player: Option<u32>,
     ) {
         let current_player = self
-            .server
-            .lan
-            .as_ref()
-            .and_then(|host| host.mob_players.get(&mob).copied());
+            .mob_key_by_id(lp, mob)
+            .and_then(|key| lp.common.lv.bodies.living(key)?.selected)
+            .and_then(|incarnation| {
+                self.server
+                    .lan
+                    .as_ref()?
+                    .hub
+                    .guests
+                    .by_incarnation(incarnation)
+            })
+            .map(|guest| guest.conn);
         let position = |who: Who, current: bool| match who {
             Who::Mob(id) => {
                 let key = native_mob_refs::mob_key(lp, id)?;

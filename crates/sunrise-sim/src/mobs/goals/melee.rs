@@ -284,15 +284,15 @@ impl Goal for LeapAtTarget {
             return false;
         };
         let d = m.distance_sqr(cx.base, t.position);
-        if !(4.0..=16.0).contains(&d) || !m.ground.on_ground {
+        if !(4.0..=16.0).contains(&d) || !cx.base.flags.contains(BaseFlags::ON_GROUND) {
             return false;
         }
         self.target = [t.position.x, t.position.y, t.position.z];
         m.random.next_int_bound(reduced(5)).unwrap_or(1) == 0
     }
     #[inline]
-    fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        !m.ground.on_ground
+    fn can_continue(&mut self, _: &mut Mob, cx: &mut Cx) -> bool {
+        !cx.base.flags.contains(BaseFlags::ON_GROUND)
     }
     #[inline]
     fn start(&mut self, _: &mut Mob, cx: &mut Cx) {

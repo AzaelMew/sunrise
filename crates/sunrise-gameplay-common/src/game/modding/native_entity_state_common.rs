@@ -123,9 +123,21 @@ pub trait NativeEntityStateCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         lp: &crate::game::Turn<Self::TurnSide>,
         entity: EntityRef,
     ) -> Option<bool> {
-        match self.native_target_body(lp, self.native_entity_read_target(lp, entity)?)? {
+        let target = self.native_entity_read_target(lp, entity)?;
+        if let Target::Mob(id) = target {
+            let key = self.native_target_key(lp, id)?;
+            return Some(
+                lp.common
+                    .lv
+                    .store
+                    .base(key)?
+                    .flags
+                    .contains(sunrise_sim::store::base::BaseFlags::IN_WATER),
+            );
+        }
+        match self.native_target_body(lp, target)? {
             Body::Player(p) => Some(p.fluids.was_touching_water),
-            Body::Mob(m, _) => Some(m.fluids.in_water),
+            Body::Mob(_, _) => None,
             Body::Other(Target::General(id)) => Some(
                 lp.common
                     .lv
@@ -159,34 +171,61 @@ pub trait NativeEntityStateCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         visit: &mut dyn FnMut(&str, f64) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>, EntityReadError> {
         use sunrise_sim::motion::{LAVA, WATER};
-        let body = self.native_target_body(lp, self.native_entity_visit_target(lp, entity)?);
-        let (water, lava) = match body {
-            Some(Body::Player(p)) => (
-                (p.fluid_height(WATER), p.fluids.was_touching_water),
-                (p.fluid_height(LAVA), p.is_in_lava()),
-            ),
-            Some(Body::Mob(m, _)) => (
-                (m.fluids.water, m.fluids.in_water),
-                (m.fluids.lava, m.fluids.in_lava),
-            ),
-            Some(Body::Other(Target::General(id))) => {
-                let fluids = lp
-                    .common
-                    .lv
-                    .bodies
-                    .general
-                    .get(
-                        self.native_target_key(lp, id)
-                            .ok_or(EntityReadError::Unavailable)?,
-                    )
-                    .ok_or(EntityReadError::Unavailable)?
-                    .fluids;
+        let target = self.native_entity_visit_target(lp, entity)?;
+        let (water, lava) = if let Target::Mob(id) = target {
+            let key = self
+                .native_target_key(lp, id)
+                .ok_or(EntityReadError::Unavailable)?;
+            let base = lp
+                .common
+                .lv
+                .store
+                .base(key)
+                .ok_or(EntityReadError::Unavailable)?;
+            let m = lp
+                .common
+                .lv
+                .bodies
+                .mobs
+                .get(key)
+                .ok_or(EntityReadError::Unavailable)?;
+            (
                 (
-                    (fluids.water, fluids.in_water),
-                    (fluids.lava, fluids.in_lava),
-                )
+                    m.fluids.water,
+                    base.flags
+                        .contains(sunrise_sim::store::base::BaseFlags::IN_WATER),
+                ),
+                (
+                    m.fluids.lava,
+                    base.flags
+                        .contains(sunrise_sim::store::base::BaseFlags::IN_LAVA),
+                ),
+            )
+        } else {
+            match self.native_target_body(lp, target) {
+                Some(Body::Player(p)) => (
+                    (p.fluid_height(WATER), p.fluids.was_touching_water),
+                    (p.fluid_height(LAVA), p.is_in_lava()),
+                ),
+                Some(Body::Other(Target::General(id))) => {
+                    let fluids = lp
+                        .common
+                        .lv
+                        .bodies
+                        .general
+                        .get(
+                            self.native_target_key(lp, id)
+                                .ok_or(EntityReadError::Unavailable)?,
+                        )
+                        .ok_or(EntityReadError::Unavailable)?
+                        .fluids;
+                    (
+                        (fluids.water, fluids.in_water),
+                        (fluids.lava, fluids.in_lava),
+                    )
+                }
+                _ => return Err(EntityReadError::Unavailable),
             }
-            _ => return Err(EntityReadError::Unavailable),
         };
         Ok(visit_touched_fluids(water, lava, visit))
     }
@@ -225,10 +264,22 @@ pub trait NativeEntityStateCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         lp: &crate::game::Turn<Self::TurnSide>,
         entity: EntityRef,
     ) -> Option<bool> {
-        match self.native_target_body(lp, self.native_entity_read_target(lp, entity)?)? {
+        let target = self.native_entity_read_target(lp, entity)?;
+        if let Target::Mob(id) = target {
+            let key = self.native_target_key(lp, id)?;
+            let base = lp.common.lv.store.base(key)?;
+            let m = lp.common.lv.bodies.mobs.get(key)?;
+            return Some(
+                m.was_eye_in_water
+                    && base
+                        .flags
+                        .contains(sunrise_sim::store::base::BaseFlags::IN_WATER),
+            );
+        }
+        match self.native_target_body(lp, target)? {
             Body::Player(p) if !self.is_logical_server() => Some(p.is_under_water()),
             Body::Player(p) => Some(p.fluids.was_eye_in_water && p.fluids.was_touching_water),
-            Body::Mob(m, _) => Some(m.was_eye_in_water && m.fluids.in_water),
+            Body::Mob(_, _) => None,
             Body::Other(Target::General(id)) => Some(
                 lp.common
                     .lv
@@ -356,12 +407,8 @@ pub trait NativeEntityStateCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 )?
             }
             Target::Mob(id) => {
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get(self.native_target_key(lp, id)?)?
-                    .age as i32
+                self.side_entity_base(lp, self.native_target_key(lp, id)?)?
+                    .tick_count as i32
             }
             Target::Stand(id) => {
                 self.side_entity_base(lp, self.native_target_key(lp, id)?)?

@@ -467,8 +467,8 @@ impl Goal for PathfindToRaid {
         let Some(c) = state(m).map(|s| s.raid_center) else {
             return;
         };
-        if m.age as i32 > self.recruitment_tick {
-            self.recruitment_tick = m.age as i32 + 20;
+        if cx.base.tick_count as i32 > self.recruitment_tick {
+            self.recruitment_tick = cx.base.tick_count as i32 + 20;
             if let Some(s) = m.extra.raider.as_deref_mut() {
                 s.recruit_due = true;
             }

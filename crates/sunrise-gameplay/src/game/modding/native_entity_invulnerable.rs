@@ -192,7 +192,7 @@ impl crate::game::ServerGame<'_> {
         lp: &crate::game::server_side::ServerTurn,
         id: u32,
     ) -> (bool, i32) {
-        saved_invulnerability_in(&lp.common.lv.persist.raw, id)
+        saved_invulnerability_tag(self.common.persist_raw(&lp.common, id))
     }
     /// The saved `invulnerable_time` tag of a non-mob entity's data (#916):
     /// 0 where its entity data has none. None for a kind that keeps none.
@@ -288,13 +288,27 @@ impl crate::game::ServerGame<'_> {
             Target::Stand(id) | Target::Dragon(id) | Target::Item(id) => id,
             _ => return false,
         };
-        let mut compound = match lp.common.lv.persist.raw.get(&id) {
-            Some(Tag::Compound(map)) => map.clone(),
-            _ => sunrise_core::nbt::Compound::new(),
+        let Some(key) = sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+            &lp.common.lv.store,
+            id,
+        ) else {
+            return false;
         };
-        compound.insert("invulnerable_time".into(), Tag::Int(ticks.max(0)));
-        lp.common.lv.persist.raw.insert(id, Tag::Compound(compound));
-        true
+        self.edit_server(lp)
+            .mutate_raw(key, |slot| {
+                let map = match slot {
+                    Some(Tag::Compound(map)) => map,
+                    other => {
+                        *other = Some(Tag::Compound(sunrise_core::nbt::Compound::new()));
+                        let Some(Tag::Compound(map)) = other else {
+                            unreachable!("just inserted a compound");
+                        };
+                        map
+                    }
+                };
+                map.insert("invulnerable_time".into(), Tag::Int(ticks.max(0)));
+            })
+            .is_some()
     }
     /// `Entity.baseTick`'s countdown of a non-mob kind's saved
     /// `invulnerable_time` (#916): one less each tick while it runs, so the
@@ -305,7 +319,28 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
     ) {
-        tick_saved_invulnerable_time_in(&mut lp.common.lv.persist.raw, id);
+        let Some(key) = sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+            &lp.common.lv.store,
+            id,
+        ) else {
+            return;
+        };
+        if !matches!(
+            lp.common.lv.store.raw(key),
+            Some(sunrise_core::nbt::Tag::Compound(map))
+                if matches!(map.get_str("invulnerable_time"), Some(sunrise_core::nbt::Tag::Int(ticks)) if *ticks > 0)
+        ) {
+            return;
+        }
+        let _ = self.edit_server(lp).mutate_raw(key, |slot| {
+            if let Some(sunrise_core::nbt::Tag::Compound(map)) = slot
+                && let Some(sunrise_core::nbt::Tag::Int(ticks)) =
+                    map.get_str_mut("invulnerable_time")
+                && *ticks > 0
+            {
+                *ticks -= 1;
+            }
+        });
     }
 
     /// `Entity.hurtServer` of `amount` from a source of `damage_type`
@@ -382,7 +417,7 @@ impl crate::game::ServerGame<'_> {
             damage_type,
         ));
         let damage_tags = server_damage_tags!(self);
-        let vanilla = mob.refuses_damage(synced, &source, damage_tags);
+        let vanilla = mob.refuses_damage(base, synced, &source, damage_tags);
         sunrise_sim::health::query_invulnerability(
             &lp.common.lv.world,
             self.common.level_data.game_time,
@@ -465,7 +500,10 @@ impl crate::game::ServerGame<'_> {
         entity: EntityRef,
     ) -> Option<bool> {
         match self.native_entity_target(lp, entity)? {
-            Target::Mob(id) => Some(mob_body(lp, id)?.is_invulnerable()),
+            Target::Mob(id) => {
+                let key = super::native_mob_refs::mob_key(lp, id)?;
+                Some(mob_body(lp, id)?.is_invulnerable(lp.common.lv.store.base(key)?))
+            }
             t @ (Target::Player | Target::Guest(_)) => {
                 let p = self.native_player_body(lp, t)?;
                 Some(p.health.permanently_invulnerable || p.health.invulnerable_time > 0)
@@ -532,12 +570,9 @@ use sunrise_gameplay_common::game::native_entity_refs_common::{
 
 use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
 
-fn saved_invulnerability_in(
-    raw: &std::collections::HashMap<u32, sunrise_core::nbt::Tag>,
-    id: u32,
-) -> (bool, i32) {
+fn saved_invulnerability_tag(raw: Option<&sunrise_core::nbt::Tag>) -> (bool, i32) {
     use sunrise_core::nbt::Tag;
-    match raw.get(&id) {
+    match raw {
         Some(Tag::Compound(map)) => (
             matches!(map.get_str("Invulnerable"), Some(Tag::Byte(1))),
             match map.get_str("invulnerable_time") {
@@ -549,8 +584,17 @@ fn saved_invulnerability_in(
     }
 }
 
+#[cfg(test)]
+fn saved_invulnerability_in(
+    raw: &sunrise_sim::fast_hash::FxHashMap<u32, sunrise_core::nbt::Tag>,
+    id: u32,
+) -> (bool, i32) {
+    saved_invulnerability_tag(raw.get(&id))
+}
+
+#[cfg(test)]
 fn tick_saved_invulnerable_time_in(
-    raw: &mut std::collections::HashMap<u32, sunrise_core::nbt::Tag>,
+    raw: &mut sunrise_sim::fast_hash::FxHashMap<u32, sunrise_core::nbt::Tag>,
     id: u32,
 ) {
     use sunrise_core::nbt::Tag;
@@ -568,10 +612,10 @@ fn tick_saved_invulnerable_time_in(
 #[cfg(test)]
 mod tests {
     use super::{saved_invulnerability_in, tick_saved_invulnerable_time_in};
-    use std::collections::HashMap;
     use sunrise_core::nbt::{Compound, JavaString, Tag};
+    use sunrise_sim::fast_hash::FxHashMap;
 
-    fn oracle_saved_invulnerability(raw: &HashMap<u32, Tag>, id: u32) -> (bool, i32) {
+    fn oracle_saved_invulnerability(raw: &FxHashMap<u32, Tag>, id: u32) -> (bool, i32) {
         let inv_key = JavaString::from("Invulnerable");
         let time_key = JavaString::from("invulnerable_time");
         match raw.get(&id) {
@@ -588,7 +632,7 @@ mod tests {
 
     #[test]
     fn saved_invulnerability_and_tick_allocate_nothing_after_warmup() {
-        let mut raw = HashMap::new();
+        let mut raw = FxHashMap::default();
         assert_eq!(saved_invulnerability_in(&raw, 1), (false, 0));
         tick_saved_invulnerable_time_in(&mut raw, 1);
 

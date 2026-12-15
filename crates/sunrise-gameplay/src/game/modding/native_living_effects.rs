@@ -9,7 +9,7 @@
 //! on a client, for the local player, from the effects the server sent it, and
 //! `effect_blend_factor` reads only there, from the fades the client ticks.
 use super::commands::Target;
-use super::native_mob_refs::mob_body;
+use super::native_living_flags::live_mob;
 use crate::game::ServerGame;
 use mod_api::{ActiveEffect, EffectKey, LivingRef};
 use sunrise_gameplay_common::game::held_items::HeldItemsGameExt1 as _;
@@ -97,7 +97,7 @@ impl ServerGame<'_> {
         let Some(def) = sunrise_game_data::potions::effect_by_index(effect_index) else {
             return false;
         };
-        let Some(amplifier) = mob_body(lp, id).filter(|m| !m.removed).and_then(|m| {
+        let Some(amplifier) = live_mob(lp, id).and_then(|m| {
             m.extra
                 .effects
                 .iter()
@@ -156,8 +156,7 @@ impl ServerGame<'_> {
                 .for_player(lp, t, |g, lp| g.remove_player_effects(lp, None))
                 .unwrap_or(false),
             Some(Target::Mob(id)) => {
-                let held: Vec<(usize, i32)> = mob_body(lp, id)
-                    .filter(|m| !m.removed)
+                let held: Vec<(usize, i32)> = live_mob(lp, id)
                     .map(|m| {
                         m.extra
                             .effects

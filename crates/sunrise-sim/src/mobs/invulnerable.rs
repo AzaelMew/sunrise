@@ -1,6 +1,7 @@
 //! Who may hurt a mob: `LivingEntity.isInvulnerableTo`'s `Entity.isInvulnerableToBase` term,
 //! and the dead-or-removed guard every damage hook runs after (`LivingIncomingDamageEvent`).
 use super::{Damage, Mob, MobSyncedRef, Who};
+use crate::store::base::EntityBase;
 use sunrise_game_data::tags::{DamageTypeTag, TagGeneration};
 
 impl Mob {
@@ -19,8 +20,13 @@ impl Mob {
     /// `Entity.isInvulnerableToBase`'s invulnerability term: `Invulnerable` or
     /// `invulnerable_time` left, which only #bypasses_invulnerability or a blow a creative
     /// player caused (`DamageSource.isCreativePlayer`) gets past.
-    pub fn is_invulnerable_to(&self, source: &Damage, tags: &TagGeneration) -> bool {
-        self.is_invulnerable()
+    pub fn is_invulnerable_to(
+        &self,
+        base: &EntityBase,
+        source: &Damage,
+        tags: &TagGeneration,
+    ) -> bool {
+        self.is_invulnerable(base)
             && !self.creative_attacker
             && !source.has(DamageTypeTag::BypassesInvulnerability, tags)
     }
@@ -29,14 +35,15 @@ impl Mob {
     /// (`LivingIncomingDamageEvent`).
     pub fn refuses_damage(
         &self,
+        base: &EntityBase,
         synced: MobSyncedRef<'_>,
         source: &Damage,
         tags: &TagGeneration,
     ) -> bool {
         self.extra.client_side
             || !synced.alive()
-            || self.removed
-            || self.is_invulnerable_to(source, tags)
+            || base.is_removed()
+            || self.is_invulnerable_to(base, source, tags)
             || (source.has(DamageTypeTag::IsFire, tags) && self.fire_immune())
     }
 }

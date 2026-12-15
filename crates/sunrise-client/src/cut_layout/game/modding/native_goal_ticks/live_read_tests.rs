@@ -102,7 +102,7 @@ fn scoped_host_reads_live_other_mob_before_stale_snapshot() {
                 .clone();
             let (mut actor, mut actor_base) = loose_mob(kind.clone(), 9001, Vec3::ZERO, 0.0);
             let actor_synced = MobSyncedWork::for_mob(&actor, None);
-            let (mut other, other_base) = loose_mob(kind.clone(), 9002, Vec3::ZERO, 0.0);
+            let (mut other, mut other_base) = loose_mob(kind.clone(), 9002, Vec3::ZERO, 0.0);
             let mut other_synced = MobSyncedWork::for_mob(&other, None);
             let (stale, stale_base) = loose_mob(kind, 9003, Vec3::ZERO, 0.0);
             let stale_synced = MobSyncedWork::for_mob(&stale, None);
@@ -124,8 +124,8 @@ fn scoped_host_reads_live_other_mob_before_stale_snapshot() {
                     game.items(),
                 ),
             ];
-            other.yaw = 37.0;
-            other.head_pitch = -12.0;
+            other_base.yaw = 37.0;
+            other_base.pitch = -12.0;
             other.attrs.max_health = 73.0;
             other.add_effect(&mut other_synced, "minecraft:night_vision", 80, 1);
             sunrise_sim::mobs::finalize::add_modifier(
@@ -503,7 +503,14 @@ fn body_yaw_targets_live_living_owners_and_respects_overrides() {
                 .get(entity_key(lp, 40).unwrap())
                 .unwrap();
             assert_eq!(body.previous_body_yaw, 5.0);
-            assert!(!body.needs_sync);
+            assert!(
+                !lp.common
+                    .lv
+                    .store
+                    .sync(entity_key(lp, 40).unwrap())
+                    .unwrap()
+                    .contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+            );
 
             for (id, name) in [(48, "minecraft:silverfish"), (49, "minecraft:endermite")] {
                 let kind = game.res.mob_types().get(name).unwrap().clone();
@@ -905,7 +912,7 @@ fn body_yaw_targets_live_living_owners_and_respects_overrides() {
             });
             let (mut actor, mut actor_base) = loose_mob(kind, 9001, Vec3::ZERO, 0.0);
             actor.body_yaw = 815.25;
-            let actor_synced = MobSyncedWork::for_mob(&actor, None);
+            let mut actor_synced = MobSyncedWork::for_mob(&actor, None);
             let own = EntityRef::new(entity.epoch(), actor_base.id, Incarnation::ENTITY);
             let at = sunrise_gameplay::game::server_side::ServerAtRef {
                 g: &*game,
@@ -930,7 +937,14 @@ fn body_yaw_targets_live_living_owners_and_respects_overrides() {
             assert_eq!(guest.body_yaw(&context), Some(385.0));
             assert_eq!(other_guest.body_yaw(&context), Some(0.0));
             assert_eq!(marker.body_yaw(&context), None);
-            context.m.removed = true;
+            actor_synced.mark_removed(sunrise_sim::store::base::RemovalReason::Discarded);
+            let context = GoalCx {
+                m: &mut actor,
+                base: &mut actor_base,
+                synced: actor_synced.read(),
+                w: &world,
+                host: &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+            };
             assert_eq!(own.body_yaw(&context), None);
 
             let role = game.options.execution_role;
@@ -952,13 +966,7 @@ fn body_yaw_targets_live_living_owners_and_respects_overrides() {
             );
             game.options.execution_role = role;
 
-            lp.common
-                .lv
-                .bodies
-                .mobs
-                .get_mut(entity_key(lp, 40).unwrap())
-                .unwrap()
-                .removed = true;
+            game.remove_mob_now(lp, 40, false);
             assert_eq!(
                 entity.body_yaw(&sunrise_gameplay::game::server_side::ServerAtRef {
                     g: game,

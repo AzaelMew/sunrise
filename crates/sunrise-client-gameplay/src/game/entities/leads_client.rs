@@ -126,7 +126,7 @@ impl ClientGame<'_> {
                     holder,
                     here: lerp3(pose.old_pos, base.position()),
                     body: body_of(m.previous_body_yaw, m.body_yaw),
-                    offset: leash::leash_offset(m),
+                    offset: leash::leash_offset(m, base),
                     quad: leash::supports_quad_leash(m.species())
                         .then(|| leash::quad_leash_offsets(m)),
                 });

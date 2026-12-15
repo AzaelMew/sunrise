@@ -268,8 +268,8 @@ impl Goal for SweepAttack {
         if !can_attack(cx.w) || m.ai.target.is_none() || !m.extra.flag {
             return false;
         }
-        if m.age > self.cat_search {
-            self.cat_search = m.age + 20;
+        if cx.base.tick_count > self.cat_search {
+            self.cat_search = cx.base.tick_count + 20;
             let cats: Vec<u32> =
                 cx.w.nearby(cx.base.position(), 16.0, |s| {
                     s.species == Species::Cat && s.alive
@@ -326,7 +326,7 @@ impl Goal for SweepAttack {
 pub fn move_control(m: &mut Mob, base: &mut EntityBase) {
     let mut speed = m.extra.phantom_move_speed;
     if m.ground.horizontal_collision {
-        m.yaw += 180.0;
+        base.yaw += 180.0;
         speed = 0.1;
     }
     let t = m.extra.vector;
@@ -339,20 +339,20 @@ pub fn move_control(m: &mut Mob, base: &mut EntityBase) {
         dz *= scale;
         sd = (dx * dx + dz * dz).sqrt();
         let sd2 = (dx * dx + dz * dz + dy * dy).sqrt();
-        let prev = m.yaw;
+        let prev = base.yaw;
         let angle = trig::atan2(dz, dx) as f32;
-        let a = mth::wrap_degrees_f32(m.yaw + 90.0);
+        let a = mth::wrap_degrees_f32(base.yaw + 90.0);
         let b = mth::wrap_degrees_f32(angle * RAD_TO_DEG);
-        m.yaw = mth::approach_degrees(a, b, 4.0) - 90.0;
-        m.body_yaw = m.yaw;
-        if mth::degrees_difference_abs(prev, m.yaw) < 3.0 {
+        base.yaw = mth::approach_degrees(a, b, 4.0) - 90.0;
+        m.body_yaw = base.yaw;
+        if mth::degrees_difference_abs(prev, base.yaw) < 3.0 {
             speed = mth::approach(speed, 1.8, 0.005 * (1.8 / speed));
         } else {
             speed = mth::approach(speed, 0.2, 0.025);
         }
         let x_rot = -trig::atan2_degrees(-dy, sd);
-        m.head_pitch = x_rot;
-        let move_angle = (m.yaw + 90.0) * DEG_TO_RAD;
+        base.pitch = x_rot;
+        let move_angle = (base.yaw + 90.0) * DEG_TO_RAD;
         let tx = f64::from(speed * move_angle.mcos()) * (dx / sd2).abs();
         let tz = f64::from(speed * move_angle.msin()) * (dz / sd2).abs();
         let ty = f64::from(speed * (x_rot * DEG_TO_RAD).msin()) * (dy / sd2).abs();
@@ -381,7 +381,7 @@ pub fn anim(_m: &Mob, base: &EntityBase, s: &super::anim::State, p: &mut super::
 }
 /// The flap sound when a wingbeat begins (`Phantom.isFlapping`).
 pub fn flap_sound(m: &Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
-    let t = base.id.get() as f32 * 3.0 + m.age as f32;
+    let t = base.id.get() as f32 * 3.0 + base.tick_count as f32;
     let a = (t * FLAP_DEGREES_PER_TICK * DEG_TO_RAD + std::f32::consts::PI).mcos();
     let b = ((t + 1.0) * FLAP_DEGREES_PER_TICK * DEG_TO_RAD + std::f32::consts::PI).mcos();
     if a > 0.0 && b <= 0.0 {
@@ -714,7 +714,7 @@ mod anchor_save_tests {
     fn a_phantoms_look_control_keeps_the_flight_pitch() {
         let types = phantom_types();
         let (_, mut m, _) = mob_from_nbt(&saved_phantom(None), &types, 3, None).unwrap();
-        let base = crate::store::base::EntityBase::new(
+        let mut base = crate::store::base::EntityBase::new(
             mod_api::EntityId::new(3).unwrap(),
             m.kind.type_key,
             [0; 4],
@@ -722,8 +722,8 @@ mod anchor_save_tests {
             crate::store::base::DEFAULT_MAX_AIR,
         );
         // `PhantomLookControl.tick` is empty, unlike `LookControl.tick`.
-        m.head_pitch = -22.0;
-        m.look_control_tick(&base);
-        assert_eq!(m.head_pitch, -22.0);
+        base.pitch = -22.0;
+        m.look_control_tick(&mut base);
+        assert_eq!(base.pitch, -22.0);
     }
 }

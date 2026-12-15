@@ -36,6 +36,15 @@ fn admit_cart(
         actor.set_velocity(velocity);
     }
     lp.common.lv.bodies.carts.insert(key, cart);
+    game.client
+        .replicas
+        .finish_placement(
+            key,
+            sunrise_client_gameplay::game::client_side::replicas::ReplicaColumn::Body(
+                sunrise_sim::store::family::Family::Cart,
+            ),
+        )
+        .unwrap();
     key
 }
 
@@ -174,14 +183,24 @@ fn guardian_and_elder_events_admit_two_independent_loops_each() {
                             [0.0, 0.0],
                             bounds,
                         );
+                        let base = *game.client.replica_store.view().base(key).unwrap();
                         let mut slots = game.client.replica_store.edit();
                         if let Some(mut stored) =
                             slots.synced(sunrise_sim::store::occupant::ClientOccupant(key))
                         {
-                            synced.write_back(&mob, &mut stored);
+                            synced.write_back(&mob, &base, &mut stored);
                         }
                         slots.commit();
                         lp.common.lv.bodies.mobs.insert(key, mob);
+                        game.client
+                            .replicas
+                            .finish_placement(
+                                key,
+                                sunrise_client_gameplay::game::client_side::replicas::ReplicaColumn::Body(
+                                    sunrise_sim::store::family::Family::Mob,
+                                ),
+                            )
+                            .unwrap();
                         for _ in 0..2 {
                             game.handle_packet(
                                 lp,

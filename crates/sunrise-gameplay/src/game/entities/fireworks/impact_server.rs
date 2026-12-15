@@ -45,8 +45,7 @@ impl crate::game::ServerGame<'_> {
             .common
             .lv
             .persist
-            .removals
-            .contains(&super::super::commands::Target::Rocket(id))
+            .contains_removal(&super::super::commands::Target::Rocket(id))
         {
             self.discard_rocket(lp, key);
             return None;

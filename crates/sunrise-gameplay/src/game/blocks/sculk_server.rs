@@ -958,7 +958,7 @@ impl crate::game::ServerGame<'_> {
                 id: base.id.get(),
                 at: [at.x, at.y, at.z],
                 on_ground: base.flags.contains(BaseFlags::ON_GROUND),
-                in_water: base.flags.contains(BaseFlags::IN_WATER) || m.fluids.in_water,
+                in_water: base.flags.contains(BaseFlags::IN_WATER),
                 species: m.species(),
                 damaged: m.last_damage.map(|(_, t)| t),
                 vehicle: view
@@ -985,7 +985,8 @@ impl crate::game::ServerGame<'_> {
                         age,
                         resting,
                     } = *entry;
-                    let ticked = game.common.creatures.ticked.contains(&id)
+                    let ticked = mob_key(lp, id)
+                        .is_some_and(|key| lp.lv.was_ticked(&lp.common.lv.bodies, key))
                         || ticking(at[0].floor() as i32, at[2].floor() as i32);
                     if on_ground && ticked {
                         game.step_on_redstone_ore(lp, at, false);
@@ -1732,7 +1733,7 @@ impl crate::game::ServerGame<'_> {
             spectator: false,
             stepping_carefully: false,
             dampens: mob.is_some_and(|m| m.mob.species() == Species::Warden),
-            targetable: mob.is_some_and(|m| warden::can_be_targeted(m.mob, m.synced)),
+            targetable: mob.is_some_and(|m| warden::can_be_targeted(m.mob, m.base, m.synced)),
             living: true,
             player: riding,
         }
@@ -1866,7 +1867,7 @@ impl crate::game::ServerGame<'_> {
                 && allay::hears_jukebox(m, base, pos)
             {
                 let at = pos.map(|v| v.floor() as i32);
-                allay::set_jukebox_playing(m, synced, at, playing, server_damage_tags!(self));
+                allay::set_jukebox_playing(m, base, synced, at, playing, server_damage_tags!(self));
             }
         }
     }

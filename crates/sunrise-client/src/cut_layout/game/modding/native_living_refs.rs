@@ -823,8 +823,7 @@ pub(crate) mod tests {
                 lp.common.pl.player.clear();
                 game.server.players.forged_actor().uuid = None;
                 game.server.players.forged_actor().entity = None;
-                let mob_key = entity_key(lp, 12).unwrap();
-                lp.common.lv.bodies.mobs.get_mut(mob_key).unwrap().removed = true;
+                game.remove_mob_now(lp, 12, false);
                 lp.common.lv.bodies.armor_stands = Default::default();
                 game.discard_resident_dragon(lp, dragon_key);
                 for id in [20u32, 12, 13, 40] {
@@ -889,9 +888,10 @@ pub(crate) mod tests {
                 game.admit_new_mob(lp, wolf_base, ColdBase::new(), wolf);
                 let pig_key = entity_key(lp, 100).unwrap();
                 let wolf_key = entity_key(lp, 101).unwrap();
+                let pig_tick = lp.common.lv.store.base(pig_key).unwrap().tick_count as i32;
                 let pig_body = lp.common.lv.bodies.mobs.get_mut(pig_key).unwrap();
                 pig_body.ai.last_hurt_by = Some(Who::Mob(101));
-                pig_body.ai.last_hurt_by_time = pig_body.age as i32;
+                pig_body.ai.last_hurt_by_time = pig_tick;
                 let living = game.living(lp, game.entity(lp, 100).unwrap()).unwrap();
                 assert_eq!(
                     living
@@ -964,7 +964,29 @@ pub(crate) mod tests {
                 );
 
                 // Once the player reference expires, the mob can be credited.
-                game.server.last_hurt_by_player.remove(&100);
+                if let Some(cold) = lp.common.lv.bodies.living_mut(pig_key) {
+                    cold.credit = None;
+                }
+                assert_eq!(
+                    living
+                        .kill_credit(&sunrise_gameplay::game::server_side::ServerAtRef {
+                            g: game,
+                            lp: &*lp
+                        })
+                        .map(|e| e.id().get()),
+                    Some(101)
+                );
+                game.with_mob_turn(lp, pig_key, |t| t.base.tick_count += 101)
+                    .unwrap();
+                assert_eq!(
+                    living.kill_credit(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    None
+                );
+                game.with_mob_turn(lp, pig_key, |t| t.base.tick_count -= 101)
+                    .unwrap();
                 assert_eq!(
                     living
                         .kill_credit(&sunrise_gameplay::game::server_side::ServerAtRef {
@@ -975,16 +997,8 @@ pub(crate) mod tests {
                     Some(101)
                 );
                 // A mob that has left this level is no longer resolvable by its old ID.
-                lp.common.lv.bodies.mobs.get_mut(wolf_key).unwrap().removed = true;
-                assert_eq!(
-                    living.kill_credit(&sunrise_gameplay::game::server_side::ServerAtRef {
-                        g: game,
-                        lp: &*lp
-                    }),
-                    None
-                );
-                lp.common.lv.bodies.mobs.get_mut(wolf_key).unwrap().removed = false;
-                lp.common.lv.bodies.mobs.get_mut(pig_key).unwrap().age += 101;
+                let _ = wolf_key;
+                game.remove_mob_now(lp, 101, false);
                 assert_eq!(
                     living.kill_credit(&sunrise_gameplay::game::server_side::ServerAtRef {
                         g: game,
@@ -1107,12 +1121,14 @@ pub(crate) mod tests {
             send_to_the_nether(game, lp, zombie);
             let pig_key = entity_key(lp, pig).unwrap();
             let mut saved = |since: i32| {
-                let m = lp.common.lv.bodies.mobs.get_mut(pig_key).unwrap();
-                m.age = (m.ai.last_hurt_by_time + since) as u32;
+                let hurt_time = lp.common.lv.bodies.mobs.get(pig_key).unwrap().ai.last_hurt_by_time;
+                game.with_mob_turn(lp, pig_key, |t| t.base.tick_count = (hurt_time + since) as u32)
+                    .unwrap();
                 let mut tag = Tag::Compound(Default::default());
                 game.put_last_hurt_by_mob(
                     lp,
                     lp.common.lv.bodies.mobs.get(pig_key).unwrap(),
+                    lp.common.lv.store.base(pig_key).unwrap(),
                     &mut tag,
                 );
                 tag
@@ -1245,9 +1261,10 @@ pub(crate) mod tests {
                 let pig_living = game.living(lp, game.entity(lp, 12).unwrap()).unwrap();
                 // A mob's hit names the mob's own id.
                 let pig_key = entity_key(lp, 12).unwrap();
+                let pig_tick = lp.common.lv.store.base(pig_key).unwrap().tick_count as i32;
                 let pig_body = lp.common.lv.bodies.mobs.get_mut(pig_key).unwrap();
                 pig_body.ai.last_hurt_by = Some(Who::Mob(15));
-                pig_body.ai.last_hurt_by_time = pig_body.age as i32;
+                pig_body.ai.last_hurt_by_time = pig_tick;
                 assert_eq!(
                     pig_living
                         .last_attacker(&sunrise_gameplay::game::server_side::ServerAtRef {
@@ -1266,10 +1283,13 @@ pub(crate) mod tests {
                     .unwrap()
                     .ai
                     .last_hurt_by = Some(Who::Player);
-                game.server.last_hurt_by_player.insert(
-                    12,
-                    sunrise_gameplay_common::game::combat_common::PlayerCredit(123),
-                );
+                lp.common
+                    .lv
+                    .bodies
+                    .ensure_living_mut(entity_key(lp, 12).unwrap())
+                    .credit = Some(sunrise_gameplay_common::game::combat_common::PlayerCredit(
+                    123,
+                ));
                 assert_eq!(
                     pig_living
                         .last_attacker(&sunrise_gameplay::game::server_side::ServerAtRef {
@@ -1371,13 +1391,12 @@ pub(crate) mod tests {
                     game.admit_new_mob(lp, base, ColdBase::new(), mob);
                 }
                 let mob_key = entity_key(lp, 12).unwrap();
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get_mut(mob_key)
-                    .unwrap()
-                    .needs_sync = false;
+                let rest = lp.common.lv.store.level_at_rest().unwrap();
+                lp.common.lv.store.ack_sync(
+                    &rest,
+                    mob_key,
+                    sunrise_sim::store::entity_store::SyncBits::NEEDS,
+                );
                 lp.common
                     .pl
                     .player
@@ -1465,29 +1484,25 @@ pub(crate) mod tests {
                 assert!(
                     !lp.common
                         .lv
-                        .bodies
-                        .mobs
-                        .get(entity_key(lp, 12).unwrap())
-                        .unwrap()
-                        .needs_sync
+                        .store
+                        .sync(entity_key(lp, 12).unwrap())
+                        .is_some_and(|bits| {
+                            bits.contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+                        })
                 );
                 assert!(!lp.common.pl.player.as_ref().unwrap().health.dead);
                 assert!(
                     !lp.common
                         .lv
-                        .bodies
-                        .mobs
-                        .get(entity_key(lp, 12).unwrap())
+                        .store
+                        .base(entity_key(lp, 12).unwrap())
                         .unwrap()
-                        .removed
+                        .is_removed()
                 );
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get_mut(mob_key)
-                    .unwrap()
-                    .needs_sync = true;
+                game.with_mob_synced(lp, mob_key, |w| {
+                    w.request_sync(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+                })
+                .unwrap();
                 game.storage_scope(lp, |game, lp, _| {
                     assert!(mob.set_health(
                         &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
@@ -1503,7 +1518,9 @@ pub(crate) mod tests {
                     initial.1
                 );
                 assert!(
-                    lp.common.lv.bodies.mobs.get(mob_key).unwrap().needs_sync,
+                    lp.common.lv.store.sync(mob_key).is_some_and(|bits| {
+                        bits.contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+                    }),
                     "abort preserves preexisting sync dirtiness"
                 );
                 game.storage_scope(lp, |game, lp, _| {
@@ -1530,7 +1547,9 @@ pub(crate) mod tests {
                     ),
                     (Some(0.0), Some(0.0))
                 );
-                assert!(lp.common.lv.bodies.mobs.get(mob_key).unwrap().needs_sync);
+                assert!(lp.common.lv.store.sync(mob_key).is_some_and(|bits| {
+                    bits.contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+                }));
                 assert!(lp.common.pl.player.as_ref().unwrap().events.len() > events);
             });
         });

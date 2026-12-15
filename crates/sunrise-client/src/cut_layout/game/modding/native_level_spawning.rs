@@ -655,8 +655,8 @@ mod tests {
                     lp.common.lv.store.base(key).unwrap().velocity,
                     Vec3::new(0.25, 0.5, -0.125)
                 );
-                let mob = lp.common.lv.bodies.mobs.get(key).unwrap();
-                assert_eq!((mob.yaw, mob.head_pitch), (45.0, -10.0));
+                let base = lp.common.lv.store.base(key).unwrap();
+                assert_eq!((base.yaw, base.pitch), (45.0, -10.0));
                 // The kind resolves as `/summon`'s.
                 let bare = game
                     .level_spawn_entity(lp, level, "cow", [9.5, 64.0, 8.5], &living())

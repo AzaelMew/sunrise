@@ -67,11 +67,7 @@ fn saved_orb_uuid_comes_from_registered_identity_without_or_despite_raw() {
             None,
             Some(Tag::compound([("UUID", Tag::IntArray(vec![9, 9, 9, 9]))])),
         ] {
-            if let Some(raw) = &raw {
-                lp.common.lv.persist.raw.insert(id, raw.clone());
-            } else {
-                lp.common.lv.persist.raw.remove(&id);
-            }
+            game.replace_persist_raw(lp, id, raw.clone());
             for _ in 0..3 {
                 let saved = game.entity_nbt_in_level(lp, Target::Orb(id)).unwrap();
                 assert_eq!(saved.get("UUID"), Some(&Tag::IntArray(uuid.to_vec())));
@@ -82,7 +78,7 @@ fn saved_orb_uuid_comes_from_registered_identity_without_or_despite_raw() {
                     ),
                     Some(uuid)
                 );
-                assert_eq!(lp.common.lv.persist.raw.get(&id), raw.as_ref());
+                assert_eq!(game.common.persist_raw(&lp.common, id), raw.as_ref());
                 assert_eq!(game.level_data.game_time, time);
             }
         }

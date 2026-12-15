@@ -308,7 +308,9 @@ fn a_downward_shulker_box_lid_bounces_only_the_locally_driven_boat() {
                         assert_eq!(base.fall_distance, 5.0);
                         assert_eq!(base.velocity.y, -1.0);
                         assert_eq!(*part.restitution.lock().unwrap(), [(true, 71)]);
-                        assert!(!lp.common.lv.persist.sync_body_position.contains(&71));
+                        assert!(!game.client.replica_store.sync(driven).is_some_and(|bits| {
+                            bits.contains(sunrise_sim::store::entity_store::SyncBits::POSITION)
+                        }));
                     });
                 });
             });

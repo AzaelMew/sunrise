@@ -34,17 +34,16 @@ pub fn tick_mob_looting(level: &mut impl LootingLevel) {
     }
     let mobs: Vec<EntityKey> = level.parts().mobs.iter().map(|(key, _)| key).collect();
     for key in mobs {
+        if !level.was_ticked(key) {
+            continue;
+        }
         let (id, reach, species, baby, passenger) = {
             let p = level.parts();
             let Some(read) = sunrise_sim::mobs::mob_read(p.mobs, p.store, key) else {
                 continue;
             };
             let (m, base) = (read.mob, read.base);
-            if !m.can_pick_up_loot()
-                || !read.synced.alive()
-                || m.removed
-                || !p.ticked.contains(&base.id.get())
-            {
+            if !m.can_pick_up_loot() || !read.synced.alive() || base.is_removed() {
                 continue;
             }
             // `Mob.ITEM_PICKUP_REACH`.
@@ -232,7 +231,7 @@ mod tests {
         blocks::BlockFacts,
         items::{ItemStack, Items},
     };
-    use sunrise_level::{fast_hash::FxHashSet, world::World};
+    use sunrise_level::world::World;
     use sunrise_sim::{
         entities::ItemEntity,
         mobs::{Anim, Brain, Mob, MobType},
@@ -319,7 +318,6 @@ mod tests {
         store: TestStore,
         mobs: SlotColumn<Mob>,
         dropped: SlotColumn<ItemEntity>,
-        ticked: FxHashSet<u32>,
         items: Items,
         facts: BlockFacts,
         world: World,
@@ -338,13 +336,10 @@ mod tests {
             let mut store = TestStore::new();
             let mut mobs = SlotColumn::default();
             let zombie = store.spawn_mob(&mut mobs, 1, zombie, near());
-            let mut ticked = FxHashSet::default();
-            ticked.insert(1);
             Self {
                 store,
                 mobs,
                 dropped: SlotColumn::default(),
-                ticked,
                 items: Items::empty(),
                 facts: BlockFacts {
                     states: vec![],
@@ -389,12 +384,14 @@ mod tests {
                 mobs: &mut self.mobs,
                 dropped: &mut self.dropped,
                 next_entity: 100,
-                ticked: &self.ticked,
                 items: &self.items,
                 facts: &self.facts,
                 world: &mut self.world,
                 game_time: 0,
             }
+        }
+        fn was_ticked(&self, key: EntityKey) -> bool {
+            key == self.zombie
         }
         fn mob_griefing(&self) -> bool {
             true

@@ -2,7 +2,7 @@
 //! of a different type in its place, keeping what the old one had. [`common`]
 //! is also what a cube mob's split children get (`SPLIT_ON_DEATH`).
 use super::{Mob, MobSyncedRef, MobSyncedWork};
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use crate::store::synced::types::SlotComponent;
 use sunrise_core::random::RandomSource;
 
@@ -85,14 +85,17 @@ pub fn motion_at(
     at_synced: MobSyncedRef<'_>,
 ) {
     super::set_base_position(source_base, at_base.position());
-    source.yaw = at.yaw;
+    source_base.yaw = at_base.yaw;
     source.head_yaw = at.head_yaw;
-    source.head_pitch = at.head_pitch;
+    source_base.pitch = at_base.pitch;
     source.body_yaw = at.body_yaw;
     source_base.velocity = at_base.velocity;
-    source.fall_distance = at.fall_distance;
+    source_base.fall_distance = at_base.fall_distance;
     source_synced.set_fall_flying(at_synced.fall_flying());
-    source.ground.on_ground = at.ground.on_ground;
+    source_base.flags.set(
+        BaseFlags::ON_GROUND,
+        at_base.flags.contains(BaseFlags::ON_GROUND),
+    );
 }
 
 /// `ConversionType.SINGLE.convert` and `ConversionType.convertCommon`: `to`
@@ -111,12 +114,12 @@ pub fn single(
     // copyPosition and setDeltaMovement; the host moves the ride (`convert_riding`).
     super::set_base_position(to_base, from_base.position());
     to.previous = from_base.position();
-    to.yaw = from.yaw;
-    to.previous_yaw = from.yaw;
+    to_base.yaw = from_base.yaw;
+    to.previous_yaw = from_base.yaw;
     to.head_yaw = from.head_yaw;
     to.previous_head_yaw = from.head_yaw;
-    to.head_pitch = from.head_pitch;
-    to.previous_head_pitch = from.head_pitch;
+    to_base.pitch = from_base.pitch;
+    to.previous_head_pitch = from_base.pitch;
     to_base.velocity = from_base.velocity;
     to.extra.passenger = from.extra.passenger;
     if params.keep_equipment {
@@ -128,18 +131,22 @@ pub fn single(
         to.extra.gear = from.extra.gear.clone();
         to.extra.drop_chances = from.extra.drop_chances.clone();
     }
-    to.fall_distance = from.fall_distance;
+    to_base.fall_distance = from_base.fall_distance;
     to_synced.set_fall_flying(from_synced.fall_flying());
     to.ai.last_hurt_by_player = from.ai.last_hurt_by_player;
     to.hurt_time = from.hurt_time;
     to.body_yaw = from.body_yaw;
     to.previous_body_yaw = from.body_yaw;
-    to.ground.on_ground = from.ground.on_ground;
+    to_base.flags.set(
+        BaseFlags::ON_GROUND,
+        from_base.flags.contains(BaseFlags::ON_GROUND),
+    );
     to.extra.leash = from.extra.leash;
     to.extra.leash_pending = from.extra.leash_pending;
     to.extra.leash_player = from.extra.leash_player;
     common(
         from,
+        from_base,
         from_synced,
         to,
         to_base,
@@ -157,6 +164,7 @@ pub fn single(
 /// is the params' `preserveCanPickUpLoot`.
 pub fn common(
     from: &Mob,
+    from_base: &EntityBase,
     from_synced: MobSyncedRef<'_>,
     to: &mut Mob,
     to_base: &mut EntityBase,
@@ -199,7 +207,10 @@ pub fn common(
     to_synced.set_no_ai(from_synced.no_ai());
     to.persistent |= from.persistent;
     to_synced.set_name_visible(from_synced.name_visible());
-    to.invulnerable_flag = from.invulnerable_flag;
+    to_base.flags.set(
+        BaseFlags::INVULNERABLE,
+        from_base.flags.contains(BaseFlags::INVULNERABLE),
+    );
     // setInvulnerableTime(getInvulnerableTime()); the hurt cooldown is not copied.
     to.invulnerable_time = from.invulnerable_time;
     to_synced.set_no_gravity(from_synced.no_gravity());
@@ -283,7 +294,7 @@ mod tests {
                     )
                 };
                 let mut s = mob(1, "minecraft:skeleton");
-                s.yaw = 90.0;
+                s.base.yaw = 90.0;
                 s.synced
                     .set_custom_name(Some(SlotComponent(Tag::String("Frosty".into()))));
                 s.synced.set_no_ai(true);
@@ -320,7 +331,7 @@ mod tests {
                 assert_eq!(st.synced.custom_name(), Some(&Tag::String("Frosty".into())));
                 assert!(st.synced.no_ai());
                 assert_eq!(st.absorption, 0.0);
-                assert_eq!(st.yaw, 90.0);
+                assert_eq!(st.base.yaw, 90.0);
                 assert_eq!(
                     st.extra.main_hand_stack().map(|s| &*s.item),
                     Some("minecraft:bow")

@@ -114,8 +114,14 @@ pub fn hears_jukebox(m: &Mob, base: &EntityBase, pos: [f64; 3]) -> bool {
 
 /// `Allay.setDancing`: only under `isEffectiveAi()` (so `NoAI` never changes
 /// it), and a panicking allay does not start.
-fn set_dancing(m: &mut Mob, synced: MobSyncedRef<'_>, dancing: bool, tags: &TagGeneration) {
-    if synced.no_ai() || dancing && super::goals::should_panic(m, tags) {
+fn set_dancing(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    dancing: bool,
+    tags: &TagGeneration,
+) {
+    if synced.no_ai() || dancing && super::goals::should_panic(m, base, tags) {
         return;
     }
     m.extra.flag = dancing;
@@ -127,6 +133,7 @@ fn set_dancing(m: &mut Mob, synced: MobSyncedRef<'_>, dancing: bool, tags: &TagG
 /// kept jukebox, or with none kept.
 pub fn set_jukebox_playing(
     m: &mut Mob,
+    base: &EntityBase,
     synced: MobSyncedRef<'_>,
     jukebox: [i32; 3],
     playing: bool,
@@ -138,11 +145,11 @@ pub fn set_jukebox_playing(
     if playing {
         if !m.extra.flag {
             set_jukebox(m, Some(jukebox));
-            set_dancing(m, synced, true, tags);
+            set_dancing(m, base, synced, true, tags);
         }
     } else if kept.is_none() || kept == Some(jukebox) {
         set_jukebox(m, None);
-        set_dancing(m, synced, false, tags);
+        set_dancing(m, base, synced, false, tags);
     }
 }
 
@@ -162,7 +169,7 @@ fn stop_dancing_away(
     w: &MobWorld,
     tags: &TagGeneration,
 ) {
-    if !m.extra.flag || !m.age.is_multiple_of(20) {
+    if !m.extra.flag || !base.tick_count.is_multiple_of(20) {
         return;
     }
     let kept = m.extra.allay.as_ref().and_then(|st| st.jukebox);
@@ -172,7 +179,7 @@ fn stop_dancing_away(
             && &*w.facts.get(w.world.block(x, y, z)).name == "minecraft:jukebox"
     });
     if !stays {
-        set_dancing(m, synced, false, tags);
+        set_dancing(m, base, synced, false, tags);
         set_jukebox(m, None);
     }
 }
@@ -374,7 +381,7 @@ impl Goal for Fetch {
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(p) = m.extra.point
-            && (m.ai.nav.is_done() || m.age.is_multiple_of(10))
+            && (m.ai.nav.is_done() || cx.base.tick_count.is_multiple_of(10))
         {
             m.nav_move_to(cx.base, cx.synced.read(), cx.w, p, 1.75);
         }
@@ -396,7 +403,7 @@ impl Goal for Deliver {
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(p) = deposit(m, cx)
-            && (m.ai.nav.is_done() || m.age.is_multiple_of(10))
+            && (m.ai.nav.is_done() || cx.base.tick_count.is_multiple_of(10))
         {
             m.nav_move_to(cx.base, cx.synced.read(), cx.w, p, 2.25);
         }
@@ -437,7 +444,7 @@ impl Goal for StayClose {
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(p) = deposit(m, cx)
-            && (m.ai.nav.is_done() || m.age.is_multiple_of(10))
+            && (m.ai.nav.is_done() || cx.base.tick_count.is_multiple_of(10))
         {
             m.nav_move_to(cx.base, cx.synced.read(), cx.w, p, 2.25);
         }
@@ -533,8 +540,8 @@ pub fn tick(
         receive_vibration(m, dimension(w), info);
     }
     // Allay.tick, after the vibration ticker.
-    if super::goals::should_panic(m, tags) {
-        set_dancing(m, synced, false, tags);
+    if super::goals::should_panic(m, base, tags) {
+        set_dancing(m, base, synced, false, tags);
     }
 }
 /// `Allay.travel`: `travelFlying(input, getSpeed())` — the airborne speed is
@@ -622,7 +629,7 @@ pub fn passive_heal(
     context: &sunrise_world::native_load_context::LoopContext,
     side: &dyn crate::motion::SideLevel,
 ) {
-    if synced.alive() && m.age.is_multiple_of(10) {
+    if synced.alive() && base.tick_count.is_multiple_of(10) {
         m.heal(base, synced, context, &|| side.hit_reads(), 1.0);
     }
 }
@@ -770,16 +777,31 @@ mod allay_parity_tests {
         let tags = sunrise_entity_data::damage::test_generation(&[]);
         let mut mob = test_allay();
         mob.synced.set_no_ai(true);
-        set_jukebox_playing(&mut mob.mob, mob.synced.read(), [0, 64, 0], true, &tags);
+        set_jukebox_playing(
+            &mut mob.mob,
+            &mob.base,
+            mob.synced.read(),
+            [0, 64, 0],
+            true,
+            &tags,
+        );
         assert!(!mob.extra.flag, "NoAI");
         mob.synced.set_no_ai(false);
-        set_jukebox_playing(&mut mob.mob, mob.synced.read(), [0, 64, 0], true, &tags);
+        set_jukebox_playing(
+            &mut mob.mob,
+            &mob.base,
+            mob.synced.read(),
+            [0, 64, 0],
+            true,
+            &tags,
+        );
         assert!(mob.extra.flag, "AI");
         // A burning allay panics: it does not start dancing.
         let mut burning = test_allay();
-        burning.fire_ticks = 20;
+        burning.base.fire_ticks = 20;
         set_jukebox_playing(
             &mut burning.mob,
+            &burning.base,
             burning.synced.read(),
             [0, 64, 0],
             true,
@@ -801,18 +823,53 @@ mod allay_parity_tests {
     fn only_the_kept_jukebox_stops_the_dance() {
         let tags = sunrise_entity_data::damage::test_generation(&[]);
         let mut mob = test_allay();
-        set_jukebox_playing(&mut mob.mob, mob.synced.read(), [3, 64, 0], true, &tags);
+        set_jukebox_playing(
+            &mut mob.mob,
+            &mob.base,
+            mob.synced.read(),
+            [3, 64, 0],
+            true,
+            &tags,
+        );
         // Another jukebox plays: the first one stays the dance's.
-        set_jukebox_playing(&mut mob.mob, mob.synced.read(), [-4, 64, 0], true, &tags);
+        set_jukebox_playing(
+            &mut mob.mob,
+            &mob.base,
+            mob.synced.read(),
+            [-4, 64, 0],
+            true,
+            &tags,
+        );
         assert_eq!(mob.extra.allay.as_ref().unwrap().jukebox, Some([3, 64, 0]));
-        set_jukebox_playing(&mut mob.mob, mob.synced.read(), [-4, 64, 0], false, &tags);
+        set_jukebox_playing(
+            &mut mob.mob,
+            &mob.base,
+            mob.synced.read(),
+            [-4, 64, 0],
+            false,
+            &tags,
+        );
         assert!(mob.extra.flag, "a stop elsewhere does not end it");
-        set_jukebox_playing(&mut mob.mob, mob.synced.read(), [3, 64, 0], false, &tags);
+        set_jukebox_playing(
+            &mut mob.mob,
+            &mob.base,
+            mob.synced.read(),
+            [3, 64, 0],
+            false,
+            &tags,
+        );
         assert!(!mob.extra.flag);
         assert_eq!(mob.extra.allay.as_ref().unwrap().jukebox, None);
         // With none kept, any stop ends a dance.
         mob.extra.flag = true;
-        set_jukebox_playing(&mut mob.mob, mob.synced.read(), [9, 64, 9], false, &tags);
+        set_jukebox_playing(
+            &mut mob.mob,
+            &mob.base,
+            mob.synced.read(),
+            [9, 64, 9],
+            false,
+            &tags,
+        );
         assert!(!mob.extra.flag);
     }
 

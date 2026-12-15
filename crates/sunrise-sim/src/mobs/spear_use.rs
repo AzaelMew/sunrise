@@ -140,9 +140,9 @@ fn candidates(m: &Mob, base: &EntityBase, w: &MobWorld) -> Vec<Candidate> {
 }
 
 /// `Entity.getHeadLookAngle`: `calculateViewVector(xRot, yHeadRot)`.
-fn head_look_angle(m: &Mob) -> Vec3 {
+fn head_look_angle(m: &Mob, base: &EntityBase) -> Vec3 {
     let to_rad = std::f32::consts::PI / 180.0;
-    let x = m.head_pitch * to_rad;
+    let x = base.pitch * to_rad;
     let y = -m.head_yaw * to_rad;
     let (y_cos, y_sin, x_cos, x_sin) = (y.mcos(), y.msin(), x.mcos(), x.msin());
     Vec3::new(
@@ -179,7 +179,7 @@ fn damage_entities(
         return;
     }
     let ticks_used = ticks_used - k.delay_ticks;
-    let look = m.look_angle();
+    let look = m.look_angle(base);
     let look = Vec3::new(look[0], look[1], look[2]);
     let attacker_speed = look.dot(motion(w, base, known_speed));
     // `AttackRange.effectiveMinRange` and `effectiveMaxRange` of a mob.
@@ -199,7 +199,7 @@ fn damage_entities(
     let hits = hits_in_reach(
         &boxes,
         eye,
-        head_look_angle(m),
+        head_look_angle(m, base),
         base.velocity,
         reach,
         |from, to| w.clip_block(from, to),
@@ -306,8 +306,8 @@ fn stab_attack(
         amount: base_damage,
         knockback: m.attrs.attack_knockback as f32,
         direction: [
-            f64::from((m.yaw * to_rad).msin()),
-            f64::from(-(m.yaw * to_rad).mcos()),
+            f64::from((base.yaw * to_rad).msin()),
+            f64::from(-(base.yaw * to_rad).mcos()),
         ],
         attack: WeaponAttack::Stab {
             deals_damage,

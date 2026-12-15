@@ -7,7 +7,10 @@ use sunrise_sim::mobs::{
     self, Mob, MobRead, MobSyncedRef, MobWorld, Species, Who, ai::brain_target, mob_read,
     mob_synced_ref,
 };
-use sunrise_sim::store::{base::EntityBase, key::EntityKey};
+use sunrise_sim::store::{
+    base::{BaseFlags, EntityBase},
+    key::EntityKey,
+};
 
 type ServerTurn = crate::game::server_side::ServerTurn;
 
@@ -68,9 +71,9 @@ pub(in crate::game) fn mob_row_mut(
 }
 
 pub(in crate::game::server_side) fn warden_mob_target_bounds(m: MobRead<'_>) -> Option<Aabb> {
-    (!m.mob.removed
+    (!m.base.is_removed()
         && m.synced.alive()
-        && !m.mob.is_invulnerable()
+        && !m.mob.is_invulnerable(m.base)
         && m.mob.species() != Species::Warden)
         .then(|| m.mob.bounds(m.base))
 }
@@ -192,7 +195,7 @@ impl crate::game::ServerGame<'_> {
         }
         match target {
             Target::Mob(id) => {
-                let Some(other) = mob_read_row(lp, id).filter(|m| !m.mob.removed) else {
+                let Some(other) = mob_read_row(lp, id).filter(|m| !m.base.is_removed()) else {
                     return false;
                 };
                 let rides = self.mob_rides(lp);
@@ -210,7 +213,7 @@ impl crate::game::ServerGame<'_> {
                         id,
                         species: other.mob.species(),
                         alive: other.synced.alive(),
-                        invulnerable: other.mob.invulnerable_flag,
+                        invulnerable: other.base.flags.contains(BaseFlags::INVULNERABLE),
                         baby: other.mob.is_baby(),
                     },
                 )
@@ -387,9 +390,9 @@ impl crate::game::ServerGame<'_> {
             Who::Mob(id) => id,
             Who::Player => {
                 let host = self.server.lan.as_ref()?;
-                let conn = host.mob_players.get(&id)?;
+                let inc = lp.common.lv.bodies.living(base.key())?.selected?;
                 sunrise_gameplay_common::game::entity_ids::entity_id_bits(
-                    host.hub.guest(*conn)?.entity_id,
+                    host.hub.guests.by_incarnation(inc)?.entity_id,
                 )
             }
         };
@@ -515,7 +518,10 @@ impl crate::game::ServerGame<'_> {
             },
         };
         if let Some(conn) = player {
-            self.server.lan.as_mut()?.mob_players.insert(id, conn);
+            let selected = self.server.lan.as_ref()?.hub.conn_incarnation(conn);
+            if let Some(key) = mob_key(lp, id) {
+                self.edit_living(lp, key, |c| c.selected = selected);
+            }
         }
         Some(who)
     }
@@ -543,7 +549,7 @@ impl crate::game::ServerGame<'_> {
         let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return false;
         };
-        let Some((m, base)) = mob_row(lp, id).filter(|(m, _)| !m.removed) else {
+        let Some((m, base)) = mob_row(lp, id).filter(|(_, b)| !b.is_removed()) else {
             return false;
         };
         if !sunrise_sim::mobs::ai::writes_brain_target(m, base) {
@@ -664,7 +670,7 @@ impl crate::game::ServerGame<'_> {
         let Target::Mob(id) = self.native_entity_target(lp, mob.entity())? else {
             return None;
         };
-        let mob = mob_body(lp, id).filter(|m| !m.removed)?;
+        let (mob, _) = mob_row(lp, id).filter(|(_, b)| !b.is_removed())?;
         mob.is_tamable_animal().then_some(mob.extra.sitting_pose)
     }
 
@@ -683,14 +689,18 @@ impl crate::game::ServerGame<'_> {
         let Some(key) = mob_key(lp, id) else {
             return false;
         };
-        let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key).filter(|m| !m.removed) else {
+        if lp.common.lv.store.base(key).is_none_or(|b| b.is_removed()) {
+            return false;
+        }
+        let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) else {
             return false;
         };
         if !mob.is_tamable_animal() {
             return false;
         }
         mob.extra.sitting_pose = sitting;
-        mob.needs_sync = true;
+        self.edit_server(lp)
+            .request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
         self.sync_and_drain_mob(lp, key);
         true
     }
@@ -763,7 +773,7 @@ impl crate::game::ServerGame<'_> {
         let Some(key) = mob_key(lp, id) else {
             return false;
         };
-        if lp.common.lv.bodies.mobs.get(key).is_none_or(|m| m.removed) {
+        if lp.common.lv.store.base(key).is_none_or(|b| b.is_removed()) {
             return false;
         }
         self.with_mob_synced(lp, key, |w| w.set_no_ai(no_ai))
@@ -782,7 +792,13 @@ impl crate::game::ServerGame<'_> {
         let Target::Mob(id) = self.native_entity_target(lp, mob.entity())? else {
             return None;
         };
-        Some(mob_body(lp, id).filter(|m| !m.removed)?.ai.no_action_time)
+        Some(
+            mob_row(lp, id)
+                .filter(|(_, b)| !b.is_removed())?
+                .0
+                .ai
+                .no_action_time,
+        )
     }
 
     /// `LivingEntity.setNoActionTime`: the count the mob's own tick carries
@@ -798,9 +814,9 @@ impl crate::game::ServerGame<'_> {
         let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return false;
         };
-        mob_body_mut(lp, id)
-            .filter(|m| !m.removed)
-            .map(|m| m.ai.no_action_time = ticks)
+        mob_row_mut(lp, id)
+            .filter(|(_, b)| !b.is_removed())
+            .map(|(m, _)| m.ai.no_action_time = ticks)
             .is_some()
     }
 
@@ -853,9 +869,9 @@ impl crate::game::ServerGame<'_> {
         let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return false;
         };
-        mob_body_mut(lp, id)
-            .filter(|m| !m.removed)
-            .map(|m| m.look_at(at))
+        mob_row_mut(lp, id)
+            .filter(|(_, b)| !b.is_removed())
+            .map(|(m, _)| m.look_at(at))
             .is_some()
     }
 
@@ -870,9 +886,9 @@ impl crate::game::ServerGame<'_> {
         let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return false;
         };
-        mob_body_mut(lp, id)
-            .filter(|m| !m.removed)
-            .map(|m| m.ai.jump = true)
+        mob_row_mut(lp, id)
+            .filter(|(_, b)| !b.is_removed())
+            .map(|(m, _)| m.ai.jump = true)
             .is_some()
     }
 
@@ -895,9 +911,9 @@ impl crate::game::ServerGame<'_> {
         let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return false;
         };
-        mob_body_mut(lp, id)
-            .filter(|m| !m.removed)
-            .is_some_and(|m| mobs::cube::steer(m, yaw, aggressive, speed))
+        mob_row_mut(lp, id)
+            .filter(|(_, b)| !b.is_removed())
+            .is_some_and(|(m, _)| mobs::cube::steer(m, yaw, aggressive, speed))
     }
 
     /// `Mob.restrictTo(pos, radius)`: the home area the mob keeps to — its
@@ -916,9 +932,9 @@ impl crate::game::ServerGame<'_> {
         let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return false;
         };
-        mob_body_mut(lp, id)
-            .filter(|m| !m.removed)
-            .map(|m| m.ai.restore_home(at, radius))
+        mob_row_mut(lp, id)
+            .filter(|(_, b)| !b.is_removed())
+            .map(|(m, _)| m.ai.restore_home(at, radius))
             .is_some()
     }
 
@@ -934,7 +950,13 @@ impl crate::game::ServerGame<'_> {
         let Target::Mob(id) = self.native_entity_target(lp, mob.entity())? else {
             return None;
         };
-        Some(mob_body(lp, id).filter(|m| !m.removed)?.ai.home_position())
+        Some(
+            mob_row(lp, id)
+                .filter(|(_, b)| !b.is_removed())?
+                .0
+                .ai
+                .home_position(),
+        )
     }
 
     /// `Mob.getRestrictRadius`: `-1` while the mob has no restriction.
@@ -948,8 +970,9 @@ impl crate::game::ServerGame<'_> {
             return None;
         };
         Some(
-            mob_body(lp, id)
-                .filter(|m| !m.removed)?
+            mob_row(lp, id)
+                .filter(|(_, b)| !b.is_removed())?
+                .0
                 .ai
                 .home
                 .map_or(-1, |(_, radius)| radius),
@@ -966,7 +989,14 @@ impl crate::game::ServerGame<'_> {
         let Target::Mob(id) = self.native_entity_target(lp, mob.entity())? else {
             return None;
         };
-        Some(mob_body(lp, id).filter(|m| !m.removed)?.ai.home.is_some())
+        Some(
+            mob_row(lp, id)
+                .filter(|(_, b)| !b.is_removed())?
+                .0
+                .ai
+                .home
+                .is_some(),
+        )
     }
 
     /// `Mob.clearRestriction`: the restriction goes, the center stays (its
@@ -980,9 +1010,9 @@ impl crate::game::ServerGame<'_> {
         let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return false;
         };
-        mob_body_mut(lp, id)
-            .filter(|m| !m.removed)
-            .map(|m| m.ai.clear_home())
+        mob_row_mut(lp, id)
+            .filter(|(_, b)| !b.is_removed())
+            .map(|(m, _)| m.ai.clear_home())
             .is_some()
     }
 
@@ -1000,8 +1030,9 @@ impl crate::game::ServerGame<'_> {
             return None;
         };
         Some(
-            mob_body(lp, id)
-                .filter(|m| !m.removed)?
+            mob_row(lp, id)
+                .filter(|(_, b)| !b.is_removed())?
+                .0
                 .ai
                 .is_within_home(at),
         )
@@ -1019,7 +1050,7 @@ impl crate::game::ServerGame<'_> {
         };
         Some(
             mob_read_row(lp, id)
-                .filter(|m| !m.mob.removed)?
+                .filter(|m| !m.base.is_removed())?
                 .synced
                 .left_handed(),
         )
@@ -1040,7 +1071,7 @@ impl crate::game::ServerGame<'_> {
         let Some(key) = mob_key(lp, id) else {
             return false;
         };
-        if lp.common.lv.bodies.mobs.get(key).is_none_or(|m| m.removed) {
+        if lp.common.lv.store.base(key).is_none_or(|b| b.is_removed()) {
             return false;
         }
         self.with_mob_synced(lp, key, |w| w.set_left_handed(left_handed))
@@ -1058,7 +1089,12 @@ impl crate::game::ServerGame<'_> {
         let Target::Mob(id) = self.native_entity_target(lp, mob.entity())? else {
             return None;
         };
-        Some(mob_body(lp, id).filter(|m| !m.removed)?.can_pick_up_loot())
+        Some(
+            mob_row(lp, id)
+                .filter(|(_, b)| !b.is_removed())?
+                .0
+                .can_pick_up_loot(),
+        )
     }
 
     /// `Mob.setCanPickUpLoot`: whether the mob picks up the items it sees
@@ -1074,9 +1110,9 @@ impl crate::game::ServerGame<'_> {
         let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return false;
         };
-        mob_body_mut(lp, id)
-            .filter(|m| !m.removed)
-            .map(|m| m.extra.pick_up_loot = can_pick_up)
+        mob_row_mut(lp, id)
+            .filter(|(_, b)| !b.is_removed())
+            .map(|(m, _)| m.extra.pick_up_loot = can_pick_up)
             .is_some()
     }
 }

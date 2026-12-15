@@ -3,13 +3,13 @@
 //! visit, staying within its home, trading and leaving after its despawn
 //! delay.
 use super::{
-    Mob, MobEvent, MobWorld, Species,
+    Mob, MobEvent, MobSyncedWork, MobWorld, Species,
     goals::{
         Avoid, AvoidEntity, Cx, Float, Goal, JUMP, LOOK, LookAtPlayer, MOVE, Panic, Stroll,
         goal_clone,
     },
 };
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase, RemovalReason};
 use sunrise_core::random::RandomSource;
 
 // Trader state: `point` the wander target, `ints[5]` the despawn delay, `flag2` whether
@@ -189,8 +189,8 @@ impl Goal for TradeWithPlayer {
         m.extra.flag2
             && cx.synced.alive()
             && m.hurt_time <= 0
-            && !m.fluids.in_water
-            && m.ground.on_ground
+            && !cx.base.flags.contains(BaseFlags::IN_WATER)
+            && cx.base.flags.contains(BaseFlags::ON_GROUND)
             && cx
                 .w
                 .selected_player()
@@ -358,11 +358,11 @@ impl Goal for MoveTowardsRestriction {
     }
 }
 /// `WanderingTrader.maybeDespawn` in `aiStep`.
-pub fn ai_step(m: &mut Mob, _w: &MobWorld) {
+pub fn ai_step(m: &mut Mob, synced: &mut MobSyncedWork, _w: &MobWorld) {
     if m.extra.ints[5] > 0 && !m.extra.flag2 {
         m.extra.ints[5] -= 1;
         if m.extra.ints[5] == 0 {
-            m.removed = true;
+            synced.mark_removed(RemovalReason::Discarded);
         }
     }
 }
@@ -483,7 +483,7 @@ mod trade_start_tests {
                 let mut m = Mob::new(kind.clone(), 0.0);
                 let mut base = test_base(Vec3::new(0.5, 64.0, 0.5));
                 m.extra.flag2 = true;
-                m.ground.on_ground = true;
+                base.flags.set(BaseFlags::ON_GROUND, true);
                 m.hurt_time = hurt_time;
                 m.ai.goals.add(1, TradeWithPlayer);
                 let mut world = w.clone();

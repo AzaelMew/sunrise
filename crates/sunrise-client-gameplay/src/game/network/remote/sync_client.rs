@@ -673,7 +673,6 @@ impl crate::game::ClientGame<'_> {
         if let Some(m) = self.client.player_model.as_mut() {
             m.previous_head_pitch =
                 position_packet_pitch(m.previous_head_pitch, p.pitch, relative_pitch);
-            m.head_pitch = pitch;
         }
         self.ensure_player_model(lp);
         if let Some((local, _)) = self.client.replicas.local() {

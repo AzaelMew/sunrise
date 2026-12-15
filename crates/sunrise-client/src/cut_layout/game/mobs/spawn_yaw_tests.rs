@@ -88,7 +88,7 @@ fn yaw_of(
     id: u32,
 ) -> f32 {
     let key = entity_key(lp, id).expect("spawned");
-    lp.common.lv.bodies.mobs.get(key).expect("spawned").yaw
+    lp.common.lv.store.base(key).expect("spawned").yaw
 }
 
 #[test]
@@ -113,9 +113,9 @@ fn a_summoned_mob_without_nbt_faces_south() {
             .mobs
             .iter()
             .find(|(key, _)| !before.contains(key))
-            .map(|(_, mob)| mob)
+            .map(|(key, _)| key)
             .expect("summoned");
-        assert_eq!(pig.yaw, 0.0);
+        assert_eq!(lp.common.lv.store.base(pig).unwrap().yaw, 0.0);
     });
 }
 

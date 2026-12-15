@@ -340,7 +340,13 @@ impl crate::game::ClientGame<'_> {
     ) -> Option<bool> {
         match self.native_target_body(lp, self.native_entity_read_target(lp, entity)?)? {
             Body::Player(player) => Some(player.is_in_lava()),
-            Body::Mob(mob, _) => Some(mob.fluids.in_lava),
+            Body::Mob(_, _) => Some(
+                self.client
+                    .replica_store
+                    .base(self.client_entity_key(entity)?)?
+                    .flags
+                    .contains(sunrise_sim::store::base::BaseFlags::IN_LAVA),
+            ),
             Body::Other(Target::General(_)) => Some(
                 lp.common
                     .lv
@@ -475,6 +481,7 @@ mod tests {
                         assert_eq!(game.entity_fire_immune(lp, entity), Some(false));
                         assert_eq!(game.entity_is_on_fire(lp, entity), Some(true));
                         let key = game.client_entity_key(entity).unwrap();
+                        let base = game.client.replica_store.base(key).unwrap();
                         assert!(
                             lp.common
                                 .lv
@@ -482,7 +489,10 @@ mod tests {
                                 .mobs
                                 .get(key)
                                 .unwrap()
-                                .is_on_fire_with_synced(game.tracked_entity_on_fire(handle_id))
+                                .is_on_fire_with_synced(
+                                    base,
+                                    game.tracked_entity_on_fire(handle_id)
+                                )
                         );
 
                         for (grant, burning) in [(true, false), (false, true)] {
@@ -490,6 +500,7 @@ mod tests {
                             assert_eq!(game.entity_fire_immune(lp, entity), Some(grant));
                             assert_eq!(game.entity_is_on_fire(lp, entity), Some(burning));
                             let key = game.client_entity_key(entity).unwrap();
+                            let base = game.client.replica_store.base(key).unwrap();
                             assert_eq!(
                                 lp.common
                                     .lv
@@ -497,7 +508,10 @@ mod tests {
                                     .mobs
                                     .get(key)
                                     .unwrap()
-                                    .is_on_fire_with_synced(game.tracked_entity_on_fire(handle_id)),
+                                    .is_on_fire_with_synced(
+                                        base,
+                                        game.tracked_entity_on_fire(handle_id),
+                                    ),
                                 burning
                             );
                         }

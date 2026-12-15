@@ -67,6 +67,7 @@ fn render_id(mob_id: u32, local: bool, own_id: i32) -> u32 {
 /// `LivingEntityRenderer.extractRenderState` of `m` at `partial`, told as entity `id`, riding `vehicle`, with a passenger when `ridden`.
 pub(in crate::game) fn mob_render<'a>(
     m: &'a Mob,
+    base: &EntityBase,
     synced: MobSyncedRef<'_>,
     custom_name: Option<&'a str>,
     id: u32,
@@ -78,7 +79,7 @@ pub(in crate::game) fn mob_render<'a>(
     // The walk cycle, head turn and age as the vanilla models read them:
     // no walking while riding or dead, a baby's legs three times as far
     // (`WalkAnimationState.position(partial)`, `positionScale`).
-    let pose = anim::state(m, synced, vehicle, ridden, partial);
+    let pose = anim::state(m, base, synced, vehicle, ridden, partial);
     MobRender {
         id,
         kind: &m.kind.id,
@@ -118,6 +119,7 @@ pub(in crate::game) fn extract_worn_equipment(
 /// `m`'s render frame at `partial`, told as entity `id`, riding `vehicle`, `ridden` if it carries a passenger.
 pub fn entity_render_state(
     m: &Mob,
+    base: &EntityBase,
     synced: MobSyncedRef<'_>,
     id: u32,
     vehicle: Option<u32>,
@@ -127,7 +129,7 @@ pub fn entity_render_state(
     camera: DVec3,
 ) -> EntityRenderState {
     let body_rot = anim::body_rot(m, vehicle, partial);
-    let anim_pose = anim::state(m, synced, vehicle, ridden, partial);
+    let anim_pose = anim::state(m, base, synced, vehicle, ridden, partial);
     // `isEntityUpsideDown` turns the head's angles over with the body.
     let upside_down = anim::upside_down(synced);
     let flip = if upside_down { -1.0 } else { 1.0 };
@@ -259,6 +261,7 @@ impl crate::game::ClientGame<'_> {
         &'m self,
         lp: &crate::game::ClientTurn,
         mob: &'m Mob,
+        base: &EntityBase,
         synced: MobSyncedRef<'_>,
         wire: u32,
         pose: &OwnedPose,
@@ -294,6 +297,7 @@ impl crate::game::ClientGame<'_> {
             self.mod_entity_draw(
                 lp,
                 mob,
+                base,
                 synced,
                 wire,
                 pose,
@@ -318,6 +322,7 @@ impl crate::game::ClientGame<'_> {
             self.mod_entity_draw(
                 lp,
                 mob,
+                base,
                 synced,
                 wire,
                 pose,
@@ -337,6 +342,7 @@ impl crate::game::ClientGame<'_> {
                 self.mod_entity_draw(
                     lp,
                     mob,
+                    base,
                     synced,
                     wire,
                     pose,
@@ -374,6 +380,7 @@ impl crate::game::ClientGame<'_> {
         &self,
         lp: &crate::game::ClientTurn,
         mob: &Mob,
+        base: &EntityBase,
         synced: MobSyncedRef<'_>,
         wire: u32,
         pose: &OwnedPose,
@@ -396,6 +403,7 @@ impl crate::game::ClientGame<'_> {
                 owned = self.extract_living_render_state(
                     lp,
                     mob,
+                    base,
                     synced,
                     wire,
                     pose,
@@ -547,6 +555,7 @@ impl crate::game::ClientGame<'_> {
         &self,
         lp: &crate::game::ClientTurn,
         mob: &Mob,
+        base: &EntityBase,
         synced: MobSyncedRef<'_>,
         wire: u32,
         pose: &OwnedPose,
@@ -565,6 +574,7 @@ impl crate::game::ClientGame<'_> {
             self.mod_entity_draw(
                 lp,
                 mob,
+                base,
                 synced,
                 wire,
                 pose,
@@ -582,6 +592,7 @@ impl crate::game::ClientGame<'_> {
             self.mod_entity_draw(
                 lp,
                 mob,
+                base,
                 synced,
                 wire,
                 pose,
@@ -603,6 +614,7 @@ impl crate::game::ClientGame<'_> {
         &self,
         lp: &crate::game::ClientTurn,
         mob: &Mob,
+        base: &EntityBase,
         synced: MobSyncedRef<'_>,
         wire: u32,
         pose: &OwnedPose,
@@ -619,6 +631,7 @@ impl crate::game::ClientGame<'_> {
             .map(|tag| sunrise_sim::entity_nbt::name_text(tag).plain());
         let render = mob_render(
             mob,
+            base,
             synced,
             custom_name.as_deref(),
             render_id(wire, local, self.own_entity_id(lp)),
@@ -745,6 +758,7 @@ impl render::ModelPosed for crate::game::client_side::ClientAtRef<'_, '_> {
         let rides = self.g.mob_rides();
         let entity = entity_render_state(
             mob,
+            base,
             synced,
             id,
             wire.and_then(|w| rides.vehicle(w)),
@@ -781,6 +795,16 @@ mod tests {
         }
     }
 
+    fn base_of(mob: &Mob, at: &OwnedPose) -> EntityBase {
+        EntityBase::new(
+            mod_api::EntityId::new(1).unwrap(),
+            mob.kind.type_key,
+            [0, 0, 0, 1],
+            at.pos,
+            sunrise_sim::store::base::DEFAULT_MAX_AIR,
+        )
+    }
+
     #[test]
     fn this_windows_player_is_told_its_own_entity_id() {
         // The frame's model has id 0; the server gave this window 4321.
@@ -809,7 +833,18 @@ mod tests {
         let mut mob = Mob::new(kind, 0.0);
         let at = standing_at(sunrise_core::geometry::Vec3::ZERO);
         let synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&mob, None);
-        let bare = entity_render_state(&mob, synced.read(), 11, None, false, &at, 0.0, DVec3::ZERO);
+        let base = base_of(&mob, &at);
+        let bare = entity_render_state(
+            &mob,
+            &base,
+            synced.read(),
+            11,
+            None,
+            false,
+            &at,
+            0.0,
+            DVec3::ZERO,
+        );
         assert!(bare.head_equipment().is_none());
         assert!(bare.chest_equipment().is_none());
         assert!(bare.legs_equipment().is_none());
@@ -829,8 +864,17 @@ mod tests {
                 1,
             )),
         );
-        let equipped =
-            entity_render_state(&mob, synced.read(), 11, None, false, &at, 0.0, DVec3::ZERO);
+        let equipped = entity_render_state(
+            &mob,
+            &base,
+            synced.read(),
+            11,
+            None,
+            false,
+            &at,
+            0.0,
+            DVec3::ZERO,
+        );
         assert_eq!(
             equipped
                 .head_equipment()
@@ -886,8 +930,10 @@ mod tests {
                 )),
             );
             let non_hum_synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&non_hum, None);
+            let non_hum_base = base_of(&non_hum, &at);
             let state = entity_render_state(
                 &non_hum,
+                &non_hum_base,
                 non_hum_synced.read(),
                 12,
                 None,

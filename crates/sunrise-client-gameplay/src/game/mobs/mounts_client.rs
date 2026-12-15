@@ -20,10 +20,11 @@ impl ClientGame<'_> {
             return None;
         }
         let mount = lp.common.lv.bodies.mobs.get(key)?;
+        let mount_base = self.client.replica_store.base(key)?;
         let can_jump = sunrise_gameplay_common::game::mounts_common::jumps(mount.species())
             && mount.extra.saddled()
             && !(matches!(mount.species(), Species::Camel | Species::CamelHusk)
-                && sunrise_sim::mobs::camel::refuse_to_move(mount));
+                && sunrise_sim::mobs::camel::refuse_to_move(mount, mount_base));
         can_jump.then_some(wire)
     }
 

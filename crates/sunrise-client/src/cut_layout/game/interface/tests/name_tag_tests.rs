@@ -370,11 +370,16 @@ fn an_armour_stands_name_ignores_f1_and_team_visibility() {
             Tag::String("Moo".into()),
         )));
         work.set_name_visible(true);
+        let base = *game.client.replica_store.base(cow).unwrap();
         let mut edit = game.client.replica_store.edit();
         let mut synced = edit
             .synced(sunrise_sim::store::occupant::ClientOccupant(cow))
             .unwrap();
-        work.write_back(lp.common.lv.bodies.mobs.get(cow).unwrap(), &mut synced);
+        work.write_back(
+            lp.common.lv.bodies.mobs.get(cow).unwrap(),
+            &base,
+            &mut synced,
+        );
         edit.commit();
         assert!(game.score.board.add_to_team(&uuid_text(cow_uuid), "hidden"));
         assert_eq!(

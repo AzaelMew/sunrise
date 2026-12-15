@@ -1300,8 +1300,9 @@ fn set_pose_lays_a_mob_down_and_the_clients_are_sent_it() {
             // Sent as DATA_POSE (index 6); a client that takes it up has the pose and box.
             assert_eq!(sent(game, lp), Some(2));
             let mut client = lp.common.lv.bodies.mobs.get(keys[0]).unwrap().clone();
-            sync::set_pose(&mut client, 0);
-            sync::set_pose(&mut client, sent(game, lp).unwrap() as u8);
+            let client_base = *lp.common.lv.store.base(keys[0]).unwrap();
+            sync::set_pose(&mut client, &client_base, 0);
+            sync::set_pose(&mut client, &client_base, sent(game, lp).unwrap() as u8);
             assert_eq!(client.pose(), mod_api::Pose::Sleeping);
             assert_eq!(
                 client.dims(),

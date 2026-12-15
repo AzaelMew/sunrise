@@ -13,6 +13,7 @@ use super::{
 };
 use crate::projectiles::{Projectile, ProjectileWorld, STEPS};
 use crate::store::base::EntityBase;
+use crate::store::entity_store::SyncBits;
 use std::f32::consts::PI;
 use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
 use sunrise_core::{
@@ -184,12 +185,12 @@ impl<'w, 'r> BlockSpace<'w, 'r> {
             false,
         )
     }
-    fn scene(&self, m: &Mob) -> crate::collisions::SceneCollisions<'_, 'r> {
+    fn scene(&self, m: &Mob, base: &EntityBase) -> crate::collisions::SceneCollisions<'_, 'r> {
         crate::collisions::SceneCollisions {
             world: self.world,
             binding: self.binding,
             subject: Some(crate::collisions::PowderSnowSubject {
-                fall_distance: m.fall_distance,
+                fall_distance: base.fall_distance,
                 leather_boots: m
                     .extra
                     .slot_stack(sunrise_items::equipment::FEET)
@@ -207,7 +208,7 @@ impl<'w, 'r> BlockSpace<'w, 'r> {
             world_movement::{CollisionCheckRequest, no_world_collision},
         };
         no_world_collision(
-            &mut self.scene(m),
+            &mut self.scene(m, base),
             CollisionCheckRequest {
                 entity: EntityIdentity(u64::from(base.id.get())),
                 context: Self::context(m, base),
@@ -240,7 +241,7 @@ impl<'w, 'r> BlockSpace<'w, 'r> {
             .block(support_pos.x, support_pos.y, support_pos.z);
         let open = opposite(face);
         let Ok(shape) = self.binding.collision_shape_with_context(
-            &mut self.scene(m),
+            &mut self.scene(m, base),
             support,
             support_pos,
             &Self::context(m, base),
@@ -433,7 +434,7 @@ fn teleport(
             pos: old,
             data: pack_diff(old, t),
         });
-        m.needs_sync = true;
+        synced.request_sync(SyncBits::NEEDS);
         m.extra.counter = 0;
         m.set_ai_target(base, synced.read(), w, None);
         return true;
@@ -546,7 +547,7 @@ pub fn tick(
     events: &mut Vec<MobEvent>,
 ) {
     m.body_yaw = 0.0;
-    m.head_pitch = 0.0;
+    base.pitch = 0.0;
     shell_tick(m, base, synced, w, events);
 }
 /// `Shulker.tick`'s own part, which runs with or without AI: a shell that
@@ -671,7 +672,7 @@ pub(super) fn set_pos(m: &mut Mob, base: &mut EntityBase, at: Vec3) -> bool {
         block_centre(at)
     };
     super::set_base_position(base, placed);
-    let changed = m.age != 0 && block_pos(base) != old;
+    let changed = base.tick_count != 0 && block_pos(base) != old;
     if changed {
         m.extra.counter = 0;
     }
@@ -1335,17 +1336,17 @@ mod tests {
     #[test]
     fn dismount_into_another_block_resets_peek_and_syncs() {
         let mut m = shulker();
-        m.age = 1;
+        m.base.tick_count = 1;
         m.set_position(Vec3::new(62.5, 146.0, -60.5));
         m.extra.counter = 30;
         m.extra.passenger = false;
-        super::super::living::teleports::snap_to(
+        let sync = super::super::living::teleports::snap_to(
             &mut m.mob,
             &mut m.base,
             Vec3::new(63.5, 146.875, -60.5),
         );
         assert_eq!(m.extra.counter, 0);
-        assert!(m.needs_sync);
+        assert!(sync.contains(SyncBits::NEEDS));
     }
 
     /// `Mth.clamp` saturates when the target is below the floor: a negative
@@ -1485,7 +1486,7 @@ mod tests {
         // position is setPos. The slide is armed there, from the block before
         // the packet, and client_tick only counts it down.
         let mut m = shulker();
-        m.age = 10;
+        m.base.tick_count = 10;
         m.set_position(Vec3::new(0.5, 0.0, 0.5));
         m.previous = m.base.position();
         client_set_pos(&mut m.mob, &mut m.base, 3.2, 1.0, 0.4);
@@ -1509,7 +1510,7 @@ mod tests {
         // Shulker.setPos on a passenger: the exact position, the peek set to
         // 0 on a block change, and no clientSideTeleportInterpolation.
         let mut m = shulker();
-        m.age = 10;
+        m.base.tick_count = 10;
         m.extra.passenger = true;
         m.extra.counter = 30;
         m.set_position(Vec3::new(0.5, 0.0, 0.5));
@@ -1527,7 +1528,7 @@ mod tests {
         // shulker's body never turns: it stays square to the block it is
         // fixed to and only its head turns (#1661).
         let mut m = shulker();
-        m.yaw = 90.0;
+        m.base.yaw = 90.0;
         m.head_yaw = 90.0;
         // It moved, so a body that follows the mob would turn with it.
         m.previous = Vec3::new(1.0, 0.0, 0.0);
@@ -1539,7 +1540,7 @@ mod tests {
         assert_eq!(m.previous_body_yaw, 0.0);
         // A mob that moves turns its body to where it goes.
         let mut other = TestMob::new(2, kind(), Vec3::ZERO, 0.0);
-        other.yaw = 90.0;
+        other.base.yaw = 90.0;
         other.previous = Vec3::new(1.0, 0.0, 0.0);
         other.mob.body_rotation_tick(&other.base);
         assert_eq!(other.body_yaw, 90.0);
@@ -1554,7 +1555,7 @@ mod tests {
         for _ in 0..20 {
             // A goal keeps the look up to date every tick.
             m.ai.look.set_look_at([5.0, 0.0, 0.0], 10.0, 10.0);
-            m.mob.look_control_tick(&m.base);
+            m.mob.look_control_tick(&mut m.base);
         }
         assert!(
             m.head_yaw.abs() > 45.0,
@@ -1666,8 +1667,8 @@ mod saved_bytes_tests {
         ]
     }
 
-    fn mob_rotation_bits(m: &Mob) -> [u32; 2] {
-        [m.yaw.to_bits(), m.head_pitch.to_bits()]
+    fn mob_rotation_bits(base: &EntityBase) -> [u32; 2] {
+        [base.yaw.to_bits(), base.pitch.to_bits()]
     }
 
     /// Vanilla 26.3 witness recorded by `tools/test_shulker_motion_parity.py`: a loaded shulker matches vanilla 26.3 motion and rotation bits.
@@ -1683,7 +1684,7 @@ mod saved_bytes_tests {
             let name = case["name"].as_str().unwrap();
             let snbt = case["nbt"].as_str().unwrap();
             let tag = sunrise_core::nbt::parse_snbt(snbt).unwrap().0;
-            let (_, m, _) = mob_from_nbt(&tag, &types, 1, None).unwrap();
+            let (loaded, m, _) = mob_from_nbt(&tag, &types, 1, None).unwrap();
             let base = EntityBase::new(
                 mod_api::EntityId::new(1).unwrap(),
                 m.kind.type_key,
@@ -1698,7 +1699,7 @@ mod saved_bytes_tests {
                 "26.3 loaded motion mismatch for {name}"
             );
             assert_eq!(
-                mob_rotation_bits(&m),
+                mob_rotation_bits(&loaded),
                 hex_u32_vec2(&after_load["rotation_bits"]),
                 "26.3 loaded rotation mismatch for {name}"
             );
@@ -1762,7 +1763,7 @@ mod saved_bytes_tests {
                 let pos = Vec3::new(f64::from(2 + shulker_index) + 0.5, 64.0, 4.5);
                 let mut m =
                     crate::mobs::TestMob::new(1, kind, pos, f32::from_bits(input_rotation[0]));
-                m.head_pitch = f32::from_bits(input_rotation[1]);
+                m.base.pitch = f32::from_bits(input_rotation[1]);
                 m.synced.set_no_ai(case["no_ai"].as_bool().unwrap());
                 m.persistent = true;
                 m.base.velocity = Vec3::new(
@@ -1791,7 +1792,7 @@ mod saved_bytes_tests {
                         "26.3 water motion mismatch at tick {tick}"
                     );
                     assert_eq!(
-                        mob_rotation_bits(&m),
+                        mob_rotation_bits(&m.base),
                         hex_u32_vec2(&row["rotation_bits"]),
                         "26.3 water rotation mismatch at tick {tick}"
                     );

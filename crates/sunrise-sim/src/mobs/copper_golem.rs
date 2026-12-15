@@ -83,7 +83,7 @@ pub fn ai_step(m: &mut Mob, base: &EntityBase, _w: &MobWorld, events: &mut Vec<M
 /// server's `LocalSound`).
 pub fn animate(m: &mut Mob, base: &EntityBase) -> bool {
     let mut spin = false;
-    let age = m.age as f32;
+    let age = base.tick_count as f32;
     let state = m.extra.variant3;
     let st = &mut m.anim.states;
     let interaction = |st: &mut [super::keyframes::AnimationState; 6], keep: usize| {
@@ -96,7 +96,7 @@ pub fn animate(m: &mut Mob, base: &EntityBase) -> bool {
     match state {
         IDLE => {
             interaction(st, 0);
-            let tick = m.age as i32;
+            let tick = base.tick_count as i32;
             if m.extra.ints[0] == tick {
                 st[0].start(age);
             } else if m.extra.ints[0] == 0 {
@@ -133,7 +133,7 @@ pub fn update_weathering(
     lr: &mut impl RandomSource,
     events: &mut Vec<MobEvent>,
 ) {
-    if !synced.alive() || m.removed {
+    if !synced.alive() || base.is_removed() || synced.pending_removal().is_some() {
         return;
     }
     let now = w.game_time;

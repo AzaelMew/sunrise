@@ -118,8 +118,17 @@ fn with_detached_credit<R>(
     victim: i32,
     push: impl FnOnce(&mut sunrise_sim::health::DamageLevel<'_>) -> R,
 ) -> R {
+    let key = u32::try_from(victim)
+        .ok()
+        .and_then(|id| {
+            sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                &lp.common.lv.store,
+                id,
+            )
+        })
+        .unwrap_or_else(|| sunrise_sim::store::key::EntityKey::from_parts(0, 0));
     let plan = game.prepare_knockback_credit(lp, victim, None, &NO_ATTACK);
-    let mut credit = plan.lend(&mut game.server.last_hurt_by_player);
+    let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
     push(damage_level_of!(lp; game, &NO_ATTACK, &mut credit, None))
 }
 
@@ -267,13 +276,14 @@ fn knockback_fires_and_lends_views_when_stacks_have_unprojectable_components_or_
         let push = |game: &mut ServerGame<'_>, lp: &mut crate::game::server_side::ServerTurn| {
             let attack = game.attack_of(lp, 7);
             let plan = game.prepare_knockback_credit(lp, 42, None, &attack);
-            let mut credit = plan.lend(&mut game.server.last_hurt_by_player);
             let hit_dim = lp.common.lv.dim();
+            let mut credit = plan.lend(zombie, &mut lp.common.lv.bodies.living);
             let mut base = *lp.common.lv.store.base(zombie).unwrap();
             base.velocity = Vec3::ZERO;
+            base.flags
+                .remove(sunrise_sim::store::base::BaseFlags::ON_GROUND);
             let mut synced = lend_mob_synced(&lp.common.lv.store, zombie).unwrap();
             let mob = lp.common.lv.bodies.mobs.get_mut(zombie).unwrap();
-            mob.ground.on_ground = false;
             mob.knockback(
                 &mut base,
                 &mut synced,

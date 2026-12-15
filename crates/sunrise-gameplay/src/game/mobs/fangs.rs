@@ -72,7 +72,6 @@ impl ServerGame<'_> {
             lp.common.lv.store.base(key)?,
             lp.common.lv.bodies.fangs.get(key)?,
         );
-        let id = base.id.get();
         let owner = mod_api::EntityId::new(f.owner)
             .and_then(|owner_id| self.entity_uuid_in_level(lp, owner_id.get()));
         Some(sunrise_sim::entity_nbt::evoker_fangs_to_nbt(
@@ -83,7 +82,7 @@ impl ServerGame<'_> {
             f.warmup,
             owner,
             uuid,
-            lp.common.lv.persist.raw.get(&id),
+            lp.common.lv.store.raw(key),
         ))
     }
     pub(in crate::game::server_side) fn loaded_fangs_owner(
@@ -274,8 +273,8 @@ impl ServerGame<'_> {
             // The hit's causing entity, lent to its listeners beside the victim.
             let causing = self.causer_id(lp, attacker);
             let decision = crate::game::entity_server::causer_decision!(lp; self, causing);
-            let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
             let hit_dim = lp.common.lv.dim();
+            let mut credit = plan.lend(victim_key, &mut lp.common.lv.bodies.living);
             crate::game::entity_server::victim_and_causer!(lp;
                 self, victim_key, causing, decision => victim, lend
             );

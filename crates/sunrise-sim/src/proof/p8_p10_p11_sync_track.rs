@@ -740,6 +740,11 @@ mod tests {
             passengers: SmallVec::new(),
             vehicle: None,
             leash_holder: None,
+            tracked: Arc::new(crate::lan::entity::Tracked {
+                uuid: id as u128,
+                kind: Arc::from("minecraft:zombie"),
+            }),
+            general: None,
         })
     }
 
@@ -751,6 +756,7 @@ mod tests {
             Delivery::Trackers,
             PairingSnapshot::default(),
             0,
+            crate::lan::entity::ServerEntity::fixture(u128::from(id)),
         )
     }
 
@@ -1603,5 +1609,135 @@ mod tests {
         let tracked: &TrackedRow<PlayerBody> = h.store.tracker().get(1).expect("admitted row");
         assert!(tracked.seen_by().contains(viewer));
         assert_eq!(tracked.key.id(), 1);
+    }
+
+    #[test]
+    fn abort_restores_whole_aux_and_stream() {
+        let viewer = conn(1);
+        let mut order: TrackOrder<u64> = TrackOrder::new();
+        let mut stream = Vec::new();
+        {
+            let mut view = TrackingView::unscoped(&mut order, &mut stream);
+            view.admit(
+                row(1),
+                Audience::single(viewer, ViewerCaps::SUNRISE),
+                inputs(1, [0.0; 3], vec![byte_entry(0, 1)]),
+            );
+            view.admit(
+                row(2),
+                Audience::single(viewer, ViewerCaps::VANILLA),
+                inputs(2, [1.0, 64.0, 1.0], Vec::new()),
+            );
+        }
+        stream.clear();
+        let before = order.clone();
+        let before_stream = stream.clone();
+        let (mut scope, mut undo) = (ScopeSegment::new(), Vec::new());
+        {
+            let mut view = TrackingView::scoped(&mut order, &mut scope, &mut undo);
+            assert!(
+                view.change_row(1, |r| {
+                    r.aux.set_leash_for_test(Some(42));
+                    r.clock.tick_count = 17;
+                    r.clock.update_interval = 3;
+                    r.pairing = PairingSnapshot::new(vec![byte_entry(0, 9)]);
+                    r.last_sent.yaw = -12;
+                })
+                .is_some()
+            );
+            view.emit(TrackOutput::Link {
+                source: 1,
+                dest: 42,
+                to: Audience::single(viewer, ViewerCaps::SUNRISE),
+            });
+            assert!(view.retire(2));
+        }
+        assert_eq!(order.get(1).unwrap().aux.leash_for_test(), Some(42));
+        assert_eq!(order.get(1).unwrap().clock.tick_count, 17);
+        assert_eq!(order.get(1).unwrap().pairing.as_slice(), [byte_entry(0, 9)]);
+        assert!(!order.contains(2));
+        assert_eq!(scope.len(), 2);
+        order.unwind(&mut undo, 0);
+        scope.truncate(0);
+        assert_eq!(order, before);
+        assert_eq!(order.get(1).unwrap().aux.leash_for_test(), None);
+        assert_eq!(order.get(1).unwrap().clock, TrackClock::default());
+        assert!(order.get(1).unwrap().pairing.is_empty());
+        assert!(order.contains(2));
+        assert!(scope.is_empty());
+        assert_eq!(stream, before_stream);
+        assert!(order.drain_retired().next().is_none());
+    }
+
+    #[test]
+    fn transient_seed_matches_prior_slot_sequence() {
+        let mut prior: TrackOrder<PlayerBody> = TrackOrder::new();
+        let mut stream = Vec::new();
+        {
+            let mut view = TrackingView::unscoped(&mut prior, &mut stream);
+            for id in 1..=25u32 {
+                view.admit(
+                    row(id),
+                    Audience::new(),
+                    inputs(id as i32, [0.0; 3], Vec::new()),
+                );
+            }
+            for id in [3, 7, 11, 19, 23] {
+                assert!(view.retire(id));
+            }
+            for id in 26..=30u32 {
+                view.admit(
+                    row(id),
+                    Audience::new(),
+                    inputs(id as i32, [0.0; 3], Vec::new()),
+                );
+            }
+            for id in [1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 16, 17] {
+                assert!(view.retire(id));
+            }
+        }
+        assert_eq!(prior.map().table_len(), 32);
+        let prior_seq: Vec<u32> = prior.iter().map(|(id, _)| id).collect();
+        assert_eq!(prior_seq, FASTUTIL_DEFAULT_AT_11_AFTER_SHRINK);
+        let excluded = 27u32;
+        let mutated = 25u32;
+        prior
+            .get_mut(excluded)
+            .unwrap()
+            .aux
+            .set_leash_for_test(Some(77));
+        let mut transient: TrackOrder<PlayerBody> = TrackOrder::new();
+        let mut perm = Vec::new();
+        crate::lan::entity::seed_transient_order(
+            &prior,
+            &mut transient,
+            false,
+            |id| {
+                (id != excluded).then_some((TrackKey::Entity(TrackTag { id }), Delivery::Trackers))
+            },
+            |_| Audience::new(),
+            &mut perm,
+        );
+        let expected_perm: Vec<u32> = prior_seq
+            .iter()
+            .copied()
+            .filter(|&id| id != excluded)
+            .collect();
+        assert_eq!(perm, expected_perm);
+        let mut sorted = perm.clone();
+        sorted.sort_unstable();
+        assert_ne!(perm, sorted);
+        transient
+            .get_mut(mutated)
+            .unwrap()
+            .aux
+            .set_leash_for_test(Some(99));
+        transient.get_mut(mutated).unwrap().clock.tick_count = 13;
+        crate::lan::entity::write_back_transient_order(&mut prior, &mut transient, &perm);
+        assert_eq!(prior.get(mutated).unwrap().aux.leash_for_test(), Some(99));
+        assert_eq!(prior.get(mutated).unwrap().clock.tick_count, 13);
+        assert_eq!(prior.get(excluded).unwrap().aux.leash_for_test(), Some(77));
+        let after_seq: Vec<u32> = prior.iter().map(|(id, _)| id).collect();
+        assert_eq!(after_seq, prior_seq);
     }
 }

@@ -1,6 +1,6 @@
 use super::*;
 use smallvec::SmallVec;
-use sunrise_gameplay_common::game::resident_state::LevelBodies;
+use sunrise_gameplay_common::game::resident_state::{LevelBodies, LivingCold};
 use sunrise_gameplay_common::lan::mob_players::{GuestViews, acts_on_player};
 use sunrise_sim::mobs::{
     LiveMobs, MobRead, MobRows, MobSyncedRef, MobSyncedWork, MobTurn,
@@ -10,12 +10,12 @@ use sunrise_sim::mobs::{
 };
 use sunrise_sim::store::classes_generated::ClassId;
 use sunrise_sim::store::column::{ColumnRest, SlotColumn};
-use sunrise_sim::store::entity_store::{EntityStore, ServerEdit};
+use sunrise_sim::store::entity_store::{EntityStore, RuntimeBits, ServerEdit, SyncBits};
 use sunrise_sim::store::synced::identity::{IdentifiedSlotMut, IdentifiedSlotRef};
 use sunrise_sim::store::synced::receive::SyncedWireValue;
 use sunrise_sim::store::synced::write::{SyncedHost, SyncedJournalSink, SyncedMut};
 use sunrise_sim::store::{
-    base::{BaseFlags, EntityBase},
+    base::{BaseFlags, EntityBase, RemovalReason},
     key::EntityKey,
     occupant::ServerOccupant,
 };
@@ -294,6 +294,9 @@ fn species_mux_needs_sync(store: &EntityStore<ServerOccupant>, key: EntityKey, m
     let Some(body) = store.body(key) else {
         return false;
     };
+    let Some(base) = store.base(key) else {
+        return false;
+    };
     if body
         .living()
         .is_some_and(|living| effect_particles_need_sync(living, m))
@@ -305,14 +308,14 @@ fn species_mux_needs_sync(store: &EntityStore<ServerOccupant>, key: EntityKey, m
         changed: false,
     };
     if let Some(mut synced) = SyncedMut::new(&mut probe, ServerOccupant::Entity(key)) {
-        sync_species_slots(&mut synced, m);
+        sync_species_slots(&mut synced, m, base);
     }
     probe.changed
 }
 
 fn sync_horse_flags(synced: &mut SyncedMut<'_, ServerOccupant>, species: Species, m: &Mob) {
     use sunrise_sim::store::classes_generated::AbstractHorseC;
-    let e = &m.extra;
+    let e = &*m.extra;
     if let Some(mut v) = synced.view::<AbstractHorseC>() {
         let grazes = sunrise_sim::mobs::equine::grazes(species);
         let flags = (if e.tame { 2u8 } else { 0 }
@@ -325,7 +328,7 @@ fn sync_horse_flags(synced: &mut SyncedMut<'_, ServerOccupant>, species: Species
 fn sync_tamable(synced: &mut SyncedMut<'_, ServerOccupant>, m: &Mob) {
     use sunrise_sim::store::base::uuid_to_u128;
     use sunrise_sim::store::classes_generated::TamableAnimalC;
-    let e = &m.extra;
+    let e = &*m.extra;
     if let Some(mut v) = synced.view::<TamableAnimalC>() {
         let flags = (u8::from(e.sitting_pose) | if e.tame { 4 } else { 0 }) as i8;
         let _ = v.set(TamableAnimalC::DATA_FLAGS_ID, flags);
@@ -334,16 +337,16 @@ fn sync_tamable(synced: &mut SyncedMut<'_, ServerOccupant>, m: &Mob) {
 }
 
 /// Publishes `m`'s S-mux and derived species slots and its effect particles; S-pure slots are `MobSyncedWork::write_back`'s.
-fn sync_mob_species_mux(synced: &mut SyncedMut<'_, ServerOccupant>, m: &Mob) {
+fn sync_mob_species_mux(synced: &mut SyncedMut<'_, ServerOccupant>, m: &Mob, base: &EntityBase) {
     use sunrise_sim::store::classes_generated::LivingEntityC;
     if let Some(mut v) = synced.view::<LivingEntityC>() {
         sync_living_effect_particles(&mut v, m);
     }
-    sync_species_slots(synced, m);
+    sync_species_slots(synced, m, base);
 }
 
 /// The species arms of [`sync_mob_species_mux`]: plain slots only, so [`MuxProbe`] can run them read-only.
-fn sync_species_slots(synced: &mut SyncedMut<'_, ServerOccupant>, m: &Mob) {
+fn sync_species_slots(synced: &mut SyncedMut<'_, ServerOccupant>, m: &Mob, base: &EntityBase) {
     use sunrise_sim::store::classes_generated::{
         AbstractCubeMobC, AbstractNautilusC, AbstractPiglinC, AbstractVillagerC, AllayC,
         ArmadilloC, AxolotlC, BatC, BeeC, BlazeC, CamelC, CatC, CopperGolemC, CreakingC, CreeperC,
@@ -357,7 +360,7 @@ fn sync_species_slots(synced: &mut SyncedMut<'_, ServerOccupant>, m: &Mob) {
         SlotArmadilloState, SlotCopperGolemState, SlotDirection, SlotSnifferState, SlotWeatherState,
     };
     let species = m.species();
-    let e = &m.extra;
+    let e = &*m.extra;
     match species {
         Species::Pufferfish => {
             if let Some(mut v) = synced.view::<PufferfishC>() {
@@ -426,7 +429,7 @@ fn sync_species_slots(synced: &mut SyncedMut<'_, ServerOccupant>, m: &Mob) {
             if let Some(mut v) = synced.view::<CamelC>() {
                 let _ = v.set(CamelC::DASH, e.flag2);
                 let tick = if e.pose_epoch.is_some() {
-                    sunrise_sim::mobs::camel::synced_pose_tick(m, 0)
+                    sunrise_sim::mobs::camel::synced_pose_tick(m, base, 0)
                 } else {
                     e.pose_change_tick
                 };
@@ -784,21 +787,6 @@ fn sync_species_slots(synced: &mut SyncedMut<'_, ServerOccupant>, m: &Mob) {
     }
 }
 
-/// Whether `base` lags any field [`sync_mob_turn`] copies from `m`.
-fn mob_base_needs_sync(base: &EntityBase, m: &Mob) -> bool {
-    let flag = |bit| base.flags.contains(bit);
-    base.fire_ticks != m.fire_ticks
-        || base.fall_distance.to_bits() != m.fall_distance.to_bits()
-        || flag(BaseFlags::ON_GROUND) != m.ground.on_ground
-        || base.yaw.to_bits() != m.yaw.to_bits()
-        || base.pitch.to_bits() != m.head_pitch.to_bits()
-        || base.tick_count != m.age
-        || flag(BaseFlags::IN_WATER) != m.fluids.in_water
-        || flag(BaseFlags::IN_LAVA) != m.fluids.in_lava
-        || flag(BaseFlags::NO_PHYSICS) != m.no_physics
-        || flag(BaseFlags::INVULNERABLE) != m.invulnerable_flag
-}
-
 /// `m`'s dimensions and box at `at` when the stored box differs from it.
 fn mob_bounds_needs_sync(
     store: &EntityStore<ServerOccupant>,
@@ -814,12 +802,14 @@ fn mob_bounds_needs_sync(
     Some((width as f32, height as f32, eye as f32, bounds))
 }
 
+const TURN_BASE_FLAGS_MASK: u16 = 0x1fff;
+
 fn vec3_bits_eq(a: Vec3, b: Vec3) -> bool {
     a.components().map(f64::to_bits) == b.components().map(f64::to_bits)
 }
 
-/// Whether `a` and `b` hold the same bits in every field, so a `+0.0` to `-0.0` change counts as one.
-fn base_bits_eq(a: &EntityBase, b: &EntityBase) -> bool {
+/// Whether `a` and `b` hold the same bits in every turn-owned field, so a `+0.0` to `-0.0` change counts as one.
+pub(super) fn base_bits_eq(a: &EntityBase, b: &EntityBase) -> bool {
     vec3_bits_eq(a.position(), b.position())
         && vec3_bits_eq(a.velocity, b.velocity)
         && a.yaw.to_bits() == b.yaw.to_bits()
@@ -833,7 +823,7 @@ fn base_bits_eq(a: &EntityBase, b: &EntityBase) -> bool {
         && a.portal_cooldown == b.portal_cooldown
         && a.tick_count == b.tick_count
         && a.synced() == b.synced()
-        && a.flags == b.flags
+        && (a.flags.bits() & TURN_BASE_FLAGS_MASK) == (b.flags.bits() & TURN_BASE_FLAGS_MASK)
         && a.removal() == b.removal()
 }
 
@@ -850,7 +840,10 @@ pub(in crate::game) fn write_turn_base(
         actor.set_fall_distance(base.fall_distance);
         actor.set_fire_ticks(base.fire_ticks);
         actor.set_portal_cooldown(base.portal_cooldown);
-        *actor.flags_mut() = base.flags;
+        let flags = actor.flags_mut();
+        *flags = BaseFlags::from_bits(
+            (flags.bits() & !TURN_BASE_FLAGS_MASK) | (base.flags.bits() & TURN_BASE_FLAGS_MASK),
+        );
         *actor.tick_count_mut() = base.tick_count;
     }
 }
@@ -858,11 +851,11 @@ pub(in crate::game) fn write_turn_base(
 /// What one settle of a mob writes, read from the store before its edit opens.
 struct MobSyncPlan {
     commit: Option<EntityBase>,
-    base: bool,
     bounds: Option<(f32, f32, f32, Aabb)>,
     work: bool,
     mux: bool,
     latched: bool,
+    sync_requests: SyncBits,
 }
 
 impl MobSyncPlan {
@@ -876,13 +869,18 @@ impl MobSyncPlan {
         work: Option<&MobSyncedWork>,
     ) -> Self {
         use sunrise_sim::store::synced::effects_server::EFFECT_LATCH_ALL_MASK;
+        let sync_requests = if stored.is_removed() {
+            SyncBits::EMPTY
+        } else {
+            work.map_or(SyncBits::EMPTY, MobSyncedWork::sync_requests)
+        };
         let mut plan = Self {
             commit: commit.copied(),
-            base: false,
             bounds: None,
             work: false,
             mux: false,
             latched: false,
+            sync_requests,
         };
         let Some(m) = m else {
             return plan;
@@ -898,10 +896,9 @@ impl MobSyncPlan {
             stored.position()
         };
         plan.work = store.body(key).is_none_or(|body| match work {
-            Some(work) => work.needs_sync(m, stored, body),
-            None => MobSyncedWork::derived_needs_sync(m, stored, body),
+            Some(work) => work.needs_sync(m, target, stored, body),
+            None => MobSyncedWork::derived_needs_sync(m, target, stored, body),
         });
-        plan.base = mob_base_needs_sync(target, m);
         plan.bounds = mob_bounds_needs_sync(store, at, key, m);
         // An edit that opens anyway runs the mux itself, so the read-only probe only judges an idle mob.
         plan.mux = !plan.is_empty() || species_mux_needs_sync(store, key, m);
@@ -910,15 +907,15 @@ impl MobSyncPlan {
 
     fn is_empty(&self) -> bool {
         self.commit.is_none()
-            && !self.base
             && self.bounds.is_none()
             && !self.work
             && !self.mux
             && !self.latched
+            && self.sync_requests.is_empty()
     }
 }
 
-/// Writes what `plan` found stale: `m`'s base fields, its box, `work`'s changed and derived slots, and its species mux.
+/// Writes what `plan` found stale: its box, `work`'s changed and derived slots, and its species mux.
 fn sync_mob_turn(
     edit: &mut ServerEdit<'_>,
     key: EntityKey,
@@ -926,37 +923,26 @@ fn sync_mob_turn(
     work: Option<&MobSyncedWork>,
     plan: &MobSyncPlan,
 ) {
-    if plan.base
-        && let Some((mut actor, _)) = edit.turn_view(key)
-    {
-        actor.set_fire_ticks(m.fire_ticks);
-        actor.set_fall_distance(m.fall_distance);
-        actor.set_on_ground(m.ground.on_ground);
-        actor.set_rotation(m.yaw, m.head_pitch);
-        *actor.tick_count_mut() = m.age;
-        let flags = actor.flags_mut();
-        flags.set(BaseFlags::IN_WATER, m.fluids.in_water);
-        flags.set(BaseFlags::IN_LAVA, m.fluids.in_lava);
-        flags.set(BaseFlags::NO_PHYSICS, m.no_physics);
-        flags.set(BaseFlags::INVULNERABLE, m.invulnerable_flag);
-    }
     if let Some((width, height, eye, bounds)) = plan.bounds {
         edit.set_bounds(ServerOccupant::Entity(key), width, height, eye, bounds);
     }
     if !plan.work && !plan.mux {
         return;
     }
+    let Some(base) = edit.base(key).copied() else {
+        return;
+    };
     let Some(mut synced) = edit.synced(ServerOccupant::Entity(key)) else {
         return;
     };
     if plan.work {
         match work {
-            Some(work) => work.write_back(m, &mut synced),
-            None => write_mob_derived(m, &mut synced),
+            Some(work) => work.write_back(m, &base, &mut synced),
+            None => write_mob_derived(m, &base, &mut synced),
         }
     }
     if plan.mux {
-        sync_mob_species_mux(&mut synced, m);
+        sync_mob_species_mux(&mut synced, m, &base);
     }
 }
 
@@ -1432,6 +1418,28 @@ impl MobRows for LentMobs<'_> {
     }
 }
 
+struct LivingCreditMemory<'a> {
+    store: &'a EntityStore<ServerOccupant>,
+    living: &'a mut SlotColumn<LivingCold>,
+}
+
+impl sunrise_sim::health::PlayerMemory for LivingCreditMemory<'_> {
+    fn remembered(&self, mob: u32) -> Option<u128> {
+        let key =
+            sunrise_gameplay_common::game::resident_memory::resolve_entity_key(self.store, mob)?;
+        self.living.get(key)?.credit.map(|credit| credit.0)
+    }
+
+    fn forget(&mut self, mob: u32) {
+        if let Some(key) =
+            sunrise_gameplay_common::game::resident_memory::resolve_entity_key(self.store, mob)
+            && let Some(cold) = self.living.get_mut(key)
+        {
+            cold.credit = None;
+        }
+    }
+}
+
 /// One mob's turn carried across its stretches: what the tick resumes from and what its tail settles.
 struct TurnState {
     id: u32,
@@ -1463,6 +1471,8 @@ struct TurnState {
 struct Outcome {
     kept: bool,
     was_removed: bool,
+    converting: bool,
+    removal_reason: Option<RemovalReason>,
     removal: Option<bool>,
     poof: Option<(u32, Vec3, f64, f64)>,
     lid_push: Option<MobEvent>,
@@ -1491,10 +1501,8 @@ impl crate::game::ServerGame<'_> {
         let attacker = match attacker {
             Some(Who::Mob(id)) => id,
             Some(Who::Player) => self
-                .server
-                .last_hurt_by_player
-                .get(&id)
-                .and_then(|credit| self.resolve_player_credit(lp, *credit))
+                .living_credit(lp, id)
+                .and_then(|credit| self.resolve_player_credit(lp, credit))
                 .and_then(|conn| self.player_entity_id_by_connection(lp, conn))
                 .map_or(0, |id| id as u32),
             None => 0,
@@ -1559,6 +1567,9 @@ impl crate::game::ServerGame<'_> {
         if let Some(base) = &plan.commit {
             write_turn_base(&mut edit, key, base);
         }
+        if !plan.sync_requests.is_empty() {
+            edit.request_sync(key, plan.sync_requests);
+        }
         let resident = match lv.bodies.mobs.get(key) {
             Some(m) => {
                 sync_mob_turn(&mut edit, key, m, work, &plan);
@@ -1591,7 +1602,12 @@ impl crate::game::ServerGame<'_> {
             base: &mut base,
             synced: &mut synced,
         });
-        self.settle_mob_row(lp, key, (base != before).then_some(&base), Some(&synced));
+        self.settle_mob_row(
+            lp,
+            key,
+            (!base_bits_eq(&base, &before)).then_some(&base),
+            Some(&synced),
+        );
         Some(out)
     }
 
@@ -1671,7 +1687,11 @@ impl crate::game::ServerGame<'_> {
     fn mob_ticks_on(&self, lp: &crate::game::server_side::ServerTurn, key: EntityKey) -> bool {
         let lv = &lp.common.lv;
         lv.store.base(key).is_some_and(|base| !base.is_removed())
-            && lv.bodies.mobs.get(key).is_some_and(|m| !m.removed)
+            && lv
+                .store
+                .life(key)
+                .is_none_or(|bits| bits & RuntimeBits::REMOVAL_PENDING == 0)
+            && lv.bodies.mobs.contains(key)
     }
 
     fn mob_has_tick_enchantments(
@@ -1785,7 +1805,7 @@ impl crate::game::ServerGame<'_> {
                 );
             }
         }
-        self.common.creatures.ticked.insert(id);
+        lp.common.lv.bodies.mark_ticked(key, lp.lv.tick_pass);
         self.ensure_seen_cache(lp, id);
         let capture = entries || self.entity_section_scope(lp).is_some();
         let force_refresh = crate::game::server_side::lan_mobs::guest_views_must_refresh();
@@ -1856,27 +1876,17 @@ impl crate::game::ServerGame<'_> {
         let driven = self.drive_mob_turn(lp, key, &mut st);
         sunrise_sim::mobs::living::section_writes::finish();
         if let Some(binding) = st.binding
-            && let Some(host) = self.server.lan.as_mut()
+            && lp.common.lv.bodies.mobs.contains(key)
         {
-            match binding {
-                Some(conn) => host.mob_players.insert(id, conn),
-                None => host.mob_players.remove(&id),
-            };
+            let inc = binding.and_then(|conn| self.server.lan.as_ref()?.hub.conn_incarnation(conn));
+            if lp.common.lv.bodies.living(key).and_then(|c| c.selected) != inc {
+                self.edit_living(lp, key, |c| c.selected = inc);
+            }
         }
-        if st.events.is_empty() && st.guest_events.is_empty() {
-            self.common.creatures.recycle_event_buf(st.events);
-        } else {
-            self.common
-                .creatures
-                .pending
-                .entry(level_id)
-                .or_default()
-                .batches
-                .push_back(MobOutputBatch {
-                    normal: NormalMobActions::new(std::mem::take(&mut st.events)),
-                    guests: std::mem::take(&mut st.guest_events),
-                });
-        }
+        lp.lv
+            .mob_outputs
+            .append(&mut st.events, &mut st.guest_events);
+        self.common.creatures.recycle_event_buf(st.events);
         let stale_spare = st.spare.is_none() && !st.guests.is_empty();
         st.moves.clear();
         st.restocks.clear();
@@ -1956,20 +1966,6 @@ impl crate::game::ServerGame<'_> {
         let id = st.id;
         let level_id = st.level_id;
         self.ensure_walk_mob_world_inputs(lp);
-        let mut lent = sunrise_sim::health::LentLevel::take(&mut lp.common.lv.world)
-            .map_err(|r| format!("mob {id}: level random lent: {r:?}"))?;
-        let column = std::mem::take(&mut lp.common.lv.bodies.mobs);
-        let mut credit = std::mem::take(&mut self.server.last_hurt_by_player);
-        let mut pushes = self
-            .common
-            .creatures
-            .pending
-            .get_mut(level_id)
-            .map(|pending| std::mem::take(&mut pending.pushes))
-            .unwrap_or_default();
-        let mut hit_sounds = std::mem::take(&mut self.server.ordered.turn_hit_sounds);
-        hit_sounds.clear();
-        let mut paused_hurt = None;
         if self.server.ordered.leash_boats_dirty {
             let mut leash_boats = std::mem::take(&mut self.server.leash_boats);
             leash_boats.clear();
@@ -1991,151 +1987,187 @@ impl crate::game::ServerGame<'_> {
             .world_inputs
             .as_mut()
             .and_then(|inputs| inputs.host_player.take());
+        let bound_selected = lp.common.lv.bodies.living(key).and_then(|c| c.selected);
+        let mut lent = sunrise_sim::health::LentLevel::take(&mut lp.common.lv.world)
+            .map_err(|r| format!("mob {id}: level random lent: {r:?}"))?;
+        let column = std::mem::take(&mut lp.common.lv.bodies.mobs);
+        let mut living_col = std::mem::take(&mut lp.common.lv.bodies.living);
+        let mut pushes = lp.lv.mob_outputs.take_pushes();
+        let mut hit_sounds = std::mem::take(&mut self.server.ordered.turn_hit_sounds);
+        hit_sounds.clear();
+        let mut paused_hurt = None;
         sunrise_sim::mobs::living::section_writes::set_enabled(st.capture);
         let (parts, run, host_back) = {
-            let mob_at = crate::game::server_side::ServerAtRef {
-                g: &*self,
-                lp: &*lp,
-            };
-            let at = &mob_at;
-            let inputs = self
-                .server
-                .ordered
-                .world_inputs
-                .as_ref()
-                .expect("walk mob world inputs");
-            let seen = &lp.lv.seen;
-            let dimension_type = self.dimension_type(lp);
-            let hooks_asked = |asked: bool| inputs.authoritative && asked;
-            // Lives only for this stretch: the world's writes come after the block ends.
-            let chunk_cursor = lp.common.lv.store.base(key).map(|base| {
-                let at = base.position();
-                lp.common.lv.world.chunk_cursor(
-                    sunrise_core::mth::floor(at.x) >> 4,
-                    sunrise_core::mth::floor(at.z) >> 4,
-                )
-            });
-            let w = MobWorld {
-                side: at,
-                variant_tables: Some(self.world_variants()),
-                mob_maps: self.mob_maps(),
-                section_writer: None,
-                trading_players: Some(at),
-                professions: self.stations().professions.as_ref(),
-                loop_context: &self.common.loop_context,
-                world: &lp.common.lv.world,
-                chunk_cursor: chunk_cursor.as_ref(),
-                registry: self.common.pack.assets.registry,
-                facts: self.common.res.facts(),
-                fluid_tables: &self.common.motion.fluids,
-                attributes: self.common.motion.attributes(),
-                movement: &self.common.motion.blocks,
-                collision: self.common.collision,
-                suffocation: self.level_suffocation(),
-                data: self.common.res.mob_data(),
-                controlling_player_movement: None,
-                nearest_player: host_player
-                    .as_ref()
-                    .filter(|p| !p.spectator)
-                    .map(|p| p.position),
-                player: host_player,
-                player_identity: inputs.host_identity,
-                player_selection: None,
-                others: seen.rows(),
-                live_mobs: None,
-                dragon: inputs.dragon,
-                armor_stands: Some(at),
-                leash_boats: &self.server.leash_boats,
-                others_grid: Some(seen.grid()),
-                others_index: Some(seen.index()),
-                passenger_objects: &[],
-                rides: at,
-                others_villagers: Some(seen.villagers()),
-                others_solid: Some(seen.solids()),
-                daylight: inputs.daylight,
-                monsters_burn: inputs.monsters_burn,
-                env: MobEnv {
-                    sky_darken: inputs.sky_darken,
-                    bees_stay_in_hive: inputs.bees_stay_in_hive,
-                    inputs: Some(EnvInputs {
-                        environment: self.dim_environment(lp),
-                        rain: inputs.rain,
-                        thunder: inputs.thunder,
-                        clocks: inputs.clocks.clone(),
-                        dim: dimension_type,
-                        biome_zoom: Some(inputs.biome_zoom),
-                    }),
-                },
-                game_time: inputs.game_time,
-                day_time: inputs.day_time,
-                raining: inputs.raining,
-                thundering: inputs.thundering,
-                level: inputs.level,
-                block_tags: &self.items().block_tags,
-                block_tag_flags: self.items().block_tag_flags.bits(),
-                landing: &self.common.motion.landing,
-                biomes: world_biomes!(self.common),
-                mob_griefing: inputs.mob_griefing,
-                universal_anger: inputs.universal_anger,
-                pvp: inputs.pvp,
-                mob_drops: inputs.mob_drops,
-                max_entity_cramming: inputs.max_entity_cramming,
-                difficulty: inputs.default_difficulty,
-                dimension_type,
-                world_seed: inputs.world_seed,
-                sea_level: inputs.sea_level,
-                teams: at.teams_view(),
-                items: Some(self.items()),
-                tags: self
-                    .side_world_tables()
-                    .map(|tables| &**tables.tag_generation()),
-                lid_openers: &lp.lv.lid_openers,
-                mod_effects: Some(at),
-                mob_hooks: hooks_asked(inputs.mob_hooks)
-                    .then_some(at as &dyn sunrise_sim::mobs::MobHooks),
-                goal_host: hooks_asked(inputs.goal_host)
-                    .then_some(at as &dyn sunrise_sim::mobs::part_goals::GoalHost),
-                asks_animal_tame: inputs.asks_animal_tame,
-                asks_living_destroy_block: inputs.asks_living_destroy_block,
-                asks_baby_spawn: true,
-                who_lookup: Some(at),
-                border: Some(lp.common.lv.border.geometry()),
-            };
-            let rides = self.mob_rides(lp);
-            let mut level = sunrise_sim::health::DamageLevel::lent(
-                &lp.common.lv.world,
-                self.common.level_data.game_time,
-                self.common.pack.assets.registry,
-                &mut lent,
-                Some(world_items!(self)),
-                Some(&self.common.pack.block_registries),
-                &self.common.damage_hooks,
-                server_damage_tags!(self),
-                &rides,
-            )
-            .with_clocks(self.common.ui.clocks.loot_values())
-            .with_variants(world_variants!(self))
-            .with_mob_hurt_handoff(&mut paused_hurt)
-            .with_player_resolver(
-                crate::game::server_side::entity_server::player_resolver!(lp; self),
-                &mut credit,
-            )
-            .with_effects(crate::game::server_side::entity_server::hit_effects_of!(lp;
-                self,
-                None,
-                in hit_sounds
-            ))
-            .with_reads(crate::game::server_side::entity_server::hit_reads_of!(lp; self));
             let mut rows = LentMobs::over(column, &lp.common.lv.store);
-            let sampled = rows
-                .row(key)
-                .and_then(|r| super::super::tick_profile::start_mob(&r.mob.kind));
-            let (run, host_back) =
-                self.tick_lent_mob(lp, key, st, &mut rows, &mut level, w, &mut pushes);
-            super::super::tick_profile::end_mob(level_id, sampled);
+            let mut credit = LivingCreditMemory {
+                store: &lp.common.lv.store,
+                living: &mut living_col,
+            };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mob_at = crate::game::server_side::ServerAtRef {
+                    g: &*self,
+                    lp: &*lp,
+                };
+                let at = &mob_at;
+                let inputs = self
+                    .server
+                    .ordered
+                    .world_inputs
+                    .as_ref()
+                    .expect("walk mob world inputs");
+                let seen = &lp.lv.seen;
+                let dimension_type = self.dimension_type(lp);
+                let hooks_asked = |asked: bool| inputs.authoritative && asked;
+                // Lives only for this stretch: the world's writes come after the block ends.
+                let chunk_cursor = lp.common.lv.store.base(key).map(|base| {
+                    let at = base.position();
+                    lp.common.lv.world.chunk_cursor(
+                        sunrise_core::mth::floor(at.x) >> 4,
+                        sunrise_core::mth::floor(at.z) >> 4,
+                    )
+                });
+                let w = MobWorld {
+                    side: at,
+                    variant_tables: Some(self.world_variants()),
+                    mob_maps: self.mob_maps(),
+                    section_writer: None,
+                    trading_players: Some(at),
+                    professions: self.stations().professions.as_ref(),
+                    loop_context: &self.common.loop_context,
+                    world: &lp.common.lv.world,
+                    chunk_cursor: chunk_cursor.as_ref(),
+                    registry: self.common.pack.assets.registry,
+                    facts: self.common.res.facts(),
+                    fluid_tables: &self.common.motion.fluids,
+                    attributes: self.common.motion.attributes(),
+                    movement: &self.common.motion.blocks,
+                    collision: self.common.collision,
+                    suffocation: self.level_suffocation(),
+                    data: self.common.res.mob_data(),
+                    controlling_player_movement: None,
+                    nearest_player: host_player
+                        .as_ref()
+                        .filter(|p| !p.spectator)
+                        .map(|p| p.position),
+                    player: host_player,
+                    player_identity: inputs.host_identity,
+                    player_selection: None,
+                    others: seen.rows(),
+                    live_mobs: None,
+                    dragon: inputs.dragon,
+                    armor_stands: Some(at),
+                    leash_boats: &self.server.leash_boats,
+                    others_grid: Some(seen.grid()),
+                    others_index: Some(seen.index()),
+                    passenger_objects: &[],
+                    rides: at,
+                    others_villagers: Some(seen.villagers()),
+                    others_solid: Some(seen.solids()),
+                    daylight: inputs.daylight,
+                    monsters_burn: inputs.monsters_burn,
+                    env: MobEnv {
+                        sky_darken: inputs.sky_darken,
+                        bees_stay_in_hive: inputs.bees_stay_in_hive,
+                        inputs: Some(EnvInputs {
+                            environment: self.dim_environment(lp),
+                            rain: inputs.rain,
+                            thunder: inputs.thunder,
+                            clocks: inputs.clocks.clone(),
+                            dim: dimension_type,
+                            biome_zoom: Some(inputs.biome_zoom),
+                        }),
+                    },
+                    game_time: inputs.game_time,
+                    day_time: inputs.day_time,
+                    raining: inputs.raining,
+                    thundering: inputs.thundering,
+                    level: inputs.level,
+                    block_tags: &self.items().block_tags,
+                    block_tag_flags: self.items().block_tag_flags.bits(),
+                    landing: &self.common.motion.landing,
+                    biomes: world_biomes!(self.common),
+                    mob_griefing: inputs.mob_griefing,
+                    universal_anger: inputs.universal_anger,
+                    pvp: inputs.pvp,
+                    mob_drops: inputs.mob_drops,
+                    max_entity_cramming: inputs.max_entity_cramming,
+                    difficulty: inputs.default_difficulty,
+                    dimension_type,
+                    world_seed: inputs.world_seed,
+                    sea_level: inputs.sea_level,
+                    teams: at.teams_view(),
+                    items: Some(self.items()),
+                    tags: self
+                        .side_world_tables()
+                        .map(|tables| &**tables.tag_generation()),
+                    lid_openers: &lp.lv.lid_openers,
+                    mod_effects: Some(at),
+                    mob_hooks: hooks_asked(inputs.mob_hooks)
+                        .then_some(at as &dyn sunrise_sim::mobs::MobHooks),
+                    goal_host: hooks_asked(inputs.goal_host)
+                        .then_some(at as &dyn sunrise_sim::mobs::part_goals::GoalHost),
+                    asks_animal_tame: inputs.asks_animal_tame,
+                    asks_living_destroy_block: inputs.asks_living_destroy_block,
+                    asks_baby_spawn: true,
+                    who_lookup: Some(at),
+                    border: Some(lp.common.lv.border.geometry()),
+                };
+                let rides = self.mob_rides(lp);
+                let mut level = sunrise_sim::health::DamageLevel::lent(
+                    &lp.common.lv.world,
+                    self.common.level_data.game_time,
+                    self.common.pack.assets.registry,
+                    &mut lent,
+                    Some(world_items!(self)),
+                    Some(&self.common.pack.block_registries),
+                    &self.common.damage_hooks,
+                    server_damage_tags!(self),
+                    &rides,
+                )
+                .with_clocks(self.common.ui.clocks.loot_values())
+                .with_variants(world_variants!(self))
+                .with_mob_hurt_handoff(&mut paused_hurt)
+                .with_player_resolver(
+                    crate::game::server_side::entity_server::player_resolver!(lp; self),
+                    &mut credit,
+                )
+                .with_effects(crate::game::server_side::entity_server::hit_effects_of!(lp;
+                    self,
+                    None,
+                    in hit_sounds
+                ))
+                .with_reads(crate::game::server_side::entity_server::hit_reads_of!(lp; self));
+                let sampled = rows
+                    .row(key)
+                    .and_then(|r| super::super::tick_profile::start_mob(&r.mob.kind));
+                let (run, host_back) = self.tick_lent_mob(
+                    lp,
+                    key,
+                    bound_selected,
+                    st,
+                    &mut rows,
+                    &mut level,
+                    w,
+                    &mut pushes,
+                );
+                super::super::tick_profile::end_mob(level_id, sampled);
+                (run, host_back)
+            }));
+            let (run, host_back) = match outcome {
+                Ok(pair) => pair,
+                Err(payload) => (StretchRun::Panicked(payload), None),
+            };
             (rows.into_parts(), run, host_back)
         };
         sunrise_sim::mobs::living::section_writes::set_enabled(false);
+        lp.common.lv.bodies.living = living_col;
+        lp.lv.mob_outputs.restore_pushes(pushes);
+        let settled = lent
+            .give_back(&mut lp.common.lv.world)
+            .map_err(|r| format!("mob {id}: level random not settled: {:?}", r.reason));
+        self.server.pending_native_sounds.append(&mut hit_sounds);
+        self.server.ordered.turn_hit_sounds = hit_sounds;
+        st.paused_hurt = paused_hurt;
         if let Some(inputs) = self.server.ordered.world_inputs.as_mut() {
             inputs.host_player = host_back;
         }
@@ -2144,23 +2176,6 @@ impl crate::game::ServerGame<'_> {
         }
         let (column, working) = parts;
         self.return_lent_mobs(lp, column, working, Some(key));
-        let settled = lent
-            .give_back(&mut lp.common.lv.world)
-            .map_err(|r| format!("mob {id}: level random not settled: {:?}", r.reason));
-        self.server.last_hurt_by_player = credit;
-        if !pushes.is_empty() {
-            self.common
-                .creatures
-                .pending
-                .entry(level_id)
-                .or_default()
-                .pushes = pushes;
-        } else if let Some(pending) = self.common.creatures.pending.get_mut(level_id) {
-            pending.pushes = pushes;
-        }
-        self.server.pending_native_sounds.append(&mut hit_sounds);
-        self.server.ordered.turn_hit_sounds = hit_sounds;
-        st.paused_hurt = paused_hurt;
         settled?;
         if !st.moves.is_empty() {
             for write in &st.moves {
@@ -2179,6 +2194,7 @@ impl crate::game::ServerGame<'_> {
         &self,
         lp: &crate::game::server_side::ServerTurn,
         key: EntityKey,
+        bound_selected: Option<sunrise_sim::lan::track::ConnIncarnation>,
         st: &mut TurnState,
         rows: &mut LentMobs<'_>,
         level: &mut sunrise_sim::health::DamageLevel<'_>,
@@ -2211,15 +2227,20 @@ impl crate::game::ServerGame<'_> {
         } else if st.guests.is_empty() {
             None
         } else {
-            let bound = self
-                .server
-                .lan
-                .as_ref()
-                .and_then(|host| host.mob_players.get(&id).copied());
+            let bound = bound_selected.and_then(|inc| {
+                self.server
+                    .lan
+                    .as_ref()?
+                    .hub
+                    .guests
+                    .iter()
+                    .find(|g| g.incarnation() == inc)
+                    .map(|g| g.conn)
+            });
             let conn = rows.row(key).and_then(|r| {
                 super::super::lan_mobs::player_for(
                     r.mob,
-                    r.base.position(),
+                    r.base,
                     host_player.as_ref(),
                     &st.guests,
                     bound,
@@ -2364,12 +2385,15 @@ impl crate::game::ServerGame<'_> {
         if !resuming {
             let writes = lp.common.lv.world.path_writes.as_deref().unwrap_or(&[]);
             let changes = sunrise_sim::mobs::collision_changes(&w, writes);
-            if let Some(MobTurn { mob, base, .. }) = rows.row_mut(key) {
-                sunrise_sim::mobs::apply_mob_pushes(mob, base, pushes);
-                sunrise_sim::mobs::blocks_changed(mob, base, &changes);
+            if let Some(mut t) = rows.row_mut(key) {
+                let removed = t.is_removed();
+                if sunrise_sim::mobs::apply_mob_pushes(pushes, id, key, t.base, removed) {
+                    t.request_needs_sync();
+                }
+                sunrise_sim::mobs::blocks_changed(t.mob, t.base, &changes);
             }
         }
-        let was_removed = rows.row(key).is_some_and(|r| r.mob.removed);
+        let was_removed = rows.row(key).is_some_and(|r| r.is_removed());
         let progress =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match st.resume.take() {
                 Some(Pause::Breathing { air, known_speed }) => {
@@ -2520,7 +2544,17 @@ impl crate::game::ServerGame<'_> {
                 if let Some(t) = rows.row_mut(key) {
                     t.mob.despawn = mod_api::Despawn::default();
                 }
-                sunrise_sim::mobs::take_mob_pushes(&mut st.events, from, pushes);
+                sunrise_sim::mobs::take_mob_pushes_resolved(
+                    &mut st.events,
+                    from,
+                    pushes,
+                    |wire_id| {
+                        sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                            &lp.common.lv.store,
+                            wire_id,
+                        )
+                    },
+                );
                 route_player_events(
                     &mut st.events,
                     from,
@@ -2565,10 +2599,11 @@ impl crate::game::ServerGame<'_> {
             lid_push = Some(st.events.remove(from + offset));
         }
         if st.capture
-            && let Some(MobRead { mob: m, base, .. }) = rows.row(key)
+            && let Some(r) = rows.row(key)
         {
+            let (m, base) = (r.mob, r.base);
             let captured = sunrise_sim::mobs::living::section_writes::drain_for(id, &mut st.moves);
-            if kept && !m.removed && captured == 0 && m.previous != base.position() {
+            if kept && !r.is_removed() && captured == 0 && m.previous != base.position() {
                 st.moves.push(
                     sunrise_sim::mobs::living::section_writes::PositionWrite::captured(
                         id,
@@ -2585,10 +2620,15 @@ impl crate::game::ServerGame<'_> {
         if let Some(t) = rows.row_mut(key) {
             t.mob.despawn = mod_api::Despawn::default();
         }
-        sunrise_sim::mobs::take_mob_pushes(&mut st.events, from, pushes);
+        sunrise_sim::mobs::take_mob_pushes_resolved(&mut st.events, from, pushes, |wire_id| {
+            sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                &lp.common.lv.store,
+                wire_id,
+            )
+        });
         let (removal, poof) = rows.row(key).map_or((None, None), |r| {
             let (m, base) = (r.mob, r.base);
-            if kept || m.removed || r.synced.alive() {
+            if kept || r.is_removed() || r.synced.alive() {
                 return (None, None);
             }
             let split = m.death_time >= 20
@@ -2640,9 +2680,16 @@ impl crate::game::ServerGame<'_> {
                 }
             }
         }
+        let removal_reason = rows.row(key).and_then(|r| r.removal_reason());
+        let converting = st
+            .events
+            .iter()
+            .any(|event| matches!(event, MobEvent::Convert { key: k, .. } if *k == key));
         st.outcome = Some(Outcome {
             kept,
             was_removed,
+            converting,
+            removal_reason,
             removal,
             poof,
             lid_push,
@@ -2676,43 +2723,57 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    fn settle_mob_pushes(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-        level_id: &'static str,
-    ) {
-        let mut pushes = self
-            .common
-            .creatures
-            .pending
-            .get_mut(level_id)
-            .map(|pending| std::mem::take(&mut pending.pushes))
-            .unwrap_or_default();
-        if !pushes.is_empty() {
-            let mut keys = std::mem::take(&mut self.server.ordered.mob_keys_scratch);
-            keys.clear();
-            keys.extend(lp.common.lv.bodies.mobs.iter().map(|(key, _)| key));
+    fn settle_mob_pushes(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        let mut pushes = lp.lv.mob_outputs.take_pushes();
+        if pushes.is_empty() {
+            lp.lv.mob_outputs.restore_pushes(pushes);
+            return;
+        }
+        let mut keys = std::mem::take(&mut self.server.ordered.mob_keys_scratch);
+        keys.clear();
+        keys.extend(lp.common.lv.bodies.mobs.iter().map(|(key, _)| key));
+        let settled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             for &key in &keys {
+                if pushes.is_empty() {
+                    break;
+                }
                 let Some(before) = lp.common.lv.store.base(key).copied() else {
                     continue;
                 };
-                let mut base = before;
-                if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
-                    sunrise_sim::mobs::apply_mob_pushes(m, &mut base, &mut pushes);
+                if !lp.common.lv.bodies.mobs.contains(key) {
+                    continue;
                 }
-                if base != before {
-                    self.commit_base(lp, key, &base);
+                let removed = before.is_removed()
+                    || lp
+                        .common
+                        .lv
+                        .store
+                        .life(key)
+                        .is_some_and(|bits| bits & RuntimeBits::REMOVAL_PENDING != 0);
+                let mut base = before;
+                let applied = sunrise_sim::mobs::apply_mob_pushes(
+                    &mut pushes,
+                    before.id.get(),
+                    key,
+                    &mut base,
+                    removed,
+                );
+                let base_changed = !base_bits_eq(&base, &before);
+                if base_changed || applied {
+                    let mut edit = self.edit_server(lp);
+                    if base_changed {
+                        write_turn_base(&mut edit, key, &base);
+                    }
+                    if applied {
+                        edit.request_sync(key, SyncBits::NEEDS);
+                    }
                 }
             }
-            self.server.ordered.mob_keys_scratch = keys;
-            self.common
-                .creatures
-                .pending
-                .entry(level_id)
-                .or_default()
-                .pushes = pushes;
-        } else if let Some(pending) = self.common.creatures.pending.get_mut(level_id) {
-            pending.pushes = pushes;
+        }));
+        self.server.ordered.mob_keys_scratch = keys;
+        lp.lv.mob_outputs.restore_pushes(pushes);
+        if let Err(payload) = settled {
+            std::panic::resume_unwind(payload);
         }
     }
 
@@ -2759,16 +2820,9 @@ impl crate::game::ServerGame<'_> {
         let id = st.id;
         self.flush_restocks(lp, st);
         if !matches!(paused, Pause::Equipment { .. }) {
-            self.settle_mob_pushes(lp, st.level_id);
+            self.settle_mob_pushes(lp);
         }
-        if lp
-            .common
-            .lv
-            .bodies
-            .mobs
-            .get(key)
-            .is_some_and(|m| !m.removed)
-        {
+        if self.mob_ticks_on(lp, key) {
             match &mut paused {
                 Pause::Consumption { decision, .. } => {
                     self.apply_fox_consumption(lp, decision);
@@ -2797,14 +2851,7 @@ impl crate::game::ServerGame<'_> {
                         let before_hurt = st.events.split_off(st.resume_from);
                         let _ = self.handle_mob_events(lp, before_hurt);
                     }
-                    if lp
-                        .common
-                        .lv
-                        .bodies
-                        .mobs
-                        .get(key)
-                        .is_some_and(|m| !m.removed)
-                    {
+                    if self.mob_ticks_on(lp, key) {
                         self.server.paused_mob_hurt.0 = st.paused_hurt.take();
                         self.finish_mob_damage_at(lp, key);
                         self.settle_creaking_hurt(lp, id);
@@ -2828,7 +2875,7 @@ impl crate::game::ServerGame<'_> {
                                 let _ = self.handle_mob_events(lp, vec![event]);
                             }
                             StabDelivery::Guest(conn, mob, event) => {
-                                self.lan_guest_mob_events(lp, &mut vec![(conn, mob, event)]);
+                                self.lan_guest_mob_event(lp, (conn, mob, event));
                             }
                         }
                     }
@@ -2849,18 +2896,13 @@ impl crate::game::ServerGame<'_> {
     ) {
         self.server.ordered.invalidate_all();
         self.flush_restocks(lp, st);
-        self.settle_mob_pushes(lp, st.level_id);
+        self.settle_mob_pushes(lp);
         let before_hurt = st.events.drain(st.brain_from..sting.at).collect();
         let _ = self.handle_mob_events(lp, before_hurt);
         let target = sting.target_key();
         let fish = sting.fish_key();
-        if lp
-            .common
-            .lv
-            .bodies
-            .mobs
-            .get(target)
-            .is_some_and(|m| sting.same_target(target, m))
+        if mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, target)
+            .is_some_and(|r| sting.same_target(target, r))
         {
             if let Some(hit) = st.paused_hurt.take() {
                 self.server.paused_mob_hurt.0 = Some(hit);
@@ -2875,22 +2917,12 @@ impl crate::game::ServerGame<'_> {
             }
             self.settle_creaking_hurt(lp, sting.target);
         }
-        if lp
-            .common
-            .lv
-            .bodies
-            .mobs
-            .get(fish)
-            .is_some_and(|m| sting.same_fish(fish, m))
+        if mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, fish)
+            .is_some_and(|r| sting.same_fish(fish, r))
         {
             if let Some(ticks) = sting.poison_ticks()
-                && lp
-                    .common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get(target)
-                    .is_some_and(|m| sting.same_target(target, m))
+                && mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, target)
+                    .is_some_and(|r| sting.same_target(target, r))
             {
                 let source = self.entity(lp, sting.fish);
                 self.add_mob_effect(
@@ -2924,6 +2956,8 @@ impl crate::game::ServerGame<'_> {
         let Some(Outcome {
             kept,
             was_removed,
+            converting,
+            removal_reason,
             removal,
             poof,
             lid_push,
@@ -2932,6 +2966,11 @@ impl crate::game::ServerGame<'_> {
         else {
             return;
         };
+        let converting = converting
+            && st
+                .events
+                .iter()
+                .any(|event| matches!(event, MobEvent::Convert { key: k, .. } if *k == key));
         let had_effects = !st.pending_effects.is_empty();
         if had_effects {
             let effects = std::mem::take(&mut st.pending_effects);
@@ -2946,13 +2985,15 @@ impl crate::game::ServerGame<'_> {
         {
             self.server_shulker_lid_push(lp, shulker, area, delta);
         }
-        let dead = {
+        let dead = if removal_reason.is_none() {
             let lv = &lp.common.lv;
             mob_read(&lv.bodies.mobs, &lv.store, key)
-                .filter(|r| !r.synced.alive() && !r.mob.removed)
+                .filter(|r| !r.synced.alive() && !r.is_removed())
                 .map(|r| (r.mob.clone(), *r.base))
+        } else {
+            None
         }
-        .filter(|_| self.server.died.insert(id));
+        .filter(|_| self.latch_entity_died(lp, key));
         if had_effects || had_lid_push || dead.is_some() || !kept {
             self.server.ordered.invalidate_all();
         }
@@ -2962,6 +3003,10 @@ impl crate::game::ServerGame<'_> {
         let mut dead_synced = None;
         if kept {
             self.sync_and_drain_mob(lp, key);
+        } else if converting {
+            let _ = self
+                .edit_server(lp)
+                .set_life_bits(key, RuntimeBits::REMOVAL_PENDING);
         } else {
             let killed = mob_synced_ref(&lp.common.lv.store, key).is_some_and(|s| !s.alive());
             if dead.is_some() {
@@ -2980,18 +3025,17 @@ impl crate::game::ServerGame<'_> {
                     }
                 );
             }
-            self.server.died.remove(&id);
-            self.server.last_hurt_by_player.remove(&id);
+            self.release_living_departure(lp, key, id);
             if let Some(split) = removal {
                 self.complete_mob_removal(lp, key, split);
             } else if mounted || self.has_seated_passengers(lp, id) {
                 self.remove_mob_after(lp, id, false, |_, _| {});
             }
-            let reason = if killed {
-                sunrise_sim::store::base::RemovalReason::Killed
+            let reason = removal_reason.unwrap_or(if killed {
+                RemovalReason::Killed
             } else {
-                sunrise_sim::store::base::RemovalReason::Discarded
-            };
+                RemovalReason::Discarded
+            });
             self.remove_mob_row(lp, key, reason);
         }
         if let Some((body, base)) = dead
@@ -3059,14 +3103,19 @@ struct GameMobInsideAccess<'a, 'g> {
 }
 
 impl GameMobInsideAccess<'_, '_> {
+    fn is_live(&self) -> bool {
+        let lv = &self.lp.common.lv;
+        lv.store.base(self.key).is_some_and(|b| !b.is_removed())
+            && lv
+                .store
+                .life(self.key)
+                .is_none_or(|bits| bits & RuntimeBits::REMOVAL_PENDING == 0)
+    }
+
     fn mob(&self) -> Option<&Mob> {
-        self.lp
-            .common
-            .lv
-            .bodies
-            .mobs
-            .get(self.key)
-            .filter(|m| !m.removed)
+        self.is_live()
+            .then(|| self.lp.common.lv.bodies.mobs.get(self.key))
+            .flatten()
     }
 
     fn base(&self) -> Option<&EntityBase> {
@@ -3075,13 +3124,9 @@ impl GameMobInsideAccess<'_, '_> {
     }
 
     fn mob_mut(&mut self) -> Option<&mut Mob> {
-        self.lp
-            .common
-            .lv
-            .bodies
-            .mobs
-            .get_mut(self.key)
-            .filter(|m| !m.removed)
+        self.is_live()
+            .then(|| self.lp.common.lv.bodies.mobs.get_mut(self.key))
+            .flatten()
     }
 
     /// Runs `f` on the live mob through [`crate::game::ServerGame::with_mob_turn`]; nothing for a removed one.
@@ -3148,17 +3193,19 @@ impl mod_api::InsideEntityAccess for GameMobInsideAccess<'_, '_> {
 
     #[inline]
     fn fire_ticks(&self) -> i32 {
-        self.mob().map_or(0, |m| m.fire_ticks)
+        self.base().map_or(0, |b| b.fire_ticks)
     }
 
     #[inline]
     fn is_on_fire(&self) -> bool {
-        self.mob().is_some_and(Mob::is_on_fire)
+        self.mob()
+            .zip(self.base())
+            .is_some_and(|(m, b)| m.is_on_fire(b))
     }
 
     #[inline]
     fn fall_distance(&self) -> f64 {
-        self.mob().map_or(0.0, |m| m.fall_distance)
+        self.base().map_or(0.0, |b| b.fall_distance)
     }
 
     #[inline]
@@ -3197,27 +3244,30 @@ impl mod_api::InsideEntityAccess for GameMobInsideAccess<'_, '_> {
         let Some(m) = self.mob_mut() else {
             return false;
         };
-        m.fall_distance = 0.0;
         m.stuck_multiplier = Vec3::new(
             speed_multiplier[0],
             speed_multiplier[1],
             speed_multiplier[2],
         );
+        if let Some((mut actor, _)) = self.game.edit_server(self.lp).turn_view(self.key) {
+            actor.set_fall_distance(0.0);
+        }
         true
     }
 
     #[inline]
     fn reset_fall_distance(&mut self) {
-        if let Some(m) = self.mob_mut() {
-            m.fall_distance = 0.0;
+        if self.mob().is_none() {
+            return;
+        }
+        if let Some((mut actor, _)) = self.game.edit_server(self.lp).turn_view(self.key) {
+            actor.set_fall_distance(0.0);
         }
     }
 
     #[inline]
     fn set_remaining_fire_ticks(&mut self, ticks: i32) {
-        if let Some(m) = self.mob_mut() {
-            m.fire_ticks = ticks;
-        } else {
+        if self.mob().is_none() {
             return;
         }
         if let Some((mut actor, _)) = self.game.edit_server(self.lp).turn_view(self.key) {
@@ -3318,21 +3368,19 @@ impl mod_api::InsideEntityAccess for GameMobInsideAccess<'_, '_> {
                 self.with_turn(|t| t.synced.set_ticks_frozen(0));
             }
             mod_api::InsideEffect::FireIgnite => {
-                self.with_turn(|t| t.mob.fire_ignite_contact(t.synced));
+                self.with_turn(|t| t.mob.fire_ignite_contact(t.base, t.synced));
             }
             mod_api::InsideEffect::LavaIgnite => {
                 self.with_turn(|t| {
                     if !t.mob.fire_immune() {
-                        t.mob.ignite_for_ticks(t.synced, 300);
+                        t.mob.ignite_for_ticks(t.base, t.synced, 300);
                     }
                 });
             }
             mod_api::InsideEffect::Extinguish => {
-                let Some(m) = self.mob_mut() else {
+                let Some(ticks) = self.base().map(|b| b.fire_ticks.min(0)) else {
                     return;
                 };
-                let ticks = m.fire_ticks.min(0);
-                m.fire_ticks = ticks;
                 if let Some((mut actor, _)) = self.game.edit_server(self.lp).turn_view(self.key) {
                     actor.set_fire_ticks(ticks);
                 }
@@ -3344,7 +3392,7 @@ impl mod_api::InsideEntityAccess for GameMobInsideAccess<'_, '_> {
     fn apply_builtin(&mut self, action: mod_api::__private::BuiltinInsideAction) {
         match action {
             mod_api::__private::BuiltinInsideAction::PowderSnowMelt(pos) => {
-                if self.mob().is_some_and(Mob::is_on_fire)
+                if self.is_on_fire()
                     && self.game.can_entity_grief(&*self.lp, Some(self.mob_id))
                     && let Some(level) = self.game.level(&*self.lp, self.lp.common.lv.dim().id())
                 {
@@ -3354,7 +3402,7 @@ impl mod_api::InsideEntityAccess for GameMobInsideAccess<'_, '_> {
                 }
             }
             mod_api::__private::BuiltinInsideAction::LayeredCauldronExtinguish { pos, state } => {
-                if self.mob().is_some_and(Mob::is_on_fire) {
+                if self.is_on_fire() {
                     let [x, y, z] = pos;
                     self.game.cauldron_extinguish_at(
                         self.lp,
@@ -3629,7 +3677,7 @@ mod turn_tests {
                 written: false,
             });
         }
-        let age = Mob::new(sensor_scan_tests::kind(), 0.0).age;
+        let age = working[0].base.tick_count;
         let mut rows = LentMobs {
             mobs,
             store: None,
@@ -3637,8 +3685,8 @@ mod turn_tests {
         };
         let mut others = Vec::new();
         rows.with_rest(keys[0], Some(keys[2]), |a, b, rest| {
-            a.mob.age += 1;
-            b.expect("the pair's second row").mob.age += 1;
+            a.base.tick_count += 1;
+            b.expect("the pair's second row").base.tick_count += 1;
             rest.for_each(&mut |row| others.push(row.base.id.get()));
         })
         .expect("both rows are lent");
@@ -3646,7 +3694,17 @@ mod turn_tests {
         assert_eq!(others, [2, 4]);
         let (mobs, working) = rows.into_parts();
         assert_eq!(mobs.iter().map(|(key, _)| key).collect::<Vec<_>>(), keys);
-        let ages: Vec<u32> = mobs.iter().map(|(_, m)| m.age).collect();
+        let ages: Vec<u32> = keys
+            .iter()
+            .map(|&key| {
+                working
+                    .iter()
+                    .find(|held| held.key == key)
+                    .expect("held row present")
+                    .base
+                    .tick_count
+            })
+            .collect();
         assert_eq!(ages, [age + 1, age, age + 1, age]);
         assert_eq!(working.len(), keys.len());
     }
@@ -3686,6 +3744,64 @@ mod base_bits_tests {
         let mut fall = stored;
         fall.fall_distance = -0.0;
         assert!(!base_bits_eq(&fall, &stored));
+        let mut impulse = stored;
+        impulse.flags.insert(BaseFlags::HAS_IMPULSE);
+        impulse.flags.insert(BaseFlags::HURT_MARKED);
+        assert!(base_bits_eq(&impulse, &stored));
+        let mut grounded = stored;
+        grounded.flags.insert(BaseFlags::ON_GROUND);
+        assert!(!base_bits_eq(&grounded, &stored));
+    }
+
+    #[test]
+    fn write_turn_base_preserves_impulse_and_hurt_marked() {
+        use sunrise_core::LevelKey;
+        use sunrise_sim::store::cold::ColdBase;
+        use sunrise_sim::store::level_lifetime::{LevelLives, LevelRegistryPin as _};
+        use sunrise_sim::store::owner::ServerDirectory;
+
+        let mut lives = LevelLives::default();
+        let lifetime = lives.open(LevelKey::OVERWORLD);
+        let mut dir = ServerDirectory::default();
+        let mut store = EntityStore::<ServerOccupant>::new(lifetime);
+        let initial = base();
+        let pos = initial.position();
+        let pin = lives.pin(store.lifetime()).expect("open instance");
+        let key = store
+            .edit_server_direct(&mut dir, pin)
+            .spawn(
+                initial,
+                ColdBase::new(),
+                Aabb::new(pos, pos.add_vector(Vec3::new(0.9, 1.4, 0.9))),
+                false,
+            )
+            .expect("spawn");
+        let preserved = BaseFlags::from_bits(
+            BaseFlags::HAS_IMPULSE.bits() | BaseFlags::HURT_MARKED.bits() | (1 << 15),
+        );
+        {
+            let pin = lives.pin(store.lifetime()).expect("open instance");
+            let mut edit = store.edit_server_direct(&mut dir, pin);
+            let (mut actor, _) = edit.turn_view(key).expect("live actor");
+            let flags = actor.flags_mut();
+            flags.insert(preserved);
+            flags.insert(BaseFlags::IN_WATER);
+        }
+        let mut working = initial;
+        working.flags =
+            BaseFlags::from_bits(BaseFlags::ON_GROUND.bits() | BaseFlags::NO_PHYSICS.bits());
+        {
+            let pin = lives.pin(store.lifetime()).expect("open instance");
+            let mut edit = store.edit_server_direct(&mut dir, pin);
+            write_turn_base(&mut edit, key, &working);
+        }
+        let after = store.base(key).expect("live base").flags;
+        assert!(after.contains(BaseFlags::ON_GROUND));
+        assert!(after.contains(BaseFlags::NO_PHYSICS));
+        assert!(!after.contains(BaseFlags::IN_WATER));
+        assert!(after.contains(BaseFlags::HAS_IMPULSE));
+        assert!(after.contains(BaseFlags::HURT_MARKED));
+        assert_eq!(after.bits() & (1 << 15), 1 << 15);
     }
 }
 

@@ -12,6 +12,7 @@ use sunrise_gameplay_common::game::commands_common::target_id;
 use sunrise_gameplay_common::game::native_entity_refs_common::{store_family, store_kind_id};
 use sunrise_gameplay_common::game::native_hooks::entity_leave_level::GameHooks as _;
 use sunrise_sim::store::base::RemovalReason;
+use sunrise_sim::store::entity_store::RuntimeBits;
 use sunrise_sim::store::family::Family;
 use sunrise_sim::store::key::EntityKey;
 
@@ -347,11 +348,18 @@ impl crate::game::ServerGame<'_> {
                 || through.is_some_and(|through| id > through)
                 || best.is_some_and(|(_, lowest)| id >= lowest)
                 || skipped.contains(&id)
+                || lv.store.life(key).is_some_and(|bits| {
+                    bits & (RuntimeBits::REMOVAL_PENDING | RuntimeBits::DESTROYING) != 0
+                })
                 || lv
                     .persist
                     .removals
                     .iter()
-                    .chain(lv.persist.destroying_vehicles.iter())
+                    .any(|&(target, _)| target_id(target) == Some(id))
+                || lv
+                    .persist
+                    .destroying_vehicle_stack
+                    .iter()
                     .any(|target| target_id(*target) == Some(id))
                 || self.common.native_lifecycle.admitting_joins.contains(&id)
                 || self.join_was_announced(lp, id)
@@ -450,8 +458,12 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         let parts: Vec<u32> = if family == Family::Dragon {
-            let aliases = lp.common.lv.store.part_aliases(key);
-            aliases.iter().map(|(id, _)| id.get()).collect()
+            lp.common
+                .lv
+                .store
+                .parts_of(key)
+                .map(|part| part.part_id.get())
+                .collect()
         } else {
             Vec::new()
         };
@@ -812,9 +824,12 @@ mod departure_order_tests {
                         id: entity_id,
                         key,
                     });
-                    lp.common.lv.persist.raw.insert(
-                        id,
-                        Tag::compound([("Tags", Tag::List(vec![Tag::String("candidate".into())]))]),
+                    game.edit_server(lp).replace_raw(
+                        key,
+                        Some(Tag::compound([(
+                            "Tags",
+                            Tag::List(vec![Tag::String("candidate".into())]),
+                        )])),
                     );
 
                     game.retire_refused_join(lp, key, id, &admission);
@@ -831,7 +846,7 @@ mod departure_order_tests {
                         _ => panic!("wrong natural candidate ownership after refusal"),
                     }
                     assert!(lp.common.lv.bodies.mobs.iter().next().is_none());
-                    assert!(!lp.common.lv.persist.raw.contains_key(&id));
+                    assert!(game.common.persist_raw(&lp.common, id).is_none());
                 }
             })
         });

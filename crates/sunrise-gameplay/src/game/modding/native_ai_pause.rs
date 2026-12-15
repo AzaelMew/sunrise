@@ -11,7 +11,7 @@
 //! Server authority: each case the pause cannot apply to is told apart here,
 //! where the side, the epoch and the held-out list are known.
 use super::commands::Target;
-use super::native_mob_refs::{mob_body, mob_body_mut};
+use super::native_mob_refs::{mob_row, mob_row_mut};
 use mod_api::{EntityRef, MobAiPauseRefusal, MobRef};
 
 impl crate::game::ServerGame<'_> {
@@ -25,7 +25,7 @@ impl crate::game::ServerGame<'_> {
         let Target::Mob(id) = self.native_entity_target(lp, mob.entity())? else {
             return None;
         };
-        let m = mob_body(lp, id).filter(|m| !m.removed)?;
+        let (m, _) = mob_row(lp, id).filter(|(_, base)| !base.is_removed())?;
         Some(m.ai.ai_paused)
     }
 
@@ -38,8 +38,8 @@ impl crate::game::ServerGame<'_> {
         paused: bool,
     ) -> Result<(), MobAiPauseRefusal> {
         let id = self.ai_pause_target(lp, mob.entity())?;
-        let m = mob_body_mut(lp, id)
-            .filter(|m| !m.removed)
+        let (m, _) = mob_row_mut(lp, id)
+            .filter(|(_, base)| !base.is_removed())
             .ok_or(MobAiPauseRefusal::Stale)?;
         m.ai.ai_paused = paused;
         if paused {

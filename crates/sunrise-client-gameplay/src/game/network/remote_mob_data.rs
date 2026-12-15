@@ -163,7 +163,7 @@ pub(in crate::game) fn apply(
             // Entity.DATA_POSE: the pose the species animates by.
             (slot::POSE, Value::Id(pose)) => {
                 if let Some(pose) = by_id(ById::Zero, *pose, 18) {
-                    sync::set_pose(m, pose);
+                    sync::set_pose(m, base, pose);
                 }
             }
             // Using an item 1; stopUsingItem clears only bit 0.
@@ -281,7 +281,6 @@ pub(in crate::game) fn apply(
                 // fallback: AbstractCubeMob.setSize clamps the size to 1..=127
                 m.extra.size = (*size).clamp(1, 127);
                 // AbstractCubeMob.onSyncedDataUpdated: setYRot(yHeadRot), yBodyRot = yHeadRot.
-                m.yaw = m.head_yaw;
                 m.body_yaw = m.head_yaw;
             }
             // SulfurCube.MAX_FUSE: copied into the fuse the client ticks for swell / white flash (#4548).
@@ -320,7 +319,7 @@ pub(in crate::game) fn apply(
                 m.extra.color = *color as u8;
             }
             (Species::Camel | Species::CamelHusk, slot::CAMEL_DASH, Value::Bool(dashing)) => {
-                camel::set_dashing(m, *dashing);
+                camel::set_dashing(m, base, *dashing);
             }
             (
                 Species::Camel | Species::CamelHusk,
@@ -633,6 +632,13 @@ impl ClientGame<'_> {
             r.entity_id,
             &professions,
         );
+        if is_cube_size_entry(m.species(), values) {
+            let mut edit = self.client.replica_store.edit();
+            if let Some((mut live, _)) = edit.turn_view(key) {
+                live.set_rotation(m.head_yaw, base.pitch);
+            }
+            edit.commit();
+        }
         for (index, _, _) in values {
             apply_from_slots(m, *index, &self.client.replica_store, key);
         }
@@ -658,6 +664,16 @@ impl ClientGame<'_> {
             }
         }
     }
+}
+
+/// Whether `values` carry `AbstractCubeMob.ID_SIZE`, whose update turns the body to the head (`setYRot(yHeadRot)`).
+fn is_cube_size_entry(species: Species, values: &[(u8, i32, Value)]) -> bool {
+    matches!(
+        species,
+        Species::Slime | Species::MagmaCube | Species::SulfurCube
+    ) && values
+        .iter()
+        .any(|(index, _, value)| *index == slot::CUBE_SIZE && matches!(value, Value::Int(_)))
 }
 
 /// A mob as a client constructs it before its data arrives: the synched defaults the server leaves out.
@@ -774,7 +790,7 @@ pub mod tests {
     use sunrise_sim::mobs::mob_synced_ref;
     use sunrise_sim::store::classes_generated::{EffectId, EntityC, RaiderC, WitchC};
     use sunrise_sim::store::cold::ColdBase;
-    use sunrise_sim::store::entity_store::FamilyBody;
+    use sunrise_sim::store::entity_store::{FamilyBody, SyncBits};
     use sunrise_sim::store::synced::SyncedEffects;
 
     pub fn fixture_mob(kind: &str) -> Mob {
@@ -828,6 +844,14 @@ pub mod tests {
 
         pub fn synced(&self) -> MobSyncedRef<'_> {
             mob_synced_ref(&self.store, self.key).expect("the replica's slots")
+        }
+
+        pub fn set_tick_count(&mut self, ticks: u32) {
+            let mut edit = self.store.edit();
+            if let Some((mut live, _)) = edit.turn_view(self.key) {
+                *live.tick_count_mut() = ticks;
+            }
+            edit.commit();
         }
 
         /// Assigns `values` in packet order; where the stare sound plays, when one does.
@@ -918,17 +942,17 @@ pub mod tests {
             apply(&mut mob, &[(17, s::BOOLEAN, Value::Bool(true))]),
             Some([0.0, 1.5, 0.0])
         );
-        mob.mob.age = 399;
+        mob.set_tick_count(399);
         assert_eq!(
             apply(&mut mob, &[(17, s::BOOLEAN, Value::Bool(false))]),
             None
         );
-        mob.mob.age = 400;
+        mob.set_tick_count(400);
         assert_eq!(
             apply(&mut mob, &[(17, s::BOOLEAN, Value::Bool(true))]),
             Some([0.0, 1.5, 0.0])
         );
-        mob.mob.age = 800;
+        mob.set_tick_count(800);
         // Entity.DATA_SILENT (4).
         assert_eq!(apply(&mut mob, &[(4, s::BOOLEAN, Value::Bool(true))]), None);
         assert_eq!(
@@ -943,7 +967,7 @@ pub mod tests {
             apply(&mut mob, &[(17, s::BOOLEAN, Value::Bool(true))]),
             None
         );
-        mob.mob.age = 1200;
+        mob.set_tick_count(1200);
         // Entries are assigned in packet order: a clear of creepy still sees the previous stared-at flag.
         assert!(
             apply(
@@ -1007,7 +1031,7 @@ pub mod tests {
             id: 1,
             uuid: 1,
             kind: server.kind.type_key,
-            needs_sync: true,
+            sync: SyncBits::NEEDS,
             ..Default::default()
         };
         let mut last = Vec::new();
@@ -1217,7 +1241,7 @@ pub mod tests {
             id: 1,
             uuid: 1,
             kind: server.kind.type_key,
-            needs_sync: true,
+            sync: SyncBits::NEEDS,
             ..Default::default()
         };
         let mut last = Vec::new();
@@ -1645,11 +1669,13 @@ pub mod tests {
         let mut base = fixture_base_at(&m, position);
         base.velocity = velocity;
         let mut r = Replica::spawn(m, base);
-        r.mob.age = 1;
-        bat::setup_animation_states(&mut r.mob);
-        r.mob.age = 4;
+        r.set_tick_count(1);
+        let base = r.base();
+        bat::setup_animation_states(&mut r.mob, &base);
+        r.set_tick_count(4);
         receive(&mut r, &[(16, s::BYTE, Value::Byte(2))]);
-        bat::setup_animation_states(&mut r.mob);
+        let base = r.base();
+        bat::setup_animation_states(&mut r.mob, &base);
         assert_eq!(r.mob.anim.states[0].started, Some(1.0));
 
         let curve = Animation::parse(&json!({"length": 1, "looping": true,
@@ -1663,7 +1689,7 @@ pub mod tests {
                 m,
                 &base,
                 synced,
-                &anim::state(m, synced, None, false, partial),
+                &anim::state(m, &base, synced, None, false, partial),
                 &mut poses,
                 &animations,
             );
@@ -1671,15 +1697,17 @@ pub mod tests {
         };
         assert!(wing(&r, 0.5) > wing(&r, 0.0));
 
-        r.mob.age = 5;
+        r.set_tick_count(5);
         receive(&mut r, &[(16, s::BYTE, Value::Byte(3))]);
-        bat::setup_animation_states(&mut r.mob);
+        let base = r.base();
+        bat::setup_animation_states(&mut r.mob, &base);
         assert!(bat::resting(&r.mob));
         assert_eq!(r.mob.anim.states[0].started, None);
         assert_eq!(r.mob.anim.states[1].started, Some(5.0));
-        r.mob.age = 7;
+        r.set_tick_count(7);
         receive(&mut r, &[(16, s::BYTE, Value::Byte(0))]);
-        bat::setup_animation_states(&mut r.mob);
+        let base = r.base();
+        bat::setup_animation_states(&mut r.mob, &base);
         assert_eq!(r.mob.anim.states[0].started, Some(7.0));
         assert_eq!(r.mob.anim.states[1].started, None);
         let base = r.base();
@@ -1751,7 +1779,7 @@ pub mod tests {
             99,
         );
         assert_eq!(
-            (m.mob.fire_ticks, m.synced().health(), m.mob.extra.size),
+            (m.base().fire_ticks, m.synced().health(), m.mob.extra.size),
             (0, 12.5, 4)
         );
     }

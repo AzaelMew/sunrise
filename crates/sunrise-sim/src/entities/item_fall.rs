@@ -1,6 +1,7 @@
 //! A dropped item's construction and its fall distance (`Entity.fallDistance`).
 use super::{ItemEntity, ItemStep};
 use crate::items::ItemStack;
+use crate::store::entity_store::SyncBits;
 use sunrise_core::geometry::Vec3;
 
 impl ItemEntity {
@@ -23,7 +24,7 @@ impl ItemEntity {
             lifespan: Self::LIFETIME,
             pickup_delay: 0,
             bob_offset,
-            needs_sync: false,
+            sync_delta: SyncBits::EMPTY,
             stuck: Vec3::ZERO,
             was_touching_water: false,
         }

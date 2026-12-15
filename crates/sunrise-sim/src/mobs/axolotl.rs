@@ -2,7 +2,7 @@
 use super::{
     Mob, MobEvent, MobSyncedRef, MobWorld, Species, Who, animal_brain, keyframes::AnimationState,
 };
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use sunrise_core::random::RandomSource;
 pub const PLAY_DEAD_TICKS: i32 = 200;
 pub const HUNTING_COOLDOWN: i64 = 2400;
@@ -57,7 +57,7 @@ pub fn before_damage(
         synced.health(),
         m.attrs.max_health,
         damage,
-        m.fluids.in_water,
+        base.flags.contains(BaseFlags::IN_WATER),
         source.attacker.is_some()
             || source.has(sunrise_game_data::tags::DamageTypeTag::IsProjectile, tags),
         playing,
@@ -148,19 +148,19 @@ impl Animation {
         ((1.0 - sunrise_core::jmath::cos(f64::from(x) * std::f64::consts::PI)) / 2.0) as f32
     }
 }
-pub fn tick_animation(m: &mut Mob, _base: &EntityBase) {
+pub fn tick_animation(m: &mut Mob, base: &EntityBase) {
     if m.species() != Species::Axolotl {
         return;
     }
     let moving =
-        m.limb_speed > 1.0e-5 || m.yaw != m.previous_yaw || m.head_pitch != m.previous_head_pitch;
+        m.limb_speed > 1.0e-5 || base.yaw != m.previous_yaw || base.pitch != m.previous_head_pitch;
     let baby = m.is_baby();
     m.extra.axolotl.tick(
         baby,
-        m.fluids.in_water,
-        m.ground.on_ground,
+        base.flags.contains(BaseFlags::IN_WATER),
+        base.flags.contains(BaseFlags::ON_GROUND),
         moving,
-        m.age as f32,
+        base.tick_count as f32,
     );
 }
 #[cfg(test)]

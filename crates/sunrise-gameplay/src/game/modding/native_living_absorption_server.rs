@@ -41,16 +41,21 @@ impl ServerGame<'_> {
                 .is_some(),
             Some(Target::Mob(id)) => {
                 self.journal_mob_health(lp, id);
-                let Some((m, _)) = mob_row_mut(lp, id).filter(|(m, _)| !m.removed) else {
+                let Some((m, base)) = mob_row_mut(lp, id) else {
                     return false;
                 };
+                if base.is_removed() {
+                    return false;
+                }
+                let key = base.key();
                 let max = sunrise_sim::mobs::armor::max_absorption(m);
                 m.absorption = if amount < 0.0 {
                     0.0
                 } else {
                     amount.min(max.max(0.0))
                 };
-                m.needs_sync = true;
+                self.edit_server(lp)
+                    .request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
                 true
             }
             _ => false,

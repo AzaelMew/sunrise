@@ -71,7 +71,7 @@ impl crate::game::ServerGame<'_> {
             body.death_canceled = health <= 0.0;
             if !body.death_canceled {
                 body.death_time = 0;
-                self.server.died.remove(&id);
+                self.clear_living_died(lp, id);
             }
         }
         cancel

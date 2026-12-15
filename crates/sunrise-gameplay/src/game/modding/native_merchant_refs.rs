@@ -1,5 +1,6 @@
 //! Merchant handles for native server mods: villagers and wandering traders.
 use super::commands::Target;
+use super::native_living_flags::live_mob;
 use super::native_mob_refs::{mob_body, mob_body_mut, mob_key};
 use mod_api::{EntityRef, MerchantRef, PlayerRef};
 use sunrise_core::identifier::Identifier;
@@ -29,10 +30,8 @@ impl crate::game::ServerGame<'_> {
         let Target::Mob(id) = self.native_entity_target(lp, merchant.entity())? else {
             return None;
         };
-        mob_body(lp, id)
-            .filter(|m| {
-                !m.removed && matches!(m.species(), Species::Villager | Species::WanderingTrader)
-            })
+        live_mob(lp, id)
+            .filter(|m| matches!(m.species(), Species::Villager | Species::WanderingTrader))
             .map(|_| id)
     }
 

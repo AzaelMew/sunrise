@@ -307,7 +307,11 @@ fn a_client_reads_the_entities_and_menu_the_server_shows_it() {
             Some(&1)
         );
         let enderman = game.client.replicas.key_by_wire_i32(31).unwrap();
-        lp.common.lv.bodies.mobs.get_mut(enderman).unwrap().age = 400;
+        let mut edit = game.client.replica_store.edit();
+        if let Some((mut live, _)) = edit.turn_view(enderman) {
+            *live.tick_count_mut() = 400;
+        }
+        edit.commit();
         game.handle_packet(lp, metadata(31, vec![creepy(false), stared(false)]))
             .unwrap();
         assert_eq!(

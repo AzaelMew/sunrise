@@ -44,7 +44,7 @@ use sunrise_sim::save::ownership::Uuid;
 use sunrise_sim::store::{
     base::{DEFAULT_MAX_AIR, EntityBase, RemovalReason},
     cold::ColdBase,
-    entity_store::FamilyBody,
+    entity_store::{FamilyBody, RuntimeBits, SyncBits},
     key::EntityKey,
     occupant::ServerOccupant,
     owner::ServerClash,
@@ -189,6 +189,7 @@ pub(in crate::game) struct DetachedNaturalCandidate {
     cold: ColdBase,
     mob: Box<Mob>,
     synced: MobSyncedWork,
+    raw: Option<sunrise_core::nbt::Tag>,
     level: Dim,
 }
 
@@ -206,23 +207,38 @@ impl DetachedNaturalCandidate {
     }
 
     #[allow(dead_code)]
+    pub(in crate::game) fn raw(&self) -> Option<&sunrise_core::nbt::Tag> {
+        self.raw.as_ref()
+    }
+
+    #[allow(dead_code)]
     pub(in crate::game) fn level(&self) -> Dim {
         self.level
     }
 
     #[allow(dead_code)]
-    pub(in crate::game) fn into_parts(self) -> (EntityBase, ColdBase, Mob, MobSyncedWork) {
-        (self.base, self.cold, *self.mob, self.synced)
+    pub(in crate::game) fn into_parts(
+        self,
+    ) -> (
+        EntityBase,
+        ColdBase,
+        Mob,
+        MobSyncedWork,
+        Option<sunrise_core::nbt::Tag>,
+    ) {
+        (self.base, self.cold, *self.mob, self.synced, self.raw)
     }
 }
 
-/// A copy of a candidate's cold state taken before its removal; a fresh spawn has no retained save branches.
-fn candidate_cold(cold: &ColdBase) -> ColdBase {
+/// A copy of a candidate's cold state taken before its removal; raw-backed rows keep their raw image apart from filtered `unknown_nbt`.
+fn candidate_cold(cold: &ColdBase, raw_present: bool) -> ColdBase {
     debug_assert!(cold.retained.is_empty());
     let mut copy =
         ColdBase::with_optional_random_and_tags(cold.random.clone(), cold.tags().clone());
     copy.custom_name.clone_from(&cold.custom_name);
-    copy.unknown_nbt.clone_from(&cold.unknown_nbt);
+    if !raw_present {
+        copy.unknown_nbt.clone_from(&cold.unknown_nbt);
+    }
     copy
 }
 
@@ -2398,10 +2414,27 @@ impl<'a> crate::game::ServerGame<'a> {
         let Some(base) = lp.common.lv.store.base(key).copied() else {
             return false;
         };
-        let Some(cold) = lp.common.lv.store.cold(key).map(candidate_cold) else {
+        let raw_present = lp
+            .common
+            .lv
+            .store
+            .runtime(key)
+            .is_some_and(|bits| bits.has_life(RuntimeBits::RAW_PRESENT));
+        let raw = if raw_present {
+            lp.common.lv.store.raw(key).cloned()
+        } else {
+            None
+        };
+        let Some(cold) = lp
+            .common
+            .lv
+            .store
+            .cold(key)
+            .map(|cold| candidate_cold(cold, raw_present))
+        else {
             return false;
         };
-        let Some(synced) = lp
+        let Some(mut synced) = lp
             .common
             .lv
             .store
@@ -2411,6 +2444,10 @@ impl<'a> crate::game::ServerGame<'a> {
         else {
             return false;
         };
+        let sync_bits = lp.common.lv.store.sync(key).unwrap_or(SyncBits::EMPTY);
+        if !sync_bits.is_empty() {
+            synced.request_sync(sync_bits);
+        }
         let spawn_tags = self.tags_of(lp, Target::Mob(id.get()));
         self.ensure_host_store_scope(lp);
         let pin = self
@@ -2435,6 +2472,7 @@ impl<'a> crate::game::ServerGame<'a> {
                 cold,
                 mob: Box::new(mob),
                 synced,
+                raw,
                 level: lp.common.lv.dim(),
             }));
         true
@@ -2490,7 +2528,7 @@ impl<'a> crate::game::ServerGame<'a> {
                     mut base,
                     cold,
                     mob,
-                    synced,
+                    mut synced,
                     ..
                 },
             ) in std::iter::once(mob).chain(passengers).enumerate()
@@ -2512,12 +2550,13 @@ impl<'a> crate::game::ServerGame<'a> {
                             cold,
                             mob: Box::new(mob),
                             synced,
+                            raw: None,
                             level: lp.common.lv.dim(),
                         }));
                     continue;
                 }
-                let spare = (turn == 0).then(|| (base, candidate_cold(&cold)));
-                let key = match self.spawn_natural_body(lp, base, cold, mob, &synced) {
+                let spare = (turn == 0).then(|| (base, candidate_cold(&cold, false)));
+                let key = match self.spawn_natural_body(lp, base, cold, mob, &mut synced, None) {
                     Ok(key) => key,
                     Err((clash, refused)) => {
                         // PersistentEntitySectionManager.addEntityUuid: a body whose UUID the server already holds is not added, and the pass goes on.
@@ -2533,6 +2572,7 @@ impl<'a> crate::game::ServerGame<'a> {
                                     cold,
                                     mob: refused,
                                     synced,
+                                    raw: None,
                                     level: lp.common.lv.dim(),
                                 }));
                         }
@@ -2614,7 +2654,8 @@ impl<'a> crate::game::ServerGame<'a> {
         mut base: EntityBase,
         mut cold: ColdBase,
         mob: Mob,
-        synced: &MobSyncedWork,
+        synced: &mut MobSyncedWork,
+        raw: Option<sunrise_core::nbt::Tag>,
     ) -> Result<EntityKey, (ServerClash, Box<Mob>)> {
         let bounds = mob.bounds_at(base.position());
         let mut body = FamilyBody::for_entity(base.kind, true, false);
@@ -2626,14 +2667,22 @@ impl<'a> crate::game::ServerGame<'a> {
             .0
             .pin_lifetime(lp.common.lv.store.lifetime())
             .expect("installed level lifetime is open");
-        let spawned = lp
+        let mut edit = lp
             .common
             .lv
             .store
-            .edit_server_direct(self.server.levels.0.directory_mut(), pin)
-            .spawn_with_body(base, cold, bounds, body, true);
+            .edit_server_direct(self.server.levels.0.directory_mut(), pin);
+        let spawned = edit.spawn_with_body(base, cold, bounds, body, true);
         match spawned {
             Ok(key) => {
+                let sync_delta = synced.take_sync_requests();
+                if !sync_delta.is_empty() {
+                    edit.request_sync(key, sync_delta);
+                }
+                if let Some(tag) = raw {
+                    edit.replace_raw(key, Some(tag));
+                }
+                drop(edit);
                 lp.common.lv.bodies.mobs.insert(key, mob);
                 Ok(key)
             }
@@ -5069,9 +5118,18 @@ mod tests {
                         }
                     }
                     bind_local_player(game, lp, 900, held);
+                    let player_id = EntityId::new(900).unwrap();
+                    let level = lp.common.lv.store.instance();
                     assert!(
-                        lp.common.lv.store.by_uuid(held).is_none(),
-                        "only the server directory holds the player's UUID"
+                        matches!(
+                            lp.common.lv.store.by_uuid(held),
+                            Some(ServerOccupant::Player(_))
+                        ),
+                        "the level store holds the player's UUID"
+                    );
+                    assert_eq!(
+                        game.server.levels.0.directory().route(player_id),
+                        Some(level)
                     );
                     let joined = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                     let mods = vec![mod_api::ModEntry::new(
@@ -5116,13 +5174,22 @@ mod tests {
                         };
                         complete_spawn(game, lp, &mut cluster, candidate, spawn, &mut state);
                         let store = &lp.common.lv.store;
-                        assert_eq!(store.by_uuid(HORSE_UUID).is_none(), refused_primary);
-                        assert_eq!(store.by_uuid(RIDER_UUID).is_none(), !refused_primary);
-                        let level = lp.common.lv.store.instance();
+                        assert_eq!(
+                            matches!(store.by_uuid(HORSE_UUID), Some(ServerOccupant::Entity(_))),
+                            !refused_primary
+                        );
+                        assert_eq!(
+                            matches!(store.by_uuid(RIDER_UUID), Some(ServerOccupant::Entity(_))),
+                            refused_primary
+                        );
                         assert!(matches!(
-                            game.server.levels.0.directory().by_uuid(level, held),
+                            store.by_uuid(held),
                             Some(ServerOccupant::Player(_))
                         ));
+                        assert_eq!(
+                            game.server.levels.0.directory().route(player_id),
+                            Some(level)
+                        );
                         assert!(game.server.natural_admission.is_none());
                     });
                 });
@@ -5601,11 +5668,11 @@ mod tests {
                         base,
                         cold,
                         mob,
-                        synced,
+                        mut synced,
                         ..
                     } = NewMob::fresh(id, kind.clone(), at, 0.0).unwrap();
                     keys.push(
-                        game.spawn_natural_body(lp, base, cold, mob, &synced)
+                        game.spawn_natural_body(lp, base, cold, mob, &mut synced, None)
                             .unwrap(),
                     );
                 }
@@ -5688,11 +5755,11 @@ mod tests {
                     base,
                     cold,
                     mob,
-                    synced,
+                    mut synced,
                     ..
                 } = NewMob::fresh(id, kind, at, 0.0).unwrap();
                 live.push(
-                    game.spawn_natural_body(lp, base, cold, mob, &synced)
+                    game.spawn_natural_body(lp, base, cold, mob, &mut synced, None)
                         .unwrap(),
                 );
                 let lv = &lp.common.lv;

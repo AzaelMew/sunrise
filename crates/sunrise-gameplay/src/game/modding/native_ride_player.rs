@@ -10,7 +10,7 @@
 //! vehicle player's own `SetPassengers` (`tell_vehicle_players`) all start by
 //! finding a player behind that id, and find none in a vanilla game.
 use super::commands::Target;
-use super::native_mob_refs::mob_body;
+use super::native_mob_refs::mob_row;
 use mod_api::{EntityRef, RidePlayerRefusal};
 use sunrise_protocol::packets::play;
 use sunrise_sim::lan::entity::Riding;
@@ -70,8 +70,8 @@ impl crate::game::ServerGame<'_> {
             Target::Player | Target::Guest(_) => return Err(RidePlayerRefusal::PlayerRider),
             _ => return Err(RidePlayerRefusal::UnsupportedRider),
         };
-        let mob = mob_body(lp, id)
-            .filter(|m| !m.removed)
+        let (mob, _) = mob_row(lp, id)
+            .filter(|(_, b)| !b.is_removed())
             .ok_or(RidePlayerRefusal::NoEntity)?;
         if self.seated_passenger_vehicle(lp, id) == Some(vehicle_id) {
             return Err(RidePlayerRefusal::AlreadyRiding);
@@ -114,8 +114,10 @@ impl crate::game::ServerGame<'_> {
             .bodies
             .mobs
             .iter()
-            .filter(|(_, m)| !m.removed)
             .filter_map(|(key, _)| {
+                if lv.store.base(key)?.is_removed() {
+                    return None;
+                }
                 let seat = lv.store.riding().vehicle_of(ServerOccupant::Entity(key))?;
                 let v = self.occupant_wire(lp, seat)?;
                 let on_player = match vehicle {

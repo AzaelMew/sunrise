@@ -21,14 +21,13 @@ impl ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         m: &sunrise_sim::mobs::Mob,
+        tick_count: u32,
         position: [f64; 3],
     ) {
-        // getKillCredit: the player who last hurt it, else the last mob (kept
-        // for 100 ticks).
         let wither = match m.ai.last_hurt_by {
             Some(Who::Mob(id))
                 if m.ai.last_hurt_by_player <= 0
-                    && m.age as i32 - m.ai.last_hurt_by_time <= 100
+                    && tick_count as i32 - m.ai.last_hurt_by_time <= 100
                     && self.is_wither(lp, id) =>
             {
                 Some(id)
@@ -341,8 +340,8 @@ impl ServerGame<'_> {
                         let causing = self.causer_id(lp, source.attacker);
                         let decision =
                             crate::game::entity_server::causer_decision!(lp; self, causing);
-                        let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
                         let hit_dim = lp.common.lv.dim();
+                        let mut credit = plan.lend(victim_key, &mut lp.common.lv.bodies.living);
                         let Some(mut victim_synced) =
                             lend_mob_synced(&lp.common.lv.store, victim_key)
                         else {

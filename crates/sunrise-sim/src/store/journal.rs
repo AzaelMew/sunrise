@@ -11,10 +11,10 @@ use super::{
     base::{BaseFlags, RemovalReason},
     codec::RetainedBranch,
     departures::DepartureMark,
-    entity_store::PlayerSyncedBody,
+    entity_store::{PlayerSyncedBody, RuntimeBits},
     key::{EntityKey, Occupant},
     level_lifetime::{LevelInstance, LevelLifetime, LevelPin},
-    owner::{DirectoryRow, PartAlias},
+    owner::DirectoryRow,
     riding::{RideState, RideUndo},
     section_index::SectionSeat,
     synced::write::{SyncedJournalSink, SyncedSnapshotValue, SyncedUndoEntry},
@@ -89,6 +89,8 @@ pub enum CaptureKey<O: Occupant> {
     UnsyncedPlayer { body: PlayerBody },
     PlayerUnknownNbt { body: PlayerBody },
     PlayerRetained { body: PlayerBody },
+    Runtime { key: EntityKey },
+    UnknownNbt { key: EntityKey },
 }
 
 #[derive(Debug)]
@@ -96,7 +98,7 @@ pub enum Inverse<O: Occupant> {
     Spawned {
         key: EntityKey,
         directory: Option<DirectoryRow>,
-        part_aliases: Vec<(EntityId, PartAlias)>,
+        part_ids: Vec<EntityId>,
         seat: Option<SectionSeat>,
         ticked: bool,
     },
@@ -168,6 +170,20 @@ pub enum Inverse<O: Occupant> {
         body: PlayerBody,
         data: Box<PlayerSyncedBody>,
     },
+    PlayerDirectoryBound {
+        row: DirectoryRow,
+    },
+    PlayerDirectoryUnbound {
+        row: DirectoryRow,
+    },
+    Runtime {
+        key: EntityKey,
+        was: RuntimeBits,
+    },
+    UnknownNbt {
+        key: EntityKey,
+        was: Vec<(String, Tag)>,
+    },
 }
 
 impl<O: Occupant> Inverse<O> {
@@ -188,6 +204,8 @@ impl<O: Occupant> Inverse<O> {
                 Some(CaptureKey::PlayerUnknownNbt { body: *body })
             }
             Self::PlayerRetained { body, .. } => Some(CaptureKey::PlayerRetained { body: *body }),
+            Self::Runtime { key, .. } => Some(CaptureKey::Runtime { key: *key }),
+            Self::UnknownNbt { key, .. } => Some(CaptureKey::UnknownNbt { key: *key }),
             Self::Spawned { .. }
             | Self::Removed { .. }
             | Self::Moved { .. }
@@ -198,7 +216,9 @@ impl<O: Occupant> Inverse<O> {
             | Self::Tracker(_)
             | Self::RemovalFlag { .. }
             | Self::PlayerBodyRegistered { .. }
-            | Self::PlayerBodyUnregistered { .. } => None,
+            | Self::PlayerBodyUnregistered { .. }
+            | Self::PlayerDirectoryBound { .. }
+            | Self::PlayerDirectoryUnbound { .. } => None,
         }
     }
 }
@@ -552,6 +572,36 @@ impl<O: Occupant> LevelJournal<O> {
         true
     }
 
+    pub fn record_runtime(&mut self, key: EntityKey, was: RuntimeBits) -> bool {
+        self.flush_pending_tag_undo();
+        let Some(scope_idx) = self.scopes.len().checked_sub(1) else {
+            return false;
+        };
+        let capture = CaptureKey::Runtime { key };
+        let start = self.scopes[scope_idx].inverse_start;
+        if self.scope_has_captured_in_range(scope_idx, start, capture) {
+            return false;
+        }
+        self.inverse.push(Inverse::Runtime { key, was });
+        self.register_capture_in_scope(scope_idx, capture);
+        true
+    }
+
+    pub fn record_unknown_nbt(&mut self, key: EntityKey, was: Vec<(String, Tag)>) -> bool {
+        self.flush_pending_tag_undo();
+        let Some(scope_idx) = self.scopes.len().checked_sub(1) else {
+            return false;
+        };
+        let capture = CaptureKey::UnknownNbt { key };
+        let start = self.scopes[scope_idx].inverse_start;
+        if self.scope_has_captured_in_range(scope_idx, start, capture) {
+            return false;
+        }
+        self.inverse.push(Inverse::UnknownNbt { key, was });
+        self.register_capture_in_scope(scope_idx, capture);
+        true
+    }
+
     pub fn record_body_tags(&mut self, at: O, was: BodyUndoTags) -> bool {
         self.flush_pending_tag_undo();
         self.record_body_tags_inner(at, was)
@@ -784,5 +834,44 @@ mod tests {
             panic!("one body tag undo expected");
         };
         assert_eq!((*undone, was.0.clone()), (at, original));
+    }
+
+    #[test]
+    fn runtime_and_unknown_nbt_capture_first_write_across_nested_scopes() {
+        use crate::store::entity_store::SyncBits;
+
+        let key = EntityKey::from_parts(2, 1);
+        let mut journal = open_journal();
+        let first_rt = RuntimeBits {
+            sync: SyncBits::NEEDS,
+            life: RuntimeBits::TRANSIENT,
+        };
+        let second_rt = RuntimeBits {
+            sync: SyncBits::ALL,
+            life: RuntimeBits::RAW_PRESENT,
+        };
+        assert!(journal.record_runtime(key, first_rt));
+        assert!(!journal.record_runtime(key, second_rt));
+
+        journal.begin_nested_scope(0, Departures::default().mark(), 0);
+        assert!(journal.record_runtime(key, second_rt));
+        assert!(journal.record_unknown_nbt(key, vec![(String::from("k"), Tag::Int(1))]));
+        assert!(!journal.record_unknown_nbt(key, vec![(String::from("k"), Tag::Int(2))]));
+        assert!(matches!(
+            journal.commit_scope(),
+            Some(CommitOutcome::Nested)
+        ));
+
+        let aborted = journal.abort_scope().expect("outer scope open");
+        assert_eq!(aborted.reversed.len(), 2);
+        assert!(matches!(
+            &aborted.reversed[0],
+            Inverse::UnknownNbt { key: k, was }
+                if *k == key && was == &vec![(String::from("k"), Tag::Int(1))]
+        ));
+        assert!(matches!(
+            &aborted.reversed[1],
+            Inverse::Runtime { key: k, was } if *k == key && *was == first_rt
+        ));
     }
 }

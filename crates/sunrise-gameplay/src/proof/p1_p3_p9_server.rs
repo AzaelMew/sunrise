@@ -827,7 +827,10 @@ mod tests {
             self.staged_to.push(intent.to);
             let root_occupant = match intent.root {
                 ActorRef::Entity(id) => {
-                    match self.directory.resolve_in(self.overworld.instance, id)? {
+                    match self
+                        .store(self.overworld.instance)
+                        .resolve_in(self.overworld.instance, id)?
+                    {
                         ServerTarget::Entity(entry) => entry.occupant,
                         ServerTarget::Part(_) => return None,
                     }
@@ -1816,10 +1819,12 @@ mod tests {
         assert!(steps.store(ow.instance).is_empty());
         assert!(steps.store(ow.instance).player_body(old_pb).is_none());
         for old_id in [1, 2, 3] {
+            let id = EntityId::new(old_id).unwrap();
+            assert_ne!(steps.directory.route(id), Some(ow.instance));
             assert!(
                 steps
-                    .directory
-                    .resolve_in(ow.instance, EntityId::new(old_id).unwrap())
+                    .store(ow.instance)
+                    .resolve_in(ow.instance, id)
                     .is_none()
             );
         }
@@ -1925,18 +1930,12 @@ mod tests {
             (dest_zombie, uuid_of(2)),
             (dest_chicken, uuid_of(3)),
         ] {
-            assert_eq!(
-                steps.directory.by_uuid(nether.instance, raw_uuid),
-                Some(occ_ent)
-            );
+            assert_eq!(dest.by_uuid(raw_uuid), Some(occ_ent));
         }
         for &opt_id in &[done.dest_ids[0], done.dest_ids[2], done.dest_ids[3]] {
-            assert!(
-                steps
-                    .directory
-                    .resolve_in(nether.instance, opt_id.unwrap())
-                    .is_some()
-            );
+            let id = opt_id.unwrap();
+            assert_eq!(steps.directory.route(id), Some(nether.instance));
+            assert!(dest.resolve_in(nether.instance, id).is_some());
         }
         assert_eq!(
             order(dest.cold(dest_boat.entity_key().unwrap()).unwrap().tags()),
@@ -2654,10 +2653,7 @@ mod tests {
             src.riding().passengers_of(ServerOccupant::Entity(boat)),
             [ServerOccupant::Player(pb_a), ServerOccupant::Player(pb_b)]
         );
-        assert!(
-            dir.resolve_in(ow.instance, EntityId::new(20).unwrap())
-                .is_some()
-        );
+        assert_eq!(dir.route(EntityId::new(20).unwrap()), Some(ow.instance));
         assert_eq!(dir.len(), 1);
     }
 
@@ -2909,7 +2905,7 @@ mod tests {
             default_pose(),
             grown_a_and_p(),
         );
-        assert_eq!((steps.directory.len(), steps.directory.part_len()), (1, 8));
+        assert_eq!(steps.directory.len(), 1 + DRAGON_PART_COUNT);
         steps.drain_store_queues();
 
         assert_eq!(
@@ -2929,10 +2925,10 @@ mod tests {
         assert_eq!(steps.lives.pins(nether.instance), Some(0));
 
         assert!(steps.store(ow.instance).is_empty());
-        assert_eq!(steps.directory.resolve(EntityId::new(100).unwrap()), None);
+        assert_eq!(steps.directory.route(EntityId::new(100).unwrap()), None);
         for old_part in old_part_raws {
             assert_eq!(
-                steps.directory.resolve(EntityId::new(old_part).unwrap()),
+                steps.directory.route(EntityId::new(old_part).unwrap()),
                 None
             );
         }
@@ -2944,17 +2940,23 @@ mod tests {
         for (i, &part_id) in dest_parts.iter().enumerate() {
             assert_eq!(part_id.get(), dest_id.get() + 1 + i as u32);
         }
-        assert_eq!((steps.directory.len(), steps.directory.part_len()), (1, 8));
+        assert_eq!(steps.directory.len(), 1 + DRAGON_PART_COUNT);
+        assert_eq!(steps.directory.route(dest_id), Some(nether.instance));
         assert_eq!(
-            steps.directory.resolve_in(nether.instance, dest_id),
+            steps
+                .store(nether.instance)
+                .resolve_in(nether.instance, dest_id),
             Some(ServerTarget::Entity(DirectoryEntry {
                 level: nether.instance,
                 occupant: dest_dragon,
             }))
         );
         for (i, &part_id) in dest_parts.iter().enumerate() {
+            assert_eq!(steps.directory.route(part_id), Some(nether.instance));
             assert_eq!(
-                steps.directory.resolve_in(nether.instance, part_id),
+                steps
+                    .store(nether.instance)
+                    .resolve_in(nether.instance, part_id),
                 Some(ServerTarget::Part(PartAlias {
                     level: nether.instance,
                     dragon: dest_id,
@@ -2965,7 +2967,7 @@ mod tests {
         }
         let dest_key = dest_dragon.entity_key().unwrap();
         assert_eq!(
-            steps.store(nether.instance).part_aliases(dest_key).len(),
+            steps.store(nether.instance).parts_of(dest_key).count(),
             DRAGON_PART_COUNT
         );
         assert_eq!(

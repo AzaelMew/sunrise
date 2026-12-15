@@ -662,7 +662,7 @@ pub(crate) mod h255_mob_piston_ground_tests {
             let idle = mob_key(game, lp, 2);
             let vertical = mob_key(game, lp, 3);
             let id = lp.common.lv.store.base(main).unwrap().id.get();
-            let age = lp.common.lv.bodies.mobs.get(main).unwrap().age;
+            let age = lp.common.lv.store.base(main).unwrap().tick_count;
             assert!(lp.common.lv.bodies.mobs.get(main).unwrap().ground.on_ground);
             assert!(lp.common.lv.bodies.mobs.get(idle).unwrap().ground.on_ground);
             assert!(!lp.common.lv.bodies.mobs.get(vertical).unwrap().ground.on_ground);
@@ -705,7 +705,10 @@ pub(crate) mod h255_mob_piston_ground_tests {
                 );
                 assert_eq!(lp.common.lv.store.base(main).unwrap().id.get(), id);
                 assert_eq!(game.uuid_for(lp, id), [255, 1, 0, 1]);
-                assert_eq!(lp.common.lv.bodies.mobs.get(main).unwrap().age, age + tick);
+                assert_eq!(
+                    lp.common.lv.store.base(main).unwrap().tick_count,
+                    age + tick
+                );
                 assert!(sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, main).unwrap().no_ai());
                 assert_eq!(
                     sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, main).unwrap().health(),
@@ -979,7 +982,12 @@ pub(crate) mod h255_mob_piston_ground_tests {
                     .unwrap()
                     .set_delta_movement(&mut ServerAt { g: game, lp }, [0.0, -1.0, 0.0])
                     .unwrap();
-                lp.common.lv.bodies.mobs.get_mut(i).unwrap().sync_position = false;
+                let rest = lp.common.lv.store.level_at_rest().unwrap();
+                lp.common.lv.store.ack_sync(
+                    &rest,
+                    i,
+                    sunrise_sim::store::entity_store::SyncBits::POSITION,
+                );
                 added_push(game, lp, i, Vec3::new(0.0, -0.5, 0.0));
                 assert_eq!(
                     lp.common.lv.store.base(i).unwrap().velocity.y,
@@ -991,7 +999,9 @@ pub(crate) mod h255_mob_piston_ground_tests {
                     lp.common.lv.bodies.mobs.get(i).unwrap().ground.on_ground,
                     "even the observer records vertical collision"
                 );
-                assert!(!lp.common.lv.bodies.mobs.get(i).unwrap().sync_position);
+                assert!(!lp.common.lv.store.sync(i).is_some_and(|bits| {
+                    bits.contains(sunrise_sim::store::entity_store::SyncBits::POSITION)
+                }));
                 assert!(game.run_command(lp, "ride @s dismount"));
                 assert!(game.side_player_vehicle(lp).is_none());
                 assert!(lp.common.lv.bodies.mobs.get(i).unwrap().rider.is_none());
@@ -1118,14 +1128,21 @@ pub(crate) mod h255_mob_piston_ground_tests {
                     .unwrap()
                     .set_delta_movement(&mut ServerAt { g: game, lp }, [0.0, -1.0, 0.0])
                     .unwrap();
-                lp.common.lv.bodies.mobs.get_mut(i).unwrap().sync_position = false;
+                let rest = lp.common.lv.store.level_at_rest().unwrap();
+                lp.common.lv.store.ack_sync(
+                    &rest,
+                    i,
+                    sunrise_sim::store::entity_store::SyncBits::POSITION,
+                );
                 added_push(game, lp, i, Vec3::new(0.0, -0.5, 0.0));
                 assert_eq!(
                     lp.common.lv.store.base(i).unwrap().position(),
                     Vec3::new(8.5, 202.0, 4.5)
                 );
                 assert!(lp.common.lv.store.base(i).unwrap().velocity.y > 0.9);
-                assert!(lp.common.lv.bodies.mobs.get(i).unwrap().sync_position);
+                assert!(lp.common.lv.store.sync(i).is_some_and(|bits| {
+                    bits.contains(sunrise_sim::store::entity_store::SyncBits::POSITION)
+                }));
             });
         });
     }

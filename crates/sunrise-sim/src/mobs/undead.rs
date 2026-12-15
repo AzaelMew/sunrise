@@ -16,7 +16,7 @@ use super::{
 };
 use crate::health::DamageLevel;
 use crate::projectiles::{Projectile, ProjectileKind};
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase, RemovalReason};
 use std::ops::ControlFlow;
 use sunrise_core::{geometry::Vec3, random::RandomSource};
 
@@ -225,7 +225,7 @@ pub fn drowned_update_swimming(
 ) {
     m.extra.flag = !synced.no_ai()
         && m.was_eye_in_water
-        && m.fluids.in_water
+        && base.flags.contains(BaseFlags::IN_WATER)
         && drowned_wants_to_swim(m, base, w);
 }
 /// A drowned on a client: `LivingEntity.updateSwimAmount` follows the
@@ -255,8 +255,8 @@ pub fn drowned_move_control(
         let dd = (xd * xd + yd * yd + zd * zd).sqrt();
         yd /= dd;
         let y_rot = sunrise_core::geometry::trig::atan2_degrees(zd, xd) - 90.0;
-        m.yaw = super::control::rotlerp(m.yaw, y_rot, 90.0);
-        m.body_yaw = m.yaw;
+        base.yaw = super::control::rotlerp(base.yaw, y_rot, 90.0);
+        m.body_yaw = base.yaw;
         let target_speed = (m.ai.mov.speed_modifier * m.movement_speed(synced)) as f32;
         let speed = m.ai.speed + 0.125 * (target_speed - m.ai.speed);
         m.set_speed(speed);
@@ -702,7 +702,7 @@ fn convert(m: &mut Mob, kind: &'static str, cx: &mut Cx, before_travel: bool) {
         after: super::conversion::After::None,
         before_travel,
     });
-    m.removed = true;
+    cx.synced.mark_removed(RemovalReason::Discarded);
 }
 pub fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
     if m.species() == Species::Skeleton && cx.synced.alive() && !cx.synced.no_ai() {
@@ -1415,8 +1415,8 @@ impl Goal for AttackTurtleEgg {
         self.since_reached = 0;
     }
     #[inline]
-    fn stop(&mut self, m: &mut Mob, _cx: &mut Cx) {
-        m.fall_distance = 1.0;
+    fn stop(&mut self, _m: &mut Mob, cx: &mut Cx) {
+        cx.base.fall_distance = 1.0;
     }
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -1551,7 +1551,7 @@ mod conversion_tests {
                 params,
                 ..
             } => {
-                let mut m = new(kind, from_base.position(), from.yaw);
+                let mut m = new(kind, from_base.position(), from_base.yaw);
                 crate::mobs::conversion::single(
                     from,
                     from_base,
@@ -1604,7 +1604,7 @@ mod conversion_tests {
                 events: &mut events,
             };
             custom_server_ai_step(&mut m.mob, &mut cx);
-            assert!(m.removed, "the {kind} is discarded");
+            assert!(m.is_removed(), "the {kind} is discarded");
             let new = events.iter().find_map(|e| resolve(e, types));
             out = Some(new.expect("the conversion makes a new mob"));
         });

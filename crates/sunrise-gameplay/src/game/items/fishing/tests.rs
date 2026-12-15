@@ -88,6 +88,7 @@ pub(in crate::game::server_side) fn run_fishing_retrieve_reference() {
 #[test]
 fn a_breeze_deflects_the_hook_without_attaching_it() {
     use super::{EntityCollision, Hook, State};
+    use sunrise_sim::store::entity_store::SyncBits;
     let mut hook = Hook::remote(Vec3::ZERO);
     let mut vel = Vec3::new(2.0, -0.4, 1.0);
     let mut random = sunrise_core::random::LegacyRandom::new(0);
@@ -96,7 +97,7 @@ fn a_breeze_deflects_the_hook_without_attaching_it() {
         EntityCollision::Deflected { first: true, rot } if (170.0..190.0).contains(&rot)
     ));
     assert_eq!(hook.state, State::Flying);
-    assert!(hook.needs_sync);
+    assert!(hook.sync_delta.contains(SyncBits::NEEDS));
     assert_eq!(vel, Vec3::new(-1.0, 0.2, -0.5));
     assert_eq!(
         super::hit_entity(&mut hook, &mut vel, &mut random, 10, true),
@@ -116,11 +117,12 @@ fn a_breeze_deflects_the_hook_without_attaching_it() {
 #[test]
 fn ordinary_targets_still_hook_and_a_deflection_requests_a_sync() {
     use super::{EntityCollision, Hook, State};
+    use sunrise_sim::store::entity_store::SyncBits;
     let mut hook = Hook::remote(Vec3::ZERO);
     let mut vel = Vec3::new(2.0, 0.0, 0.0);
     let mut random = sunrise_core::random::LegacyRandom::new(0);
     super::hit_entity(&mut hook, &mut vel, &mut random, 10, true);
-    assert!(hook.needs_sync);
+    assert!(hook.sync_delta.contains(SyncBits::NEEDS));
     assert_eq!(vel, Vec3::new(-1.0, -0.0, -0.0));
     assert_eq!(
         super::hit_entity(&mut hook, &mut vel, &mut random, 20, false),
@@ -139,6 +141,7 @@ fn breeze_hook_parity_fixture() {
 pub(in crate::game::server_side) fn run_breeze_hook_parity_fixture() {
     use super::{EntityCollision, Hook};
     use std::io::Write;
+    use sunrise_sim::store::entity_store::SyncBits;
     let input =
         std::fs::read_to_string(std::env::var("SUNRISE_BREEZE_HOOK_INPUT").unwrap()).unwrap();
     let mut out =
@@ -154,7 +157,7 @@ pub(in crate::game::server_side) fn run_breeze_hook_parity_fixture() {
         let mut random = sunrise_core::random::LegacyRandom::new(0);
         let mut trace = Vec::new();
         for target in &parts[4..] {
-            hook.needs_sync = false;
+            hook.sync_delta = SyncBits::EMPTY;
             let response = super::hit_entity(
                 &mut hook,
                 &mut vel,
@@ -172,7 +175,7 @@ pub(in crate::game::server_side) fn run_breeze_hook_parity_fixture() {
                 vel.x.to_bits(),
                 vel.y.to_bits(),
                 vel.z.to_bits(),
-                i32::from(hook.needs_sync),
+                i32::from(hook.sync_delta.contains(SyncBits::NEEDS)),
                 i32::from(hook.hooked_in().is_some())
             ));
         }

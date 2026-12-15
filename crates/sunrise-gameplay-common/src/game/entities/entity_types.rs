@@ -13,6 +13,7 @@ use sunrise_sim::entity_rules::EntityRules;
 use sunrise_sim::mobs::{Mob, MobEntityMut, Species};
 use sunrise_sim::projectiles::Projectile;
 use sunrise_sim::store::base::EntityBase;
+use sunrise_sim::store::entity_store::SyncBits;
 use sunrise_sim::thrown_trident::ThrownTrident;
 use sunrise_world::{
     block_collision_scan::CollisionScanError, collision_context::CollisionContext,
@@ -423,7 +424,7 @@ pub const MOB_PISTON_PUSH_REACTION: PushReaction = PushReaction::PushPull;
 
 impl Entity for MobEntityMut<'_> {
     fn body_fall_distance(&self) -> f64 {
-        self.mob.fall_distance
+        0.0
     }
     fn ground_state(&self) -> Option<&GroundState> {
         Some(&self.mob.ground)
@@ -439,9 +440,7 @@ impl Entity for MobEntityMut<'_> {
         [self.mob.previous_yaw, self.mob.previous_head_pitch]
     }
 
-    fn reset_fall_distance(&mut self) {
-        self.mob.fall_distance = 0.0;
-    }
+    fn reset_fall_distance(&mut self) {}
     fn support_collision(
         &self,
         base: &EntityBase,
@@ -450,16 +449,16 @@ impl Entity for MobEntityMut<'_> {
         let (context, subject) = Mob::support_collision(self.mob, base, Some(tags));
         (context, Some(subject))
     }
-    /// `Entity.noPhysics`: written through the mod API; no mob tick rewrites it.
+    /// `Entity.noPhysics` for mobs lives in `BaseFlags::NO_PHYSICS`.
     fn no_physics(&self) -> bool {
-        self.mob.no_physics
+        false
     }
     fn native_type(&self) -> Cow<'_, str> {
         super::native_hooks::mob_kind(self.mob).into()
     }
     /// `PersistentEntitySectionManager.Callback.onRemove`: discard stops section enumeration at once.
     fn selector_target(&self, base: &EntityBase) -> Option<Target> {
-        (!self.mob.removed && self.mob.death_time == 0).then_some(Target::Mob(base.id.get()))
+        (!base.is_removed() && self.mob.death_time == 0).then_some(Target::Mob(base.id.get()))
     }
     fn bounds_at(&self, pos: Vec3) -> Aabb {
         Mob::bounds_at(self.mob, pos)
@@ -468,13 +467,13 @@ impl Entity for MobEntityMut<'_> {
         mob_step_height(self.mob)
     }
     fn is_alive(&self) -> bool {
-        !self.mob.removed && self.synced.alive()
+        self.synced.alive()
     }
-    fn is_removed(&self, _base: &EntityBase) -> bool {
-        self.mob.removed
+    fn is_removed(&self, base: &EntityBase) -> bool {
+        base.is_removed()
     }
     fn is_pickable(&self) -> bool {
-        !self.mob.removed && !(&*self.mob.kind.id == "minecraft:player" && self.mob.extra.spectator)
+        !(&*self.mob.kind.id == "minecraft:player" && self.mob.extra.spectator)
     }
     fn is_living(&self) -> bool {
         true
@@ -494,10 +493,9 @@ impl Entity for MobEntityMut<'_> {
     fn explosion_eye_height(&self, _base: &EntityBase) -> f64 {
         self.mob.eye_height()
     }
-    /// `Entity.push` sets `needsSync`.
+    /// `Entity.push` adds the blast push; callers request `SyncBits::NEEDS` on the store row.
     fn push_from_explosion(&mut self, velocity: &mut Vec3, push: Vec3) {
         *velocity = velocity.add_vector(push);
-        self.mob.needs_sync = true;
     }
     fn get_piston_push_reaction(&self) -> PushReaction {
         MOB_PISTON_PUSH_REACTION
@@ -956,7 +954,7 @@ impl Entity for Projectile {
     }
     fn push_from_explosion(&mut self, velocity: &mut Vec3, push: Vec3) {
         *velocity = velocity.add_vector(push);
-        self.needs_sync = true;
+        self.request_sync(SyncBits::NEEDS);
     }
     fn bounds_at(&self, pos: Vec3) -> Aabb {
         Projectile::bounds_at(self, pos)

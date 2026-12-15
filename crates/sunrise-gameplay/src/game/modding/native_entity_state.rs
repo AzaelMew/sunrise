@@ -71,7 +71,7 @@ impl crate::game::ServerGame<'_> {
         };
         self.with_mob_turn(lp, key, |t| {
             write(t.synced);
-            t.mob.needs_sync = true;
+            t.request_sync(sunrise_sim::store::entity_store::SyncBits::NEEDS);
         })
         .is_some()
     }
@@ -205,16 +205,13 @@ impl crate::game::ServerGame<'_> {
             // The acting body: a guest's turn hands its own body over, with the hold on it.
             Some(Target::Player) => lp.common.pl.player.as_deref_mut().is_some_and(set_body),
             Some(target @ Target::Guest(_)) => {
-                let Some((conn, done)) = self
-                    .player_motion_mut(lp, target)
-                    .map(|(conn, body)| (conn, set_body(body)))
-                else {
-                    return false;
-                };
-                if done && let Some(lan) = self.server.lan.as_mut() {
-                    lan.hub.update_guest(conn, |guest| guest.needs_sync = true);
-                }
-                done
+                self.player_motion_mut(lp, target).is_some_and(|(_, body)| {
+                    let done = set_body(body);
+                    if done {
+                        body.request_sync(sunrise_sim::store::entity_store::SyncBits::NEEDS);
+                    }
+                    done
+                })
             }
             Some(Target::Mob(id)) => {
                 let Some(key) = mob_key(lp, id) else {
@@ -232,7 +229,7 @@ impl crate::game::ServerGame<'_> {
                 }
                 self.with_mob_turn(lp, key, |t| {
                     t.mob.extra.pose = pose.id() as u8;
-                    t.mob.needs_sync = true;
+                    t.request_sync(sunrise_sim::store::entity_store::SyncBits::NEEDS);
                 })
                 .is_some()
             }
@@ -279,13 +276,27 @@ impl crate::game::ServerGame<'_> {
                 let Some(key) = mob_key(lp, id) else {
                     return false;
                 };
-                let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key).filter(|m| !m.removed) else {
+                if lp.common.lv.store.base(key).is_none_or(|b| b.is_removed()) {
+                    return false;
+                }
+                let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) else {
                     return false;
                 };
-                mob.needs_sync |= server && mob.mod_fire_immune != immune;
+                let changed = server && mob.mod_fire_immune != immune;
                 mob.mod_fire_immune = immune;
                 if immune && server {
-                    mob.fire_ticks = mob.fire_ticks.min(0);
+                    let ticks = lp
+                        .common
+                        .lv
+                        .store
+                        .base(key)
+                        .map_or(0, |b| b.fire_ticks)
+                        .min(0);
+                    let _ = self.set_store_fire_ticks(lp, key, ticks);
+                }
+                if changed {
+                    self.edit_server(lp)
+                        .request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
                 }
                 if server {
                     self.write_back_mob(lp, key, None);
@@ -658,7 +669,7 @@ impl crate::game::ServerGame<'_> {
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     #[cfg(test)]
-    use super::super::native_mob_refs::{mob_body, mob_body_mut};
+    use super::super::native_mob_refs::mob_body;
     use super::*;
     #[cfg(test)]
     use std::ops::ControlFlow;
@@ -837,12 +848,12 @@ pub mod tests {
                 assert!(entity.set_air_supply(&mut game.at(lp), -7));
                 assert_eq!(mob_read_row(lp, id).unwrap().synced.air(), -7);
                 assert!(entity.set_remaining_fire_ticks(&mut game.at(lp), 37));
-                assert_eq!(mob_body(lp, id).unwrap().fire_ticks, 37);
+                assert_eq!(lp.common.lv.store.base(key).unwrap().fire_ticks, 37);
                 assert!(entity.clear_fire(&mut game.at(lp)));
-                assert_eq!(mob_body(lp, id).unwrap().fire_ticks, 0);
+                assert_eq!(lp.common.lv.store.base(key).unwrap().fire_ticks, 0);
                 assert!(game.entity_set_remaining_fire_ticks(lp, entity, -12));
                 assert!(game.entity_clear_fire(lp, entity));
-                assert_eq!(mob_body(lp, id).unwrap().fire_ticks, -12);
+                assert_eq!(lp.common.lv.store.base(key).unwrap().fire_ticks, -12);
                 assert!(entity.set_ticks_frozen(&mut game.at(lp), 31));
                 assert_eq!(mob_read_row(lp, id).unwrap().synced.ticks_frozen(), 31);
                 assert!(entity.set_invisible(&mut game.at(lp), true));
@@ -857,7 +868,9 @@ pub mod tests {
                 assert!(mob_body(lp, id).unwrap().has_glowing_tag);
                 assert!(entity.set_no_gravity(&mut game.at(lp), true));
                 assert!(mob_read_row(lp, id).unwrap().synced.no_gravity());
-                assert!(mob_body(lp, id).unwrap().needs_sync);
+                assert!(lp.common.lv.store.sync(key).is_some_and(|s| {
+                    s.contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+                }));
             })
         });
     }
@@ -895,9 +908,16 @@ pub mod tests {
                 assert_eq!(item.no_gravity(&game.at_ref(lp)), Some(false));
 
                 assert!(item.set_no_gravity(&mut game.at(lp), true));
-                let (_, dropped) = lp.common.lv.bodies.items.iter().next().unwrap();
+                let (item_key, dropped) = lp.common.lv.bodies.items.iter().next().unwrap();
                 assert!(dropped.no_gravity);
-                assert!(dropped.needs_sync);
+                assert!(
+                    dropped
+                        .sync_delta()
+                        .contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+                        && lp.common.lv.store.sync(item_key).is_some_and(
+                            |s| s.contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+                        )
+                );
                 assert_eq!(item.no_gravity(&game.at_ref(lp)), Some(true));
 
                 // Every kind keeps the flag (#5082): a stand too.
@@ -1047,7 +1067,7 @@ pub mod tests {
                 zombie,
             );
             let mob_id = wire_id(lp, mob_key);
-            mob_body_mut(lp, mob_id).unwrap().fire_ticks = 37;
+            let _ = game.edit_actor(lp, mob_key, |actor| actor.set_fire_ticks(37));
             let mob = game.entity(lp, mob_id).unwrap();
             assert_eq!(mob.fire_ticks(&game.at_ref(lp)), Some(37));
 
@@ -1261,7 +1281,7 @@ pub mod tests {
                         size_answer: None,
                         ground: Default::default(),
                         fire_ticks: 0,
-                        sync_velocity: false,
+                        sync_delta: Default::default(),
                         attachment_lifetime: Default::default(),
                         rotation: [0.0, 0.0],
                         state,

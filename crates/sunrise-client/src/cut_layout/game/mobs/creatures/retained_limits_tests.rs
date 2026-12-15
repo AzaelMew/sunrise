@@ -38,7 +38,6 @@ fn pending_pushes_deliver_once_and_do_not_cross_world_reset() {
         game.with_turn(|game, lp| {
             const RECIPIENT: u32 = 72;
             const BYSTANDER: u32 = 73;
-            let level = lp.common.lv.dim().id();
             let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
             let mob = |id: u32, x| {
                 let m = Mob::new(kind.clone(), 0.0);
@@ -65,7 +64,7 @@ fn pending_pushes_deliver_once_and_do_not_cross_world_reset() {
             game.admit_new_mob(lp, base, ColdBase::new(), m);
             let (base, m) = mob(RECIPIENT, 65.5);
             game.admit_new_mob(lp, base, ColdBase::new(), m);
-            let pushes = &mut game.creatures.pending.entry(level).or_default().pushes;
+            let pushes = &mut lp.lv.mob_outputs.pushes;
             pushes.push(RECIPIENT, Vec3::new(0.25, 0.0, 0.0));
             pushes.push(RECIPIENT, Vec3::new(0.0, 0.0, -0.125));
 
@@ -84,10 +83,8 @@ fn pending_pushes_deliver_once_and_do_not_cross_world_reset() {
                 );
             }
 
-            game.creatures
-                .pending
-                .entry(level)
-                .or_default()
+            lp.lv
+                .mob_outputs
                 .pushes
                 .push(RECIPIENT, Vec3::new(-0.125, 0.0, 0.0));
             game.clear_entities(lp);

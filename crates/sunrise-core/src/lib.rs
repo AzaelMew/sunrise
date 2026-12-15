@@ -22,7 +22,7 @@ pub mod graph;
 pub mod identifier;
 pub mod java_character;
 pub mod java_float_parse;
-// The map's slab and table are the crate's only unsafe code; every block carries its SAFETY note.
+// The map's slab and table, and Perlin's AVX2 path, are the crate's only unsafe code.
 #[allow(unsafe_code)]
 pub mod java_hash_map;
 pub mod java_hash_set;

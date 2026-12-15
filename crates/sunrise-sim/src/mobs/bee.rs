@@ -17,7 +17,7 @@ use super::{
     path::PathType,
 };
 use crate::fast_hash::FxHashMap;
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use crate::{beehive::BeehiveExt, health::DamageLevel};
 use std::ops::ControlFlow;
 use sunrise_core::random::RandomSource;
@@ -219,17 +219,18 @@ pub fn angry(m: &Mob, w: &MobWorld) -> bool {
     get(m).is_some_and(|b| b.anger_end > 0 && b.anger_end > w.game_time)
 }
 /// `NeutralMob.stopBeingAngry`.
-pub fn stop_being_angry(m: &mut Mob) {
-    stop_being_angry_with_world(m, None);
+pub fn stop_being_angry(m: &mut Mob, base: &EntityBase) {
+    stop_being_angry_with_world(m, base.tick_count, None);
 }
 
 fn stop_being_angry_with_world(
     m: &mut Mob,
+    tick: u32,
     world: Option<(&mut EntityBase, MobSyncedRef<'_>, &MobWorld)>,
 ) {
     m.ai.last_hurt_by = None;
     m.ai.last_hurt_by_ref = None;
-    m.ai.last_hurt_by_time = m.age as i32;
+    m.ai.last_hurt_by_time = tick as i32;
     if let Some((base, synced, world)) = world {
         m.set_ai_target(base, synced, world, None);
     } else {
@@ -240,9 +241,9 @@ fn stop_being_angry_with_world(
     b.anger_end = -1;
 }
 /// `NeutralMob.playerDied`: the anger at the player who died ends.
-pub fn forgive_dead_player(m: &mut Mob, _base: &EntityBase) {
+pub fn forgive_dead_player(m: &mut Mob, base: &EntityBase) {
     if get(m).and_then(|b| b.angry_at) == Some(Who::Player) {
-        stop_being_angry(m);
+        stop_being_angry(m, base);
     }
 }
 /// `Bee.startPersistentAngerTimer`: 20 to 39 seconds.
@@ -274,7 +275,7 @@ fn update_persistent_anger(
         && dead_mob(p)
         && angry_at == Some(p)
     {
-        stop_being_angry_with_world(m, Some((&mut *base, synced, w)));
+        stop_being_angry_with_world(m, base.tick_count, Some((&mut *base, synced, w)));
         return;
     }
     if let Some(target) = m.ai.target
@@ -284,10 +285,10 @@ fn update_persistent_anger(
         start_anger_timer(m, w);
     }
     if angry_at.is_some() && !angry(m, w) {
-        stop_being_angry_with_world(m, Some((&mut *base, synced, w)));
+        stop_being_angry_with_world(m, base.tick_count, Some((&mut *base, synced, w)));
     }
     if angry_at == Some(Who::Player) && !valid_player_target(w) {
-        stop_being_angry_with_world(m, Some((&mut *base, synced, w)));
+        stop_being_angry_with_world(m, base.tick_count, Some((&mut *base, synced, w)));
     }
 }
 /// `beeCanTarget`: angry and still armed.
@@ -333,7 +334,7 @@ pub fn ai_step(m: &mut Mob, base: &EntityBase, w: &MobWorld) {
         .is_some_and(|t| m.distance_sqr(base, t.position) < 4.0);
     let roll = angry(m, w) && !has_stung(m) && close;
     set_flag(m, FLAG_ROLL, roll);
-    if m.age.is_multiple_of(20) && !hive_valid(m, base, w) {
+    if base.tick_count.is_multiple_of(20) && !hive_valid(m, base, w) {
         st(m).hive = None;
     }
 }
@@ -361,7 +362,7 @@ pub(super) fn server_ai_step(
                 let next = ServerAiStage::AfterDrowning {
                     stung: has_stung(m),
                 };
-                let in_water = m.fluids.in_water;
+                let in_water = base.flags.contains(BaseFlags::IN_WATER);
                 let b = st(m);
                 b.under_water = if in_water { b.under_water + 1 } else { 0 };
                 if b.under_water > 20 {
@@ -447,7 +448,11 @@ pub fn sting(m: &mut Mob, who: Who, cx: &mut Cx) {
         target: m.ai.target,
     };
     set_has_stung(m, true);
-    stop_being_angry_with_world(m, Some((&mut *cx.base, cx.synced.read(), cx.w)));
+    stop_being_angry_with_world(
+        m,
+        cx.base.tick_count,
+        Some((&mut *cx.base, cx.synced.read(), cx.w)),
+    );
     st(m).undo = Some(undo);
 }
 /// `Bee.doHurtTarget`'s sting landed: the stinger and the calm-down stay.

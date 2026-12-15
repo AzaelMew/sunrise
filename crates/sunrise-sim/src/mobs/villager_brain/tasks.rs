@@ -339,7 +339,7 @@ impl B {
             }
             // -- Behaviours with a duration.
             B::Swim(t) => {
-                if !swim_condition(m) {
+                if !swim_condition(m, cx.base) {
                     return false;
                 }
                 let Ok(random) = cx.level.random() else {
@@ -652,7 +652,7 @@ impl B {
                     return false;
                 }
                 // Checked every 10 ticks, and not within 160 ticks of the last session.
-                let age = i64::from(m.age);
+                let age = i64::from(cx.base.tick_count);
                 if age % 10 != 0 || (*last_session != 0 && *last_session + 160 > age) {
                     return false;
                 }
@@ -1640,7 +1640,7 @@ impl B {
             B::Gate(g) => g.tick_or_stop(m, cx),
             B::Mod(e) => e.tick_or_stop(m, cx.base, cx.synced.read(), cx.w, cx.now),
             B::Swim(t) => {
-                if now > t.end || !swim_condition(m) {
+                if now > t.end || !swim_condition(m, cx.base) {
                     self.do_stop(m, cx);
                 } else if m.random.next_float() < 0.8 {
                     m.ai.jump = true;
@@ -2165,7 +2165,7 @@ impl B {
             } => {
                 t.running = false;
                 m.extra.set_main_hand(None);
-                *last_session = i64::from(m.age);
+                *last_session = i64::from(cx.base.tick_count);
             }
             B::WorkAtPoi { t, .. } => t.running = false,
             B::HarvestFarmland {
@@ -2199,8 +2199,8 @@ fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
     }
 }
 /// `Swim`: deeper than the jump threshold, or in lava.
-fn swim_condition(m: &Mob) -> bool {
-    m.floats()
+fn swim_condition(m: &Mob, base: &EntityBase) -> bool {
+    m.floats(base)
 }
 fn panic_condition(m: &Mob) -> bool {
     mem_ref(m).is_some_and(|mm| mm.hurt_by.present() || mm.nearest_hostile.present())

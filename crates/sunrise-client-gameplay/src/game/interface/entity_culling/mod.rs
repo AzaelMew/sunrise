@@ -468,7 +468,7 @@ mod precheck_envelope_tests {
         for kind in types.types.values() {
             for sample in 0..12 {
                 let mut mob = Mob::new(Arc::new(kind.clone()), 37.0);
-                let base = EntityBase::new(
+                let mut base = EntityBase::new(
                     mod_api::EntityId::new(1).unwrap(),
                     mob.kind.type_key,
                     [0, 0, 0, 1],
@@ -476,10 +476,10 @@ mod precheck_envelope_tests {
                     DEFAULT_MAX_AIR,
                 );
                 mob.previous = Vec3::new(1.25, 64.25, 3.0);
-                mob.age = sample * 37;
+                base.tick_count = sample * 37;
                 mob.limb_speed = 0.8;
                 mob.limb_position = sample as f32 * 1.7;
-                mob.head_pitch = if sample % 2 == 0 { 85.0 } else { -85.0 };
+                base.pitch = if sample % 2 == 0 { 85.0 } else { -85.0 };
                 mob.extra.age = if sample >= 6 { -100 } else { 0 };
                 mob.death_time = if sample % 3 == 0 { 10 } else { 0 };
                 mob.extra.flag = sample % 2 == 0;

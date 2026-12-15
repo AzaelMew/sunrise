@@ -21,7 +21,7 @@ fn live_mob(
     lp: &crate::game::server_side::ServerTurn,
     key: EntityKey,
 ) -> Option<(&Mob, &EntityBase)> {
-    mob_body(lp, key).filter(|(m, base)| !m.removed && !base.is_removed())
+    mob_body(lp, key).filter(|(_, base)| !base.is_removed())
 }
 
 impl crate::game::ServerGame<'_> {

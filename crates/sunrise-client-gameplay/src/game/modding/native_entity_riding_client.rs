@@ -36,8 +36,7 @@ impl crate::game::ClientGame<'_> {
                             .common
                             .lv
                             .persist
-                            .removals
-                            .contains(&Target::Dragon(dragon.get()))
+                            .contains_removal(&Target::Dragon(dragon.get()))
                         && !self.target_removed(lp, &Target::DragonPart(entity.id().get()))
                 })
         {

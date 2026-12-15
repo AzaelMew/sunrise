@@ -257,7 +257,13 @@ fn wolf_owner_rejoining_receives_the_kill_statistic() {
                         .update(0, |guest| guest.placed = value);
                 }
                 game.resolve_player_responsible(lp, 101, Damage::mob(100, [0.0; 3]));
-                let credit = *game.server.last_hurt_by_player.get(&101).unwrap();
+                let credit = lp
+                    .common
+                    .lv
+                    .bodies
+                    .living(pig_key)
+                    .and_then(|c| c.credit)
+                    .unwrap();
                 assert!(game.resolve_player_credit(lp, credit).is_none());
                 {
                     let value = true;
@@ -302,8 +308,15 @@ fn wolf_owner_rejoining_receives_the_kill_statistic() {
                 let second = victim.clone();
                 let mut second_base = victim_base;
                 second_base.id = EntityId::new(102).unwrap();
-                game.server.last_hurt_by_player.insert(
-                    102,
+                second_base.uuid = [0, 0, 0, 102];
+                let second_key = game.admit_new_mob(
+                    lp,
+                    second_base,
+                    sunrise_sim::store::cold::ColdBase::new(),
+                    second.clone(),
+                );
+                let second_base = *lp.common.lv.store.base(second_key).unwrap();
+                lp.common.lv.bodies.ensure_living_mut(second_key).credit = Some(
                     sunrise_gameplay_common::game::combat_common::PlayerCredit(12),
                 );
                 game.as_player(lp, 12, |game, lp| {
@@ -343,9 +356,23 @@ fn wolf_owner_rejoining_receives_the_kill_statistic() {
                 let third = victim.clone();
                 let mut third_base = victim_base;
                 third_base.id = EntityId::new(103).unwrap();
+                third_base.uuid = [0, 0, 0, 103];
+                let third_key = game.admit_new_mob(
+                    lp,
+                    third_base,
+                    sunrise_sim::store::cold::ColdBase::new(),
+                    third.clone(),
+                );
+                let third_base = *lp.common.lv.store.base(third_key).unwrap();
                 game.resolve_player_responsible(lp, 101, Damage::mob(100, [0.0; 3]));
-                let credit = game.server.last_hurt_by_player.remove(&101).unwrap();
-                game.server.last_hurt_by_player.insert(103, credit);
+                let credit = lp
+                    .common
+                    .lv
+                    .bodies
+                    .living_mut(pig_key)
+                    .and_then(|c| c.credit.take())
+                    .unwrap();
+                lp.common.lv.bodies.ensure_living_mut(third_key).credit = Some(credit);
                 game.mob_die(lp, &third, &third_base, victim_synced.read());
                 let host = game.server.lan.as_ref().unwrap();
                 assert_eq!(
@@ -367,7 +394,14 @@ fn wolf_owner_rejoining_receives_the_kill_statistic() {
                     .extra
                     .owner = None;
                 game.resolve_player_responsible(lp, 101, Damage::mob(100, [0.0; 3]));
-                assert!(!game.server.last_hurt_by_player.contains_key(&101));
+                assert!(
+                    lp.common
+                        .lv
+                        .bodies
+                        .living(pig_key)
+                        .and_then(|c| c.credit)
+                        .is_none()
+                );
             });
         });
     }

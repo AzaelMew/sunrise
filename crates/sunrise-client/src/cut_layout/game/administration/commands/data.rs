@@ -100,8 +100,10 @@ pub(crate) mod wolf_live_anger_tests {
                 let mob = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
                 mob.invulnerable = 17;
                 mob.last_hurt = 2.0;
-                mob.age = 6;
                 mob.in_powder_snow = true;
+                let mut base = *lp.common.lv.store.base(key).unwrap();
+                base.tick_count = 6;
+                game.commit_base(lp, key, &base);
                 for end in [12_395, 12_395, 12_420, -1] {
                     let mut tag = game.mob_tree_nbt(lp, key);
                     let Tag::Compound(fields) = &mut tag else {
@@ -135,7 +137,7 @@ pub(crate) mod wolf_live_anger_tests {
                         (
                             lp.common.lv.bodies.mobs.get(key).unwrap().invulnerable,
                             lp.common.lv.bodies.mobs.get(key).unwrap().last_hurt,
-                            lp.common.lv.bodies.mobs.get(key).unwrap().age
+                            lp.common.lv.store.base(key).unwrap().tick_count
                         ),
                         (17, 2.0, 6)
                     );
@@ -214,7 +216,7 @@ pub(crate) mod boat_passenger_tree_tests {
             game.with_mob_synced(lp, ckey, |w| w.set_no_ai(true));
             game.with_mob_synced(lp, ckey, |w| w.set_no_gravity(true));
             assert!(
-                !lp.common.lv.persist.raw.contains_key(&child),
+                game.common.persist_raw(&lp.common, child).is_none(),
                 "fresh actual runtime child has no raw NBT"
             );
             assert_eq!(
@@ -226,7 +228,7 @@ pub(crate) mod boat_passenger_tree_tests {
             assert_eq!(mount_id(lp, child), Some(bid));
             let clock = game.level_data.game_time;
             let chunks = lp.common.lv.world.chunks.len();
-            let raw = lp.common.lv.persist.raw.get(&bid).cloned();
+            let raw = game.common.persist_raw(&lp.common, bid).cloned();
             assert!(raw.as_ref().unwrap().get("Passengers").is_none());
             let before = (
                 lp.common.lv.store.live_count(),
@@ -260,7 +262,7 @@ pub(crate) mod boat_passenger_tree_tests {
             let dkey = entity_key(lp, control).unwrap();
             game.with_mob_synced(lp, dkey, |w| w.set_no_ai(true));
             game.with_mob_synced(lp, dkey, |w| w.set_no_gravity(true));
-            assert!(!lp.common.lv.persist.raw.contains_key(&control));
+            assert!(game.common.persist_raw(&lp.common, control).is_none());
             assert_eq!(lp.common.lv.bodies.mobs.get(dkey).unwrap().extra.anger_end, 0);
             let direct_before = (
                 lp.common.lv.store.live_count(),
@@ -335,7 +337,7 @@ pub(crate) mod boat_passenger_tree_tests {
                 failures.push("actual remount tree".into());
             }
             assert_eq!(
-                lp.common.lv.persist.raw.get(&bid),
+                game.common.persist_raw(&lp.common, bid),
                 raw.as_ref(),
                 "getter must not replay/mutate raw passenger input"
             );
@@ -628,7 +630,7 @@ pub(crate) mod arrow_owner_tests {
                 assert_eq!(owner_uuid(p.owner_ref), owner);
                 assert_eq!(entity_uuid_of(&lp.common.lv.store, id), Some(uuid));
                 let expected = owner.map(|u| Tag::IntArray(u.to_vec()));
-                let loaded_raw = lp.common.lv.persist.raw.get(&id).cloned();
+                let loaded_raw = game.common.persist_raw(&lp.common, id).cloned();
                 let mut stale = loaded_raw.clone().unwrap();
                 if let Tag::Compound(fields) = &mut stale {
                     fields.insert("Owner".into(), Tag::IntArray(vec![99; 4]));
@@ -640,11 +642,7 @@ pub(crate) mod arrow_owner_tests {
                     raw_cases.push(Some(stale));
                 }
                 for raw in raw_cases {
-                    if let Some(raw) = &raw {
-                        lp.common.lv.persist.raw.insert(id, raw.clone());
-                    } else {
-                        lp.common.lv.persist.raw.remove(&id);
-                    }
+                    game.replace_persist_raw(lp, id, raw.clone());
                     let saved = game.command_target_nbt(lp, Target::Projectile(id)).unwrap();
                     assert_eq!(saved.get("Owner"), expected.as_ref());
                     assert_eq!(saved.get("UUID"), Some(&Tag::IntArray(uuid.to_vec())));
@@ -656,7 +654,7 @@ pub(crate) mod arrow_owner_tests {
                         owner_uuid(lp.common.lv.bodies.projectiles.get(key).unwrap().owner_ref),
                         owner
                     );
-                    assert_eq!(lp.common.lv.persist.raw.get(&id), raw.as_ref());
+                    assert_eq!(game.common.persist_raw(&lp.common, id), raw.as_ref());
                     assert_eq!(game.level_data.game_time, time);
                 }
             }
@@ -743,7 +741,7 @@ pub(crate) mod arrow_owner_tests {
             assert_eq!(owner_uuid(p.owner_ref), Some(owner));
             assert_eq!(entity_uuid_of(&lp.common.lv.store, id), Some(uuid));
             // Without the raw compound, only the retained reference can supply Owner.
-            lp.common.lv.persist.raw.remove(&id);
+            game.replace_persist_raw(lp, id, None);
 
             // Vanilla 26.3 prints a `data get` field with `NbtUtils.toPrettyComponent`:
             // `<name> has the following entity data: [I; 213, 91, 92, 93]`. Before the
@@ -1188,7 +1186,7 @@ pub(crate) mod vehicle_container_tests {
                 // A normal model can save without any raw input. Boat pending tables
                 // already live in the retained source; no replacement pending state is invented.
                 if !pending {
-                    lp.common.lv.persist.raw.remove(&id);
+                    game.replace_persist_raw(lp, id, None);
                     let saved = game.command_target_nbt(lp, target).unwrap();
                     let expected = if *expected_items == Some(1) { 4 } else { 0 };
                     let count = match saved.get("Items") {

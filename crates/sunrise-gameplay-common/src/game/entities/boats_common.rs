@@ -247,8 +247,7 @@ impl crate::game::CommonGame<'_> {
         if lp
             .lv
             .persist
-            .removals
-            .contains(&crate::game::commands_common::Target::Boat(id))
+            .contains_removal(&crate::game::commands_common::Target::Boat(id))
         {
             return false;
         }

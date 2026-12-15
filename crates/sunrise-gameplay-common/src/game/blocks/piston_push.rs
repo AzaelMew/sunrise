@@ -183,15 +183,13 @@ impl crate::game::CommonGame<'_> {
     pub fn limit_listed_piston(
         &mut self,
         lp: &mut crate::game::CommonTurn,
-        id: u32,
+        key: sunrise_sim::store::key::EntityKey,
         movement: Vec3,
     ) -> Option<Vec3> {
         let time = self.level_data.game_time;
         lp.lv
-            .persist
-            .piston_movement
-            .entry(id)
-            .or_default()
+            .bodies
+            .piston_movement_mut(key)
             .limit(movement, || Ok::<i64, ()>(time))
             .ok()
     }

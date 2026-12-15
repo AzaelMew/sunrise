@@ -9,8 +9,8 @@ impl Goal for Float {
         JUMP
     }
     #[inline]
-    fn can_use(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        m.floats()
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        m.floats(cx.base)
     }
     #[inline]
     fn every_tick(&self) -> bool {
@@ -91,10 +91,10 @@ impl Panic {
         self
     }
 }
-pub fn should_panic(m: &Mob, tags: &TagGeneration) -> bool {
-    m.last_damage
-        .is_some_and(|(d, t)| d.has(DamageTypeTag::PanicCauses, tags) && i64::from(m.age) - t <= 40)
-        || m.is_on_fire()
+pub fn should_panic(m: &Mob, base: &EntityBase, tags: &TagGeneration) -> bool {
+    m.last_damage.is_some_and(|(d, t)| {
+        d.has(DamageTypeTag::PanicCauses, tags) && i64::from(base.tick_count) - t <= 40
+    }) || m.is_on_fire(base)
 }
 impl Goal for Panic {
     goal_clone!();
@@ -107,15 +107,15 @@ impl Goal for Panic {
         let tags = cx.level.damage_tags();
         let wanted = if self.environmental {
             m.last_damage.is_some_and(|(d, t)| {
-                super::armadillo::environmental(&d, tags) && i64::from(m.age) - t <= 40
-            }) || m.is_on_fire()
+                super::armadillo::environmental(&d, tags) && i64::from(cx.base.tick_count) - t <= 40
+            }) || m.is_on_fire(cx.base)
         } else {
-            should_panic(m, tags)
+            should_panic(m, cx.base, tags)
         };
         if !wanted {
             return false;
         }
-        let range = self.water_range.or((m.fire_ticks > 0).then_some(5));
+        let range = self.water_range.or((cx.base.fire_ticks > 0).then_some(5));
         if let Some(range) = range {
             let [bx, by, bz] = block_of(cx.base);
             // lookForWater: only when `getCollisionShape(level, pos).isEmpty()`. A state that
@@ -303,7 +303,7 @@ impl Goal for Stroll {
             _ if self.position.is_some() => self.position.and_then(|pick| pick(m, cx)),
             Some(_) if self.parrot => super::parrot::wander_pos(m, cx.base, cx.w),
             Some(prob) => {
-                if m.fluids.in_water {
+                if cx.base.flags.contains(BaseFlags::IN_WATER) {
                     m.land_random_pos(cx.base, cx.w, 15, 7)
                         .or_else(|| m.default_random_pos(cx.base, cx.w, 10, 7))
                 } else if m.random.next_float() >= prob {

@@ -74,7 +74,7 @@ fn a_mob_owned_blast_spares_vehicles_only_without_mob_griefing() {
     game.with_turn(|game, lp| {
         game.build_registries();
         let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-        let pig_key = admit_mob(
+        admit_mob(
             game,
             lp,
             7,
@@ -97,7 +97,9 @@ fn a_mob_owned_blast_spares_vehicles_only_without_mob_griefing() {
         assert!(damage > 0.0, "a player's blast still hurts the boat");
         assert_ne!(velocity, Vec3::ZERO, "and pushes it");
         // PrimedTnt.getOwner no longer resolves a removed mob.
-        lp.common.lv.bodies.mobs.get_mut(pig_key).unwrap().removed = true;
+        let pig_ref = game.entity(lp, 7).unwrap();
+        assert!(game.entity_remove(lp, pig_ref, mod_api::RemovalReason::Discarded));
+        game.native_removals_flush(lp);
         let (damage, _) = blast_boat(game, lp, Some(pig()), false, false);
         assert!(damage > 0.0, "a removed owner no longer spares the boat");
     });
@@ -175,7 +177,7 @@ fn a_projectiles_owner_primes_tnt_and_a_gone_owner_does_not() {
         game.build_registries();
         let ghast = 91;
         let kind = game.res.mob_types().get("minecraft:ghast").unwrap().clone();
-        let ghast_key = admit_mob(
+        admit_mob(
             game,
             lp,
             ghast,
@@ -213,7 +215,9 @@ fn a_projectiles_owner_primes_tnt_and_a_gone_owner_does_not() {
         // `Projectile.getOwner` is an `EntityReference`: a removed owner does not
         // resolve, so the TNT it primes is left without one.
         lp.common.lv.bodies.tnts = Default::default();
-        lp.common.lv.bodies.mobs.get_mut(ghast_key).unwrap().removed = true;
+        let ghast_ref = game.entity(lp, ghast).unwrap();
+        assert!(game.entity_remove(lp, ghast_ref, mod_api::RemovalReason::Discarded));
+        game.native_removals_flush(lp);
         lp.common.lv.world.set(9, 64, 8, tnt).unwrap();
         game.server_explode(lp, [8.5, 64.0, 8.5], 3.0, BlockInteraction::Destroy, false)
             .unwrap();
@@ -234,3 +238,4 @@ fn a_projectiles_owner_primes_tnt_and_a_gone_owner_does_not() {
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::creatures::ModGameExt1 as _;
+use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;

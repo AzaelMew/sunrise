@@ -104,7 +104,6 @@ fn sand_at(
             size_answer: None,
             ground: Default::default(),
             fire_ticks: 0,
-            sync_velocity: false,
             attachment_lifetime: Default::default(),
             rotation: [0.0; 2],
             state: sand,
@@ -118,6 +117,7 @@ fn sand_at(
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             damage: Default::default(),
+            sync_delta: Default::default(),
             saved: None,
         },
     );

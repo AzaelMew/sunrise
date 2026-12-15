@@ -114,7 +114,7 @@ pub(crate) mod tests {
                 assert_eq!(post(game, lp), [1, 2], "one replaced in its slot");
 
                 game.with_mob_turn(lp, first, |t| {
-                    t.mob.removed = true;
+                    t.mark_removed(sunrise_sim::store::base::RemovalReason::Discarded);
                     t.synced.set_health(0.0);
                 })
                 .unwrap();

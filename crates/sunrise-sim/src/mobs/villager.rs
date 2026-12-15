@@ -233,7 +233,7 @@ pub fn wake(
         let state = level.world.block(p[0], p[1], p[2]);
         let forward = crate::stand_up::bed_forward(level.prop(state, "facing"));
         let stand = level
-            .bed_stand_up(crate::stand_up::StandUpType::VILLAGER, p, forward, m.yaw)
+            .bed_stand_up(crate::stand_up::StandUpType::VILLAGER, p, forward, base.yaw)
             .unwrap_or_else(|| crate::stand_up::stand_up_fallback(p));
         set_wake_pose(m, base, p, stand, observer);
     }
@@ -268,8 +268,8 @@ fn set_wake_pose(
         yaw += 360.0;
     }
     super::living::teleports::set_pos_with(m, base, stand, observer);
-    m.yaw = yaw as f32;
-    m.head_pitch = 0.0;
+    base.yaw = yaw as f32;
+    base.pitch = 0.0;
 }
 /// `LivingEntity.getSleepingPos`: the bed head a sleeper lies in, from the
 /// moment it lies down to the one it wakes. No site that reads it asks for the
@@ -963,7 +963,7 @@ pub fn golem_summoners(
     mobs.for_each(&mut |other| {
         let (other_mob, other_base) = (other.mob, other.base);
         if other_mob.species() == Species::Villager
-            && !other_mob.removed
+            && !other_base.is_removed()
             && other_mob.bounds(other_base).intersects(area)
         {
             near.push(other_base.id.get());
@@ -1624,13 +1624,13 @@ mod tests {
     #[test]
     fn waking_faces_the_bed_and_resets_pitch_without_moving_the_chosen_position() {
         let (mut m, mut base) = villager();
-        m.yaw = -25.0;
-        m.head_pitch = 23.0;
+        base.yaw = -25.0;
+        base.pitch = 23.0;
         let stand = sunrise_core::geometry::Vec3::new(3.5, 200.0, 6.5);
         set_wake_pose(&mut m, &mut base, [2, 200, 6], stand, None);
         // Fresh official 26.3 occupied-bed interaction.
-        assert_eq!(m.yaw, 89.99999);
-        assert_eq!(m.head_pitch, 0.0);
+        assert_eq!(base.yaw, 89.99999);
+        assert_eq!(base.pitch, 0.0);
         assert_eq!(base.position(), stand);
     }
     /// A sleeper's box is 0.2 high, but `LivingEntityRenderer` moves it
@@ -1755,8 +1755,8 @@ mod tests {
                 woke.push((
                     posed,
                     base.position(),
-                    m.yaw,
-                    m.head_pitch,
+                    base.yaw,
+                    base.pitch,
                     events,
                     sleeping(&m),
                     ext(&m).unwrap().sleeping_pos,

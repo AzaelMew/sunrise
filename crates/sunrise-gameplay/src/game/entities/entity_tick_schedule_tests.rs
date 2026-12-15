@@ -567,10 +567,8 @@ fn level_batches_keep_their_ordered_cuts_and_resume_interleaved_mobs() {
             .map(|(key, _)| row_id(lp, key))
             .find(|&id| id != arrow)
             .unwrap();
-        let ages = |lp: &Turn| {
-            [shulker, cow, joined_cow]
-                .map(|id| lp.common.lv.bodies.mobs.get(key_of(lp, id)).unwrap().age)
-        };
+        let ages =
+            |lp: &Turn| [shulker, cow, joined_cow].map(|id| base_of(lp, key_of(lp, id)).tick_count);
         assert_eq!(
             ages(lp),
             [1, 1, 0],
@@ -1079,7 +1077,7 @@ impl ProjectionOutcome {
                     }
                     (
                         base.id.get(),
-                        mob.age,
+                        base.tick_count,
                         saved,
                         seen,
                         std::array::from_fn(|_| random.next_long()),
@@ -1681,9 +1679,9 @@ fn mob_cuts_keep_callback_edits_removals_and_births() {
                 .bodies
                 .mobs
                 .iter()
-                .all(|(key, mob)| row_id(lp, key) != removed || mob.removed)
+                .all(|(key, _)| row_id(lp, key) != removed || base_of(lp, key).is_removed())
         );
-        let child = lp
+        let child_key = lp
             .common
             .lv
             .bodies
@@ -1691,8 +1689,8 @@ fn mob_cuts_keep_callback_edits_removals_and_births() {
             .iter()
             .find(|(key, _)| base_of(lp, *key).position().z == 14.5)
             .unwrap()
-            .1;
-        assert_eq!(child.age, 0);
+            .0;
+        assert_eq!(base_of(lp, child_key).tick_count, 0);
     });
 }
 
@@ -2077,13 +2075,11 @@ fn mob_projection_repairs_a_move_across_grid_columns() {
         seed_shulker_cut(game, lp);
         let moved = id(summon(game, lp, "minecraft:pig", 3.5, 11.5, QUIET_MOB));
         let moved_key = key_of(lp, moved);
-        lp.common
-            .lv
-            .bodies
-            .mobs
-            .get_mut(moved_key)
-            .unwrap()
-            .no_physics = true;
+        game.edit_server(lp)
+            .turn_view(moved_key)
+            .expect("a live mob")
+            .0
+            .set_no_physics(true);
         let cut = id(summon(
             game,
             lp,
@@ -2285,7 +2281,7 @@ fn mob_projection_keeps_a_split_parent_until_owning_removal() {
                     .get_mut(parent_key)
                     .unwrap()
                     .death_time = 19;
-                game.server.died.insert(parent);
+                game.latch_entity_died(lp, parent_key);
                 summon(game, lp, "minecraft:armor_stand", 7.5, 7.5, QUIET_STAND);
                 let tail = id(summon(game, lp, "minecraft:pig", 14.5, 2.5, QUIET_MOB));
 
@@ -2301,20 +2297,18 @@ fn mob_projection_keeps_a_split_parent_until_owning_removal() {
                     .bodies
                     .mobs
                     .iter()
-                    .filter(|(key, mob)| {
-                        !mob.removed
-                            && lp
-                                .common
-                                .lv
-                                .store
-                                .base(*key)
-                                .is_some_and(|base| !base.is_removed())
+                    .filter(|(key, _)| {
+                        lp.common
+                            .lv
+                            .store
+                            .base(*key)
+                            .is_some_and(|base| !base.is_removed())
                     })
                     .count();
                 assert_eq!(resident, 2, "the parent leaves and no children join");
                 let tail_key = key_of(lp, tail);
                 assert_eq!(
-                    lp.common.lv.bodies.mobs.get(tail_key).unwrap().age,
+                    base_of(lp, tail_key).tick_count,
                     1,
                     "the mob pass resumes after special removal"
                 );

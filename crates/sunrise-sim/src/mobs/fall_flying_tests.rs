@@ -162,7 +162,7 @@ fn a_grounded_riding_or_levitating_mob_stops_gliding() {
                 ] {
                     let mut events = Vec::new();
                     let world = if what == "riding" { &riding_world } else { w };
-                    update_fall_flying(&mut m.mob, &m.base, &mut m.synced, world, &mut events);
+                    update_fall_flying(&mut m.mob, &mut m.base, &mut m.synced, world, &mut events);
                     assert!(!m.synced.read().fall_flying(), "{what}, NoAI {no_ai}");
                     assert!(events.is_empty(), "{what}: no wear");
                 }
@@ -247,7 +247,7 @@ fn the_wear_draws_once_from_the_mobs_own_random() {
                 m.random.set_seed(seed);
                 let mut expected = m.random.clone();
                 let mut events = Vec::new();
-                update_fall_flying(&mut m.mob, &m.base, &mut m.synced, w, &mut events);
+                update_fall_flying(&mut m.mob, &mut m.base, &mut m.synced, w, &mut events);
                 let glides = (ticks + 1) % 10 == 0;
                 if wears {
                     assert_eq!(expected.next_int_bound(1), Ok(0));
@@ -258,7 +258,7 @@ fn the_wear_draws_once_from_the_mobs_own_random() {
             two.extra.fall_fly_ticks = 19;
             let mut expected = two.random.clone();
             let mut events = Vec::new();
-            update_fall_flying(&mut two.mob, &two.base, &mut two.synced, w, &mut events);
+            update_fall_flying(&mut two.mob, &mut two.base, &mut two.synced, w, &mut events);
             assert!(matches!(
                 events[..],
                 [
@@ -277,7 +277,7 @@ fn the_wear_draws_once_from_the_mobs_own_random() {
             let mut events = Vec::new();
             update_fall_flying(
                 &mut refused.mob,
-                &refused.base,
+                &mut refused.base,
                 &mut refused.synced,
                 w,
                 &mut events,

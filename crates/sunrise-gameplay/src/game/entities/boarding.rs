@@ -265,9 +265,15 @@ impl RideTransitionHost for ServerGameRideHost<'_, '_> {
                     .persist
                     .mount_notifications
                     .contains(&(rider_id, vehicle_id, false))
-                    && self.lp.common.lv.persist.removals.iter().any(|target| {
-                        matches!(*target, Target::Boat(n) | Target::Cart(n) if n == vehicle_id)
-                    });
+                    && (sunrise_gameplay_common::game::resident_memory::is_removal_pending(
+                        &self.lp.common.lv.store,
+                        &self.lp.common.lv.persist,
+                        &Target::Boat(vehicle_id),
+                    ) || sunrise_gameplay_common::game::resident_memory::is_removal_pending(
+                        &self.lp.common.lv.store,
+                        &self.lp.common.lv.persist,
+                        &Target::Cart(vehicle_id),
+                    ));
                 reentrant_removed
                     || self
                         .game

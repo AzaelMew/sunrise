@@ -253,11 +253,6 @@ impl crate::game::ServerGame<'_> {
             self.edit_actor(lp, key, |actor| actor.set_fall_distance(0.0));
             let bodies = &mut lp.common.lv.bodies;
             match family {
-                Some(Family::Mob) => {
-                    if let Some(m) = bodies.mobs.get_mut(key) {
-                        m.fall_distance = 0.0;
-                    }
-                }
                 Some(Family::Boat) => {
                     if let Some(b) = bodies.boats.get_mut(key) {
                         b.fall_distance = 0.0;
@@ -963,12 +958,18 @@ pub(in crate::game) mod tests {
                 move_to(game, lp, key, Vec3::new(5.5, 65.0, 0.5));
                 // Looking straight down from the stand hits the top of its support.
                 move_to(game, lp, key, Vec3::new(1.5, 65.0, 0.5));
-                lp.common.lv.bodies.mobs.get_mut(key).unwrap().head_pitch = 90.0;
+                let _ = game.edit_actor(lp, key, |actor| {
+                    let yaw = actor.base().yaw;
+                    actor.set_rotation(yaw, 90.0);
+                });
                 let down = game.entity_pick(lp, entity, 3.0, false).unwrap();
                 assert_eq!((down.block, down.face), ([1, 64, 0], BlockFace::Up));
                 assert_near(down.location, [1.5, 65.0, 0.5]);
                 // Looking down 45 degrees tilts the up vector forward.
-                lp.common.lv.bodies.mobs.get_mut(key).unwrap().head_pitch = 45.0;
+                let _ = game.edit_actor(lp, key, |actor| {
+                    let yaw = actor.base().yaw;
+                    actor.set_rotation(yaw, 45.0);
+                });
                 assert_near(
                     game.entity_up_vector(lp, entity).unwrap(),
                     [
@@ -1021,7 +1022,6 @@ pub(in crate::game) mod tests {
                     .clone();
                 let mut mob = Mob::new(kind.clone(), 90.0);
                 mob.head_yaw = 0.0;
-                mob.head_pitch = 0.0;
                 let (base, cold) =
                     admit_parts(41, "minecraft:zombie", Vec3::new(4.5, 65.0, 4.5), 90.0);
                 game.admit_new_mob(lp, base, cold, mob);
@@ -1061,7 +1061,6 @@ pub(in crate::game) mod tests {
                 // GoalCx::r_entity_pick follows head_yaw rather than body yaw too.
                 let mut goal_mob = Mob::new(kind, 90.0);
                 goal_mob.head_yaw = 0.0;
-                goal_mob.head_pitch = 0.0;
                 let mut goal_base =
                     admit_parts(41, "minecraft:zombie", Vec3::new(4.5, 65.0, 4.5), 90.0).0;
                 let goal_synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&goal_mob, None);

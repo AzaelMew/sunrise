@@ -348,7 +348,7 @@ pub(crate) fn finish_death_on_next_tick(
         .unwrap();
     let mob = game.mob_object_mut(lp, id).unwrap();
     mob.death_time = 19;
-    game.server.died.insert(id);
+    lp.common.lv.bodies.ensure_living_mut(key).died = true;
     game.tick_creature_entities(lp).unwrap();
 }
 
@@ -365,7 +365,12 @@ fn mob_removal_keeps_a_veto_until_the_next_eligible_pre_with_or_without_off_leve
             assert!(game.try_mount_mob(lp, 72, 71));
             finish_death_on_next_tick(game, lp, 71);
             assert!(game.entity(lp, 71).is_none());
-            assert!(lp.common.lv.persist.notified_vehicle_removals.contains(&71));
+            assert!(
+                sunrise_gameplay_common::game::resident_memory::is_vehicle_notified_id(
+                    &lp.common.lv.store,
+                    71,
+                )
+            );
             assert_eq!(game.native_vehicle_id(lp, Target::Mob(72)), Some(71));
             assert_eq!(*observation.trace.lock().unwrap(), ["72:removed=true"]);
 
@@ -377,7 +382,12 @@ fn mob_removal_keeps_a_veto_until_the_next_eligible_pre_with_or_without_off_leve
             observation.veto_rider_tick.store(false, Ordering::Relaxed);
             game.tick_creature_entities(lp).unwrap();
             assert_eq!(game.native_vehicle_id(lp, Target::Mob(72)), None);
-            assert!(!lp.common.lv.persist.notified_vehicle_removals.contains(&71));
+            assert!(
+                !sunrise_gameplay_common::game::resident_memory::is_vehicle_notified_id(
+                    &lp.common.lv.store,
+                    71,
+                )
+            );
             assert_eq!(
                 *observation.trace.lock().unwrap(),
                 ["72:removed=true", "72:removed=true"]

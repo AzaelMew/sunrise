@@ -1,5 +1,6 @@
 use super::*;
 use crate::mobs::Species;
+use crate::store::base::BaseFlags;
 
 fn types(species: Species, id: &str) -> HashMap<String, Arc<MobType>> {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
@@ -51,7 +52,7 @@ fn camel_inherited_fields_decode_and_save_without_raw_or_with_stale_raw() {
         let types = types(species, id);
         for temper in [None, Some(0), Some(50), Some(-1), Some(256), Some(i32::MAX)] {
             let raw = input(id, temper);
-            let (_, mob, synced) = mob_from_nbt(&raw, &types, 92, None).unwrap();
+            let (base, mob, synced) = mob_from_nbt(&raw, &types, 92, None).unwrap();
             assert!(
                 mob.extra.tame,
                 "Camel.isTamed remains true even with Tame:0b"
@@ -63,7 +64,10 @@ fn camel_inherited_fields_decode_and_save_without_raw_or_with_stale_raw() {
                 "actual loaded eating state"
             );
             assert!(
-                synced.no_ai() && synced.no_gravity() && synced.silent() && mob.invulnerable_flag
+                synced.no_ai()
+                    && synced.no_gravity()
+                    && synced.silent()
+                    && base.flags.contains(BaseFlags::INVULNERABLE)
             );
             assert!(!mob.extra.camel_sitting && !mob.extra.flag2);
             assert_eq!(mob.extra.pose_change_tick, 1);
@@ -143,7 +147,7 @@ fn camel_signed_state_and_mutations_override_contradictory_raw() {
         }
         let raw = input(id, Some(50));
         let (base, mut mob, synced) = mob_from_nbt(&raw, &types, 92, None).unwrap();
-        crate::mobs::camel::finish_load(&mut mob, 1024);
+        crate::mobs::camel::finish_load(&mut mob, &base, 1024);
         let unchanged = (
             base.id.get(),
             base.position(),

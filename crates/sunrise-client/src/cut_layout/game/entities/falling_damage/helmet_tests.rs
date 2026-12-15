@@ -82,7 +82,6 @@ pub(crate) fn run_falling_impacts_wear_the_helmet_before_normal_armor_and_reduct
                 previous: position,
                 ground: Default::default(),
                 fire_ticks: 0,
-                sync_velocity: false,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0; 2],
                 age: 0,
@@ -92,6 +91,7 @@ pub(crate) fn run_falling_impacts_wear_the_helmet_before_normal_armor_and_reduct
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
                 damage: Default::default(),
+                sync_delta: Default::default(),
                 saved: None,
             },
         );

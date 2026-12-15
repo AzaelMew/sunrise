@@ -227,14 +227,12 @@ fn live_damage_and_blast_warden_reactions_follow_source_entities_and_cooldown() 
         reset_warden(game, lp);
         assert!(hurt(game, lp, 1.0, Some(Target::Guest(22))));
         assert!(hurt(game, lp, 5.0, Some(Target::Guest(23))));
+        let selected = lp.common.lv.bodies.living(warden_key).and_then(|cold| cold.selected);
         assert_eq!(
-            game.server
-                .lan
-                .as_ref()
-                .unwrap()
-                .mob_players
-                .get(&warden_id),
-            Some(&23)
+            selected
+                .and_then(|inc| game.server.lan.as_ref().unwrap().hub.guests.by_incarnation(inc))
+                .map(|guest| guest.conn),
+            Some(23)
         );
         check_target(game, lp, Some(first));
 

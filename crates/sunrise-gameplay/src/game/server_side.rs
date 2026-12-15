@@ -1194,18 +1194,6 @@ pub struct ServerState {
     /// Chunks a respawn search waits for this tick, kept loading beside the
     /// player's own (taken by `update_world`).
     pub(in crate::game::server_side) spawn_wait: Vec<(i32, i32)>,
-    /// Mobs a player hurt (`LivingEntity.lastHurtByPlayer`), by player UUID.
-    pub last_hurt_by_player: HashMap<u32, combat_common::PlayerCredit>,
-    /// Leashed mobs a player killed, with the killer's UUID: the lead drops
-    /// on the corpse's next tick (`Leashable.tickLeash`), for the mods. With
-    /// the corpse's dimension: each level's tick prunes only its own.
-    pub(in crate::game::server_side) lead_killers: HashMap<u32, (u128, Dim)>,
-    /// Animals a player fed into love (`Animal.loveCause`), with the guest it was by
-    /// connection (None: the host). Breeding credits them, wherever they are.
-    pub love_cause: sunrise_level::fast_hash::FxHashMap<u32, Option<u32>>, // LOOKUP
-    /// Mobs whose death (`LivingEntity.die`) has been handled.
-    /// Looked up per mob each tick: a fast hasher (never iterated).
-    pub died: sunrise_level::fast_hash::FxHashSet<u32>, // LOOKUP
     /// The crossbow charge's start and middle loading sounds played (`game/items/crossbow.rs`):
     /// each charge plays each once, however far a mod's tick moved the charge at a time.
     pub(in crate::game::server_side) crossbow_sounds: [bool; 2],
@@ -1632,10 +1620,6 @@ impl ServerState {
         let collider_histories = Default::default();
         let ticked_entities_through = u32::MAX;
         let spawn_spiral = Default::default();
-        let last_hurt_by_player = HashMap::new();
-        let lead_killers = HashMap::new();
-        let love_cause = Default::default();
-        let died = Default::default();
         let chat_broadcasts = Default::default();
         let ordered = Default::default();
         let level_up_sound = Default::default();
@@ -1706,6 +1690,8 @@ impl ServerState {
             spawn_counts: None,
             fight,
             seen: Default::default(),
+            mob_outputs: Default::default(),
+            tick_pass: 1,
         });
         let pl = Box::new(ServerPlayer {
             craft_table: None,
@@ -1802,10 +1788,6 @@ impl ServerState {
             spawn_spiral,
             player_spawn: None,
             spawn_wait: Vec::new(),
-            last_hurt_by_player,
-            lead_killers,
-            love_cause,
-            died,
             crossbow_sounds: [false; 2],
             command_source: None,
             native_command_filter: false,

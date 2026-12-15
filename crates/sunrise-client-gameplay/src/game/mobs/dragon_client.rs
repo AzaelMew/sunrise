@@ -1,5 +1,7 @@
 use crate::game::ClientGame;
 use crate::game::client_side::api_values_client::mod_bar_value;
+use crate::game::client_side::replicas::{ReplicaColumn, ReplicaId};
+use mod_api::EntityId;
 use sunrise_client::{hud::HudBatch, hud_layout, hud_overlays, mesher::Vertex};
 use sunrise_client_gameplay::dragon_render::{dissolve_color, dissolve_mask, dragon_rays};
 use sunrise_core::{
@@ -12,6 +14,7 @@ use sunrise_gameplay_common::game::dragon_common::{
 };
 use sunrise_level::particle_options::{ParticleOptions, ParticleType};
 use sunrise_sim::store::entity_store::FamilyBody;
+use sunrise_sim::store::family::Family;
 use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::store::occupant::ClientOccupant;
 
@@ -1053,27 +1056,55 @@ impl ClientGame<'_> {
         position: [f64; 3],
         yaw: f32,
     ) {
-        let Some(key) = self.client.replicas.key_by_wire_i32(id) else {
+        let Some(wire) = EntityId::from_wire(id) else {
             return;
         };
-        let wire = self
-            .client
-            .replicas
-            .wire_of_key(key)
-            .map_or(id as u32, |w| w.get());
+        let Some(replica) = self.client.replicas.mint_by_wire(wire) else {
+            return;
+        };
+        let Some(key) = self.client.replicas.resolve_exact(replica) else {
+            return;
+        };
+        let _ = self.spawn_remote_dragon_for(lp, replica, key, position, yaw);
+    }
+
+    /// Validates an exact constructing dragon replica, inserts its dragon body, and finishes `Body(Dragon)` placement.
+    pub(in crate::game) fn spawn_remote_dragon_for(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        replica: ReplicaId,
+        key: EntityKey,
+        position: [f64; 3],
+        yaw: f32,
+    ) -> bool {
+        if self.client.replicas.resolve_exact(replica) != Some(key)
+            || !self.client.replicas.is_constructing(key)
+        {
+            return false;
+        }
         let at = Vec3::new(position[0], position[1], position[2]);
         let mut d = Dragon::new(at, yaw, sunrise_level::random_source::fresh_entity_random());
-        d.id = wire;
+        d.id = replica.wire.get();
         d.previous = d.position;
         d.previous_yaw = d.yaw;
         d.phase = Phase::from_id(10);
         lp.common.lv.bodies.dragons.insert(key, d);
+        if let Err(err) = self.client.replicas.finish_placement_for(
+            replica,
+            key,
+            ReplicaColumn::Body(Family::Dragon),
+        ) {
+            log::warn!("Sunrise: finish_placement_for(Dragon) failed: {err}");
+            lp.common.lv.bodies.dragons.remove(key);
+            return false;
+        }
         self.common.place_dragon_parts(&mut lp.common);
         if let Some(d) = lp.common.lv.bodies.dragons.get_mut(key) {
             for part in &mut d.parts {
                 part.1 = part.0;
             }
         }
+        true
     }
 
     /// The key of the remote dragon if `id` is it or one of its parts.

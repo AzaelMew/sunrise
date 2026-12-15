@@ -182,11 +182,12 @@ impl ClientGame<'_> {
             .iter()
             .copied()
             .filter(|&key| {
-                lp.common.lv.bodies.mobs.get(key).is_some_and(|m| {
-                    !m.removed
-                        && sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key)
-                            .is_some_and(|s| s.alive())
-                })
+                lp.common.lv.bodies.mobs.get(key).is_some()
+                    && self
+                        .client_replica_base(key)
+                        .is_some_and(|b| !b.is_removed())
+                    && sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key)
+                        .is_some_and(|s| s.alive())
             })
             .collect();
         if mobs.is_empty() {
@@ -248,7 +249,6 @@ impl ClientGame<'_> {
             m.head_yaw += delta;
             m.body_yaw = body;
             m.previous_body_yaw = previous_body;
-            m.yaw = body;
             m.previous_yaw = previous_body;
             self.turn_replica(key, body, previous_body);
             let limit = m.kind.max_head_y_rot;
@@ -435,7 +435,7 @@ impl ClientGame<'_> {
         {
             let (index, count) = self.client_passenger_place(vehicle, rider);
             let attachment = sunrise_gameplay_common::game::CommonGame::mob_passenger_attachment(
-                v, false, index, count,
+                v, &base, false, index, count,
             );
             return Some(riders::seat(attachment, 0.0, base.position(), base.yaw));
         }
@@ -534,7 +534,7 @@ impl ClientGame<'_> {
             } else {
                 let (seat, count) = passenger_place(&self.client_passenger_order(vehicle), rider);
                 sunrise_gameplay_common::game::CommonGame::mob_passenger_attachment(
-                    v, false, seat, count,
+                    v, &base, false, seat, count,
                 )
             };
             let at = riders::seat(attachment, 0.0, base.position(), base.yaw);
@@ -739,15 +739,16 @@ impl ClientGame<'_> {
         } else {
             (0, 1)
         };
+        let Some(vehicle_base) = self.client_replica_base(j) else {
+            return;
+        };
         let attach = sunrise_gameplay_common::game::CommonGame::mob_passenger_attachment(
             vehicle,
+            &vehicle_base,
             sunrise_sim::mobs::drops::is_animal(rider.species()),
             place.0,
             place.1,
         );
-        let Some(vehicle_base) = self.client_replica_base(j) else {
-            return;
-        };
         let Some(vehicle_pose) = self.client.replicas.live_pose(j) else {
             return;
         };
@@ -960,10 +961,15 @@ impl ClientGame<'_> {
             .and_then(|&j| {
                 let v = lp.common.lv.bodies.mobs.get(j)?;
                 let pose = self.client.replicas.live_pose(j)?;
+                let vehicle_base = self.client_replica_base(j)?;
                 let (seat, count) = passenger_place(&self.client_passenger_order(vehicle), stand);
                 let attachment =
                     sunrise_gameplay_common::game::CommonGame::mob_passenger_attachment(
-                        v, false, seat, count,
+                        v,
+                        &vehicle_base,
+                        false,
+                        seat,
+                        count,
                     );
                 Some(riders::seat(attachment, 0.0, pose.old_pos, pose.old_yaw))
             })
@@ -1199,7 +1205,14 @@ mod tests {
 
     fn rider_attachment(vehicle: &Mob, order: &[u32], rider: u32) -> [f64; 3] {
         let (seat, count) = passenger_place(order, Some(rider));
-        CommonGame::mob_passenger_attachment(vehicle, false, seat, count)
+        let base = sunrise_sim::store::base::EntityBase::new(
+            mod_api::EntityId::new(1).unwrap(),
+            vehicle.kind.type_key,
+            [0; 4],
+            Vec3::ZERO,
+            sunrise_sim::store::base::DEFAULT_MAX_AIR,
+        );
+        CommonGame::mob_passenger_attachment(vehicle, &base, false, seat, count)
     }
 
     /// `getPassengers().indexOf(rider)` and `size()`; a rider not aboard sits in the first seat.

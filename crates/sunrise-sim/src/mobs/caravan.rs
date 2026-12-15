@@ -3,10 +3,11 @@
 //! follows the llama ahead), `TraderLlamaDefendWanderingTraderGoal` and the
 //! trader llama's despawn.
 use super::{
-    Mob, MobSyncedRef, MobWorld, Seen, Species, Who,
+    Mob, MobSyncedWork, MobWorld, Seen, Species, Who,
     goals::{Cx, Goal, TARGET, TargetState, goal_clone, reduced, target_continue},
     llama::is_llama,
 };
+use crate::store::base::RemovalReason;
 use sunrise_core::geometry::Vec3;
 
 const CARAVAN_LIMIT: i32 = 8;
@@ -262,7 +263,7 @@ impl Goal for DefendTrader {
 /// `TraderLlama.maybeDespawn`: counts down its own delay, or follows the
 /// trader's when led by one, unless tamed, led by something else, ridden,
 /// age-locked or kept.
-pub fn trader_llama_tick(m: &mut Mob, synced: MobSyncedRef<'_>, w: &MobWorld) {
+pub fn trader_llama_tick(m: &mut Mob, synced: &mut MobSyncedWork, w: &MobWorld) {
     let trader = match m.extra.leash {
         Some(super::leash::Holder::Mob(id)) => w
             .seen(id)
@@ -271,13 +272,18 @@ pub fn trader_llama_tick(m: &mut Mob, synced: MobSyncedRef<'_>, w: &MobWorld) {
         _ => None,
     };
     let leashed_other = m.extra.leash.is_some() && trader.is_none();
-    if m.extra.tame || leashed_other || m.rider.is_some() || synced.age_locked() || m.persistent {
+    if m.extra.tame
+        || leashed_other
+        || m.rider.is_some()
+        || synced.read().age_locked()
+        || m.persistent
+    {
         return;
     }
     m.extra.ints[0] = trader.unwrap_or(m.extra.ints[0]) - 1;
     if m.extra.ints[0] <= 0 {
         super::leash::remove(m);
-        m.removed = true;
+        synced.mark_removed(RemovalReason::Discarded);
     }
 }
 

@@ -3,7 +3,10 @@
 mod tests {
     use crate::lan::PlayerKey;
     use crate::lan::player_record::{BodyGuard, PlayerBody, PlayerRecordMint};
+    use crate::store::base::{DEFAULT_MAX_AIR, EntityBase, u128_to_uuid};
     use crate::store::classes_generated::{FAMILY_OF, KIND_COUNT, KINDS, kind_spec};
+    use crate::store::cold::ColdBase;
+    use crate::store::entity_store::{EntityStore, FamilyBody, ServerEdit};
     use crate::store::family::Family;
     use crate::store::key::EntityKey;
     use crate::store::level_lifetime::{
@@ -23,6 +26,7 @@ mod tests {
     use std::collections::HashSet;
     use std::num::NonZeroU32;
     use sunrise_core::LevelKey;
+    use sunrise_core::geometry::{Aabb, Vec3};
     use sunrise_core::java_hash_map::JavaKey;
     use sunrise_core::nbt::JavaString;
 
@@ -300,100 +304,139 @@ mod tests {
         assert_eq!(owner.resolve(&lookup, old.instance), None);
     }
 
-    fn row(raw: u32, uuid: u128, at: ServerOccupant) -> DirectoryRow {
-        DirectoryRow {
-            id: id(raw),
-            uuid,
-            at,
-        }
+    fn base_of(raw: u32, uuid: u128, kind: mod_api::EntityTypeKey) -> EntityBase {
+        EntityBase::new(
+            id(raw),
+            kind,
+            u128_to_uuid(uuid),
+            Vec3::ZERO,
+            DEFAULT_MAX_AIR,
+        )
+    }
+
+    fn unit_bounds() -> Aabb {
+        Aabb::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0))
     }
 
     #[test]
     fn the_server_directory_binds_ids_and_part_aliases_to_the_exact_level_instance() {
         let mut lives = LevelLives::default();
-        let overworld = lives.open(LevelKey::OVERWORLD).instance;
-        let nether = lives.open(LevelKey::NETHER).instance;
+        let overworld_life = lives.open(LevelKey::OVERWORLD);
+        let nether_life = lives.open(LevelKey::NETHER);
+        let overworld = overworld_life.instance;
+        let nether = nether_life.instance;
         assert_ne!(overworld, nether);
+        let mut overworld_store = EntityStore::<ServerOccupant>::new(overworld_life);
+        let mut nether_store = EntityStore::<ServerOccupant>::new(nether_life);
         let mut dir = ServerDirectory::default();
         assert!(dir.is_empty());
-        let dragon = row(1, 10, slot(0, 1));
-        assert_eq!(dir.insert(nether, dragon), Ok(()));
+
+        let dragon_key = {
+            let pin = lives.pin(nether_life).expect("nether open");
+            let mut edit = ServerEdit::open(&mut nether_store, &mut dir, pin);
+            let key = edit
+                .spawn_with_body_and_parts(
+                    base_of(1, 10, vt::ENDER_DRAGON),
+                    ColdBase::new(),
+                    unit_bounds(),
+                    FamilyBody::for_kind(vt::ENDER_DRAGON),
+                    &[id(9)],
+                    true,
+                )
+                .expect("dragon with part");
+            edit.commit().expect("commit");
+            key
+        };
+        let dragon_occ = ServerOccupant::Entity(dragon_key);
         let entry = DirectoryEntry {
             level: nether,
-            occupant: dragon.at,
+            occupant: dragon_occ,
         };
-        assert_eq!(dir.entry(id(1)), Some(entry));
-        assert_eq!(dir.resolve(id(1)), Some(ServerTarget::Entity(entry)));
-        assert_eq!(
-            dir.resolve_in(nether, id(1)),
-            Some(ServerTarget::Entity(entry))
-        );
-        assert_eq!(dir.resolve_in(overworld, id(1)), None);
-
-        let same_id = row(1, 11, slot(1, 1));
-        assert_eq!(dir.insert(overworld, same_id), Err(ServerClash::Id(entry)));
-        assert_eq!(dir.by_uuid(overworld, 11), None);
-        let same_uuid_elsewhere = row(2, 10, slot(2, 1));
-        assert_eq!(dir.insert(overworld, same_uuid_elsewhere), Ok(()));
-        assert_eq!(dir.by_uuid(nether, 10), Some(dragon.at));
-        assert_eq!(dir.by_uuid(overworld, 10), Some(same_uuid_elsewhere.at));
-        let same_uuid_here = row(3, 10, slot(3, 1));
-        assert_eq!(
-            dir.insert(nether, same_uuid_here),
-            Err(ServerClash::Uuid(dragon.at))
-        );
-        assert_eq!(dir.entry(id(3)), None);
-
         let alias = PartAlias {
             level: nether,
             dragon: id(1),
-            dragon_occupant: dragon.at,
-            part: 3,
+            dragon_occupant: dragon_occ,
+            part: 0,
         };
-        assert_eq!(dir.insert_part(id(9), alias), Ok(()));
-        assert_eq!(dir.part(id(9)), Some(alias));
-        assert_eq!(dir.resolve(id(9)), Some(ServerTarget::Part(alias)));
+        assert_eq!(dir.route(id(1)), Some(nether));
+        assert_eq!(dir.route(id(9)), Some(nether));
         assert_eq!(
-            dir.resolve_in(nether, id(9)),
+            nether_store.resolve_in(nether, id(1)),
+            Some(ServerTarget::Entity(entry))
+        );
+        assert_eq!(nether_store.resolve_in(overworld, id(1)), None);
+        assert_eq!(
+            nether_store.resolve_in(nether, id(9)),
             Some(ServerTarget::Part(alias))
         );
-        assert_eq!(dir.resolve_in(overworld, id(9)), None);
-        assert_eq!((dir.len(), dir.part_len()), (2, 1));
-        assert_eq!(dir.insert_part(id(9), alias), Err(ServerClash::Part(alias)));
-        assert_eq!(dir.insert_part(id(1), alias), Err(ServerClash::Id(entry)));
-        assert_eq!(
-            dir.insert(overworld, row(9, 90, slot(9, 1))),
-            Err(ServerClash::Part(alias))
-        );
-        let wrong_level = PartAlias {
-            level: overworld,
-            ..alias
-        };
-        assert_eq!(
-            dir.insert_part(id(10), wrong_level),
-            Err(ServerClash::DragonAbsent)
-        );
-        let wrong_occupant = PartAlias {
-            dragon_occupant: slot(0, 2),
-            ..alias
-        };
-        assert_eq!(
-            dir.insert_part(id(10), wrong_occupant),
-            Err(ServerClash::DragonAbsent)
-        );
-        assert_eq!(dir.part_len(), 1);
+        assert_eq!(overworld_store.resolve_in(overworld, id(9)), None);
 
-        assert!(!dir.remove_exact(nether, dragon));
-        assert!(!dir.remove_exact(overworld, dragon));
-        assert!(!dir.remove_part_exact(id(9), wrong_level));
-        assert!(dir.remove_part_exact(id(9), alias));
-        assert!(dir.remove_exact(nether, dragon));
-        assert_eq!(dir.entry(id(1)), None);
-        assert_eq!(dir.by_uuid(nether, 10), None);
-        assert_eq!(dir.restore(nether, dragon), Ok(()));
-        assert_eq!(dir.retire_level(nether), 1);
-        assert_eq!(dir.rows().count(), 1);
-        assert_eq!(dir.entry(id(2)).map(|e| e.level), Some(overworld));
+        {
+            let pin = lives.pin(overworld_life).expect("overworld open");
+            let mut edit = ServerEdit::open(&mut overworld_store, &mut dir, pin);
+            assert_eq!(
+                edit.spawn(
+                    base_of(1, 11, vt::ZOMBIE),
+                    ColdBase::new(),
+                    unit_bounds(),
+                    false
+                ),
+                Err(ServerClash::Routed {
+                    id: id(1),
+                    level: nether,
+                })
+            );
+            assert_eq!(edit.view().directory().by_uuid(11), None);
+            assert_eq!(
+                edit.spawn(
+                    base_of(9, 90, vt::ZOMBIE),
+                    ColdBase::new(),
+                    unit_bounds(),
+                    false
+                ),
+                Err(ServerClash::Routed {
+                    id: id(9),
+                    level: nether,
+                })
+            );
+            let overworld_key = edit
+                .spawn(
+                    base_of(2, 10, vt::ZOMBIE),
+                    ColdBase::new(),
+                    unit_bounds(),
+                    false,
+                )
+                .expect("same uuid in another level");
+            assert_eq!(
+                edit.view().directory().by_uuid(10),
+                Some(ServerOccupant::Entity(overworld_key))
+            );
+            edit.commit().expect("commit");
+        }
+        assert_eq!(nether_store.directory().by_uuid(10), Some(dragon_occ));
+
+        {
+            let pin = lives.pin(nether_life).expect("nether open");
+            let mut edit = ServerEdit::open(&mut nether_store, &mut dir, pin);
+            assert_eq!(
+                edit.spawn(
+                    base_of(3, 10, vt::ZOMBIE),
+                    ColdBase::new(),
+                    unit_bounds(),
+                    false
+                ),
+                Err(ServerClash::Uuid(dragon_occ))
+            );
+            assert_eq!(edit.directory().route(id(3)), None);
+            edit.commit().expect("commit");
+        }
+
+        assert_eq!(dir.len(), 3);
+        assert_eq!(dir.retire_level(nether), 2);
+        assert_eq!(dir.routes().count(), 1);
+        assert_eq!(dir.route(id(1)), None);
+        assert_eq!(dir.route(id(9)), None);
+        assert_eq!(dir.route(id(2)), Some(overworld));
     }
 
     #[test]
@@ -411,8 +454,19 @@ mod tests {
         assert_eq!(lives.pins(old.instance), Some(0));
 
         let mut dir = ServerDirectory::default();
-        let body = row(5, 50, slot(0, 1));
-        assert_eq!(dir.insert(old.instance, body), Ok(()));
+        let mut old_store = EntityStore::<ServerOccupant>::new(old);
+        {
+            let pin = lives.pin(old).expect("open");
+            let mut edit = ServerEdit::open(&mut old_store, &mut dir, pin);
+            edit.spawn(
+                base_of(5, 50, vt::ZOMBIE),
+                ColdBase::new(),
+                unit_bounds(),
+                false,
+            )
+            .expect("spawn in old instance");
+            edit.commit().expect("commit");
+        }
         assert_eq!(lives.close(old.instance), Ok(old));
         assert_eq!(lives.close(old.instance), Err(CloseRefused::NotOpen));
         assert_eq!(dir.retire_level(old.instance), 1);
@@ -420,19 +474,32 @@ mod tests {
         let reopened = lives.open(LevelKey::NETHER);
         assert_eq!(reopened.key, old.key);
         assert_ne!(reopened.instance, old.instance);
-        let successor = row(5, 50, slot(0, 2));
-        assert_eq!(dir.insert(reopened.instance, successor), Ok(()));
-        assert_eq!(dir.resolve_in(old.instance, id(5)), None);
-        assert_eq!(dir.by_uuid(old.instance, 50), None);
+        let mut reopened_store = EntityStore::<ServerOccupant>::new(reopened);
+        let successor_key = {
+            let pin = lives.pin(reopened).expect("reopened open");
+            let mut edit = ServerEdit::open(&mut reopened_store, &mut dir, pin);
+            let key = edit
+                .spawn(
+                    base_of(5, 50, vt::ZOMBIE),
+                    ColdBase::new(),
+                    unit_bounds(),
+                    false,
+                )
+                .expect("spawn in reopened instance");
+            edit.commit().expect("commit");
+            key
+        };
+        let successor_occ = ServerOccupant::Entity(successor_key);
+        assert_eq!(dir.route(id(5)), Some(reopened.instance));
+        assert_eq!(reopened_store.resolve_in(old.instance, id(5)), None);
         assert_eq!(
-            dir.resolve_in(reopened.instance, id(5)),
+            reopened_store.resolve_in(reopened.instance, id(5)),
             Some(ServerTarget::Entity(DirectoryEntry {
                 level: reopened.instance,
-                occupant: successor.at,
+                occupant: successor_occ,
             }))
         );
-        assert!(!dir.remove_exact(old.instance, successor));
-        assert_eq!(dir.by_uuid(reopened.instance, 50), Some(successor.at));
+        assert_eq!(reopened_store.directory().by_uuid(50), Some(successor_occ));
 
         assert_eq!(lives.pin(old).unwrap_err(), PinMiss::Retired);
         assert_eq!(lives.lifetime(old.instance), None);

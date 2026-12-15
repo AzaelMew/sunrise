@@ -477,7 +477,6 @@ impl crate::game::ClientGame<'_> {
             // The first position packet sets the look, not LivingEntity.yBodyRot.
             model.body_yaw = 0.0;
             model.previous_body_yaw = 0.0;
-            model.head_pitch = lp.common.pl.pitch;
             model.previous_head_pitch = lp.common.pl.pitch;
             // The render state starts with the profile's paired default skin and model.
             let skin = sunrise_level::profile_lookup::default_skin(self.own_uuid(lp));
@@ -485,6 +484,13 @@ impl crate::game::ClientGame<'_> {
             model.slim = skin.contains("/slim/");
             self.client.player_model_synced = Some(MobSyncedWork::for_mob(&model, None));
             self.client.player_model = Some(model);
+            if let Some((local, _)) = self.client.replicas.local() {
+                let mut edit = self.client.replica_store.edit();
+                if let Some((mut live, _)) = edit.turn_view(local) {
+                    live.set_rotation(lp.common.pl.yaw, lp.common.pl.pitch);
+                }
+                edit.commit();
+            }
         }
     }
     /// Keep the player's model in step with the player (`LivingEntity.tick`
@@ -625,14 +631,18 @@ impl crate::game::ClientGame<'_> {
         } else {
             at.subtract(from)
         };
+        let (old_yaw, old_pitch) = self
+            .client
+            .replica_store
+            .view()
+            .base(key)
+            .map_or((yaw, pitch), |b| (b.yaw, b.pitch));
         let walked = player_walk_distance(m.previous, at);
-        m.previous_yaw = m.yaw;
+        m.previous_yaw = old_yaw;
         m.previous_body_yaw = m.body_yaw;
         m.previous_head_yaw = m.head_yaw;
-        m.previous_head_pitch = m.head_pitch;
-        m.yaw = yaw;
+        m.previous_head_pitch = old_pitch;
         m.head_yaw = yaw;
-        m.head_pitch = pitch;
         // AbstractBoat.positionRider follows the rider tick and directly assigns
         // the boat's yaw. A living vehicle affects only the extracted pose.
         m.body_yaw = boat_yaw.unwrap_or_else(|| {
@@ -659,9 +669,7 @@ impl crate::game::ClientGame<'_> {
             m.limb_position += m.limb_speed;
         }
         // Its idle swing holds with the world under `SUNRISE_STILL`.
-        if self.common.clock.runs_normally() || !self.common.clock.still() {
-            m.age = m.age.wrapping_add(1);
-        }
+        let advance_age = self.common.clock.runs_normally() || !self.common.clock.still();
         m.anim.attack_anim_o = attack.0;
         m.anim.attack_anim = attack.1;
         m.extra.set_main_hand_stack(main);
@@ -683,6 +691,13 @@ impl crate::game::ClientGame<'_> {
         m.extra.previous_velocity = old_velocity;
         let mut edit = self.client.replica_store.edit();
         if let Some((mut live, _)) = edit.turn_view(key) {
+            live.set_rotation(yaw, pitch);
+            if advance_age {
+                let ticks = live.tick_count_mut();
+                *ticks = ticks.wrapping_add(1);
+            }
+            live.set_in_water(in_water);
+            live.set_in_lava(in_lava);
             live.set_velocity(velocity);
         }
         edit.commit();
@@ -802,7 +817,6 @@ impl crate::game::ClientGame<'_> {
         lp.common.pl.pitch = rotation.x_rot;
         if let Some(m) = self.client.player_model.as_mut() {
             m.previous_head_pitch = rotation.x_rot_o;
-            m.head_pitch = rotation.x_rot;
         }
         // Entity.turn ends in AbstractBoat.onPassengerTurned: clampRotation
         // keeps the view within 105 degrees of the boat at every turn, not
@@ -823,15 +837,28 @@ impl crate::game::ClientGame<'_> {
             // clampRotation moves `yRotO` with the view.
             self.client.rope_rot_old.0 += clamped;
         }
+        if let Some((local, _)) = self.client.replicas.local() {
+            let mut edit = self.client.replica_store.edit();
+            if let Some((mut live, _)) = edit.turn_view(local) {
+                live.set_rotation(lp.common.pl.yaw, lp.common.pl.pitch);
+            }
+            edit.commit();
+        }
     }
     /// `Entity.setOldRot` after a server sets the player's rotation
     /// (`handleRotatePlayer`): the model's head snaps to it instead of easing
     /// in over the next tick.
     pub(in crate::game) fn snap_player_model_pitch(&mut self, lp: &mut crate::game::ClientTurn) {
-        let pitch = lp.common.pl.pitch;
+        let (yaw, pitch) = (lp.common.pl.yaw, lp.common.pl.pitch);
         if let Some(m) = self.client.player_model.as_mut() {
             m.previous_head_pitch = pitch;
-            m.head_pitch = pitch;
+        }
+        if let Some((local, _)) = self.client.replicas.local() {
+            let mut edit = self.client.replica_store.edit();
+            if let Some((mut live, _)) = edit.turn_view(local) {
+                live.set_rotation(yaw, pitch);
+            }
+            edit.commit();
         }
     }
     /// `LevelExtractor` submits the local player only when it holds the camera, and
@@ -997,6 +1024,7 @@ impl crate::game::ClientGame<'_> {
         if !self.mod_render_pre(
             lp,
             m,
+            &base,
             synced,
             wire,
             &pose,
@@ -1022,7 +1050,17 @@ impl crate::game::ClientGame<'_> {
             || super::native_render_state_modifiers::has_living_render_state_modifiers(m))
         .then(|| {
             let id = u32::try_from(self.own_entity_id(lp)).unwrap_or(0);
-            self.extract_living_render_state(lp, m, synced, id, &pose, alpha as f32, camera, true)
+            self.extract_living_render_state(
+                lp,
+                m,
+                &base,
+                synced,
+                id,
+                &pose,
+                alpha as f32,
+                camera,
+                true,
+            )
         });
         // A spectator still draws its own model in third person: the poses'
         // visibility (set by player_model_visibility) hides body parts, and
@@ -1166,6 +1204,7 @@ impl crate::game::ClientGame<'_> {
         self.mod_render_post(
             lp,
             m,
+            &base,
             synced,
             wire,
             &pose,
@@ -1246,11 +1285,12 @@ impl crate::game::ClientGame<'_> {
         m.previous_body_yaw = m.body_yaw;
         m.head_yaw = m.body_yaw + x_angle * 20.0;
         m.previous_head_yaw = m.head_yaw;
-        m.head_pitch = -y_angle * 20.0;
-        m.previous_head_pitch = m.head_pitch;
-        let Some((wire, mut pose, base)) = self.own_model_pose(&m) else {
+        let pitch = -y_angle * 20.0;
+        m.previous_head_pitch = pitch;
+        let Some((wire, mut pose, mut base)) = self.own_model_pose(&m) else {
             return;
         };
+        base.pitch = pitch;
         let Some(synced) = self.own_model_synced() else {
             return;
         };
@@ -1849,7 +1889,8 @@ impl crate::game::ClientGame<'_> {
         for left in [true, false] {
             if let Some(variant) = m.extra.shoulder_parrots[usize::from(!left)] {
                 sunrise_client::mobs::render::shoulder_parrot(
-                    m, synced, riding, parrot, variant, left, partial, root, &lookup, light, out,
+                    m, base, synced, riding, parrot, variant, left, partial, root, &lookup, light,
+                    out,
                 );
             }
         }
@@ -1879,7 +1920,7 @@ impl crate::game::ClientGame<'_> {
         ) else {
             return;
         };
-        let age = m.age as f32 + partial;
+        let age = base.tick_count as f32 + partial;
         sunrise_client::mobs_render::render_model(
             model,
             sunrise_client::mobs::render::base_transform(

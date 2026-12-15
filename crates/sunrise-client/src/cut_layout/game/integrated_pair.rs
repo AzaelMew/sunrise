@@ -525,9 +525,10 @@ fn joined_server_and_client_sync_dropped_item_fire_ignition_and_extinguish() {
 
                 // 3b. Vanilla `TagValueInput.getBooleanOr` narrows numeric tags to a byte, so
                 //     `{HasVisualFire:256s}` reads false and does not light the cold stick.
-                lp.common.lv.persist.raw.insert(
+                server.replace_persist_raw(
+                    lp,
                     stick_id,
-                    Tag::compound([("HasVisualFire", Tag::Short(256))]),
+                    Some(Tag::compound([("HasVisualFire", Tag::Short(256))])),
                 );
                 server.tick_entities_walk(lp, true).unwrap();
                 assert!(!synced_fire(lp, stick_key));
@@ -539,12 +540,13 @@ fn joined_server_and_client_sync_dropped_item_fire_ignition_and_extinguish() {
                 //    `0x41` on the wire (`FLAG_ONFIRE | FLAG_GLOWING`), while the client applies
                 //    `ItemEntity.fireImmune` and renders no burning block light or flames.
                 //    First verify `Glowing:256s` narrows to byte 0 and sends only `0x01`.
-                lp.common.lv.persist.raw.insert(
+                server.replace_persist_raw(
+                    lp,
                     sword_id,
-                    Tag::compound([
+                    Some(Tag::compound([
                         ("Glowing", Tag::Short(256)),
                         ("HasVisualFire", Tag::Byte(1)),
-                    ]),
+                    ])),
                 );
                 server.tick_entities_walk(lp, true).unwrap();
                 let narrow_glowing = sync_once(server, lp, client, lp2, &mut level, &mut tracker);
@@ -560,9 +562,13 @@ fn joined_server_and_client_sync_dropped_item_fire_ignition_and_extinguish() {
                 );
                 assert_eq!(client.entity_is_on_fire(lp2, sword_ref), Some(false));
 
-                lp.common.lv.persist.raw.insert(
+                server.replace_persist_raw(
+                    lp,
                     sword_id,
-                    Tag::compound([("Glowing", Tag::Byte(1)), ("HasVisualFire", Tag::Byte(1))]),
+                    Some(Tag::compound([
+                        ("Glowing", Tag::Byte(1)),
+                        ("HasVisualFire", Tag::Byte(1)),
+                    ])),
                 );
                 server.tick_entities_walk(lp, true).unwrap();
                 let visual_fire = sync_once(server, lp, client, lp2, &mut level, &mut tracker);

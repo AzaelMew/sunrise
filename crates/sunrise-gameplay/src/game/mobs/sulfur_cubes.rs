@@ -84,11 +84,12 @@ impl ServerGame<'_> {
                 self.server_send_overlay_message(lp, message);
                 return false;
             }
-            if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key)
-                && let Some(base) = lp.common.lv.store.base(key)
+            if let Some(mut base) = lp.common.lv.store.base(key).copied()
+                && let Some(m) = lp.common.lv.bodies.mobs.get_mut(key)
                 && let Some(synced) = mob_synced_ref(&lp.common.lv.store, key)
+                && sulfur_cube::prime(m, &mut base, synced, false)
             {
-                sulfur_cube::prime(m, base, synced, false);
+                self.commit_base(lp, key, &base);
             }
             if item == "minecraft:flint_and_steel" {
                 self.damage_held_tool(lp);
@@ -167,7 +168,7 @@ impl ServerGame<'_> {
         let (at, id, components) = (
             m.center(base).components(),
             base.id.get(),
-            sunrise_sim::entity_nbt::bucket_components(m, synced),
+            sunrise_sim::entity_nbt::bucket_components(m, base, synced),
         );
         self.server_play_sound("minecraft:item.bucket.fill_sulfur_cube", at, 1.0, 1.0);
         // getBucketItemStack, then saveToBucketTag.
@@ -256,15 +257,13 @@ impl ServerGame<'_> {
             let signal = self.with_level(lp, |b, level, ticks| {
                 b.best_neighbor_signal(level, ticks, at)
             });
-            let lv = &mut lp.common.lv;
             if signal != 0
-                && let (Some(m), Some(base), Some(synced)) = (
-                    lv.bodies.mobs.get_mut(key),
-                    lv.store.base(key),
-                    mob_synced_ref(&lv.store, key),
-                )
+                && let Some(mut base) = lp.common.lv.store.base(key).copied()
+                && let Some(m) = lp.common.lv.bodies.mobs.get_mut(key)
+                && let Some(synced) = mob_synced_ref(&lp.common.lv.store, key)
+                && sulfur_cube::prime_with_fuse(m, &mut base, synced, false, fuse)
             {
-                sulfur_cube::prime_with_fuse(m, base, synced, false, fuse);
+                self.commit_base(lp, key, &base);
             }
         }
     }
@@ -284,7 +283,7 @@ impl ServerGame<'_> {
             let Some(synced) = mob_synced_ref(&lp.common.lv.store, key) else {
                 continue;
             };
-            if m.species() != Species::SulfurCube || !self.common.creatures.ticked.contains(&id) {
+            if m.species() != Species::SulfurCube || !lp.lv.was_ticked(&lp.common.lv.bodies, key) {
                 continue;
             }
             if !synced.alive() || m.is_baby() || sulfur_cube::has_body(m) || m.extra.ints[3] > 0 {

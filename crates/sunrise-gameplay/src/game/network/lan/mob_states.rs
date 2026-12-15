@@ -1,18 +1,19 @@
 //! Mob metadata and live attributes, built on the owning server thread.
 use super::*;
 
-/// Drains the live attribute dirt of the mobs `lan_entities_kept` found dirty into their states, by state index.
-pub(in crate::game) fn take_mob_dirty_attributes(
-    lp: &mut crate::game::server_side::ServerTurn,
+/// Snapshots the live attribute dirt of the mobs `lan_entities_kept` found dirty into their states, by state index.
+pub(in crate::game) fn snapshot_mob_dirty_attributes(
+    lp: &crate::game::server_side::ServerTurn,
     dirty: &[(sunrise_sim::store::key::EntityKey, usize)],
     out: &mut States,
 ) {
-    let mobs = &mut lp.common.lv.bodies.mobs;
+    let mobs = &lp.common.lv.bodies.mobs;
     for &(key, at) in dirty {
-        let Some(live) = mobs.get_mut(key).and_then(|m| m.extra.live.built_mut()) else {
+        let Some(live) = mobs.get(key).and_then(|m| m.extra.live.built()) else {
             continue;
         };
-        out.as_mut_slice()[at].dirty_attributes = sunrise_sim::lan::attributes::take_dirty(live);
+        out.as_mut_slice()[at].dirty_attributes =
+            super::super::lan_attributes::snapshot_dirty_attributes(live);
     }
 }
 

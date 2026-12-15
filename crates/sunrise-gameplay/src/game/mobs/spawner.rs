@@ -530,7 +530,6 @@ impl crate::game::ServerGame<'_> {
             // Shulker.finalizeSpawn faces it south.
             if mob.species() == sunrise_sim::mobs::Species::Shulker {
                 base.yaw = 0.0;
-                mob.yaw = 0.0;
                 mob.previous_yaw = 0.0;
                 mob.body_yaw = 0.0;
                 mob.previous_body_yaw = 0.0;

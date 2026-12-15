@@ -1369,9 +1369,10 @@ pub(crate) fn spawn_mob(
     )
     .unwrap();
     work.set_health(health);
+    let base = *game.client.replica_store.base(key).unwrap();
     let mut edit = game.client.replica_store.edit();
     if let Some(mut stored) = edit.synced(sunrise_sim::store::occupant::ClientOccupant(key)) {
-        work.write_back(mob, &mut stored);
+        work.write_back(mob, &base, &mut stored);
     }
     edit.commit();
 }

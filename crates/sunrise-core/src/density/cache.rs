@@ -87,8 +87,51 @@ impl CachingDensitySampler {
     pub fn id(&self) -> usize {
         self.id
     }
+    fn populate_volume(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<(), SampleError> {
+        let cell = &mut context.caches.as_mut().unwrap()[self.id];
+        if cell.volume == Some(volume) {
+            return Ok(());
+        }
+        let mut cached = std::mem::take(&mut cell.buffer);
+        cached.resize(volume.size(), 0.0);
+        // Zero-fill so partial writes on child failure match vanilla's zero-initialized arena.
+        cached.fill(0.0);
+        cell.volume = Some(volume);
+        cell.active = true;
+        let result = self.input.sample_volume(context, &mut cached, volume);
+        let cell = &mut context.caches.as_mut().unwrap()[self.id];
+        cell.active = false;
+        cell.buffer = cached;
+        result
+    }
+    pub(super) fn ensure_volume_populated(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<bool, SampleError> {
+        if !context.prepare_cache(self.id)? {
+            return Ok(false);
+        }
+        self.populate_volume(context, volume)?;
+        Ok(true)
+    }
+    pub(super) fn cached_volume_slice<'a>(
+        &self,
+        context: &'a SamplerContext,
+        volume: DensityVolume,
+    ) -> Option<&'a [f32]> {
+        let cell = context.caches.as_ref()?.get(self.id)?;
+        (!cell.active && cell.volume == Some(volume)).then_some(cell.buffer.as_slice())
+    }
 }
 impl DensitySampler for CachingDensitySampler {
+    fn fused_node(&self) -> Option<FusedNode<'_>> {
+        Some(FusedNode::Cache(self))
+    }
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![&self.input])
     }
@@ -131,24 +174,8 @@ impl DensitySampler for CachingDensitySampler {
             return self.input.sample_volume(context, buffer, volume);
         }
         check_exact_buffer(buffer, volume)?;
-        let cell = &mut context.caches.as_mut().unwrap()[self.id];
-        if cell.volume == Some(volume) {
-            buffer.copy_from_slice(&cell.buffer);
-            return Ok(());
-        }
-        let mut cached = std::mem::take(&mut cell.buffer);
-        cached.resize(volume.size(), 0.0);
-        // Unwritten values after a failed child are deterministic. Differential
-        // error tests use a reference arena with the same zero-initialization.
-        cached.fill(0.0);
-        cell.volume = Some(volume);
-        cell.active = true;
-        let result = self.input.sample_volume(context, &mut cached, volume);
-        let cell = &mut context.caches.as_mut().unwrap()[self.id];
-        cell.active = false;
-        cell.buffer = cached;
-        result?;
-        buffer.copy_from_slice(&cell.buffer);
+        self.populate_volume(context, volume)?;
+        buffer.copy_from_slice(&context.caches.as_ref().unwrap()[self.id].buffer);
         Ok(())
     }
     fn sample_needed(
@@ -163,13 +190,12 @@ impl DensitySampler for CachingDensitySampler {
             return self.input.sample_needed(context, buffer, volume, needed);
         }
         check_exact_buffer(buffer, volume)?;
-        if let Some(needed) = usable_mask(needed, volume) {
-            let columns = volume.sizes()[0] * volume.sizes()[2];
-            if needed[..columns].iter().all(|&mask| mask == 0) {
-                return Ok(());
-            }
+        self.populate_volume(context, volume)?;
+        if usable_mask(needed, volume).is_some_and(|m| m.iter().all(|&w| w == 0)) {
+            return Ok(());
         }
-        self.sample_volume(context, buffer, volume)
+        buffer.copy_from_slice(&context.caches.as_ref().unwrap()[self.id].buffer);
+        Ok(())
     }
 }
 

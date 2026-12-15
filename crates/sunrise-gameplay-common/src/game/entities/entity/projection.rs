@@ -140,7 +140,7 @@ impl EntityProjection for MobRead<'_> {
     }
     #[inline(always)]
     fn projected_rotation(&self) -> Option<[f32; 2]> {
-        Some([self.mob.yaw, self.mob.head_pitch])
+        Some([self.base.yaw, self.base.pitch])
     }
     #[inline(always)]
     fn projected_bounds(&self) -> Option<Aabb> {

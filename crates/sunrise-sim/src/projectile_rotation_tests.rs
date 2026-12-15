@@ -5,6 +5,7 @@ use super::{Projectile, ProjectileKind, ProjectileWorld};
 use crate::entity_nbt::fireball_from_nbt;
 use crate::mobs::Who;
 use crate::save::{doubles, floats};
+use crate::store::entity_store::SyncBits;
 use sunrise_core::{
     geometry::{Aabb, Vec3},
     nbt::Tag,
@@ -60,7 +61,7 @@ fn rotation_shot_consumes_six_doubles_in_axis_order_and_inherits_motion() {
             assert!((actual - expected).abs() < 1e-14, "{actual} != {expected}");
         }
         assert_eq!(random.next_double(), 0.34690742873967684);
-        assert!(shot.needs_sync);
+        assert!(shot.sync_delta().contains(SyncBits::NEEDS));
     }
 }
 
@@ -85,7 +86,7 @@ fn rotation_shot_applies_vanilla_near_zero_normalization_without_skipping_draws(
     );
     assert_eq!(vel, Vec3::new(0.2, 0.3, -0.4));
     assert_eq!(random.next_double(), 0.34690742873967684);
-    assert!(shot.needs_sync);
+    assert!(shot.sync_delta().contains(SyncBits::NEEDS));
 }
 
 /// `AbstractWindCharge.tick` runs `AbstractHurtingProjectile.tick`, which

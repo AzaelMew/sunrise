@@ -40,9 +40,10 @@ fn write_replica_synced(
     )
     .unwrap();
     f(&mut work);
+    let base = *game.client.replica_store.base(key).unwrap();
     let mut edit = game.client.replica_store.edit();
     let mut synced = edit.synced(ClientOccupant(key)).unwrap();
-    work.write_back(row, &mut synced);
+    work.write_back(row, &base, &mut synced);
 }
 
 fn game<'a>(
@@ -222,7 +223,6 @@ fn an_invisible_illusioner_draws_four_mirrors_for_an_ordinary_player() {
     let alpha = 0.25_f64;
 
     let mut mob = Mob::new(kind, 0.0);
-    mob.age = 13;
     // Vanilla `IllusionerRenderer`'s `ItemInHandLayer` shows the bow only when aggressive or casting.
 
     let set_mode = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn, mode: GameMode| {
@@ -273,6 +273,11 @@ fn an_invisible_illusioner_draws_four_mirrors_for_an_ordinary_player() {
     let bare = mob.clone();
     let mob_key = game.admit_object_replica(lp, 1, bare.kind.type_key, Vec3::ZERO, [0.0, 0.0], bare.bounds_at(Vec3::ZERO));
     write_replica_synced(game, mob_key, &bare, |w| w.set_aggressive(true));
+    let mut edit = game.client.replica_store.edit();
+    if let Some((mut live, _)) = edit.turn_view(mob_key) {
+        *live.tick_count_mut() = 13;
+    }
+    edit.commit();
     lp.common.lv.bodies.mobs.insert(mob_key, bare.clone());
     let (visible_body_only, bare_cpu_mats) = draw_mobs_at(game, lp, camera, false);
     assert!(bare_cpu_mats.is_empty());

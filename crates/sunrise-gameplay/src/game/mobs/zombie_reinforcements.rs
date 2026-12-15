@@ -105,7 +105,10 @@ impl ServerGame<'_> {
             .server
             .lan
             .as_ref()
-            .and_then(|host| host.mob_players.get(&caller).copied())
+            .and_then(|host| {
+                let inc = lp.common.lv.bodies.living(key)?.selected?;
+                Some(host.hub.guests.by_incarnation(inc)?.conn)
+            })
             .or(self.server.players.actor_conn());
         self.set_event_ai_target(lp, id, Some(target), player);
         if let Some(reinforcement) = self.mob_object_mut(lp, id) {

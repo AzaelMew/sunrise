@@ -126,12 +126,12 @@ fn entity_state(
             mob.anim.states[1].started = case["restAnimationState"].as_f64().map(|v| v as f32);
             if let Some(ticks) = case["@batTicks"].as_array() {
                 for (i, flags) in ticks.iter().enumerate() {
-                    mob.age = i as u32 + 1;
+                    body.tick_count = i as u32 + 1;
                     bat::set_resting(mob, flags.as_i64().unwrap_or(0) & 1 != 0);
                     if flag("@batServerTick") {
                         bat::tick(mob, body);
                     } else {
-                        bat::setup_animation_states(mob);
+                        bat::setup_animation_states(mob, body);
                     }
                 }
             }
@@ -420,7 +420,7 @@ pub fn main() -> sunrise_client::Result<()> {
         if baby {
             mob.extra.age = -24000;
         }
-        mob.age = f("ageInTicks") as u32;
+        body.tick_count = f("ageInTicks") as u32;
         let mut state = State {
             pos: f("walkAnimationPos"),
             speed: f("walkAnimationSpeed"),
@@ -447,7 +447,7 @@ pub fn main() -> sunrise_client::Result<()> {
             if !case["@alive"].as_bool().unwrap() {
                 synced.set_health(0.0);
             }
-            let extracted = anim::state(&mob, synced.read(), None, false, f("@partial"));
+            let extracted = anim::state(&mob, &body, synced.read(), None, false, f("@partial"));
             state.pos = extracted.pos;
             state.speed = extracted.speed;
         }

@@ -1213,7 +1213,7 @@ impl GameLevel<'_> {
             .iter()
             .filter(|&(key, m)| {
                 s.base(key).is_some_and(|base| {
-                    !m.removed
+                    !base.is_removed()
                         && m.species() != sunrise_sim::mobs::Species::Bat
                         && area.intersects(m.bounds(base))
                 })
@@ -1248,12 +1248,12 @@ impl GameLevel<'_> {
             .iter()
             .chain(guests)
             .map(boxed)
-            .chain(
-                b.mobs
-                    .iter()
-                    .filter(|(_, m)| !m.removed)
-                    .filter_map(|(key, m)| store.base(key).map(|base| m.bounds(base))),
-            )
+            .chain(b.mobs.iter().filter_map(|(key, m)| {
+                store
+                    .base(key)
+                    .filter(|base| !base.is_removed())
+                    .map(|base| m.bounds(base))
+            }))
             .collect();
         let carts = self.cart_boxes.iter().map(boxed);
         match store {
@@ -1300,9 +1300,8 @@ pub struct FallingBlock {
     /// `Entity.remainingFireTicks` (`Fire`): lava sets it, and it never counts
     /// down, as `FallingBlockEntity.tick` runs no `baseTick`.
     pub fire_ticks: i32,
-    /// `Entity.syncVelocity`, set by `markHurt` (lava's hurt): a server sends
-    /// its motion to the clients tracking it after its next update.
-    pub sync_velocity: bool,
+    /// Pending `SyncBits` delta published to the store when the falling block's tick commits.
+    pub sync_delta: sunrise_sim::store::entity_store::SyncBits,
     /// `Entity.stuckSpeedMultiplier`: a cobweb it is in scales its next move.
     pub stuck: Vec3,
     pub damage: sunrise_sim::falling_block::Damage,
@@ -1350,6 +1349,18 @@ impl FallingBlock {
             self.previous.x + (pos.x - self.previous.x) * alpha - 0.5 + dx,
             self.previous.y + (pos.y - self.previous.y) * alpha + dy,
             self.previous.z + (pos.z - self.previous.z) * alpha - 0.5 + dz,
+        )
+    }
+    pub fn sync_delta(&self) -> sunrise_sim::store::entity_store::SyncBits {
+        self.sync_delta
+    }
+    pub fn request_sync(&mut self, bits: sunrise_sim::store::entity_store::SyncBits) {
+        self.sync_delta.insert(bits);
+    }
+    pub fn take_sync_delta(&mut self) -> sunrise_sim::store::entity_store::SyncBits {
+        std::mem::replace(
+            &mut self.sync_delta,
+            sunrise_sim::store::entity_store::SyncBits::EMPTY,
         )
     }
 }
@@ -3150,7 +3161,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         ) else {
             return false;
         };
-        if mob.removed || !synced.alive() {
+        if base.is_removed() || !synced.alive() {
             return false;
         }
         let (entity, kind) = (
@@ -3321,7 +3332,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             let Some(base) = self.side_entity_base(lp, key) else {
                 continue;
             };
-            if m.removed || Some(base.id.get()) == source {
+            if base.is_removed() || Some(base.id.get()) == source {
                 continue;
             }
             if let Some(t) = ray_box(eye, dir, reach, m.bounds(base))
@@ -4221,6 +4232,9 @@ pub mod end_state;
 
 #[path = "game/world/entity_memory.rs"]
 pub mod entity_memory;
+
+#[path = "game/world/resident_memory.rs"]
+pub mod resident_memory;
 
 #[path = "game/world/world_preload.rs"]
 pub mod world_preload;

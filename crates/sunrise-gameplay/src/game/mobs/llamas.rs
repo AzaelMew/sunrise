@@ -75,9 +75,7 @@ impl ServerGame<'_> {
         }
         // Animal.setInLove: entity event 18.
         if loved {
-            self.server
-                .love_cause
-                .insert(id, self.server.players.actor_conn());
+            self.set_living_love(lp, key, Some(self.server.players.actor_conn()));
             let kind = lp
                 .common
                 .lv
@@ -231,12 +229,15 @@ impl ServerGame<'_> {
             return true;
         }
         self.break_leash(lp, id, true, false);
+        let Some(yaw) = lp.common.lv.store.base(key).map(|base| base.yaw) else {
+            return true;
+        };
         let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
             return true;
         };
         m.extra.flag = false;
         m.extra.counter = 0;
-        lp.common.pl.yaw = m.yaw;
+        lp.common.pl.yaw = yaw;
         lp.common.pl.mount.reset_jump();
         self.start_riding(lp, id);
         true

@@ -4,7 +4,7 @@ use super::super::{Species, allay, aquatic, frog, guardian, nautilus, turtle, un
 use super::{
     DamageLevel, Fluid, Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobWorld, TravelPause, Vec3,
 };
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::ops::ControlFlow;
 use sunrise_world::travel::TravelMode;
 
@@ -74,8 +74,8 @@ impl Mob {
         // Camel.travel: on the ground, a camel that sits or changes pose keeps
         // the vertical part of its motion and drops the horizontal input.
         if super::super::camel::is_camel(self.species())
-            && self.ground.on_ground
-            && super::super::camel::refuse_to_move(self)
+            && base.flags.contains(BaseFlags::ON_GROUND)
+            && super::super::camel::refuse_to_move(self, base)
         {
             let vertical = Vec3::new(0.0, 1.0, 0.0);
             let kept = base.velocity.multiply(vertical);
@@ -138,7 +138,7 @@ impl Mob {
         w: &MobWorld,
     ) -> Option<TravelRoute> {
         use Species as S;
-        let water = self.fluids.in_water;
+        let water = base.flags.contains(BaseFlags::IN_WATER);
         Some(match self.species() {
             S::Shulker => return None,
             S::Allay => TravelRoute::Allay,
@@ -173,7 +173,7 @@ impl Mob {
                 let (x, y, z) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
                 let stands_on_fluid =
                     self.kind.flags.lava_walker && w.fluid(x, y, z) == Fluid::Lava;
-                if self.is_in_liquid() && self.affected_by_fluids() && !stands_on_fluid {
+                if self.is_in_liquid(base) && self.affected_by_fluids() && !stands_on_fluid {
                     TravelRoute::Fluid { water }
                 } else if synced.fall_flying() {
                     if self.on_climbable(base, synced, w) {
@@ -326,7 +326,7 @@ mod tests {
                             Vec3::new(0.5, 80.0, 0.5),
                             0.0,
                         );
-                        mob.fluids.in_lava = true;
+                        mob.base.flags.insert(BaseFlags::IN_LAVA);
                         mob.fluids.lava = 1.0;
                         mob.base.velocity = start;
                         let mut test_level = crate::health::TestLevel::new(0);

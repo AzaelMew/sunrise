@@ -353,7 +353,7 @@ fn handle_roll(m: &mut Mob, base: &mut EntityBase, server: bool) {
     } else if server {
         let movement = base.velocity;
         if counter == 1 {
-            let angle = m.yaw * DEG_TO_RAD;
+            let angle = base.yaw * DEG_TO_RAD;
             let multiplier = if m.is_baby() { 0.1_f32 } else { 0.2_f32 };
             let delta = [
                 movement.x + f64::from(-angle.msin() * multiplier),
@@ -418,7 +418,7 @@ fn handle_eating(
 }
 /// The six crumbs of `addEatingParticles`, drawn as the server draws them.
 fn crumbs(m: &mut Mob, base: &EntityBase) -> Crumbs {
-    let (x_rot, y_rot) = (-m.head_pitch * DEG_TO_RAD, -m.yaw * DEG_TO_RAD);
+    let (x_rot, y_rot) = (-base.pitch * DEG_TO_RAD, -base.yaw * DEG_TO_RAD);
     let body = -m.body_yaw * DEG_TO_RAD;
     let at = base.position();
     let (x, y, z) = (at.x, m.eye_y(base) + 1.0, at.z);
@@ -524,7 +524,7 @@ pub fn tick(
         st(m).roll_counter = 0;
     }
     if is_sitting(m) {
-        m.head_pitch = 0.0;
+        base.pitch = 0.0;
     }
     st(m).scared = is_scared(m, thundering);
     update_amounts(m);
@@ -540,7 +540,7 @@ pub fn client_tick(m: &mut Mob, base: &mut EntityBase, thundering: bool) {
         st(m).roll_counter = 0;
     }
     if is_sitting(m) {
-        m.head_pitch = 0.0;
+        base.pitch = 0.0;
     }
     st(m).scared = is_scared(m, thundering);
     update_amounts(m);
@@ -582,13 +582,13 @@ pub fn pose(m: &Mob, partial: f32) -> Pose {
 }
 /// `PandaRenderer.setupRotations` after the common ones: the roll over, the
 /// sit up and the lie on its back, and a scared panda's shiver.
-pub fn rotations(m: &Mob, partial: f32) -> glam::Mat4 {
+pub fn rotations(m: &Mob, base: &EntityBase, partial: f32) -> glam::Mat4 {
     use glam::{Mat4, Vec3};
     let Some(s) = get(m) else {
         return Mat4::IDENTITY;
     };
     let baby = m.is_baby();
-    let x_rot = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * partial;
+    let x_rot = m.previous_head_pitch + (base.pitch - m.previous_head_pitch) * partial;
     let mut t = Mat4::IDENTITY;
     let translate = |y: f32| Mat4::from_translation(Vec3::new(0.0, y, 0.0));
     let tilt = |degrees: f32| Mat4::from_rotation_x(degrees * DEG_TO_RAD);
@@ -625,7 +625,7 @@ pub fn rotations(m: &Mob, partial: f32) -> glam::Mat4 {
     if sit > 0.0 {
         t = t * translate(0.8 * sit) * tilt(lerp(sit, x_rot, x_rot + 90.0)) * translate(-sit);
         if s.scared {
-            let age = m.age as f32 + partial;
+            let age = base.tick_count as f32 + partial;
             let shake = (jmath::cos(f64::from(age * 1.25))
                 * std::f64::consts::PI
                 * f64::from(0.05_f32)) as f32;
@@ -644,14 +644,14 @@ pub fn rotations(m: &Mob, partial: f32) -> glam::Mat4 {
 }
 /// `PandaHoldsItemLayer`: where the item in its mouth sits, in the model's
 /// space, while it sits and eats.
-pub fn item_offset(m: &Mob, partial: f32) -> Option<glam::Mat4> {
+pub fn item_offset(m: &Mob, base: &EntityBase, partial: f32) -> Option<glam::Mat4> {
     let s = get(m)?;
     if m.extra.main_hand_id().is_none() || s.flags & FLAG_SIT == 0 || s.scared {
         return None;
     }
     let (mut y, mut z) = (1.4_f32, -0.6_f32);
     if s.eat > 0 {
-        let bite = ((m.age as f32 + partial) * 0.6).msin();
+        let bite = ((base.tick_count as f32 + partial) * 0.6).msin();
         z -= 0.2 * bite + 0.2;
         y -= 0.09 * bite;
     }
@@ -728,7 +728,7 @@ impl Goal for PandaPanic {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        environmental(m, cx.level.damage_tags()) && self.0.can_use(m, cx)
+        environmental(m, cx.base, cx.level.damage_tags()) && self.0.can_use(m, cx)
     }
     #[inline]
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
@@ -749,10 +749,14 @@ impl Goal for PandaPanic {
     }
 }
 /// `DamageTypeTags.PANIC_ENVIRONMENTAL_CAUSES` (`armadillo::environmental`), or burning.
-fn environmental(m: &Mob, tags: &sunrise_game_data::tags::TagGeneration) -> bool {
-    m.is_on_fire()
+fn environmental(
+    m: &Mob,
+    base: &EntityBase,
+    tags: &sunrise_game_data::tags::TagGeneration,
+) -> bool {
+    m.is_on_fire(base)
         || m.last_damage.is_some_and(|(d, t)| {
-            super::armadillo::environmental(&d, tags) && i64::from(m.age) - t <= 40
+            super::armadillo::environmental(&d, tags) && i64::from(base.tick_count) - t <= 40
         })
 }
 
@@ -794,9 +798,9 @@ impl Goal for PandaBreed {
         if Self::can_find_bamboo(cx.base, cx.w) {
             return true;
         }
-        if self.unhappy_cooldown <= i64::from(m.age) {
+        if self.unhappy_cooldown <= i64::from(cx.base.tick_count) {
             st(m).unhappy = 32;
-            self.unhappy_cooldown = i64::from(m.age) + 600;
+            self.unhappy_cooldown = i64::from(cx.base.tick_count) + 600;
             // The nearest player it looks at while it sulks.
             let seen = m.can_see_player(cx.base, cx.w, 8.0);
             st(m).look_at = seen.then_some(Who::Player);
@@ -877,7 +881,7 @@ impl Goal for PandaSit {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if self.cooldown > i64::from(m.age)
+        if self.cooldown > i64::from(cx.base.tick_count)
             || m.is_baby()
             || m.fluids.in_water
             || !acts(m, cx.w)
@@ -924,7 +928,7 @@ impl Goal for PandaSit {
             } else {
                 rnd(m, 150) + 10
             };
-            self.cooldown = i64::from(m.age) + i64::from(wait) * 20;
+            self.cooldown = i64::from(cx.base.tick_count) + i64::from(wait) * 20;
         }
         sit(m, false);
     }
@@ -943,7 +947,10 @@ impl Goal for PandaLieOnBack {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        self.cooldown < i64::from(m.age) && is_lazy(m) && acts(m, cx.w) && rnd(m, reduced(400)) == 1
+        self.cooldown < i64::from(cx.base.tick_count)
+            && is_lazy(m)
+            && acts(m, cx.w)
+            && rnd(m, reduced(400)) == 1
     }
     #[inline]
     fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
@@ -955,9 +962,9 @@ impl Goal for PandaLieOnBack {
         self.cooldown = 0;
     }
     #[inline]
-    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         set_flag(m, FLAG_ON_BACK, false);
-        self.cooldown = i64::from(m.age) + 200;
+        self.cooldown = i64::from(cx.base.tick_count) + 200;
     }
 }
 
@@ -1073,7 +1080,7 @@ impl Goal for PandaRoll {
         if !((m.is_baby() || is_playful(m)) && m.ground.on_ground) || !acts(m, cx.w) {
             return false;
         }
-        let angle = m.yaw * DEG_TO_RAD;
+        let angle = cx.base.yaw * DEG_TO_RAD;
         let (x_dir, z_dir) = (-angle.msin(), angle.mcos());
         let step = |d: f32| if d.abs() > 0.5 { d.signum() as i32 } else { 0 };
         let at = cx.base.position();
@@ -1177,9 +1184,13 @@ mod freeze_panic_tests {
             super::super::DamageKind::Freeze,
             super::super::DamageKind::SulfurCubeHot,
         ] {
-            let mut m = Mob::new(std::sync::Arc::new(kind.clone()), 0.0);
-            m.last_damage = Some((super::super::Damage::of(cause), i64::from(m.age)));
-            assert!(environmental(&m, &tags), "{cause:?}");
+            let mut m =
+                crate::mobs::TestMob::new(1, std::sync::Arc::new(kind.clone()), Vec3::ZERO, 0.0);
+            m.last_damage = Some((
+                super::super::Damage::of(cause),
+                i64::from(m.base.tick_count),
+            ));
+            assert!(environmental(&m.mob, &m.base, &tags), "{cause:?}");
         }
     }
 }

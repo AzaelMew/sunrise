@@ -1,5 +1,6 @@
 use super::*;
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
+use crate::store::entity_store::SyncBits;
 
 impl Mob {
     /// Short `LivingEntity.knockback` entry, delegating to the full entry with
@@ -60,7 +61,7 @@ impl Mob {
             sulfur_cube::knockback(
                 self,
                 base,
-                synced.read(),
+                synced,
                 (xd, zd),
                 source.from,
                 damage,
@@ -85,12 +86,12 @@ impl Mob {
         if !knock.apply(
             &mut base.velocity,
             resistance,
-            self.ground.on_ground,
+            base.flags.contains(BaseFlags::ON_GROUND),
             &mut self.random,
         ) {
             return false;
         }
-        self.needs_sync = true;
+        synced.request_sync(SyncBits::NEEDS);
         true
     }
 }

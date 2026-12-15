@@ -1,5 +1,6 @@
 //! `ThrownTrident`: the thrown trident's state, its NBT and the flight rules that need no level.
 use crate::entities::arrows::Pickup;
+use crate::store::entity_store::SyncBits;
 use sunrise_core::{
     geometry::{Aabb, Vec3},
     random::RandomSource,
@@ -12,7 +13,7 @@ pub struct ThrownTrident {
     pub attachment_lifetime: sunrise_mod_runtime::attachments::AttachmentLifetime,
     pub stack: ItemStack,
     pub previous: Vec3,
-    pub needs_sync: bool,
+    pub sync_delta: SyncBits,
     pub yaw: f32,
     pub pitch: f32,
     /// `Entity.yRotO` and `xRotO`: the yaw and pitch when its tick began (`setOldPosAndRot`).
@@ -75,6 +76,15 @@ impl ThrownTrident {
     }
     /// `EntityType.TRIDENT.getDimensions()`: width, height and eye height.
     pub const DIMENSIONS: [f32; 3] = [0.5, 0.5, 0.13];
+    pub fn sync_delta(&self) -> SyncBits {
+        self.sync_delta
+    }
+    pub fn request_sync(&mut self, bits: SyncBits) {
+        self.sync_delta.insert(bits);
+    }
+    pub fn take_sync_delta(&mut self) -> SyncBits {
+        std::mem::replace(&mut self.sync_delta, SyncBits::EMPTY)
+    }
     /// `Projectile.owner`'s UUID as its save writes it.
     pub fn owner_uuid(&self) -> Option<[i32; 4]> {
         self.owner_ref
@@ -188,7 +198,7 @@ impl ThrownTrident {
             attachment_lifetime: Default::default(),
             stack: ItemStack::new("minecraft:trident", 1),
             previous: position,
-            needs_sync: false,
+            sync_delta: SyncBits::EMPTY,
             yaw,
             pitch,
             previous_yaw: yaw,
@@ -224,12 +234,12 @@ impl ThrownTrident {
     /// again on the next tick.
     pub fn set_no_physics(&mut self, no_physics: bool) {
         self.no_physics = no_physics;
-        self.needs_sync = true;
+        self.sync_delta.insert(SyncBits::NEEDS);
     }
     /// `Entity.move(PISTON)`: the position only; `release_after_piston` follows (`AbstractArrow.move`).
     pub fn move_by_piston(&mut self, pos: &mut Vec3, movement: Vec3) {
         *pos = pos.add_vector(movement);
-        self.needs_sync = true;
+        self.sync_delta.insert(SyncBits::NEEDS);
     }
     pub fn piston_release_bounds(&self, pos: Vec3) -> Option<Aabb> {
         if !self.in_ground || self.no_physics {
@@ -254,7 +264,7 @@ impl ThrownTrident {
         movement: sunrise_core::geometry::Direction,
     ) {
         *vel = sunrise_world::piston_push::bounce_velocity(movement, *vel);
-        self.needs_sync = true;
+        self.sync_delta.insert(SyncBits::NEEDS);
     }
     /// `AbstractArrow.onHitBlock`: plays `getHitGroundSoundEvent()`, then
     /// `setSoundEvent(SoundEvents.ARROW_HIT)` for every later hit and the save.
@@ -298,7 +308,7 @@ impl ThrownTrident {
         self.pitch = atan2_degrees(vel.y, vel.horizontal_distance());
         self.previous_yaw = self.yaw;
         self.previous_pitch = self.pitch;
-        self.needs_sync = true;
+        self.sync_delta.insert(SyncBits::NEEDS);
     }
     /// `AbstractArrow.shouldFall`: stuck, and nothing solid within 0.06 of it.
     pub fn should_fall(
@@ -325,7 +335,7 @@ impl ThrownTrident {
         *vel = crate::projectiles::start_falling_velocity(*vel, random);
         self.life = 0;
         self.in_ground_time = 0;
-        self.needs_sync = true;
+        self.sync_delta.insert(SyncBits::NEEDS);
     }
     /// `AbstractArrow.tick`'s opening: the shake counts down, and a trident stuck for over 4 ticks has dealt its damage.
     pub fn tick_timers(&mut self) {

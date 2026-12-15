@@ -1768,7 +1768,7 @@ impl crate::game::ServerGame<'_> {
         ) else {
             return;
         };
-        let Some(ServerTarget::Entity(entry)) = levels.directory().resolve(vehicle) else {
+        let Some(ServerTarget::Entity(entry)) = self.server_actors(lp).target(vehicle) else {
             return;
         };
         let root = ActorRef::Entity(vehicle);

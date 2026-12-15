@@ -249,8 +249,8 @@ impl Goal for RabbitAvoid {
 }
 
 /// Rabbit.baseTick: the idle timeout branch precedes the hop clock branch.
-pub fn base_tick(m: &mut Mob, _base: &EntityBase, synced: MobSyncedRef<'_>) {
-    let age = m.age as f32;
+pub fn base_tick(m: &mut Mob, base: &EntityBase, synced: MobSyncedRef<'_>) {
+    let age = base.tick_count as f32;
     let leashed = m.extra.leash.is_some();
     if m.extra.ints[IDLE_TIMEOUT] <= 0 && !leashed && !synced.no_ai() {
         m.extra.ints[IDLE_TIMEOUT] = m.random.next_int_bound(40).unwrap_or(0) + 180;
@@ -268,9 +268,9 @@ pub fn base_tick(m: &mut Mob, _base: &EntityBase, synced: MobSyncedRef<'_>) {
 }
 
 /// `Rabbit.facePoint`.
-fn face_point(m: &mut Mob, base: &EntityBase, x: f64, z: f64) {
+fn face_point(base: &mut EntityBase, x: f64, z: f64) {
     let at = base.position();
-    m.yaw = trig::atan2_degrees(z - at.z, x - at.x) - 90.0;
+    base.yaw = trig::atan2_degrees(z - at.z, x - at.x) - 90.0;
 }
 
 /// `Rabbit.setVariant(EVIL)`, run the first time a killer bunny ticks (its
@@ -338,7 +338,7 @@ pub fn attack_sound(
 /// `target` is where the rabbit's target stands, if it has one.
 pub fn server_ai_step(
     m: &mut Mob,
-    base: &EntityBase,
+    base: &mut EntityBase,
     synced: &mut MobSyncedWork,
     target: Option<Vec3>,
 ) {
@@ -368,7 +368,7 @@ pub fn server_ai_step(
             && let Some(t) = target
             && m.distance_sqr(base, t) < 16.0
         {
-            face_point(m, base, t.x, t.z);
+            face_point(base, t.x, t.z);
             let speed = m.ai.mov.speed_modifier;
             m.ai.mov.set_wanted(t.x, t.y, t.z, speed);
             start_jumping(m, base, synced.read());
@@ -379,7 +379,7 @@ pub fn server_ai_step(
                 let p = path.entity_pos_at(path.next, m.width());
                 at = [p.x, p.y, p.z];
             }
-            face_point(m, base, at[0], at[2]);
+            face_point(base, at[0], at[2]);
             start_jumping(m, base, synced.read());
         }
     }
@@ -387,7 +387,7 @@ pub fn server_ai_step(
 }
 
 /// RabbitMoveControl.tick: wait on the ground and restore the last wanted speed in flight.
-pub fn move_control(m: &mut Mob, base: &EntityBase, synced: MobSyncedRef<'_>, w: &MobWorld) {
+pub fn move_control(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>, w: &MobWorld) {
     prepare_move(m);
     m.ground_move_tick(base, w, m.movement_speed(synced));
 }
@@ -609,27 +609,27 @@ mod tests {
         let mut m = rabbit();
         m.ground.on_ground = true;
         m.ai.mov.set_wanted(0.0, 0.0, 5.0, 0.6);
-        server_ai_step(&mut m.mob, &m.base, &mut m.synced, None);
+        server_ai_step(&mut m.mob, &mut m.base, &mut m.synced, None);
         assert_eq!(m.extra.ints[MOVE_DELAY], 10);
         assert!(!m.ai.jumping);
         for _ in 0..9 {
-            server_ai_step(&mut m.mob, &m.base, &mut m.synced, None);
+            server_ai_step(&mut m.mob, &mut m.base, &mut m.synced, None);
         }
         assert!(!m.ai.jumping);
-        server_ai_step(&mut m.mob, &m.base, &mut m.synced, None);
+        server_ai_step(&mut m.mob, &mut m.base, &mut m.synced, None);
         assert!(m.ai.jumping);
         assert_eq!(m.extra.ints[JUMP_DURATION], 15);
         assert_eq!(m.anim.states[0].started, None);
         apply_jump(&mut m.mob, &mut m.base, &client_context(), 0.2);
         post_tick(&mut m);
-        m.age = 1;
+        m.base.tick_count = 1;
         base_tick(&mut m.mob, &m.base, m.synced.read());
         assert_eq!(m.anim.states[0].started, Some(1.0));
         let curve = Animation::parse(&json!({"length": 0.75, "looping": true,
             "bones": {"left_hind_foot": [{"target": "rotation", "keyframes": [[0,[0,0,0],[0,0,0],"linear"],[0.75,[1,0,0],[1,0,0],"linear"]]}]}}));
         let animations = HashMap::from([("RabbitAnimation.HOP".into(), curve)]);
         let mut poses = Poses::from_names(["root", "head", "left_hind_foot"]);
-        let state = anim::state(&m, m.synced.read(), None, false, 0.5);
+        let state = anim::state(&m, &m.base, m.synced.read(), None, false, 0.5);
         body_anim::rabbit(
             &mut poses,
             &state,
@@ -654,7 +654,7 @@ mod tests {
         let mut m = rabbit();
         m.ground.on_ground = true;
         m.ai.mov.set_wanted(0.0, 0.0, 5.0, 2.2);
-        server_ai_step(&mut m.mob, &m.base, &mut m.synced, None);
+        server_ai_step(&mut m.mob, &mut m.base, &mut m.synced, None);
         assert_eq!(m.extra.ints[MOVE_DELAY], 3);
         m.ai.jump = true;
         m.mob.jump_control_tick(&m.base, m.synced.read());
@@ -675,7 +675,7 @@ mod tests {
         assert_eq!(m.extra.ints[CLIENT_JUMP_TICKS], 0);
         assert_eq!(m.extra.ints[CLIENT_JUMP_DURATION], 15);
         post_tick(&mut m);
-        m.age = 12;
+        m.base.tick_count = 12;
         base_tick(&mut m.mob, &m.base, m.synced.read());
         assert_eq!(m.anim.states[0].started, Some(4.0));
         assert!(m.outbox.is_empty());
@@ -724,7 +724,7 @@ mod tests {
         assert!(m.ai.nav.can_float);
         m.extra.flag = false;
         m.ai.mov.set_wanted(0.0, 0.0, 5.0, 2.2);
-        server_ai_step(&mut m.mob, &m.base, &mut m.synced, None);
+        server_ai_step(&mut m.mob, &mut m.base, &mut m.synced, None);
         assert_eq!(m.ai.mov.speed_modifier, 1.5);
         assert_eq!(m.extra.ints[MOVE_DELAY], 10);
     }
@@ -759,7 +759,7 @@ mod tests {
     #[test]
     fn idle_timeout_hop_priority_no_ai_and_leash_follow_tick_order() {
         let mut m = rabbit();
-        m.age = 7;
+        m.base.tick_count = 7;
         m.extra.ints[IDLE_TIMEOUT] = 0;
         m.extra.ints[CLIENT_JUMP_TICKS] = 2;
         base_tick(&mut m.mob, &m.base, m.synced.read());

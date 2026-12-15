@@ -78,7 +78,8 @@ impl Goal for PolarBearPanic {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        (m.is_baby() || environmental_panic(m, cx.level.damage_tags())) && self.0.can_use(m, cx)
+        (m.is_baby() || environmental_panic(m, cx.base, cx.level.damage_tags()))
+            && self.0.can_use(m, cx)
     }
     #[inline]
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
@@ -95,10 +96,14 @@ impl Goal for PolarBearPanic {
 }
 /// `DamageTypeTags.PANIC_ENVIRONMENTAL_CAUSES` (`armadillo::environmental`), or
 /// burning.
-fn environmental_panic(m: &Mob, tags: &sunrise_game_data::tags::TagGeneration) -> bool {
-    m.is_on_fire()
+fn environmental_panic(
+    m: &Mob,
+    base: &EntityBase,
+    tags: &sunrise_game_data::tags::TagGeneration,
+) -> bool {
+    m.is_on_fire(base)
         || m.last_damage.is_some_and(|(d, t)| {
-            super::armadillo::environmental(&d, tags) && i64::from(m.age) - t <= 40
+            super::armadillo::environmental(&d, tags) && i64::from(base.tick_count) - t <= 40
         })
 }
 
@@ -310,9 +315,17 @@ mod freeze_panic_tests {
             super::super::DamageKind::Freeze,
             super::super::DamageKind::SulfurCubeHot,
         ] {
-            let mut m = Mob::new(std::sync::Arc::new(kind.clone()), 0.0);
-            m.last_damage = Some((super::super::Damage::of(cause), i64::from(m.age)));
-            assert!(environmental_panic(&m, &tags), "{cause:?}");
+            let mut m = crate::mobs::TestMob::new(
+                1,
+                std::sync::Arc::new(kind.clone()),
+                sunrise_core::geometry::Vec3::ZERO,
+                0.0,
+            );
+            m.last_damage = Some((
+                super::super::Damage::of(cause),
+                i64::from(m.base.tick_count),
+            ));
+            assert!(environmental_panic(&m.mob, &m.base, &tags), "{cause:?}");
         }
     }
 }

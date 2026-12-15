@@ -19,7 +19,7 @@ impl crate::game::ServerGame<'_> {
         source: Option<(&'static str, u32)>,
         credited_player: Option<u128>,
     ) {
-        self.create_wither_rose(lp, m, base.position().components());
+        self.create_wither_rose(lp, m, base.tick_count, base.position().components());
         if m.species() == Species::CopperGolem {
             // CopperGolem.dropEquipment: the preserved equipment too.
             self.golem_drop_equipment(lp, dying, base.position());

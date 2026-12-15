@@ -104,7 +104,7 @@ impl Goal for LandOnOwnersShoulder {
         is_owner(m, cx.w)
             && owner(m, cx.w).is_some_and(|(_, _, spectator)| !spectator)
             && !m.extra.sitting
-            && m.age > 100
+            && cx.base.tick_count > 100
     }
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -828,18 +828,19 @@ fn valid_player_target(w: &MobWorld) -> bool {
         && w.difficulty.id != 0
 }
 /// `NeutralMob.stopBeingAngry`.
-fn stop_being_angry(m: &mut Mob) {
-    stop_being_angry_with_world(m, None);
+fn stop_being_angry(m: &mut Mob, base: &EntityBase) {
+    stop_being_angry_with_world(m, base.tick_count, None);
 }
 
 fn stop_being_angry_with_world(
     m: &mut Mob,
+    tick: u32,
     world: Option<(&mut EntityBase, MobSyncedRef<'_>, &MobWorld)>,
 ) {
     // setLastHurtByMob(null) also stamps the time.
     m.ai.last_hurt_by = None;
     m.ai.last_hurt_by_ref = None;
-    m.ai.last_hurt_by_time = m.age as i32;
+    m.ai.last_hurt_by_time = tick as i32;
     if let Some((base, synced, world)) = world {
         m.set_ai_target(base, synced, world, None);
     } else {
@@ -849,9 +850,9 @@ fn stop_being_angry_with_world(
     super::neutral_anger::stop(m);
 }
 /// `NeutralMob.playerDied`: the anger at the player who died ends.
-pub fn forgive_dead_player(m: &mut Mob, _base: &EntityBase) {
+pub fn forgive_dead_player(m: &mut Mob, base: &EntityBase) {
     if m.extra.angry_at == Some(Who::Player) {
-        stop_being_angry(m);
+        stop_being_angry(m, base);
     }
 }
 /// `NeutralMob.updatePersistentAnger(level, true)` from `Wolf.aiStep` and
@@ -872,7 +873,7 @@ pub(super) fn update_persistent_anger(
         && w.seen(id).is_none_or(|s| !s.alive)
         && angry_at == Some(target)
     {
-        stop_being_angry_with_world(m, Some((&mut *base, synced, w)));
+        stop_being_angry_with_world(m, base.tick_count, Some((&mut *base, synced, w)));
         return;
     }
     // Mob.getTarget: a player in creative or spectator mode is no target.
@@ -892,7 +893,7 @@ pub(super) fn update_persistent_anger(
         && m.extra.anger == 0
         && !(target == Some(Who::Player) && valid_player_target(w))
     {
-        stop_being_angry_with_world(m, Some((&mut *base, synced, w)));
+        stop_being_angry_with_world(m, base.tick_count, Some((&mut *base, synced, w)));
     }
     // The anger's target as it was when the tick began, once it is found: a
     // player who is not here yet (a reloaded wolf ticks before the player
@@ -901,7 +902,7 @@ pub(super) fn update_persistent_anger(
         && w.selected_player()
             .is_some_and(|p| p.creative || p.spectator || w.difficulty.id == 0)
     {
-        stop_being_angry_with_world(m, Some((&mut *base, synced, w)));
+        stop_being_angry_with_world(m, base.tick_count, Some((&mut *base, synced, w)));
     }
 }
 /// The part of `Wolf.tick` both sides run: `interestedAngle` eases toward 1
@@ -1418,7 +1419,7 @@ impl Goal for CatTempt {
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         // Cat.tick: a wild cat being tempted begs every 100 ticks.
-        if m.age.is_multiple_of(100)
+        if cx.base.tick_count.is_multiple_of(100)
             && let Some(sound) =
                 super::ai::cat_sound(m, cx.synced.read(), cx.w.variant_tables(), "beg_for_food")
         {
@@ -1877,7 +1878,7 @@ pub fn cat_ai_step(
     events: &mut Vec<MobEvent>,
 ) {
     cat_amounts(m, synced);
-    if (m.extra.flag || relax_one(synced)) && m.age.is_multiple_of(5) {
+    if (m.extra.flag || relax_one(synced)) && base.tick_count.is_multiple_of(5) {
         let volume = 0.6 + 0.4 * (m.random.next_float() - m.random.next_float());
         if let Some(sound) = super::ai::cat_sound(m, synced, w.variant_tables(), "purr") {
             events.push(MobEvent::SoundId(
@@ -2446,7 +2447,7 @@ mod tests {
         );
         assert_ne!(tint(&dry, 1.0), WHITE, "wet in the rain");
 
-        crate::mobs::sync::entity_event(&mut m, 8);
+        crate::mobs::sync::entity_event(&mut m.mob, &m.base, 8);
         let mut ticks = 0;
         while m.extra.flag2 && ticks < 100 {
             client_tick(&mut m.mob, &m.base, m.synced.read(), false, &mut events);
@@ -2481,7 +2482,7 @@ mod tests {
         m.fluids.in_water = true;
         client_tick(&mut m.mob, &m.base, m.synced.read(), false, &mut events);
         m.fluids.in_water = false;
-        crate::mobs::sync::entity_event(&mut m, 8);
+        crate::mobs::sync::entity_event(&mut m.mob, &m.base, 8);
         for _ in 0..10 {
             client_tick(&mut m.mob, &m.base, m.synced.read(), false, &mut events);
         }
@@ -2489,7 +2490,7 @@ mod tests {
         m.fluids.in_water = true;
         client_tick(&mut m.mob, &m.base, m.synced.read(), false, &mut events);
         assert!(m.extra.counter2 > 0, "only the server cancels");
-        crate::mobs::sync::entity_event(&mut m, 56);
+        crate::mobs::sync::entity_event(&mut m.mob, &m.base, 56);
         assert_eq!((m.extra.counter2, m.anim.v[SHAKE]), (0, 0.0));
         assert_ne!(tint(&m, 1.0), WHITE, "still wet");
     }
@@ -3241,7 +3242,7 @@ mod tamable_panic_tests {
                 setup(m);
                 m.random.set_seed(99);
                 m.ground.on_ground = true;
-                m.last_damage = Some((Damage::of(damage), i64::from(m.age)));
+                m.last_damage = Some((Damage::of(damage), i64::from(base.tick_count)));
                 let mut events = Vec::new();
                 let mut test_level = crate::health::TestLevel::new(0);
                 let mut cx = Cx {

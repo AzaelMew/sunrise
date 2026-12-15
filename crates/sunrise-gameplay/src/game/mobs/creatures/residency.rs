@@ -11,7 +11,11 @@ impl crate::game::ServerGame<'_> {
 }
 
 impl crate::game::ServerGame<'_> {
-    pub(in crate::game) fn clear_pending_mob_actions(&mut self) {
-        self.common.creatures.pending.clear();
+    pub(in crate::game) fn clear_pending_mob_actions(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        lp.lv.mob_outputs.clear();
+        self.server.levels.0.clear_all_mob_outputs();
     }
 }

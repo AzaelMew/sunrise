@@ -795,7 +795,8 @@ impl crate::game::ClientGame<'_> {
                 let key = self.pick_family_key(lp, kind, id)?;
                 let m = b.mobs.get(key)?;
                 let bounds = self.pick_bounds(key)?;
-                (!m.removed && !(&*m.kind.id == "minecraft:player" && m.extra.spectator))
+                let base = self.client.replica_store.view().base(key)?;
+                (!base.is_removed() && !(&*m.kind.id == "minecraft:player" && m.extra.spectator))
                     .then_some((id, bounds, 0.0))
             }
             PickKind::Boat

@@ -153,7 +153,7 @@ fn a_vetoed_kill_keeps_the_mob_and_a_later_kill_dies_once_isolated() {
                 entity_key(lp, pig).unwrap(),
             )
             .unwrap();
-            assert!(!m.mob.removed && m.synced.health() == 0.0, "the body stays");
+            assert!(!m.base.is_removed() && m.synced.health() == 0.0, "the body stays");
         });
         });
     });

@@ -275,15 +275,16 @@ impl crate::game::ServerGame<'_> {
             let Some(key) = vehicle.entity_key() else {
                 return;
             };
-            let Some(pos) = lp.common.lv.store.base(key).map(|base| base.position()) else {
+            let Some(base) = lp.common.lv.store.base(key).copied() else {
                 return;
             };
+            let pos = base.position();
             let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
                 return;
             };
             let camel = sunrise_sim::mobs::camel::is_camel(m.species()).then_some(id);
             let Some((sound, volume)) =
-                crate::game::server_side::mounts::start_riding_jump(m, data)
+                crate::game::server_side::mounts::start_riding_jump(m, &base, data)
             else {
                 return;
             };

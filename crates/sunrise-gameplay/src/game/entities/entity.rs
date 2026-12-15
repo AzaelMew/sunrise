@@ -11,12 +11,14 @@ use sunrise_gameplay_common::game::entity_common::item_can_burn;
 use sunrise_gameplay_common::game::native_entity_refs_common::{
     NativeEntityRefsCommonGameExt1 as _, NativeEntityRefsCommonGameExt5 as _,
 };
+use sunrise_gameplay_common::game::resident_memory::{is_removal_pending, resolve_entity_key};
 use sunrise_gameplay_common::game::{
     FallingBlock, boats_common::Boat, fireworks::Rocket, minecarts::Minecart, tnt_common::PrimedTnt,
 };
 use sunrise_sim::entities::{ArmorStand, ExperienceOrb, ItemEntity};
 use sunrise_sim::projectiles::{Projectile, ProjectileKind};
 use sunrise_sim::store::base::{EntityBase, u128_to_uuid};
+use sunrise_sim::store::entity_store::SyncBits;
 use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::thrown_trident::ThrownTrident;
 
@@ -1416,7 +1418,7 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    /// `VehicleEntity.hurtServer` for the hurts a minecart's `applyEffectsFromBlocks` (its `stepOn`, then each effect of `InsideBlockEffectApplier.applyAndClear`) or its own lava check applies, in the middle of its tick, in order, stopping at a broken cart (`applyAndClear` stops at a dead entity). The ticked copy `c` of the cart `key` trades places with the stored row first, so the hurt, and the mods it calls, work on the cart as its tick has left it, and trades back after, so `c` has what the hurt changed: the damage and shake, a TNT cart's primed fuse. Neither is cloned: the row keeps the older state it had until the tick stores `c` back. The rest of the tick goes on from there, so a fuse the hurt primed counts down in the same tick (`MinecartTNT.tick`). The ticked copy carries the cart's rolled loot (`tick_carts_now` takes it off the stored row for the tick): it goes to the stored row with `c`, so a hurt that breaks a chest or hopper cart unpacks and drops it, and comes back with `c` when the cart lives on. Returns false when a hurt took the cart out of the level. Its drops and removal effects come at the hurt, but its row stays in the level, removed (`persist.removals`), until its tick ends (`take_destroyed_vehicle_row`): `c` takes it back as the hurts left it, [`BrokenCart`] notes it for the rest of the tick, which goes on ([`Self::tick_cart`]), and with no row kept it holds where the cart was and its random as the last hurt left them. A cart already on its way out (its removal pending) takes no hurt and counts as gone too (`Entity.isAffectedByBlocks`, `applyAndClear` stops at a dead entity). A cart that is not in the level (a copy ticked on its own) takes no hurt and lives on.
+    /// `VehicleEntity.hurtServer` for the hurts a minecart's `applyEffectsFromBlocks` (its `stepOn`, then each effect of `InsideBlockEffectApplier.applyAndClear`) or its own lava check applies, in the middle of its tick, in order, stopping at a broken cart (`applyAndClear` stops at a dead entity). The ticked copy `c` of the cart `key` trades places with the stored row first, so the hurt, and the mods it calls, work on the cart as its tick has left it, and trades back after, so `c` has what the hurt changed: the damage and shake, a TNT cart's primed fuse. Neither is cloned: the row keeps the older state it had until the tick stores `c` back. The rest of the tick goes on from there, so a fuse the hurt primed counts down in the same tick (`MinecartTNT.tick`). The ticked copy carries the cart's rolled loot (`tick_carts_now` takes it off the stored row for the tick): it goes to the stored row with `c`, so a hurt that breaks a chest or hopper cart unpacks and drops it, and comes back with `c` when the cart lives on. Returns false when a hurt took the cart out of the level. Its drops and removal effects come at the hurt, but its row stays in the level, removed (`is_removal_pending`), until its tick ends (`take_destroyed_vehicle_row`): `c` takes it back as the hurts left it, [`BrokenCart`] notes it for the rest of the tick, which goes on ([`Self::tick_cart`]), and with no row kept it holds where the cart was and its random as the last hurt left them. A cart already on its way out (its removal pending) takes no hurt and counts as gone too (`Entity.isAffectedByBlocks`, `applyAndClear` stops at a dead entity). A cart that is not in the level (a copy ticked on its own) takes no hurt and lives on.
     pub(in crate::game) fn hurt_ticked_cart(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -1434,7 +1436,11 @@ impl crate::game::ServerGame<'_> {
         if !lp.common.lv.bodies.carts.contains(key) {
             return true;
         }
-        if lp.common.lv.persist.removals.contains(&Target::Cart(id)) {
+        if is_removal_pending(
+            &lp.common.lv.store,
+            &lp.common.lv.persist,
+            &Target::Cart(id),
+        ) {
             return false;
         }
         // Read while the cart is still in the level.
@@ -1510,7 +1516,7 @@ impl crate::game::ServerGame<'_> {
         let present = |lp: &crate::game::server_side::ServerTurn| {
             vehicle_row_key(lp, target).is_some()
                 && !(matches!(target, Target::Cart(_))
-                    && lp.common.lv.persist.removals.contains(&target))
+                    && is_removal_pending(&lp.common.lv.store, &lp.common.lv.persist, &target))
         };
         if !present(&*lp) {
             return true;
@@ -1659,7 +1665,9 @@ impl crate::game::ServerGame<'_> {
         );
         let context = self.entity_event_context(lp, id, None);
         self.post_game_event(lp, "minecraft:bounce", [feet.x, feet.y, feet.z], context);
-        lp.common.lv.persist.sync_body_position.insert(id);
+        if let Some(key) = resolve_entity_key(&lp.common.lv.store, id) {
+            self.edit_server(lp).request_sync(key, SyncBits::POSITION);
+        }
         movement
     }
 
@@ -2040,7 +2048,7 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// `Projectile.hurtServer`: always returns `false`, marking non-immune
-    /// projectiles hurt (`sync_velocity = true`, `Entity.markHurt`).
+    /// projectiles hurt (`sync_delta` gets `VELOCITY`, `Entity.markHurt`).
     pub(in crate::game) fn hurt_lent_projectile(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -2064,7 +2072,7 @@ impl crate::game::ServerGame<'_> {
             direct_type: None,
         };
         if !self.native_nonliving_invulnerable(lp, id, shot.entity_type(), source, vanilla) {
-            shot.sync_velocity = true;
+            shot.sync_delta.insert(SyncBits::VELOCITY);
         }
         false
     }
@@ -2139,6 +2147,12 @@ impl crate::game::ServerGame<'_> {
 pub(in crate::game) fn raw_entity_slots_mut<R>(
     level: &mut sunrise_gameplay_common::game::CommonLevel,
     id: u32,
+    boat_loot_out: Option<
+        &mut Vec<(
+            sunrise_sim::store::key::EntityKey,
+            Option<sunrise_sim::save::PendingContainerLoot>,
+        )>,
+    >,
     edit: impl FnOnce(
         &mut Vec<Option<sunrise_items::items::ItemStack>>,
         &mut Option<sunrise_sim::save::PendingContainerLoot>,
@@ -2176,9 +2190,8 @@ pub(in crate::game) fn raw_entity_slots_mut<R>(
     }
     if let Some(boat) = level.bodies.boats.get_mut(entity).filter(|b| b.chest) {
         let mut loot = level
-            .persist
-            .raw
-            .get(&id)
+            .store
+            .raw(entity)
             .and_then(sunrise_sim::save::PendingContainerLoot::from_tag);
         let before = loot.clone();
         let out = match level.world.block_entities.get_mut(&chest_key) {
@@ -2186,16 +2199,9 @@ pub(in crate::game) fn raw_entity_slots_mut<R>(
             _ => edit(&mut boat.items, &mut loot),
         };
         if loot != before
-            && let Some(Tag::Compound(map)) = level.persist.raw.get_mut(&id)
+            && let Some(boat_loot_out) = boat_loot_out
         {
-            map.remove(&"LootTable".into());
-            map.remove(&"LootTableSeed".into());
-            if let Some(loot) = loot {
-                map.insert("LootTable".into(), loot.table);
-                if let Some(seed) = loot.seed {
-                    map.insert("LootTableSeed".into(), seed);
-                }
-            }
+            boat_loot_out.push((entity, loot));
         }
         return Some(out);
     }
@@ -2657,7 +2663,7 @@ impl crate::game::ServerGame<'_> {
         let mut alive = HashSet::with_capacity(store.live_count());
         for (key, base) in store.iter_live_bases() {
             alive.insert(base.id.get());
-            alive.extend(store.part_aliases(key).iter().map(|(part, _)| part.get()));
+            alive.extend(store.parts_of(key).map(|part| part.part_id.get()));
         }
         alive
     }

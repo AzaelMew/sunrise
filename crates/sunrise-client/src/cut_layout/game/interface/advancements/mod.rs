@@ -722,15 +722,18 @@ pub(crate) mod custom_data_equipment_tests {
                     );
                     // Contradictory retained raw equipment must not replace actual stack state.
                     let (wrong, _) = parse_snbt(r#"{equipment:{mainhand:{id:"minecraft:stick",count:1,components:{"minecraft:custom_data":{h289:2b}}}}}"#).unwrap();
-                    let raw = lp.common.lv
-                        .persist
-                        .raw
-                        .entry(id)
-                        .or_insert_with(|| Tag::Compound(Default::default()));
-                    let Tag::Compound(raw) = raw else {
+                    let mut raw = lp
+                        .common
+                        .lv
+                        .store
+                        .raw(entity_key(lp, id).unwrap())
+                        .cloned()
+                        .unwrap_or_else(|| Tag::Compound(Default::default()));
+                    let Tag::Compound(compound) = &mut raw else {
                         panic!("actual raw compound")
                     };
-                    raw.insert("equipment".into(), wrong.get("equipment").unwrap().clone());
+                    compound.insert("equipment".into(), wrong.get("equipment").unwrap().clone());
+                    game.replace_persist_raw(lp, id, Some(raw));
                     assert!(game.run_command(lp, &format!("execute if data entity {actor} equipment.mainhand.components{{\"minecraft:custom_data\":{{h289:1b}}}}")));
                 } else {
                     assert!(stack.custom_data().is_none());
@@ -868,9 +871,8 @@ pub(crate) mod movement_predicate_tests {
         assert!(game.run_command(lp, &format!("execute as {actor} if predicate motion:identity")));
         let id = lp.common.lv.store.iter_live_bases().find(|(_, b)| b.uuid == [673, 0, 0, 1]).map(|(_, b)| b.id.get()).unwrap();
         let key = entity_key(lp, id).unwrap();
-        let mob = lp.common.lv.bodies.mobs.get(key).unwrap();
         assert_eq!(lp.common.lv.store.base(key).unwrap().velocity, Vec3::ZERO);
-        assert_eq!(mob.fall_distance, 0.0);
+        assert_eq!(lp.common.lv.store.base(key).unwrap().fall_distance, 0.0);
         let synced = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key).unwrap();
         assert!(synced.no_ai() && synced.no_gravity());
         assert!(

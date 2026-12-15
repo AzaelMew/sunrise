@@ -1,7 +1,7 @@
 use mod_api::LivingRef;
 use sunrise_gameplay_common::game::creatures::{Hit, Mob, Projectile, ProjectileKind, Vec3, Who};
 use sunrise_sim::store::{
-    base::{DEFAULT_MAX_AIR, EntityBase},
+    base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
     cold::ColdBase,
     entity_store::FamilyBody,
 };
@@ -30,15 +30,15 @@ pub fn add_mob(
     x: f64,
 ) {
     let kind = game.common.res.mob_types().get(kind).unwrap().clone();
-    let mut mob = Mob::new(kind, 0.0);
-    mob.ground.on_ground = true;
-    let base = EntityBase::new(
+    let mob = Mob::new(kind, 0.0);
+    let mut base = EntityBase::new(
         mod_api::EntityId::new(id).unwrap(),
         mob.kind.type_key,
         [0, 0, 0, id as i32],
         Vec3::new(x, 80.0, 0.5),
         DEFAULT_MAX_AIR,
     );
+    base.flags.set(BaseFlags::ON_GROUND, true);
     let key = game.admit_new_mob(lp, base, ColdBase::new(), mob);
     game.with_mob_synced(lp, key, |w| {
         w.set_no_ai(true);

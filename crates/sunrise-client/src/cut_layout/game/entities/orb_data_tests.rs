@@ -195,7 +195,7 @@ fn the_merge_keeps_the_live_orb_and_its_portal_process() {
                 1,
             );
             assert!(
-                !lp.common.lv.persist.raw.contains_key(&id),
+                game.common.persist_raw(&lp.common, id).is_none(),
                 "no raw compound yet"
             );
             set_ticks(game, lp, id, 17);
@@ -226,11 +226,11 @@ fn the_merge_keeps_the_live_orb_and_its_portal_process() {
                 (id, 0.2, 0.0, true, 42)
             );
             // A stale raw compound gives way to the edited one.
-            lp.common
-                .lv
-                .persist
-                .raw
-                .insert(id, parse_snbt("{Age:7s,Tags:[\"old\"]}").unwrap().0);
+            game.replace_persist_raw(
+                lp,
+                id,
+                Some(parse_snbt("{Age:7s,Tags:[\"old\"]}").unwrap().0),
+            );
             assert!(
                 run(
                     game,

@@ -383,6 +383,21 @@ pub trait NativeLivingBodyGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             .get(self.native_wire_key(lp, wire)?)
     }
 
+    /// The mob a target's wire id names now, none once it is removed.
+    fn native_live_mob<'a>(
+        &'a self,
+        lp: &'a crate::game::Turn<Self::TurnSide>,
+        wire: u32,
+    ) -> Option<&'a Mob>
+    where
+        '__sg: 'a,
+    {
+        let key = self.native_wire_key(lp, wire)?;
+        self.side_entity_base(lp, key)
+            .filter(|base| !base.is_removed())?;
+        lp.common.lv.bodies.mobs.get(key)
+    }
+
     /// The synced slots of the mob a target's wire id names now.
     fn native_mob_synced<'a>(
         &'a self,
@@ -476,12 +491,11 @@ pub trait NativeLivingBodyGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             }
             Target::Mob(id) => {
                 let key = self.native_wire_key(lp, id)?;
-                let mob = lp.common.lv.bodies.mobs.get(key).filter(|m| !m.removed)?;
-                LivingBody::Mob(
-                    mob,
-                    self.side_entity_base(lp, key)?,
-                    self.side_mob_synced(lp, key)?,
-                )
+                let base = self
+                    .side_entity_base(lp, key)
+                    .filter(|base| !base.is_removed())?;
+                let mob = lp.common.lv.bodies.mobs.get(key)?;
+                LivingBody::Mob(mob, base, self.side_mob_synced(lp, key)?)
             }
             Target::Stand(id) => stand_body(self.native_stand(lp, id)?, id),
             Target::Dragon(id) => dragon_body(self.native_dragon(lp, id)?),
@@ -551,8 +565,7 @@ pub trait NativeLivingBodyGameExt2<'__sg>: crate::game::SideGame<'__sg> {
                 .try_for_each(visit),
             Target::Mob(id) => {
                 let mob = self
-                    .native_mob(lp, id)
-                    .filter(|m| !m.removed)
+                    .native_live_mob(lp, id)
                     .ok_or(mod_api::EntityReadError::Stale)?;
                 visit_mob_effects(mob, visit)
             }
@@ -629,12 +642,7 @@ pub trait NativeLivingBodyGameExt4<'__sg>: crate::game::SideGame<'__sg> {
                     .motion()
                     .map_or(0, |m| m.fall_fly_ticks),
             ),
-            Target::Mob(id) => Some(
-                self.native_mob(lp, id)
-                    .filter(|m| !m.removed)?
-                    .extra
-                    .fall_fly_ticks,
-            ),
+            Target::Mob(id) => Some(self.native_live_mob(lp, id)?.extra.fall_fly_ticks),
             _ => None,
         }
     }
@@ -652,7 +660,7 @@ pub trait NativeLivingBodyGameExt4<'__sg>: crate::game::SideGame<'__sg> {
             Target::Player => Some(lp.common.pl.player.as_ref()?.fall_flying),
             Target::Guest(conn) => Some(self.command_guest_read(lp, conn)?.body.body.fall_flying()),
             Target::Mob(id) => {
-                self.native_mob(lp, id).filter(|m| !m.removed)?;
+                self.native_live_mob(lp, id)?;
                 Some(self.native_mob_synced(lp, id)?.fall_flying())
             }
             _ => None,
@@ -672,8 +680,7 @@ pub trait NativeLivingBodyGameExt4<'__sg>: crate::game::SideGame<'__sg> {
             Target::Player => Some(lp.common.pl.sleeping.is_some()),
             Target::Guest(conn) => Some(self.command_guest_read(lp, conn)?.mode.is_sleeping()),
             Target::Mob(id) => Some(
-                self.native_mob(lp, id)
-                    .filter(|m| !m.removed)
+                self.native_live_mob(lp, id)
                     .map(villager::sleeping)
                     .unwrap_or(false),
             ),
@@ -693,9 +700,7 @@ pub trait NativeLivingBodyGameExt4<'__sg>: crate::game::SideGame<'__sg> {
         match self.native_living_read_target(lp, living)? {
             Target::Player => lp.common.pl.sleeping,
             Target::Guest(conn) => self.command_guest_read(lp, conn)?.mode.sleeping,
-            Target::Mob(id) => {
-                villager::sleeping_pos(self.native_mob(lp, id).filter(|m| !m.removed)?)
-            }
+            Target::Mob(id) => villager::sleeping_pos(self.native_live_mob(lp, id)?),
             _ => None,
         }
     }
@@ -761,9 +766,11 @@ pub trait NativeLivingBodyGameExt4<'__sg>: crate::game::SideGame<'__sg> {
             }
             Target::Mob(id) => {
                 let key = self.native_wire_key(lp, id)?;
-                lp.common.lv.bodies.mobs.get(key).filter(|m| !m.removed)?;
+                lp.common.lv.bodies.mobs.get(key)?;
                 (
-                    self.side_entity_base(lp, key)?.position(),
+                    self.side_entity_base(lp, key)
+                        .filter(|base| !base.is_removed())?
+                        .position(),
                     false,
                     self.side_mob_synced(lp, key)?.fall_flying(),
                 )
@@ -790,7 +797,7 @@ pub trait NativeLivingBodyGameExt4<'__sg>: crate::game::SideGame<'__sg> {
         living: LivingRef,
     ) -> Option<bool> {
         match self.native_living_read_target(lp, living)? {
-            Target::Mob(id) => Some(self.native_mob(lp, id).filter(|m| !m.removed)?.extra.age < 0),
+            Target::Mob(id) => Some(self.native_live_mob(lp, id)?.extra.age < 0),
             Target::Player | Target::Guest(_) | Target::Stand(_) | Target::Dragon(_) => Some(false),
             _ => None,
         }
@@ -893,10 +900,7 @@ pub trait NativeLivingBodyGameExt5<'__sg>: crate::game::SideGame<'__sg> {
                 ])
             }
             Target::Mob(id) => {
-                let (w, h, e) = self
-                    .native_mob(lp, id)
-                    .filter(|m| !m.removed)?
-                    .dims_in_pose(pose);
+                let (w, h, e) = self.native_live_mob(lp, id)?.dims_in_pose(pose);
                 Some([w, h, e])
             }
             // ArmorStand.getDefaultDimensions ignores the pose: a marker's
@@ -1006,8 +1010,7 @@ pub trait NativeLivingBodyGameExt6<'__sg>: crate::game::SideGame<'__sg> {
         let entity = match self.native_living_visit_target(lp, living)? {
             Target::Player | Target::Guest(_) => "minecraft:player",
             Target::Mob(id) => self
-                .native_mob(lp, id)
-                .filter(|m| !m.removed)
+                .native_live_mob(lp, id)
                 .ok_or(EntityReadError::Stale)?
                 .kind
                 .id
@@ -1049,8 +1052,7 @@ pub trait NativeLivingBodyGameExt6<'__sg>: crate::game::SideGame<'__sg> {
                 .modifiers(id),
             Target::Mob(mob) => {
                 let m = self
-                    .native_mob(lp, mob)
-                    .filter(|m| !m.removed)
+                    .native_live_mob(lp, mob)
                     .ok_or(EntityReadError::Stale)?;
                 mob_attribute_modifiers(m, catalog, id)
             }

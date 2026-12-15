@@ -1235,11 +1235,9 @@ impl crate::game::ServerGame<'_> {
                     .limit(movement, || Ok::<i64, ()>(time))
                     .ok()
             }
-            MoveWho::Entity(key) => {
-                let id = lp.common.lv.store.base(key)?.id.get();
-                self.common
-                    .limit_listed_piston(&mut lp.common, id, movement)
-            }
+            MoveWho::Entity(key) => self
+                .common
+                .limit_listed_piston(&mut lp.common, key, movement),
             MoveWho::Player => unreachable!("local player limits its own move"),
         }
     }
@@ -1818,7 +1816,7 @@ impl crate::game::ServerGame<'_> {
         else {
             return;
         };
-        let Some(synced) = sunrise_sim::mobs::MobSyncedWork::lend(&base, cold, body) else {
+        let Some(mut synced) = sunrise_sim::mobs::MobSyncedWork::lend(&base, cold, body) else {
             return;
         };
         let mut paused_hurt = None;
@@ -1844,9 +1842,9 @@ impl crate::game::ServerGame<'_> {
             .with_variants(self.world_variants())
             .with_reads(crate::game::entity_server::hit_reads_of!(lp; self))
             .with_mob_hurt_handoff(&mut paused_hurt);
-            m.update_pushed_support(&base, &w, wanted, moved);
+            m.update_pushed_support(&mut base, &w, wanted, moved);
             if authoritative {
-                m.restitute_movement(&mut base, synced.read(), &w, &mut level, wanted, moved);
+                m.restitute_movement(&mut base, &mut synced, &w, &mut level, wanted, moved);
             }
         }));
         if let Err(refusal) = lent.give_back(&mut lp.common.lv.world) {
@@ -1860,7 +1858,7 @@ impl crate::game::ServerGame<'_> {
         if let Some(slot) = lp.common.lv.bodies.mobs.get_mut(key) {
             *slot = m;
         }
-        self.commit_base(lp, key, &base);
+        self.settle_mob_row(lp, key, Some(&base), Some(&synced));
         if let Some(hit) = paused_hurt
             && lp.common.lv.bodies.mobs.contains(hit.key)
         {

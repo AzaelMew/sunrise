@@ -9,7 +9,7 @@ use super::{
         Tempt, goal_clone,
     },
 };
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
 use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_core::random::RandomSource;
@@ -37,12 +37,15 @@ pub fn register(m: &mut Mob) {
     // BabyFollowAdult and RandomStroll: neither gives a sitting camel a walk
     // target (the move control would stand it up for one).
     g.add(4, FollowWhenStanding(FollowParent::new(2.5)));
-    g.add(5, Stroll::new(2.0).gate(|m, _, _| !refuse_to_move(m)));
+    g.add(
+        5,
+        Stroll::new(2.0).gate(|m, base, _| !refuse_to_move(m, base)),
+    );
     g.add(5, RandomSitting);
     g.add(6, LookAtPlayer::new(6.0));
     g.add(7, RandomLookAround::default());
     // finalizeSpawn: fully standing.
-    stand_up_instantly(m);
+    stand_up_instantly_at(m, 0);
 }
 /// `CamelAi`'s `triggerIf(Predicate.not(Camel::refuseToMove),
 /// BabyFollowAdult.create(...))`: a sitting camel does not start following an
@@ -57,7 +60,7 @@ impl Goal for FollowWhenStanding {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        !refuse_to_move(m) && self.0.can_use(m, cx)
+        !refuse_to_move(m, cx.base) && self.0.can_use(m, cx)
     }
     #[inline]
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
@@ -76,8 +79,8 @@ impl Goal for FollowWhenStanding {
         self.0.tick(m, cx);
     }
 }
-fn pose_time(m: &Mob) -> i64 {
-    i64::from(m.age) - i64::from(m.extra.egg_time)
+fn pose_time(m: &Mob, base: &EntityBase) -> i64 {
+    i64::from(base.tick_count) - i64::from(m.extra.egg_time)
 }
 pub fn sitting(m: &Mob) -> bool {
     m.extra.camel_sitting
@@ -93,8 +96,8 @@ pub fn sitting_dims(baby: bool) -> (f32, f32, f32) {
         (1.7, 2.375 - 1.43, 0.845)
     }
 }
-pub fn in_transition(m: &Mob) -> bool {
-    pose_time(m) < if sitting(m) { SIT_DOWN } else { STAND_UP }
+pub fn in_transition(m: &Mob, base: &EntityBase) -> bool {
+    pose_time(m, base) < if sitting(m) { SIT_DOWN } else { STAND_UP }
 }
 /// `Camel.getPoseTime` of a client mob from the `LAST_POSE_CHANGE_TICK` it
 /// was sent and the client's game time, and whether that value says it sits.
@@ -104,14 +107,14 @@ fn client_pose(m: &Mob, game_time: i64) -> (i64, bool) {
 }
 /// The camel's `LAST_POSE_CHANGE_TICK` as the server sends it: in game time
 /// (a mob counts its own age), negative while sitting.
-pub fn synced_pose_tick(m: &Mob, game_time: i64) -> i64 {
+pub fn synced_pose_tick(m: &Mob, base: &EntityBase, game_time: i64) -> i64 {
     // `egg_time` is a mob age: the game time of the last tick tells which
     // game time that age was, however long the mob has not ticked since.
     let now = m
         .extra
         .pose_epoch
-        .map_or(game_time, |epoch| epoch + i64::from(m.age));
-    let tick = (now - pose_time(m)).max(0);
+        .map_or(game_time, |epoch| epoch + i64::from(base.tick_count));
+    let tick = (now - pose_time(m, base)).max(0);
     if sitting(m) { -tick.max(1) } else { tick }
 }
 /// `Entity.onSyncedDataUpdated` for the pose tick of a client mob: its sign
@@ -123,23 +126,23 @@ pub fn set_synced_pose_tick(m: &mut Mob, tick: i64) {
 }
 /// A mob's age counts up by one in its tick; a camel also notes the game time
 /// that age matches.
-pub fn tick_age(m: &mut Mob, game_time: i64) {
-    m.age += 1;
+pub fn tick_age(m: &mut Mob, base: &mut EntityBase, game_time: i64) {
+    base.tick_count += 1;
     if is_camel(m.species()) {
-        note_tick(m, game_time);
+        note_tick(m, base, game_time);
     }
 }
-fn note_tick(m: &mut Mob, game_time: i64) {
-    m.extra.pose_epoch = Some(game_time - i64::from(m.age));
+fn note_tick(m: &mut Mob, base: &EntityBase, game_time: i64) {
+    m.extra.pose_epoch = Some(game_time - i64::from(base.tick_count));
 }
 /// `Camel.getPoseTime`: put the loaded `LastPoseTick` on the mob's own
 /// clock. Zero is game-time zero, and a future tick has negative elapsed
 /// time; neither is an instruction to start a new standing transition.
-pub fn finish_load(m: &mut Mob, game_time: i64) {
+pub fn finish_load(m: &mut Mob, base: &EntityBase, game_time: i64) {
     let tick = m.extra.pose_change_tick;
     let since = (game_time - tick.abs()).min(i64::from(i32::MAX / 2));
-    m.extra.egg_time = (i64::from(m.age) - since) as i32;
-    note_tick(m, game_time);
+    m.extra.egg_time = (i64::from(base.tick_count) - since) as i32;
+    note_tick(m, base, game_time);
 }
 /// `Camel.getDefaultDimensions`: the standing box, the type's or a baby's
 /// `BABY_STANDING_DIMENSIONS` (width and height).
@@ -174,7 +177,7 @@ pub fn on_elastic_leash_pull(
     w: &MobWorld,
     events: &mut Vec<MobEvent>,
 ) {
-    if sitting(m) && !in_transition(m) && can_change_pose(m, base, w) {
+    if sitting(m) && !in_transition(m, base) && can_change_pose(m, base, w) {
         stand_up(m, base, events);
     }
 }
@@ -183,7 +186,7 @@ pub fn on_elastic_leash_pull(
 /// for the standing box), then the ordinary ground move control runs.
 pub fn move_control(
     m: &mut Mob,
-    base: &EntityBase,
+    base: &mut EntityBase,
     synced: MobSyncedRef<'_>,
     w: &MobWorld,
     events: &mut Vec<MobEvent>,
@@ -191,7 +194,7 @@ pub fn move_control(
     if m.ai.mov.operation == super::control::Operation::MoveTo
         && m.extra.leash.is_none()
         && sitting(m)
-        && !in_transition(m)
+        && !in_transition(m, base)
         && can_change_pose(m, base, w)
     {
         stand_up(m, base, events);
@@ -202,13 +205,13 @@ pub fn move_control(
 /// `Camel.getBodyAnchorAnimationYOffset` at the partial tick 0: how high the
 /// seat of the front (`front`) or back rider is on a camel of `height` at
 /// `scale`, following it down and up through the sit and stand animations.
-fn body_anchor_y(m: &Mob, front: bool, height: f32, scale: f32) -> f64 {
+fn body_anchor_y(m: &Mob, base: &EntityBase, front: bool, height: f32, scale: f32) -> f64 {
     let age_sit_y_offset = if m.is_baby() { 0.09375 } else { 0.375 };
     let mut base_sit_offset = f64::from(height) - age_sit_y_offset;
     let sitting_height_difference = scale * 1.43;
     let vertical_drop = sitting_height_difference - scale * 0.2;
     let bottom_point = sitting_height_difference - vertical_drop;
-    let transition = in_transition(m);
+    let transition = in_transition(m, base);
     let sits = sitting(m);
     if transition {
         let duration: i32 = if sits {
@@ -221,7 +224,7 @@ fn body_anchor_y(m: &Mob, front: bool, height: f32, scale: f32) -> f64 {
         } else {
             (if front { 24 } else { 32 }, if front { 0.6 } else { 0.35 })
         };
-        let time = (pose_time(m) as f32).clamp(0.0, duration as f32);
+        let time = (pose_time(m, base) as f32).clamp(0.0, duration as f32);
         let first_part = time < half_point as f32;
         let part = if first_part {
             time / half_point as f32
@@ -269,25 +272,31 @@ fn age_scale(m: &Mob) -> f32 {
 /// `Camel.getLeashOffset` at the partial tick 0: the lead hangs from the
 /// front body anchor (sinking while the camel sits) less 0.2 scaled, and
 /// 0.56 of the width ahead.
-pub fn leash_offset(m: &Mob) -> [f64; 3] {
+pub fn leash_offset(m: &Mob, base: &EntityBase) -> [f64; 3] {
     let scale = age_scale(m);
     [
         0.0,
-        body_anchor_y(m, true, m.height(), scale) - f64::from(0.2_f32 * scale),
+        body_anchor_y(m, base, true, m.height(), scale) - f64::from(0.2_f32 * scale),
         f64::from(m.width() * 0.56),
     ]
 }
 /// `Camel.getPassengerAttachmentPoint` of the driver seat before the yaw turns it, in `getScale() * getAgeScale()`.
-pub fn passenger_attachment(m: &Mob) -> [f64; 3] {
-    passenger_attachment_at(m, 0, 1, false)
+pub fn passenger_attachment(m: &Mob, base: &EntityBase) -> [f64; 3] {
+    passenger_attachment_at(m, base, 0, 1, false)
 }
 /// `Camel.getPassengerAttachmentPoint` for the passenger at `index` of `count`
 /// (`getPassengers().indexOf`): with more than one aboard the second seat is
 /// 0.7 behind the middle, and an `Animal` sits 0.2 further ahead.
-pub fn passenger_attachment_at(m: &Mob, index: usize, count: usize, animal: bool) -> [f64; 3] {
+pub fn passenger_attachment_at(
+    m: &Mob,
+    base: &EntityBase,
+    index: usize,
+    count: usize,
+    animal: bool,
+) -> [f64; 3] {
     let scale = m.model_scale() * age_scale(m);
     let driver = index == 0;
-    let height = body_anchor_y(m, driver, m.height(), scale) as f32;
+    let height = body_anchor_y(m, base, driver, m.height(), scale) as f32;
     let mut offset = 0.5_f32;
     if count > 1 {
         if !driver {
@@ -313,28 +322,31 @@ pub fn walk_target(m: &Mob, distance: f32) -> (f32, f32) {
     (target, 0.2)
 }
 /// `Camel.refuseToMove`: sitting or getting up or down.
-pub fn refuse_to_move(m: &Mob) -> bool {
-    sitting(m) || in_transition(m)
+pub fn refuse_to_move(m: &Mob, base: &EntityBase) -> bool {
+    sitting(m) || in_transition(m, base)
 }
 /// `Camel.sitDown`.
 fn sit_down(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
     if !sitting(m) {
         sound(base, voice(m, 0), events);
         m.extra.camel_sitting = true;
-        m.extra.egg_time = m.age as i32;
+        m.extra.egg_time = base.tick_count as i32;
     }
 }
 pub fn stand_up(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
     if sitting(m) {
         sound(base, voice(m, 1), events);
         m.extra.camel_sitting = false;
-        m.extra.egg_time = m.age as i32;
+        m.extra.egg_time = base.tick_count as i32;
     }
 }
-/// `standUpInstantly`.
-pub fn stand_up_instantly(m: &mut Mob) {
+fn stand_up_instantly_at(m: &mut Mob, tick_count: u32) {
     m.extra.camel_sitting = false;
-    m.extra.egg_time = (i64::from(m.age) - STAND_UP - 1) as i32;
+    m.extra.egg_time = (i64::from(tick_count) - STAND_UP - 1) as i32;
+}
+/// `standUpInstantly`.
+pub fn stand_up_instantly(m: &mut Mob, base: &EntityBase) {
+    stand_up_instantly_at(m, base.tick_count);
 }
 /// `is_camel`: camels and camel husks (`CamelHusk extends Camel`).
 pub fn is_camel(s: super::Species) -> bool {
@@ -391,7 +403,7 @@ impl Goal for CamelPanic {
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        stand_up_instantly(m);
+        stand_up_instantly(m, cx.base);
         self.0.start(m, cx);
     }
     #[inline]
@@ -415,10 +427,10 @@ impl Goal for RandomSitting {
         // back: `Camel.hasControllingPassenger`), and room for the pose it
         // would take (`Camel.canCamelChangePose`). A player on an unsaddled
         // camel is only a passenger, so it kneels under them.
-        !m.fluids.in_water
-            && pose_time(m) >= 400
+        !cx.base.flags.contains(BaseFlags::IN_WATER)
+            && pose_time(m, cx.base) >= 400
             && m.extra.leash.is_none()
-            && m.ground.on_ground
+            && cx.base.flags.contains(BaseFlags::ON_GROUND)
             && !super::equine::controlled(m)
             && !super::riders::mob_controlled(cx.base.id.get(), cx.synced.read(), cx.w)
             && can_change_pose(m, cx.base, cx.w)
@@ -432,7 +444,7 @@ impl Goal for RandomSitting {
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         if sitting(m) {
             stand_up(m, cx.base, cx.events);
-        } else if !super::goals::should_panic(m, cx.level.damage_tags()) {
+        } else if !super::goals::should_panic(m, cx.base, cx.level.damage_tags()) {
             sit_down(m, cx.base, cx.events);
             m.ai.nav.stop();
         }
@@ -441,7 +453,9 @@ impl Goal for RandomSitting {
 /// `Camel.tick`: the dash clock, water stands it up; keyframe states. The
 /// move that stops a sitting camel lives in `Mob::travel` (`Camel.travel`).
 pub fn ai_step(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
-    if m.extra.flag2 && m.extra.anim_ticks < 50 && (m.ground.on_ground || m.fluids.in_water) {
+    let on_ground = base.flags.contains(BaseFlags::ON_GROUND);
+    let in_water = base.flags.contains(BaseFlags::IN_WATER);
+    if m.extra.flag2 && m.extra.anim_ticks < 50 && (on_ground || in_water) {
         m.extra.flag2 = false;
     }
     if m.extra.anim_ticks > 0 {
@@ -450,33 +464,33 @@ pub fn ai_step(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
             sound(base, voice(m, 2), events);
         }
     }
-    if sitting(m) && m.fluids.in_water {
-        stand_up_instantly(m);
+    if sitting(m) && in_water {
+        stand_up_instantly(m, base);
     }
-    animation_states(m, pose_time(m), sitting(m));
+    animation_states(m, base, pose_time(m, base), sitting(m));
 }
 /// `Camel.tick` on a client that is not the server: the dash cooldown, which
 /// the dash flag starts, and the keyframe states from the synced pose tick.
-pub fn client_tick(m: &mut Mob, game_time: i64) {
+pub fn client_tick(m: &mut Mob, base: &EntityBase, game_time: i64) {
     if m.extra.anim_ticks > 0 {
         m.extra.anim_ticks -= 1;
     }
     let (pose_time, sitting) = client_pose(m, game_time);
     m.extra.camel_sitting = sitting;
-    m.extra.egg_time = (i64::from(m.age) - pose_time) as i32;
-    animation_states(m, pose_time, sitting);
+    m.extra.egg_time = (i64::from(base.tick_count) - pose_time) as i32;
+    animation_states(m, base, pose_time, sitting);
 }
 /// `Camel.onSyncedDataUpdated(DASH)`: a dash starts the cooldown unless it
 /// runs. Not on the first tick.
-pub fn set_dashing(m: &mut Mob, dashing: bool) {
-    if m.age > 0 && m.extra.anim_ticks == 0 {
+pub fn set_dashing(m: &mut Mob, base: &EntityBase, dashing: bool) {
+    if base.tick_count > 0 && m.extra.anim_ticks == 0 {
         m.extra.anim_ticks = DASH_COOLDOWN;
     }
     m.extra.flag2 = dashing;
 }
 /// `Camel.setupAnimationStates` for a pose time and whether it sits.
-fn animation_states(m: &mut Mob, pose_time: i64, sitting: bool) {
-    let age = m.age as f32;
+fn animation_states(m: &mut Mob, base: &EntityBase, pose_time: i64, sitting: bool) {
+    let age = base.tick_count as f32;
     if m.extra.ints[0] <= 0 {
         m.extra.ints[0] = m.random.next_int_bound(40).unwrap_or(0) + 80;
         m.anim.states[3].start(age);
@@ -518,13 +532,13 @@ pub fn dash(
     amount: f32,
     events: &mut Vec<MobEvent>,
 ) -> bool {
-    if m.extra.anim_ticks > 0 || refuse_to_move(m) {
+    if m.extra.anim_ticks > 0 || refuse_to_move(m, base) {
         return true;
     }
-    if !m.ground.on_ground {
+    if !base.flags.contains(BaseFlags::ON_GROUND) {
         return false;
     }
-    let yaw = m.yaw * DEG_TO_RAD;
+    let yaw = base.yaw * DEG_TO_RAD;
     let (dx, dz) = (f64::from(-yaw.msin()), f64::from(yaw.mcos()));
     let speed = m.movement_speed(synced);
     let a = f64::from(amount);
@@ -595,12 +609,12 @@ mod tests {
         assert!(
             with_test_world(&[], |_, types| {
                 let kind = std::sync::Arc::new(types.types["minecraft:camel_husk"].clone());
-                let m = Mob::new(kind, 0.0);
-                assert_eq!(passenger_attachment_at(&m, 0, 2, false)[2], 0.5);
-                assert!((passenger_attachment_at(&m, 1, 2, false)[2] + 0.7).abs() < 1e-6);
-                assert!((passenger_attachment_at(&m, 1, 2, true)[2] + 0.5).abs() < 1e-6);
-                assert!((passenger_attachment_at(&m, 0, 2, true)[2] - 0.7).abs() < 1e-6);
-                assert_eq!(passenger_attachment_at(&m, 0, 1, true)[2], 0.5);
+                let m = TestMob::new(1, kind, Vec3::ZERO, 0.0);
+                assert_eq!(passenger_attachment_at(&m, &m.base, 0, 2, false)[2], 0.5);
+                assert!((passenger_attachment_at(&m, &m.base, 1, 2, false)[2] + 0.7).abs() < 1e-6);
+                assert!((passenger_attachment_at(&m, &m.base, 1, 2, true)[2] + 0.5).abs() < 1e-6);
+                assert!((passenger_attachment_at(&m, &m.base, 0, 2, true)[2] - 0.7).abs() < 1e-6);
+                assert_eq!(passenger_attachment_at(&m, &m.base, 0, 1, true)[2], 0.5);
             }),
             "vanilla data is missing"
         );
@@ -639,9 +653,9 @@ mod tests {
                 "vanilla data is missing"
             );
             let mut m = camel?;
-            m.age = 1000;
+            m.base.tick_count = 1000;
             m.extra.egg_time = 0;
-            m.ground.on_ground = true;
+            m.base.flags.insert(BaseFlags::ON_GROUND);
             let mut started = false;
             assert!(
                 with_test_world(&seen, |w, _| {
@@ -731,40 +745,40 @@ mod tests {
         // Camel.finalizeSpawn: standUpInstantly, also at age 0.
         let mut m = camel();
         register(&mut m);
-        assert_eq!(m.age, 0);
+        assert_eq!(m.base.tick_count, 0);
         assert!(!sitting(&m));
-        assert!(!refuse_to_move(&m));
-        stand_up_instantly(&mut m);
-        assert!(!refuse_to_move(&m));
+        assert!(!refuse_to_move(&m, &m.base));
+        stand_up_instantly(&mut m.mob, &m.base);
+        assert!(!refuse_to_move(&m, &m.base));
     }
 
     #[test]
     fn sitting_and_standing_up_take_their_transition_time() {
         let mut m = camel();
         register(&mut m);
-        m.age = 100;
+        m.base.tick_count = 100;
         let mut events = Vec::new();
         sit_down(&mut m.mob, &m.base, &mut events);
-        assert!(sitting(&m) && refuse_to_move(&m));
-        assert_eq!(pose_time(&m), 0);
-        m.age += 40;
-        assert!(sitting(&m) && refuse_to_move(&m));
+        assert!(sitting(&m) && refuse_to_move(&m, &m.base));
+        assert_eq!(pose_time(&m, &m.base), 0);
+        m.base.tick_count += 40;
+        assert!(sitting(&m) && refuse_to_move(&m, &m.base));
         stand_up(&mut m.mob, &m.base, &mut events);
-        assert!(!sitting(&m) && refuse_to_move(&m));
-        m.age += 52;
-        assert!(!refuse_to_move(&m));
+        assert!(!sitting(&m) && refuse_to_move(&m, &m.base));
+        m.base.tick_count += 52;
+        assert!(!refuse_to_move(&m, &m.base));
     }
 
     #[test]
     fn last_pose_tick_is_a_time_not_a_sign() {
         let mut m = camel();
         register(&mut m);
-        m.age = 30;
+        m.base.tick_count = 30;
         // Stood up at game time 1000; now 1030.
         m.extra.egg_time = 0;
-        assert_eq!(synced_pose_tick(&m, 1030), 1000);
+        assert_eq!(synced_pose_tick(&m, &m.base, 1030), 1000);
         m.extra.camel_sitting = true;
-        assert_eq!(synced_pose_tick(&m, 1030), -1000);
+        assert_eq!(synced_pose_tick(&m, &m.base, 1030), -1000);
     }
 
     #[test]
@@ -777,31 +791,27 @@ mod tests {
                 "{{id:\"minecraft:camel\",Pos:[0.0d,0.0d,0.0d],LastPoseTick:{tick}L}}"
             ))
             .unwrap();
-            let mut m = crate::entity_nbt::mob_from_nbt(&tag, &types, 2, None)
-                .unwrap()
-                .1;
-            finish_load(&mut m, now);
-            m
+            let (base, mut m, _) = crate::entity_nbt::mob_from_nbt(&tag, &types, 2, None).unwrap();
+            finish_load(&mut m, &base, now);
+            (base, m)
         };
         // Standing for a long time: free to move at once.
-        let m = load(1000, 5000);
-        assert!(!sitting(&m) && !refuse_to_move(&m));
+        let (base, m) = load(1000, 5000);
+        assert!(!sitting(&m) && !refuse_to_move(&m, &base));
         // Stood up 5 ticks ago: still getting up.
-        let m = load(1000, 1005);
-        assert!(!sitting(&m) && refuse_to_move(&m));
-        assert_eq!(pose_time(&m), 5);
+        let (base, m) = load(1000, 1005);
+        assert!(!sitting(&m) && refuse_to_move(&m, &base));
+        assert_eq!(pose_time(&m, &base), 5);
         // Sat 5 ticks ago: pose time 5, not 401.
-        let m = load(-1000, 1005);
+        let (base, m) = load(-1000, 1005);
         assert!(sitting(&m));
-        assert_eq!(pose_time(&m), 5);
+        assert_eq!(pose_time(&m, &base), 5);
         // No tag: standing.
         let (tag, _) =
             sunrise_core::nbt::parse_snbt("{id:\"minecraft:camel\",Pos:[0.0d,0.0d,0.0d]}").unwrap();
-        let mut m = crate::entity_nbt::mob_from_nbt(&tag, &types, 2, None)
-            .unwrap()
-            .1;
-        finish_load(&mut m, 5000);
-        assert!(!refuse_to_move(&m));
+        let (base, mut m, _) = crate::entity_nbt::mob_from_nbt(&tag, &types, 2, None).unwrap();
+        finish_load(&mut m, &base, 5000);
+        assert!(!refuse_to_move(&m, &base));
     }
 
     /// A loaded camel that has not ticked yet saves the game time it was
@@ -817,16 +827,15 @@ mod tests {
                 "{{id:\"minecraft:camel\",Pos:[0.0d,0.0d,0.0d],LastPoseTick:{tick}L}}"
             ))
             .unwrap();
-            let mut m = crate::entity_nbt::mob_from_nbt(&tag, &types, 2, None)
-                .unwrap()
-                .1;
-            finish_load(&mut m, 5000);
+            let (mut base, mut m, _) =
+                crate::entity_nbt::mob_from_nbt(&tag, &types, 2, None).unwrap();
+            finish_load(&mut m, &base, 5000);
             for now in [5000, 5007, 6000] {
-                assert_eq!(synced_pose_tick(&m, now), tick, "{tick} at {now}");
+                assert_eq!(synced_pose_tick(&m, &base, now), tick, "{tick} at {now}");
             }
             // Ticking keeps it: age and game time advance together.
-            tick_age(&mut m, 5001);
-            assert_eq!(synced_pose_tick(&m, 5001), tick);
+            tick_age(&mut m, &mut base, 5001);
+            assert_eq!(synced_pose_tick(&m, &base, 5001), tick);
         }
     }
 
@@ -844,7 +853,7 @@ mod tests {
                 let mut m = TestMob::new(id, kind.clone(), Vec3::new(x, 64.0, 0.5), 0.0);
                 register(&mut m);
                 m.extra.in_love = 600;
-                m.ground.on_ground = true;
+                m.base.flags.insert(BaseFlags::ON_GROUND);
                 m
             };
             pair = Some((make(1, 0.5), make(2, 2.5)));
@@ -936,8 +945,8 @@ mod tests {
                     register(&mut m);
                     m.extra.camel_sitting = true;
                     // 20 seconds in the pose (`getPoseTime() >= 20 * 20`).
-                    m.extra.egg_time = (i64::from(m.age) - 401) as i32;
-                    m.ground.on_ground = true;
+                    m.extra.egg_time = (i64::from(m.base.tick_count) - 401) as i32;
+                    m.base.flags.insert(BaseFlags::ON_GROUND);
                     m.random.set_seed(1234 + i64::from(id));
                     m
                 };

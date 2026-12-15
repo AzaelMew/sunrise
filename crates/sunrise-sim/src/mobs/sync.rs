@@ -67,17 +67,17 @@ pub fn pose_settable(m: &Mob) -> bool {
 }
 
 /// `Entity.onSyncedDataUpdated(DATA_POSE)` on a client.
-pub fn set_pose(m: &mut Mob, id: u8) {
+pub fn set_pose(m: &mut Mob, base: &EntityBase, id: u8) {
     let old = std::mem::replace(&mut m.extra.pose, id);
     match m.species() {
-        Species::Frog if old != id => frog::pose_changed(m),
-        Species::Warden => warden::set_pose_id(m, id),
+        Species::Frog if old != id => frog::pose_changed(m, base),
+        Species::Warden => warden::set_pose_id(m, base, id),
         Species::Breeze => breeze::set_pose_id(m, id),
         _ => {}
     }
 }
 
-/// The per tick animation steps of a client's mobs (after `m.age` moved on),
+/// The per tick animation steps of a client's mobs (after `base.tick_count` moved on),
 /// for the species whose server runs them in `ai_step`. `game_time` is the
 /// client level's.
 pub fn client_tick(
@@ -91,19 +91,19 @@ pub fn client_tick(
         // The warden's digging particles are the client's own
         // (`Warden.clientDiggingParticles`), so the events have to leave here.
         Species::Warden => warden::client_tick(m, base, synced, events),
-        Species::Sniffer => sniffer::animate(m),
+        Species::Sniffer => sniffer::animate(m, base),
         // Breeze.tick and Mob.baseTick: the whirl and idle sounds are local
         // sounds, so the client makes its own.
         Species::Breeze => {
             breeze::ai_step(m, base);
             breeze::client_sounds(m, base, synced, events);
         }
-        Species::Camel | Species::CamelHusk => camel::client_tick(m, game_time),
+        Species::Camel | Species::CamelHusk => camel::client_tick(m, base, game_time),
         Species::Shulker => shulker::client_tick(m),
         Species::Ravager => ravager::client_tick(m, synced),
         Species::Hoglin | Species::Zoglin => piglin::client_tick(m),
         Species::IronGolem => golem::client_tick(m),
-        Species::Creaking => creaking::animate(m),
+        Species::Creaking => creaking::animate(m, base),
         Species::Allay => {
             m.anim.vo = m.anim.v;
             allay::animate(m);
@@ -111,14 +111,14 @@ pub fn client_tick(
         Species::Axolotl => axolotl::tick_animation(m, base),
         Species::Guardian | Species::ElderGuardian => {
             m.anim.vo = m.anim.v;
-            guardian::tail_and_spikes(m);
+            guardian::tail_and_spikes(m, base);
         }
         // The head spin's sound is the server's.
         Species::CopperGolem if !synced.no_ai() => {
             copper_golem::animate(m, base);
         }
-        Species::Armadillo => armadillo::tick(m),
-        Species::Frog => frog::tick(m),
+        Species::Armadillo => armadillo::tick(m, base),
+        Species::Frog => frog::tick(m, base),
         Species::Goat => goat::tick(m),
         // Sheep.aiStep on a client: the eating head's clock.
         Species::Sheep if m.extra.anim_ticks > 0 => m.extra.anim_ticks -= 1,
@@ -132,14 +132,14 @@ pub fn client_tick(
 
 /// `handleEntityEvent` of the mob types that start animations by an event
 /// (`ClientboundEntityEventPacket` for a mob of a client).
-pub fn entity_event(m: &mut Mob, event: u8) {
+pub fn entity_event(m: &mut Mob, base: &EntityBase, event: u8) {
     if m.species() == Species::Armadillo {
         armadillo::entity_event(m, event);
     }
     if m.species() == Species::Goat {
         goat::entity_event(m, event);
     }
-    let age = m.age as f32;
+    let age = base.tick_count as f32;
     match m.species() {
         Species::Warden => match event {
             // Attack: the roar ends, the swing starts.

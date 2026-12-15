@@ -372,7 +372,7 @@ impl Operands<'_> {
         subject.uuid = base.uuid;
         subject.pos = base.position();
         subject.flags = EntityFlagFacts {
-            on_fire: m.is_on_fire(),
+            on_fire: m.is_on_fire(base),
             baby: m.is_baby(),
             ..EntityFlagFacts::default()
         };
@@ -727,7 +727,7 @@ pub fn main() -> sunrise_client::Result<()> {
         for k in 0..kills {
             let _ = writeln!(out, "kill {k}");
             let mut m = Mob::new(kind.clone(), 0.0);
-            let base = EntityBase::new(
+            let mut base = EntityBase::new(
                 EntityId::new(1).expect("a fixture mob's id is not zero"),
                 m.kind.type_key,
                 [0; 4],
@@ -742,7 +742,7 @@ pub fn main() -> sunrise_client::Result<()> {
                 m.extra.age = -24000;
             }
             if get("fire", "0") == "1" {
-                m.fire_ticks = 100;
+                base.fire_ticks = 100;
             }
             // A cube made with EntityType.create(LOAD) was never sized.
             if matches!(m.species(), Species::Slime | Species::MagmaCube) {

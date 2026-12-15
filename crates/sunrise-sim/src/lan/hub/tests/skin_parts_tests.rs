@@ -143,7 +143,7 @@ fn turning_off_all_skin_layers_resets_them_for_other_players() {
     };
     let rest = crate::lan::track::LevelAtRest::assert_at_rest(0).unwrap();
 
-    hub.track_level_entities(ctx.level, ctx.entities, None, &slab);
+    hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
     if hub.take_drained_dirty(level).contains(&2) {
         slab.body_parts(hub.guests[1].player)
             .unwrap()
@@ -173,7 +173,7 @@ fn turning_off_all_skin_layers_resets_them_for_other_players() {
         &mut None,
         &mut slab,
     );
-    hub.track_level_entities(ctx.level, ctx.entities, None, &slab);
+    hub.track_level_entities(ctx.level, ctx.entities, None, &mut slab);
     assert_eq!(
         skin_layers(&viewer, 2),
         [(16, serializer::BYTE, Value::Byte(0))],

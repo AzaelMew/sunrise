@@ -1837,7 +1837,13 @@ fn removing_a_vehicle_dismounts_general_and_mob_passengers_immediately_in_order(
                             t.mob.death_time = 19;
                         })
                         .unwrap();
-                        game.server.died.insert(vehicle);
+                        let vehicle_key =
+                            sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                                &lp.common.lv.store,
+                                vehicle,
+                            )
+                            .unwrap();
+                        lp.common.lv.bodies.ensure_living_mut(vehicle_key).died = true;
                         game.tick_creature_entities(lp).unwrap();
                     }
                     _ => unreachable!(),

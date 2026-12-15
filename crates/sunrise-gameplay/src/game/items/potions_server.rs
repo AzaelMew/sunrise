@@ -1161,11 +1161,11 @@ impl crate::game::ServerGame<'_> {
                                 );
                                 let plan =
                                     self.prepare_knockback_credit(lp, mob as i32, owner, &attack);
-                                let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
                                 let Some(key) = mob_key_of(lp, mob) else {
                                     return;
                                 };
                                 let hit_dim = lp.common.lv.dim();
+                                let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
                                 let Some(mut base) = lp.common.lv.store.base(key).copied() else {
                                     return;
                                 };
@@ -1766,7 +1766,8 @@ impl crate::game::ServerGame<'_> {
                 };
                 let alive =
                     mob_synced_ref(&lp.common.lv.store, key).is_some_and(MobSyncedRef::alive);
-                let Some(m) = lp.common.lv.bodies.mobs.get_mut(key).filter(|m| !m.removed) else {
+                let removed = lp.common.lv.store.base(key).is_none_or(|b| b.is_removed());
+                let Some(m) = lp.common.lv.bodies.mobs.get_mut(key).filter(|_| !removed) else {
                     break;
                 };
                 if harm && m.species() == sunrise_sim::mobs::Species::Enderman {
@@ -1800,8 +1801,8 @@ impl crate::game::ServerGame<'_> {
                     attack.projectile_type = lp.pl.combat.0.attack().projectile_type;
                     attack.enchantment_direct = lp.pl.combat.0.attack().enchantment_direct.clone();
                     let plan = self.prepare_knockback_credit(lp, mob as i32, owner.who(), &attack);
-                    let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
                     let hit_dim = lp.common.lv.dim();
+                    let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
                     let Some(mut base) = lp.common.lv.store.base(key).copied() else {
                         break;
                     };
@@ -2131,8 +2132,9 @@ impl crate::game::ServerGame<'_> {
             return None;
         };
         let at = base.position();
-        (mob_synced_ref(&lp.common.lv.store, key).is_some_and(MobSyncedRef::alive) && !m.removed)
-            .then(|| CloudTarget::Mob(base.id.get(), m.kind.id.clone(), at.x, at.z))
+        (mob_synced_ref(&lp.common.lv.store, key).is_some_and(MobSyncedRef::alive)
+            && !base.is_removed())
+        .then(|| CloudTarget::Mob(base.id.get(), m.kind.id.clone(), at.x, at.z))
     }
     /// Cloud-wide player applicability gate, swapping to a guest turn only when hooks listen.
     fn player_cloud_applicable(
@@ -2778,7 +2780,11 @@ enum CloudTarget {
 
 /// The live, non-removed mob of wire id `id`.
 fn live_mob(lp: &crate::game::server_side::ServerTurn, id: u32) -> Option<&Mob> {
-    mob_ref(lp, id).filter(|m| !m.removed)
+    let key = mob_key_of(lp, id)?;
+    if lp.common.lv.store.base(key).is_none_or(|b| b.is_removed()) {
+        return None;
+    }
+    lp.common.lv.bodies.mobs.get(key)
 }
 
 /// The mob of wire id `id`, removed or not.

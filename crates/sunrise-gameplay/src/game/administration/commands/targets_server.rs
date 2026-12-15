@@ -74,9 +74,9 @@ mod projection_tests {
         let kind = sunrise_sim::mobs::sensor_scan_tests::kind();
         let position = Vec3::new(4.0, 64.0, -5.0);
         let id = mod_api::EntityId::new(301).unwrap();
-        let base = EntityBase::new(id, kind.type_key, [0; 4], position, DEFAULT_MAX_AIR);
-        let mut mob = Mob::new(kind, 90.0);
-        mob.head_pitch = -12.0;
+        let mut base = EntityBase::new(id, kind.type_key, [0; 4], position, DEFAULT_MAX_AIR);
+        let mob = Mob::new(kind, 90.0);
+        base.pitch = -12.0;
         let synced = MobSyncedWork::for_mob(&mob, None);
         let projected = MobRead {
             mob: &mob,
@@ -84,10 +84,7 @@ mod projection_tests {
             synced: synced.read(),
         };
         assert_eq!(projected.projected_position(), position);
-        assert_eq!(
-            projected.projected_rotation(),
-            Some([mob.yaw, mob.head_pitch])
-        );
+        assert_eq!(projected.projected_rotation(), Some([base.yaw, base.pitch]));
         assert_eq!(projected.projected_bounds(), Some(mob.bounds(&base)));
     }
 

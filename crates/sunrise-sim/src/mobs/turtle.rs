@@ -145,8 +145,8 @@ pub fn move_control(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>
         return;
     }
     let y_rot = trig::atan2_degrees(zd, xd) - 90.0;
-    m.yaw = rotlerp(m.yaw, y_rot, 90.0);
-    m.body_yaw = m.yaw;
+    base.yaw = rotlerp(base.yaw, y_rot, 90.0);
+    m.body_yaw = base.yaw;
     let wanted = (m.ai.mov.speed_modifier * m.movement_speed(synced)) as f32;
     // Mth.lerp(0.125F, getSpeed(), wanted).
     m.set_speed(m.ai.speed + 0.125 * (wanted - m.ai.speed));
@@ -641,8 +641,8 @@ mod tests {
         let land = 0.06_f32 + 0.125 * (0.25 - 0.06_f32);
         assert_eq!(speeds(&mut m, 40), vec![land; 40]);
         // Facing the wanted point, the body with it; it never jumps.
-        assert_eq!(m.body_yaw, m.yaw);
-        assert!(crate::mobs::living::wrap(m.yaw).abs() < 1.0e-3);
+        assert_eq!(m.body_yaw, m.base.yaw);
+        assert!(crate::mobs::living::wrap(m.base.yaw).abs() < 1.0e-3);
         assert!(!m.ai.jump);
         assert_eq!(m.ai.mov.operation, Operation::MoveTo);
         assert_eq!(m.base.velocity.y, 0.0);
@@ -762,15 +762,15 @@ mod tests {
         // about 343.3; the body follows the yaw each tick.
         let mut m = strolling_turtle();
         m.ai.mov.set_wanted(3.0, 0.0, 10.0, 1.0);
-        m.yaw = 150.0;
+        m.base.yaw = 150.0;
         m.body_yaw = 150.0;
         let target = trig::atan2_degrees(10.0, 3.0) - 90.0;
         assert!((-17.0..-16.0).contains(&target));
         move_control(&mut m.mob, &mut m.base, m.synced.read());
-        assert_eq!((m.yaw, m.body_yaw), (60.0, 60.0));
+        assert_eq!((m.base.yaw, m.body_yaw), (60.0, 60.0));
         move_control(&mut m.mob, &mut m.base, m.synced.read());
-        assert_eq!(m.yaw, 60.0 + (target - 60.0) + 360.0);
-        assert_eq!(m.body_yaw, m.yaw);
+        assert_eq!(m.base.yaw, 60.0 + (target - 60.0) + 360.0);
+        assert_eq!(m.body_yaw, m.base.yaw);
     }
 
     /// `Turtle.TurtleLayEggGoal.tick`: the pitch comes from the level's

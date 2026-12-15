@@ -18,7 +18,7 @@ use sunrise_sim::{
     mobs::{Mob, Who},
     motion::PlayerMotion,
     store::{
-        base::{DEFAULT_MAX_AIR, EntityBase},
+        base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
         cold::ColdBase,
     },
 };
@@ -106,19 +106,20 @@ fn same_mob_guest_attack_survives_movement_panic() {
                     .unwrap()
                     .clone();
                 let mut mob = Mob::new(kind, 0.0);
-                mob.ground.on_ground = true;
                 mob.ai.speed = 0.2;
                 mob.ai.target = Some(Who::Player);
-                let base = EntityBase::new(
+                let mut base = EntityBase::new(
                     EntityId::new(ZOMBIE).unwrap(),
                     mob.kind.type_key,
                     [0, 0, 0, ZOMBIE as i32],
                     Vec3::new(1.0, 80.0, 0.5),
                     DEFAULT_MAX_AIR,
                 );
-                // Who::Player names the selected player, so bind it to the nearby guest.
-                host.mob_players.insert(ZOMBIE, TARGET_GUEST);
+                base.flags.set(BaseFlags::ON_GROUND, true);
                 let zombie = game.admit_new_mob(lp, base, ColdBase::new(), mob);
+                // Who::Player names the selected player, so bind it to the nearby guest.
+                let selected = game.server.lan.as_ref().unwrap().hub.conn_incarnation(TARGET_GUEST);
+                lp.common.lv.bodies.ensure_living_mut(zombie).selected = selected;
 
                 let health = |game: &sunrise_gameplay::game::ServerGame<'_>, lp: &sunrise_gameplay::game::server_side::ServerTurn| {
                     let hub = &game.server.lan.as_ref().unwrap().hub;

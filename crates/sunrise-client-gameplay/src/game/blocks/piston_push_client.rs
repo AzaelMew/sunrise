@@ -425,7 +425,7 @@ impl crate::game::ClientGame<'_> {
             });
             return;
         }
-        let MoveWho::Entity(_) = target else {
+        let MoveWho::Entity(target_key) = target else {
             return;
         };
         let mut gate = self.entity_move_store(lp, target, MoverType::Piston, movement);
@@ -435,7 +435,7 @@ impl crate::game::ClientGame<'_> {
         let movement = gate.resolved();
         let Some(limited) = self
             .common
-            .limit_listed_piston(&mut lp.common, selected.id, movement)
+            .limit_listed_piston(&mut lp.common, target_key, movement)
         else {
             return;
         };

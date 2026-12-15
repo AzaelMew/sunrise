@@ -196,9 +196,7 @@ impl ServerGame<'_> {
             m.extra.love_player = true;
             let sound = nautilus::eat_sound(m);
             let kind = m.kind.id.clone();
-            self.server
-                .love_cause
-                .insert(id, self.server.players.actor_conn());
+            self.set_living_love(lp, key, Some(self.server.players.actor_conn()));
             self.native_entity_enter_love_mode(lp, id, &kind, self.server.players.actor_uuid());
             self.use_nautilus_food(lp, item);
             self.nautilus_sound(lp, key, sound);

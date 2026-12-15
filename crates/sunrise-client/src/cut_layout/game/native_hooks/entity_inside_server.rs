@@ -1330,7 +1330,6 @@ pub(crate) mod sweep_tests {
                 mob.ai.goals = GoalSelector::default();
                 mob.ai.targets = GoalSelector::default();
                 mob.persistent = true;
-                mob.fire_ticks = 21;
                 mob.random = LegacyRandom::new(1);
                 let mut base = EntityBase::new(
                     mod_api::EntityId::new(200).unwrap(),
@@ -1340,6 +1339,7 @@ pub(crate) mod sweep_tests {
                     DEFAULT_MAX_AIR,
                 );
                 base.velocity = Vec3::new(0.25, 0.0, 0.0);
+                base.fire_ticks = 21;
                 let key = game.admit_new_mob(lp, base, ColdBase::new(), mob);
                 game.with_mob_synced(lp, key, |w| w.set_no_gravity(true));
                 sunrise_sim::block_contact::in_level(
@@ -1349,10 +1349,11 @@ pub(crate) mod sweep_tests {
                 );
                 let key = entity_key(lp, 200).unwrap();
                 let mob = lp.common.lv.bodies.mobs.get(key).unwrap();
+                let fire_ticks = lp.common.lv.store.base(key).unwrap().fire_ticks;
                 assert_eq!(lp.common.lv.world.block(8, 100, 8), air);
                 let synced = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key).unwrap();
                 assert_eq!(
-                    (mob.fire_ticks, synced.ticks_frozen(), synced.health()),
+                    (fire_ticks, synced.ticks_frozen(), synced.health()),
                     (0, 1, 10.0)
                 );
                 // Java Random(seed=1) after the ambient nextInt(1000) and the two
@@ -1501,7 +1502,9 @@ pub(crate) mod sweep_tests {
                     );
                     assert_eq!(*part.proj_outcomes.lock().unwrap(), Some((true, false)));
                     assert!(
-                        shot.sync_velocity,
+                        lp.common.lv.store.sync(shot_key).is_some_and(|bits| {
+                            bits.contains(sunrise_sim::store::entity_store::SyncBits::VELOCITY)
+                        }),
                         "projectile hurt sets sync_velocity (markHurt)"
                     );
                 });

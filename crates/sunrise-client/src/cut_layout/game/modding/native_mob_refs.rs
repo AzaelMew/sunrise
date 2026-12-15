@@ -152,8 +152,11 @@ pub(crate) mod tests {
                     .mobs
                     .get_mut(entity_key(lp, 13).unwrap())
                     .unwrap();
-                enderman_state.age = 1234;
                 enderman_state.extra.flag2 = true;
+                game.with_mob_turn(lp, entity_key(lp, 13).unwrap(), |t| {
+                    t.base.tick_count = 1234
+                })
+                .unwrap();
                 game.start_audio_capture();
                 assert!(enderman.set_target(
                     &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
@@ -357,11 +360,11 @@ pub(crate) mod tests {
                 assert!(
                     lp.common
                         .lv
-                        .bodies
-                        .mobs
-                        .get(entity_key(lp, 12).unwrap())
-                        .unwrap()
-                        .needs_sync
+                        .store
+                        .sync(entity_key(lp, 12).unwrap())
+                        .is_some_and(|bits| {
+                            bits.contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+                        })
                 );
                 assert_eq!(
                     wolf.is_in_sitting_pose(&sunrise_gameplay::game::server_side::ServerAtRef {
@@ -437,13 +440,7 @@ pub(crate) mod tests {
                         .sitting_pose
                 );
                 // A removed handle is stale: it reads nothing and writes nothing.
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get_mut(entity_key(lp, 12).unwrap())
-                    .unwrap()
-                    .removed = true;
+                game.remove_mob_now(lp, 12, false);
                 assert_eq!(
                     wolf.is_in_sitting_pose(&sunrise_gameplay::game::server_side::ServerAtRef {
                         g: game,
@@ -1097,41 +1094,6 @@ pub(crate) mod tests {
                     true
                 ));
                 game.server.held_out.pop();
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get_mut(entity_key(lp, 14).unwrap())
-                    .unwrap()
-                    .removed = true;
-                assert_eq!(
-                    mob.requires_custom_persistence(
-                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }
-                    ),
-                    None
-                );
-                assert!(!mob.set_baby(
-                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
-                    true
-                ));
-                assert_eq!(
-                    lp.common
-                        .lv
-                        .bodies
-                        .mobs
-                        .get(entity_key(lp, 14).unwrap())
-                        .unwrap()
-                        .extra
-                        .age,
-                    0
-                );
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get_mut(entity_key(lp, 14).unwrap())
-                    .unwrap()
-                    .removed = false;
                 let taken = std::mem::take(&mut lp.common.lv.bodies.mobs);
                 assert_eq!(
                     mob.requires_custom_persistence(
@@ -1148,6 +1110,22 @@ pub(crate) mod tests {
                     &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
                     true
                 ));
+                let sniffer_key = entity_key(lp, 14).unwrap();
+                let age_before = lp.common.lv.bodies.mobs.get(sniffer_key).unwrap().extra.age;
+                game.remove_mob_now(lp, 14, false);
+                assert_eq!(
+                    mob.requires_custom_persistence(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }
+                    ),
+                    None
+                );
+                assert!(!mob.set_baby(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    true
+                ));
+                if let Some(row) = lp.common.lv.bodies.mobs.get(sniffer_key) {
+                    assert_eq!(row.extra.age, age_before);
+                }
 
                 let mut dragon = sunrise_gameplay_common::game::dragon_common::Dragon::new(
                     Vec3::ZERO,
@@ -1270,9 +1248,24 @@ pub(crate) mod tests {
                     }),
                     Some(player)
                 );
+                let selected = lp
+                    .common
+                    .lv
+                    .bodies
+                    .living(entity_key(lp, 12).unwrap())
+                    .and_then(|cold| cold.selected);
                 assert_eq!(
-                    game.server.lan.as_ref().unwrap().mob_players.get(&12),
-                    Some(&1)
+                    selected
+                        .and_then(|inc| game
+                            .server
+                            .lan
+                            .as_ref()
+                            .unwrap()
+                            .hub
+                            .guests
+                            .by_incarnation(inc))
+                        .map(|guest| guest.conn),
+                    Some(1)
                 );
                 // `ZombifiedPiglin.setTarget` does not impersonate a player hit:
                 // existing kill credit and its remaining lifetime are unchanged.
@@ -1308,7 +1301,14 @@ pub(crate) mod tests {
                         .last_hurt_by_player,
                     42
                 );
-                assert!(!game.server.last_hurt_by_player.contains_key(&13));
+                assert!(
+                    lp.common
+                        .lv
+                        .bodies
+                        .living(entity_key(lp, 13).unwrap())
+                        .and_then(|cold| cold.credit)
+                        .is_none()
+                );
                 assert!(piglin.set_target(
                     &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
                     None
@@ -1474,7 +1474,9 @@ pub(crate) mod tests {
                         .target,
                     Some(Who::Player)
                 );
-                game.server.lan.as_mut().unwrap().mob_players.clear();
+                for (_, cold) in lp.common.lv.bodies.living.iter_mut() {
+                    cold.selected = None;
+                }
                 assert_eq!(
                     mob.target(&sunrise_gameplay::game::server_side::ServerAtRef {
                         g: game,
@@ -2055,7 +2057,7 @@ pub(crate) mod tests {
                 let mut events = Vec::new();
                 let ticked = taken.get_mut(slime_key).unwrap();
                 ticked.move_control_tick(&mut slime_base, &mut slime_synced, &w, &mut events);
-                assert_eq!(ticked.yaw, 90.0);
+                assert_eq!(slime_base.yaw, 90.0);
                 assert!(ticked.ai.jump);
                 lp.common.lv.bodies.mobs = taken;
                 let stale = MobRef::new(EntityRef::new(

@@ -16,6 +16,7 @@ use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCo
 use sunrise_items::items::ItemStack;
 use sunrise_level::chunk::Chunk;
 use sunrise_sim::mobs::{Mob, mob_synced_ref};
+use sunrise_sim::store::base::BaseFlags;
 use sunrise_sim::store::cold::ColdBase;
 
 /// As on NeoForge, where each projectile ticks in turn: a mod that moves a mob in one arrow's
@@ -283,9 +284,9 @@ pub(crate) fn with_two_pigs(test: impl FnOnce(&mut sunrise_gameplay::game::Serve
             );
             let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
             for (id, x) in [(71u32, 1.0f64), (72u32, 2.0f64)] {
-                let mut mob = Mob::new(kind.clone(), 0.0);
-                mob.ground.on_ground = true;
-                let base = mob_base(id, &mob, Vec3::new(x, 80.0, 0.5));
+                let mob = Mob::new(kind.clone(), 0.0);
+                let mut base = mob_base(id, &mob, Vec3::new(x, 80.0, 0.5));
+                base.flags.set(BaseFlags::ON_GROUND, true);
                 let key = game.admit_new_mob(lp, base, ColdBase::new(), mob);
                 game.with_mob_synced(lp, key, |w| {
                     w.set_no_ai(true);

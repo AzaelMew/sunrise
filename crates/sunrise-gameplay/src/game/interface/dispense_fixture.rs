@@ -1139,7 +1139,7 @@ impl crate::game::ServerGame<'_> {
                         .bodies
                         .mobs
                         .get_mut(key)
-                        .filter(|mob| !gone && !mob.removed)
+                        .filter(|_| !gone)
                         .ok_or("the target is gone")?;
                     // The hurt sound the mob raised, where it stands.
                     for event in std::mem::take(&mut mob.outbox) {
@@ -1550,7 +1550,7 @@ impl crate::game::ServerGame<'_> {
             num(p.x),
             num(p.y),
             num(p.z),
-            villager.yaw.to_bits() as i32
+            base.yaw.to_bits() as i32
         ))
     }
 
@@ -1797,7 +1797,7 @@ impl crate::game::ServerGame<'_> {
                 let synced = mob_synced_ref(&lp.common.lv.store, key);
                 let departed = lp.common.lv.store.base(key).is_none_or(|b| b.is_removed());
                 line.push_str(&m.kind.id);
-                if departed || m.removed || !synced.is_some_and(MobSyncedRef::alive) {
+                if departed || !synced.is_some_and(MobSyncedRef::alive) {
                     line.push_str(" removed");
                 }
                 let s = m.species();

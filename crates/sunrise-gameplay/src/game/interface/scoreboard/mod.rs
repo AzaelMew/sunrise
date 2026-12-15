@@ -287,7 +287,7 @@ impl crate::game::ServerGame<'_> {
             | Target::Cloud(id)
             | Target::Bolt(id)
             | Target::Eye(id)
-            | Target::Hook(id) => lp.common.lv.persist.raw.get(&id),
+            | Target::Hook(id) => self.common.persist_raw(&lp.common, id),
             Target::DragonPart(_) => None,
             Target::Player => lp.pl.data.persistent.as_ref(),
             // A server's player: the saved compound the guest's file is written from.
@@ -670,12 +670,12 @@ impl crate::game::ServerGame<'_> {
                 .id
                 .get();
             if id == actor.base.id.get() {
-                (!actor.mob.removed).then_some(actor)
+                (!actor.base.is_removed()).then_some(actor)
             } else {
                 world
                     .live_mobs
                     .and_then(|mobs| mobs.find(id))
-                    .filter(|r| !r.mob.removed)
+                    .filter(|r| !r.base.is_removed())
             }
         };
         let root = root_owner(owner, |uuid| {

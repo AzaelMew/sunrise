@@ -152,8 +152,7 @@ pub(crate) mod tests {
                     .get("minecraft:piglin")
                     .unwrap()
                     .clone();
-                let mut old = Mob::new(piglin_type, 0.0);
-                old.removed = true; // The tick loop has already taken this mob out.
+                let old = Mob::new(piglin_type, 0.0);
                 let old_base = EntityBase::new(
                     EntityId::new(900).unwrap(),
                     old.kind.type_key,
@@ -268,7 +267,13 @@ pub(crate) mod tests {
                     .is_none()
                 );
                 assert_eq!(mount_id(lp, 905), Some(904));
-                assert!(!live_mob(lp, 904).unwrap().removed);
+                assert!(
+                    lp.common
+                        .lv
+                        .store
+                        .base(entity_key(lp, 904).unwrap())
+                        .is_some_and(|base| !base.is_removed())
+                );
                 let seen = seen.lock().unwrap();
                 assert_eq!(seen.len(), 4);
                 assert_eq!(seen[0].old.as_deref(), Some("minecraft:piglin"));

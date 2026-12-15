@@ -266,7 +266,7 @@ impl ServerGame<'_> {
                 let at = base.position();
                 Some(sunrise_sim::mobs::Aim {
                     eye: [at.x, m.eye_y(base), at.z],
-                    look: m.look_angle(),
+                    look: m.look_angle(base),
                     feet: [at.x, at.y, at.z],
                 })
             }
@@ -315,8 +315,8 @@ impl ServerGame<'_> {
         mob.dealt_absorbed = 0;
         let decision =
             crate::game::server_side::entity_server::causer_decision!(lp; self, attack.attacker);
-        let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
         let hit_dim = lp.common.lv.dim();
+        let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
         let hurt = {
             crate::game::server_side::entity_server::victim_and_causer!(lp;
                 self,
@@ -498,12 +498,19 @@ impl ServerGame<'_> {
         key: EntityKey,
     ) {
         let lv = &lp.common.lv;
-        let Some((target_on_ground, at, id)) = lv
-            .bodies
-            .mobs
-            .get(key)
-            .zip(lv.store.base(key))
-            .map(|(mob, base)| (mob.ground.on_ground, base.position(), base.id.get()))
+        let Some((target_on_ground, at, id)) =
+            lv.bodies
+                .mobs
+                .get(key)
+                .zip(lv.store.base(key))
+                .map(|(_, base)| {
+                    (
+                        base.flags
+                            .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND),
+                        base.position(),
+                        base.id.get(),
+                    )
+                })
         else {
             return;
         };
@@ -526,10 +533,14 @@ impl ServerGame<'_> {
         strike: &super::lan_pvp::Strike,
     ) -> Option<Vec3> {
         let p = lp.common.pl.player.as_mut()?;
-        let marked = std::mem::take(&mut p.health.sync_velocity);
+        let marked = p.health.take_sync_velocity();
         self.weapon_hit_player(lp, victim, victim_on_ground, strike);
         let p = lp.common.pl.player.as_mut()?;
-        let sent = std::mem::replace(&mut p.health.sync_velocity, marked).then_some(p.velocity);
+        let sent = p.health.take_sync_velocity().then_some(p.velocity);
+        if marked {
+            p.health
+                .request_sync(sunrise_sim::store::entity_store::SyncBits::VELOCITY);
+        }
         self.pvp_exhaustion(lp);
         if stops_sprint {
             self.common
@@ -880,7 +891,7 @@ impl ServerGame<'_> {
                 }
                 let aim = self.attacker_aim(lp, source.attacker);
                 let plan = self.prepare_knockback_credit(lp, id as i32, None, &attack);
-                let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
+                let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
                 if let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) {
                     mob.attacker_aim = aim;
                 }
@@ -932,7 +943,8 @@ impl ServerGame<'_> {
         p.velocity = Vec3::new(p.velocity.x, f64::from(0.01f32), p.velocity.z);
         // A server player's client is told (ClientboundSetEntityMotionPacket): it moves by
         // itself, so without it a Wind Burst's push would add to the speed of the fall.
-        p.health.sync_velocity = true;
+        p.health
+            .request_sync(sunrise_sim::store::entity_store::SyncBits::VELOCITY);
         // calculateImpactPosition: an earlier impact below the player stays.
         let impact = match p.impulse.impact_position {
             Some(at) if at.y <= p.position.y => at,

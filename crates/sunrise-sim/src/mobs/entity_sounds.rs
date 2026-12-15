@@ -112,8 +112,12 @@ pub fn ambient(
         Selection::Mute => {}
     }
 }
-pub fn voices(m: &super::Mob, synced: super::MobSyncedRef<'_>) -> [&'static str; 3] {
-    let inherited = super::ai::inherited_voice_sounds(m, synced);
+pub fn voices(
+    m: &super::Mob,
+    base: &super::EntityBase,
+    synced: super::MobSyncedRef<'_>,
+) -> [&'static str; 3] {
+    let inherited = super::ai::inherited_voice_sounds(m, base, synced);
     let slots = &m.kind.sound_overrides;
     [
         slots.ambient.select(inherited[0]),

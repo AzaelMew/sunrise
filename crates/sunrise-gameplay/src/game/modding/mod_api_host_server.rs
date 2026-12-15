@@ -4,9 +4,7 @@ use mod_api::AttachmentAccess;
 use sunrise_gameplay_common::game::native_entity_refs_common::store_family;
 use sunrise_gameplay_common::game::resident_state::{has_saved_binding, holder_family_name};
 use sunrise_mod_runtime::attachments::{ATTACHMENTS_KEY, AttachmentLevel, attachment_compound};
-use sunrise_sim::store::{
-    family::Family, key::EntityKey, occupant::ServerOccupant, owner::ServerTarget,
-};
+use sunrise_sim::store::{family::Family, key::EntityKey, occupant::ServerOccupant};
 
 /// The key and family of the entity wire id `id` names in the acting level, removed or not.
 fn level_entity_family(
@@ -53,11 +51,8 @@ impl ServerGame<'_> {
         let mut gone = Vec::new();
         for &id in self.common.entity_attachments.keys() {
             let in_other_level = mod_api::EntityId::new(id)
-                .and_then(|eid| dir.resolve(eid))
-                .is_some_and(|target| match target {
-                    ServerTarget::Entity(entry) => entry.level.get() != here,
-                    ServerTarget::Part(alias) => alias.level.get() != here,
-                });
+                .and_then(|eid| dir.route(eid))
+                .is_some_and(|level| level.get() != here);
             if !in_other_level && !self.attachment_entity_exists(lp, id) {
                 gone.push(id);
             }
@@ -256,8 +251,7 @@ impl crate::game::ServerGame<'_> {
                         .common
                         .lv
                         .persist
-                        .removals
-                        .contains(&super::commands::Target::Painting(id))
+                        .contains_removal(&super::commands::Target::Painting(id))
                     {
                         return Err(AttachmentError::MissingHolder);
                     }
@@ -338,12 +332,10 @@ impl crate::game::ServerGame<'_> {
                 return Err(AttachmentError::MissingHolder);
             }
             self.initialize_entity_on_access(lp, holder);
+            let store = &lp.common.lv.store;
             attachment_compound(
-                lp.common
-                    .lv
-                    .persist
-                    .raw
-                    .get(&id)
+                super::commands::entity_key_of(store, id)
+                    .and_then(|key| store.raw(key))
                     .and_then(|tag| tag.get(ATTACHMENTS_KEY)),
             )?;
             return Ok(LocalAttachmentSlot::Entity(id));

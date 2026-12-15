@@ -79,7 +79,7 @@ pub(crate) mod passenger_relation_tests {
                 assert!(lp.common.lv.world.loaded(8, 8));
                 assert!(game.run_command(lp, "execute if block 8 199 8 stone"));
                 // Membership must come from runtime links; no retained Passengers body remains.
-                lp.common.lv.persist.raw.remove(&id);
+                game.replace_persist_raw(lp, id, None);
                 ids.push(id);
             }
             for (child, parent) in [(2, 1), (3, 2), (5, 4), (7, 6), (8, 6)] {

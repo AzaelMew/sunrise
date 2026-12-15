@@ -367,8 +367,13 @@ impl ClientGame<'_> {
                     .get(&sunrise_sim::lan::playerdata::ints_uuid(*uuid))
                 && let Some(key) = mod_api::EntityId::from_wire(id)
                     .and_then(|id| self.client.replicas.key_by_wire(id))
-                && let Some(m) = lp.common.lv.bodies.mobs.get(key).filter(|m| !m.removed)
-                && let Some(base) = self.client.replica_store.view().base(key)
+                && let Some(m) = lp.common.lv.bodies.mobs.get(key)
+                && let Some(base) = self
+                    .client
+                    .replica_store
+                    .view()
+                    .base(key)
+                    .filter(|base| !base.is_removed())
             {
                 let at = base.position();
                 players.push(([at.x, at.y, at.z], m.height()));

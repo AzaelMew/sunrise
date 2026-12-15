@@ -16,7 +16,7 @@ pub fn packed_light(
     let light = world.light(probe[0], probe[1], probe[2]);
     let mut packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
     // EntityRenderer.getBlockLightLevel: burning mobs and the Allay, Blaze, Magma Cube, Vex, Wither get block light 15.
-    if mob.is_on_fire_with_synced(synced_on_fire)
+    if mob.is_on_fire_with_synced(base, synced_on_fire)
         || matches!(
             mob.species(),
             Species::Allay | Species::Blaze | Species::MagmaCube | Species::Vex | Species::Wither
@@ -50,8 +50,8 @@ mod tests {
         strider.id = "minecraft:strider".into();
         strider.species = Species::Strider;
         strider.flags.fire_immune = true;
-        let mut mob = Mob::new(kind, 0.0);
-        let base = EntityBase::new(
+        let mob = Mob::new(kind, 0.0);
+        let mut base = EntityBase::new(
             EntityId::new(1).unwrap(),
             mob.kind.type_key,
             [0; 4],
@@ -61,7 +61,7 @@ mod tests {
         let world = World::new(BlockStateId(0), 0);
 
         for (fire_ticks, synced_on_fire) in [(20, false), (0, true)] {
-            mob.fire_ticks = fire_ticks;
+            base.fire_ticks = fire_ticks;
             let light = packed_light(&world, &mob, &base, 1.0, synced_on_fire);
             assert_eq!((light >> 12) & 15, 0);
         }

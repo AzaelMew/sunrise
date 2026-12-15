@@ -30,7 +30,7 @@ fn falling_body(state: sunrise_world::registry::BlockStateId, at: [f64; 3]) -> F
         size_answer: None,
         ground: Default::default(),
         fire_ticks: 0,
-        sync_velocity: false,
+        sync_delta: sunrise_sim::store::entity_store::SyncBits::EMPTY,
         attachment_lifetime: Default::default(),
         rotation: [0.0; 2],
         state,

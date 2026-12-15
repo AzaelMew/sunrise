@@ -3,9 +3,7 @@ use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
 };
-use sunrise_gameplay_common::game::creatures::{
-    Arc, Dim, Mob, MobEvent, MobOutputBatch, NormalMobActions, Result, Vec3,
-};
+use sunrise_gameplay_common::game::creatures::{Arc, Dim, Mob, MobEvent, Result, Vec3};
 use sunrise_mod_runtime::attachments::{AttachmentType, Holder};
 use sunrise_sim::mobs::MobSyncedWork;
 use sunrise_sim::store::{
@@ -453,7 +451,12 @@ pub(crate) fn tick_in_level(
     )
 }
 
-pub(crate) fn prime_hook(mob: &mut Mob, synced: &mut MobSyncedWork, family: Family) {
+pub(crate) fn prime_hook(
+    mob: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    family: Family,
+) {
     mob.invulnerable_time = 0;
     if matches!(family, Family::Knockback | Family::Totem) {
         // These hooks need the hit to pass LivingEntity.hurtServer's damageCooldownTime check.
@@ -462,7 +465,7 @@ pub(crate) fn prime_hook(mob: &mut Mob, synced: &mut MobSyncedWork, family: Fami
     match family {
         Family::Damage | Family::Shield | Family::Totem => {
             // Entity.baseTick deals an on-fire hit on the 20-tick boundary.
-            mob.fire_ticks = 20;
+            base.fire_ticks = 20;
             if family == Family::Totem {
                 // A previous totem leaves fire resistance and absorption. Start another lethal hit.
                 mob.retain_effects(synced, |_| false);
@@ -484,7 +487,7 @@ pub(crate) fn prime_hook(mob: &mut Mob, synced: &mut MobSyncedWork, family: Fami
         }
         Family::Landing => {
             synced.set_no_ai(false);
-            mob.fall_distance = 6.0;
+            base.fall_distance = 6.0;
             mob.ground.on_ground = false;
         }
         Family::Movement => {
@@ -560,7 +563,6 @@ pub(crate) fn fixture_mob(
                 position = Vec3::new(2.0, 80.1, 0.5);
                 velocity = Vec3::new(0.0, -1.0, 0.0);
             }
-            prime_hook(&mut mob, &mut synced, family);
         }
         73 => mob.extra.egg_time = 1,
         _ => {}
@@ -573,6 +575,9 @@ pub(crate) fn fixture_mob(
         DEFAULT_MAX_AIR,
     );
     base.velocity = velocity;
+    if id == 72 {
+        prime_hook(&mut mob, &mut base, &mut synced, family);
+    }
     let key = game.admit_new_mob_with_synced(lp, base, ColdBase::new(), mob, &synced);
     // 71 is admitted before 72 in every MountedGoal id list.
     if family == Family::MountedGoal && id == 72 {
@@ -739,23 +744,17 @@ impl mod_api::Hooks for Consumer {
 pub(crate) use crate::game::server_side::creatures_server::borrowed_panic_tests::with_consumer_game;
 
 pub(crate) fn queue_egg(
-    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    _game: &mut sunrise_gameplay::game::ServerGame<'_>,
     lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
 ) {
-    game.common
-        .creatures
-        .pending
-        .entry(lp.common.lv.dim().id())
-        .or_default()
-        .batches
-        .push_back(MobOutputBatch {
-            normal: NormalMobActions::new(vec![MobEvent::LayEgg {
-                mob: 71,
-                at: [1.0, 80.0, 0.5],
-                pitch: 1.0,
-            }]),
-            guests: Vec::new(),
-        });
+    lp.lv.mob_outputs.append_owned(
+        vec![MobEvent::LayEgg {
+            mob: 71,
+            at: [1.0, 80.0, 0.5],
+            pitch: 1.0,
+        }],
+        Vec::new(),
+    );
 }
 
 #[test]
@@ -902,20 +901,10 @@ pub(crate) fn run_conditional(test: &str, nested: bool) {
                 events.extend([egg, conditional()]);
             }
             // The same frame keeps its completed breaks; a new batch does not inherit them.
-            let batch = game
-                .common
-                .creatures
-                .pending
-                .entry(lp.common.lv.dim().id())
-                .or_default();
-            batch.batches.push_back(MobOutputBatch {
-                normal: NormalMobActions::new(events),
-                guests: Vec::new(),
-            });
-            batch.batches.push_back(MobOutputBatch {
-                normal: NormalMobActions::new(vec![conditional()]),
-                guests: Vec::new(),
-            });
+            lp.lv.mob_outputs.append_owned(events, Vec::new());
+            lp.lv
+                .mob_outputs
+                .append_owned(vec![conditional()], Vec::new());
 
             tick_in_level(game, lp).unwrap();
             assert_panic_report("consumer", "item_spawn");

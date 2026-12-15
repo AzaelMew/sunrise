@@ -113,7 +113,7 @@ impl ClientGame<'_> {
         else {
             return;
         };
-        let (eye, pitch, yaw, silent) = (m.eye_height(), m.head_pitch, m.yaw, synced.silent());
+        let (eye, pitch, yaw, silent) = (m.eye_height(), base.pitch, base.yaw, synced.silent());
         if !silent {
             self.break_sound_at(lp, &stack, at);
         }

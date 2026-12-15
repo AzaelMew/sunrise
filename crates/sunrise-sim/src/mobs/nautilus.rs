@@ -189,11 +189,11 @@ pub(super) fn travel(
 /// their look, faster in water (`getRiddenSpeed`), and dash on the jump.
 pub fn ridden(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>) {
     let Some(r) = m.rider else { return };
-    let diff = super::living::wrap(r.yaw - m.yaw);
-    m.yaw += diff * 0.5;
-    m.head_pitch = r.pitch * 0.5;
-    m.body_yaw = m.yaw;
-    m.head_yaw = m.yaw;
+    let diff = super::living::wrap(r.yaw - base.yaw);
+    base.yaw += diff * 0.5;
+    base.pitch = r.pitch * 0.5;
+    m.body_yaw = base.yaw;
+    m.head_yaw = base.yaw;
     m.ai.nav.stop();
     m.ai.mov.operation = Operation::Wait;
     let (mut forward, mut up) = (0.0, 0.0);
@@ -383,8 +383,8 @@ fn bubbles(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
         return;
     }
     let (yaw, pitch) = (
-        m.yaw * sunrise_core::geometry::trig::DEG_TO_RAD,
-        m.head_pitch.clamp(-10.0, 10.0) * sunrise_core::geometry::trig::DEG_TO_RAD,
+        base.yaw * sunrise_core::geometry::trig::DEG_TO_RAD,
+        base.pitch.clamp(-10.0, 10.0) * sunrise_core::geometry::trig::DEG_TO_RAD,
     );
     let dir = [
         f64::from(-yaw.sin() * pitch.cos()),
@@ -601,7 +601,7 @@ impl Goal for Charge {
             // `causeExtraKnockback`: `LivingEntity.knockback` on the target, away
             // from (sin(yaw), -cos(yaw)): its resistance, the halving of its own
             // motion, the lift on the ground and the knockback hook all apply.
-            let yaw = f64::from(m.yaw * (std::f32::consts::PI / 180.0));
+            let yaw = f64::from(cx.base.yaw * (std::f32::consts::PI / 180.0));
             let event = MobEvent::Knockback {
                 target: who,
                 power,

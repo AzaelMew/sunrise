@@ -339,7 +339,7 @@ fn drink(
     {
         Some("minecraft:water_breathing")
     } else if m.random.next_float() < 0.15
-        && (m.fire_ticks > 0
+        && (base.fire_ticks > 0
             || m.last_damage
                 .is_some_and(|(d, _)| d.has(DamageTypeTag::IsFire, tags)))
         && !m.has_effect("minecraft:fire_resistance")
@@ -462,7 +462,7 @@ mod tests {
         m.synced.set_silent(silent);
         m.random.set_seed(1);
         m.fluids.eye_in_water = true;
-        m.fire_ticks = 20;
+        m.base.fire_ticks = 20;
         m.synced.set_health(1.0);
         m.ai.target = Some(Who::Player);
         let tags = sunrise_entity_data::damage::test_generation(&[]);

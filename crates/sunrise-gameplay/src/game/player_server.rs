@@ -501,17 +501,24 @@ impl crate::game::ServerGame<'_> {
             .players
             .identity(PlayerKey::CONSOLE)
             .and_then(|identity| mod_api::EntityId::from_wire(identity.entity_id));
-        let levels = &mut self.server.levels.0;
-        levels.player_homes_mut().remove(PlayerKey::CONSOLE);
+        let installed = lp.common.lv.store.instance();
+        self.server
+            .levels
+            .0
+            .player_homes_mut()
+            .remove(PlayerKey::CONSOLE);
         if let Some(id) = id {
-            levels.directory_mut().remove_exact(
-                home.level,
-                sunrise_sim::store::owner::DirectoryRow {
-                    id,
-                    uuid: home.uuid,
-                    at: sunrise_sim::store::occupant::ServerOccupant::Player(home.body),
-                },
-            );
+            if home.level == installed {
+                if self.pin_level(installed).is_some() {
+                    self.edit_server(lp)
+                        .unbind_player_directory(home.body, id, home.uuid);
+                }
+            } else {
+                self.server
+                    .levels
+                    .0
+                    .unbind_parked_player_directory(home.level, home.body, id, home.uuid);
+            }
         }
         if stamp_committed {
             self.server.players.stamp_actor();
@@ -678,27 +685,24 @@ impl crate::game::ServerGame<'_> {
             .players
             .identity(PlayerKey::CONSOLE)
             .and_then(|identity| mod_api::EntityId::from_wire(identity.entity_id));
-        let levels = &mut self.server.levels.0;
-        let prev = levels.player_homes().home(PlayerKey::CONSOLE);
+        let prev = self.server.levels.0.player_homes().home(PlayerKey::CONSOLE);
         if let (Some(prev), Some(prev_id)) = (prev, prev_id) {
-            levels.directory_mut().remove_exact(
-                prev.level,
-                sunrise_sim::store::owner::DirectoryRow {
-                    id: prev_id,
-                    uuid: prev.uuid,
-                    at: sunrise_sim::store::occupant::ServerOccupant::Player(prev.body),
-                },
-            );
+            if prev.level == level {
+                if self.pin_level(level).is_some() {
+                    self.edit_server(lp)
+                        .unbind_player_directory(prev.body, prev_id, prev.uuid);
+                }
+            } else {
+                self.server
+                    .levels
+                    .0
+                    .unbind_parked_player_directory(prev.level, prev.body, prev_id, prev.uuid);
+            }
         }
-        if let Some(id) = id {
-            let _ = levels.directory_mut().insert(
-                level,
-                sunrise_sim::store::owner::DirectoryRow {
-                    id,
-                    uuid,
-                    at: sunrise_sim::store::occupant::ServerOccupant::Player(body),
-                },
-            );
+        if let Some(id) = id
+            && self.pin_level(level).is_some()
+        {
+            let _ = self.edit_server(lp).bind_player_directory(body, id, uuid);
         }
         let home = crate::game::server_side::transfer::PlayerRecordHome {
             level,
@@ -708,7 +712,7 @@ impl crate::game::ServerGame<'_> {
                 std::num::NonZeroU64::MAX,
             ),
         };
-        levels.player_homes_mut().register(home);
+        self.server.levels.0.player_homes_mut().register(home);
         if stamp_committed {
             self.server.players.note_home_settled(prev, home);
         }
@@ -856,7 +860,11 @@ impl crate::game::ServerGame<'_> {
         let bodies = &lv.bodies;
         let bounds = lv.store.bounds(key)?;
         let radius = match family {
-            Family::Mob => bodies.mobs.get(key)?.is_pickable().then_some(0.0)?,
+            Family::Mob => bodies
+                .mobs
+                .get(key)?
+                .is_pickable(lv.store.base(key)?)
+                .then_some(0.0)?,
             Family::ArmorStand => bodies.armor_stands.get(key)?.is_pickable().then_some(0.0)?,
             Family::General => bodies.general.get(key)?.is_pickable().then_some(0.0)?,
             Family::Projectile => {

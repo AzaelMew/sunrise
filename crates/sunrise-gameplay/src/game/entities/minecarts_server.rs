@@ -2412,12 +2412,23 @@ impl crate::game::ServerGame<'_> {
             .is_some_and(|b| b.id == id && b.kept)
         {
             let target = super::commands::Target::Cart(id);
-            let removals = &mut lp.common.lv.persist.removals;
-            if let Some(k) = removals.iter().position(|t| *t == target) {
-                removals.remove(k);
+            {
+                self.edit_server(lp).clear_life_bits(
+                    key,
+                    sunrise_sim::store::entity_store::RuntimeBits::REMOVAL_PENDING,
+                );
+                lp.common
+                    .lv
+                    .persist
+                    .removals
+                    .retain(|&(entry, entry_key)| entry != target && entry_key != Some(key));
             }
             // Unless taken out meanwhile, the row leaves holding the cart as its tick left it.
-            if lp.common.lv.persist.notified_vehicle_removals.remove(&id) {
+            let notified = sunrise_gameplay_common::game::resident_memory::take_vehicle_notified(
+                &mut self.edit_server(lp),
+                id,
+            );
+            if notified {
                 // The tick has ended: the row may leave now.
                 let held = self.server.broken_cart.take();
                 self.with_ticked_cart_row(lp, key, c, |game, lp| {

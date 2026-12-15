@@ -252,7 +252,13 @@ fn a_creative_player_hurts_an_invulnerable_mob() {
         summon_pig(game, lp, ",Invulnerable:1b");
         let key = mob_key(lp);
         assert!(
-            lp.common.lv.bodies.mobs.get(key).unwrap().invulnerable_flag,
+            lp.common
+                .lv
+                .store
+                .base(key)
+                .unwrap()
+                .flags
+                .contains(sunrise_sim::store::base::BaseFlags::INVULNERABLE),
             "the pig is Invulnerable"
         );
         aim_at_mob(game, lp);

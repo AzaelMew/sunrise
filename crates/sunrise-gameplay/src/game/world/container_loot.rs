@@ -158,17 +158,18 @@ impl ServerGame<'_> {
                 let Some(pending) = lp
                     .common
                     .lv
-                    .persist
-                    .raw
-                    .get(&id)
+                    .store
+                    .raw(key)
                     .and_then(PendingContainerLoot::from_tag)
                 else {
                     return;
                 };
-                if let Some(Tag::Compound(map)) = lp.common.lv.persist.raw.get_mut(&id) {
-                    map.remove(&"LootTable".into());
-                    map.remove(&"LootTableSeed".into());
-                }
+                self.edit_server(lp).mutate_raw(key, |raw| {
+                    if let Some(Tag::Compound(map)) = raw {
+                        map.remove(&"LootTable".into());
+                        map.remove(&"LootTableSeed".into());
+                    }
+                });
                 self.common.store_cart_items(
                     &mut lp.common,
                     (i32::MAX - 15, super::minecarts::CART_KEY_Y, id as i32),

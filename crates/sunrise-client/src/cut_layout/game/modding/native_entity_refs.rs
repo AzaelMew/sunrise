@@ -2001,8 +2001,8 @@ pub(crate) mod tests {
                     Some(held.clone())
                 );
                 lp.common.lv.bodies.mobs = Default::default();
-                let (second_id, second) = admit_mob(game, lp, Mob::new(kind, 0.0));
-                game.creatures.ticked.insert(second_id);
+                let (_second_id, second) = admit_mob(game, lp, Mob::new(kind, 0.0));
+                lp.common.lv.bodies.mark_ticked(second, lp.lv.tick_pass);
                 game.spawn_item(
                     lp,
                     ItemStack {

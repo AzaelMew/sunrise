@@ -154,21 +154,24 @@ pub(crate) mod tests {
                 with_game(|game| {
                     game.with_turn(|game, lp| {
                         let spawned = spawn_pig(game, lp).unwrap();
+                        let key = entity_key(lp, spawned).unwrap();
                         let m = mob_body(lp, spawned);
-                        let synced = sunrise_sim::mobs::mob_synced_ref(
-                            &lp.common.lv.store,
-                            entity_key(lp, spawned).unwrap(),
-                        )
-                        .unwrap();
+                        let base = lp.common.lv.store.base(key).unwrap();
+                        let synced =
+                            sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key).unwrap();
                         assert!(synced.no_ai(), "NoAI");
-                        assert!(m.invulnerable_flag, "Invulnerable");
+                        assert!(
+                            base.flags
+                                .contains(sunrise_sim::store::base::BaseFlags::INVULNERABLE),
+                            "Invulnerable"
+                        );
                         assert!(synced.silent(), "Silent");
                         assert!(m.is_baby(), "a baby");
                         assert_eq!(synced.health(), 4.0);
                         assert!(
-                            (1..=100).contains(&m.fire_ticks),
+                            (1..=100).contains(&base.fire_ticks),
                             "burning: {}",
-                            m.fire_ticks
+                            base.fire_ticks
                         );
                     });
                 });
@@ -324,6 +327,13 @@ pub(crate) mod tests {
                         .clone();
                     let mut zombie = Mob::new(kind, 0.0);
                     let mut synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&zombie, None);
+                    let mut base = sunrise_sim::store::base::EntityBase::new(
+                        mod_api::EntityId::new(70).unwrap(),
+                        zombie.kind.type_key,
+                        [0, 0, 0, 70],
+                        sunrise_core::geometry::Vec3::ZERO,
+                        sunrise_sim::store::base::DEFAULT_MAX_AIR,
+                    );
                     game.flush_unjoined_mob_parts(lp, 70, &mut zombie);
                     synced.set_custom_name(Some(sunrise_sim::store::synced::types::SlotComponent(
                         sunrise_protocol::text::literal("Lent"),
@@ -339,7 +349,7 @@ pub(crate) mod tests {
                         let mut borrowed = game.borrowed_unspawned_mob_mut(
                             "minecraft:zombie",
                             AT,
-                            Some((&mut zombie, &mut synced)),
+                            Some((&mut zombie, &mut base, &mut synced)),
                         );
                         let editor = mod_api::UnspawnedMobEditor::new(&mut borrowed);
                         assert_eq!(editor.kind(), Ok(id("minecraft:zombie")));

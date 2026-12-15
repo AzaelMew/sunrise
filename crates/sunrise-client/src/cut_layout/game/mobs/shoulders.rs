@@ -75,8 +75,11 @@ mod mod_parrot_tests {
                             .bodies
                             .mobs
                             .iter()
+                            .find(|(key, m)| {
+                                !lp.common.lv.store.base(*key).unwrap().is_removed()
+                                    && m.kind.id == id
+                            })
                             .map(|(_, m)| m)
-                            .find(|m| !m.removed && m.kind.id == id)
                             .expect("it comes back off the shoulder");
                         assert_eq!(
                             (back.species(), back.extra.owner),

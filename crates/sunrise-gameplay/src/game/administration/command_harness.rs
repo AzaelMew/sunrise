@@ -544,13 +544,13 @@ impl ServerGame<'_> {
                     }
                     let key = entity_key_of(&lp.common.lv.store, id)
                         .ok_or("mob damage state: missing row")?;
-                    let position = lp
+                    let base = lp
                         .common
                         .lv
                         .store
                         .base(key)
-                        .ok_or("mob damage state: missing row")?
-                        .position();
+                        .ok_or("mob damage state: missing row")?;
+                    let position = base.position();
                     let mob = lp
                         .common
                         .lv
@@ -571,7 +571,7 @@ impl ServerGame<'_> {
                         "health": format!("{:08x}", health.to_bits()),
                         "sleeping": mob.pose() == mod_api::Pose::Sleeping,
                         "position": position.components().map(|v| format!("{:016x}", v.to_bits())),
-                        "rotation": ([mob.yaw, mob.head_pitch].map(|v| format!("{:08x}", v.to_bits()))),
+                        "rotation": ([base.yaw, base.pitch].map(|v| format!("{:08x}", v.to_bits()))),
                     });
                     out.push_str(&json!({"cmd": op["label"], "state": state}).to_string());
                     out.push('\n');

@@ -298,8 +298,8 @@ fn a_special_renderer_is_never_asked_inside_a_lifted_pass_isolated() {
                     .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
             }
             game.tick_creature_entities(lp).unwrap();
-            let zombie = lp.common.lv.bodies.mobs.get(zombie_key).unwrap();
-            assert_eq!(zombie.age, 1, "the zombie didn't tick");
+            let age = lp.common.lv.store.base(zombie_key).unwrap().tick_count;
+            assert_eq!(age, 1, "the zombie didn't tick");
             assert_eq!(
                 asked(COUNT),
                 asked_by_the_frame,

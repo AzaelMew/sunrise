@@ -1,7 +1,7 @@
 pub(in crate::game::client_side) use super::movement::stepped_move;
 use super::*;
 use sunrise_gameplay_common::game::entity::Entity;
-use sunrise_gameplay_common::game::remote::set_mob_rotation;
+use sunrise_gameplay_common::game::remote::wrap_degrees;
 #[cfg(feature = "client")]
 use {
     super::super::replica_facts::ReplicaFacts,
@@ -141,12 +141,27 @@ impl crate::game::ClientGame<'_> {
         self.snap_no_op_old_pose(key, snap, snap_old);
     }
     /// `SteppedInterpolationHandler.doInterpolate`'s `setPos` and `setRot` on a mob, its yaw kept continuous and its pitch clamped.
-    fn place_mob(&mut self, key: EntityKey, m: &mut Mob, at: PosRot) -> PosRot {
-        set_mob_rotation(m, at.yaw, at.pitch);
+    fn place_mob(&mut self, key: EntityKey, at: PosRot) -> PosRot {
+        let (cur_yaw, cur_pitch) = self
+            .client
+            .replica_store
+            .view()
+            .base(key)
+            .map_or((0.0, 0.0), |base| (base.yaw, base.pitch));
+        let next_yaw = if at.yaw.is_finite() {
+            cur_yaw + wrap_degrees(at.yaw - cur_yaw)
+        } else {
+            cur_yaw
+        };
+        let next_pitch = if at.pitch.is_finite() {
+            (at.pitch % 360.0).clamp(-90.0, 90.0)
+        } else {
+            cur_pitch
+        };
         let placed = PosRot {
             position: at.position,
-            yaw: m.yaw,
-            pitch: m.head_pitch,
+            yaw: next_yaw,
+            pitch: next_pitch,
         };
         self.write_replica_motion(
             key,
@@ -301,11 +316,11 @@ impl crate::game::ClientGame<'_> {
         });
         let before = (
             Vec3::new(entity.position[0], entity.position[1], entity.position[2]),
-            m.yaw,
-            m.head_pitch,
+            base.yaw,
+            base.pitch,
         );
         let at = handler.interpolate()?;
-        let placed = self.place_mob(key, m, at);
+        let placed = self.place_mob(key, at);
         let to = Vec3::new(placed.position[0], placed.position[1], placed.position[2]);
         if to != before.0 {
             let from = before.0;
@@ -341,7 +356,7 @@ impl crate::game::ClientGame<'_> {
             Some(Path::Linear(at.position)),
             Some((at.yaw, at.pitch)),
         ) {
-            let placed = self.place_mob(key, m, to);
+            let placed = self.place_mob(key, to);
             m.previous = Vec3::new(placed.position[0], placed.position[1], placed.position[2]);
             m.previous_yaw = placed.yaw;
             m.previous_head_pitch = placed.pitch;
@@ -541,11 +556,16 @@ impl crate::game::ClientGame<'_> {
                         }
                     }
                     if let Some((yaw, pitch)) = rotation {
-                        set_mob_rotation(m, yaw, pitch);
+                        if yaw.is_finite() {
+                            moved.yaw += wrap_degrees(yaw - moved.yaw);
+                        }
+                        if pitch.is_finite() {
+                            moved.pitch = (pitch % 360.0).clamp(-90.0, 90.0);
+                        }
                         self.write_replica_motion(
                             key,
                             Motion {
-                                rotation: Some((m.yaw, m.head_pitch)),
+                                rotation: Some((moved.yaw, moved.pitch)),
                                 ..Motion::default()
                             },
                         );
@@ -553,8 +573,8 @@ impl crate::game::ClientGame<'_> {
                     if snap {
                         let placed = PosRot {
                             position: moved.position().components(),
-                            yaw: m.yaw,
-                            pitch: m.head_pitch,
+                            yaw: moved.yaw,
+                            pitch: moved.pitch,
                         };
                         let old = snap_old.map_or(placed, |old| PosRot {
                             pitch: clamp_pitch(old.pitch),
@@ -593,7 +613,7 @@ impl crate::game::ClientGame<'_> {
                 let stepped =
                     self.stepped_replica_move(key, &base, (packet, position), (path, rotation));
                 if let Some(to) = stepped {
-                    let placed = self.place_mob(key, m, to);
+                    let placed = self.place_mob(key, to);
                     let old = snap_old.map_or(placed, |old| PosRot {
                         pitch: clamp_pitch(old.pitch),
                         ..old

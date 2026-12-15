@@ -152,8 +152,8 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
     let knockback = m.attrs.attack_knockback as f32;
     let direction = [
-        f64::from((m.yaw * DEG_TO_RAD).msin()),
-        f64::from(-(m.yaw * DEG_TO_RAD).mcos()),
+        f64::from((cx.base.yaw * DEG_TO_RAD).msin()),
+        f64::from(-(cx.base.yaw * DEG_TO_RAD).mcos()),
     ];
     if let Some(weapon) = m
         .extra
@@ -267,7 +267,7 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     // `Zombie.doHurtTarget` (every zombie): drawn here, lit if the blow hurt.
     // Queue this after the attack so the handler reads this blow's hit outcome.
     let difficulty = cx.w.difficulty.effective;
-    if m.is_on_fire()
+    if m.is_on_fire(cx.base)
         && m.extra.main_hand_id().is_none()
         && super::doors::is_zombie(m.species())
         && m.random.next_float() < difficulty * 0.3

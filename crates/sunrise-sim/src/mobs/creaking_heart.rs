@@ -141,7 +141,7 @@ fn has_required_logs(b: &Blocks, state: BlockStateId, pos: [i32; 3]) -> bool {
 pub fn protector(heart: &mut CreakingHeart, host: &impl HeartHost) -> Option<u32> {
     let (id, uuid) = heart.creaking?;
     if let Some(id) = id {
-        if host.mob(id).is_some_and(|(m, _)| !m.removed) {
+        if host.mob(id).is_some_and(|(_, base)| !base.is_removed()) {
             return Some(id);
         }
         // setCreakingInfo(uuid)
@@ -201,7 +201,7 @@ pub fn remove_protector(
                 &mut events,
             );
         } else {
-            creaking::tear_down(t.mob, t.base, t.synced.read(), &mut events);
+            creaking::tear_down(t.mob, t.base, t.synced, &mut events);
         }
         out.extend(events.into_iter().map(HeartEvent::Mob));
     }
@@ -446,7 +446,6 @@ fn spawn_protector(
         let max_air = crate::store::base::DEFAULT_MAX_AIR;
         let mut base = EntityBase::new(entity, kind.type_key, uuid, at, max_air);
         let yaw = mth::wrap_degrees_f32(lr.next_float() * 360.0);
-        m.yaw = yaw;
         m.previous_yaw = yaw;
         m.head_yaw = yaw;
         m.body_yaw = yaw;

@@ -4,28 +4,37 @@
 //! `thunderHit` (damage and burning, charged creepers, zombified piglins,
 //! witches, mooshroom colours, turtles, burnt items), lightning rods, the sky
 //! flash, the sounds and the branching additive bolt.
+#[cfg(feature = "client")]
+use super::replicas::ReplicaColumn;
 use crate::game::ClientGame;
 use mod_api::__private::entity_types as vt;
 use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_core::random::{EntityRandom, RandomSource};
 use sunrise_gameplay_common::game::lightning_common::Bolt;
+#[cfg(feature = "client")]
+use sunrise_sim::store::family::Family;
 use sunrise_sim::store::key::EntityKey;
 
 #[cfg(feature = "client")]
 impl ClientGame<'_> {
     /// `ClientLevel.addEntity` for a server's lightning bolt: on a client it
     /// only flashes, sounds and draws (`LightningBolt.tick` off the server).
-    pub fn spawn_remote_bolt(&mut self, lp: &mut crate::game::ClientTurn, id: u32, at: [f64; 3]) {
+    pub fn spawn_remote_bolt(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: u32,
+        at: [f64; 3],
+    ) -> bool {
         let (bolt, random, _) = Bolt::new(true);
         let at = Vec3::new(at[0], at[1], at[2]);
         let key =
             self.admit_object_replica(lp, id, vt::LIGHTNING_BOLT, at, [0.0; 2], Aabb::new(at, at));
-        self.put_bolt(lp, key, bolt, random);
+        self.put_bolt(lp, key, bolt, random)
     }
     /// `spawn_remote_bolt` on the replica `AddEntity` admitted at `key`.
-    pub fn place_remote_bolt(&mut self, lp: &mut crate::game::ClientTurn, key: EntityKey) {
+    pub fn place_remote_bolt(&mut self, lp: &mut crate::game::ClientTurn, key: EntityKey) -> bool {
         let (bolt, random, _) = Bolt::new(true);
-        self.put_bolt(lp, key, bolt, random);
+        self.put_bolt(lp, key, bolt, random)
     }
     fn put_bolt(
         &mut self,
@@ -33,12 +42,22 @@ impl ClientGame<'_> {
         key: EntityKey,
         bolt: Bolt,
         random: EntityRandom,
-    ) {
+    ) -> bool {
         if let Some(own) = self.client.replica_store.random_mut(key) {
             *own = random;
         }
-        self.client.lightning_seen[0] += 1;
         lp.common.lv.bodies.bolts.insert(key, bolt);
+        if let Err(err) = self
+            .client
+            .replicas
+            .finish_placement(key, ReplicaColumn::Body(Family::Bolt))
+        {
+            lp.common.lv.bodies.bolts.remove(key);
+            log::warn!("Sunrise: finish_placement(Bolt) failed: {err}");
+            return false;
+        }
+        self.client.lightning_seen[0] += 1;
+        true
     }
     /// Client-side `LightningBolt.tick`: thunder/impact sounds and sky flash.
     pub fn client_tick_bolts(&mut self, lp: &mut crate::game::ClientTurn) {
@@ -219,7 +238,7 @@ pub(in crate::game) mod tests {
             keep_equipment: false,
             preserve_can_pick_up_loot: true,
         };
-        let base_of = |mob: &Mob, id: u32| {
+        let base_of = |mob: &Mob, id: u32, yaw: f32| {
             let mut base = EntityBase::new(
                 EntityId::new(id).expect("nonzero test id"),
                 mob.kind.type_key,
@@ -227,15 +246,15 @@ pub(in crate::game) mod tests {
                 sunrise_core::geometry::Vec3::ZERO,
                 DEFAULT_MAX_AIR,
             );
-            base.yaw = mob.yaw;
+            base.yaw = yaw;
             base
         };
         for (pig, baby) in [(&adult_pig, false), (&baby_pig, true)] {
             let mut zombified = Mob::new(Arc::new(kind.clone()), 0.0);
-            let mut zombified_base = base_of(&zombified, 2);
+            let mut zombified_base = base_of(&zombified, 2, 0.0);
             let mut zombified_synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&zombified, None);
             let mut pig = pig.clone();
-            let pig_base = base_of(&pig, 1);
+            let pig_base = base_of(&pig, 1, 45.0);
             let pig_synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&pig, None);
             sunrise_sim::mobs::conversion::single(
                 &pig,
@@ -248,7 +267,7 @@ pub(in crate::game) mod tests {
             );
             sunrise_sim::mobs::conversion::pig_thunder_hit(&mut pig, &mut zombified);
             assert_eq!(zombified.is_baby(), baby);
-            assert_eq!(zombified.yaw, 45.0);
+            assert_eq!(zombified_base.yaw, 45.0);
             assert!(zombified.persistent);
         }
     }

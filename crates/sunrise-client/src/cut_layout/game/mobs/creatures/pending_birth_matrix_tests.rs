@@ -32,16 +32,24 @@ pub(crate) use sunrise_gameplay::game::server_side::creatures_server::pending_bi
 #[allow(unused_imports)]
 pub(crate) use sunrise_gameplay::game::server_side::creatures_server::pending_birth_matrix_tests::breed;
 
-fn kid_xs(lp: &sunrise_gameplay::game::server_side::ServerTurn) -> Vec<f64> {
+fn kid_bases(
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+) -> Vec<sunrise_sim::store::base::EntityBase> {
     use sunrise_gameplay::game::server_side::creatures_server::pending_birth_matrix_tests::AT;
     let lv = &lp.common.lv;
     lv.bodies
         .mobs
         .iter()
-        .filter_map(|(key, _)| lv.store.base(key).map(|base| base.position()))
-        .filter(|at| (at.x, at.y, at.z) != (AT[0], AT[1], AT[2]))
-        .map(|at| at.x)
+        .filter_map(|(key, _)| lv.store.base(key).copied())
+        .filter(|base| {
+            let at = base.position();
+            (at.x, at.y, at.z) != (AT[0], AT[1], AT[2])
+        })
         .collect()
+}
+
+fn kid_xs(lp: &sunrise_gameplay::game::server_side::ServerTurn) -> Vec<f64> {
+    kid_bases(lp).iter().map(|base| base.position().x).collect()
 }
 
 pub(crate) fn matrix(mods: mod_api::Mods) {
@@ -52,29 +60,32 @@ pub(crate) fn matrix(mods: mod_api::Mods) {
                 let kids = split(game, lp, 0);
                 assert_eq!(kids.len(), 3);
                 assert!(kids.iter().all(|k| k.extra.size == 2));
-                assert_eq!(kids[0].yaw, YAWS[0]);
+                assert_eq!(kid_bases(lp)[0].yaw, YAWS[0]);
                 // Cancel: none.
                 assert!(split(game, lp, 1).is_empty());
                 // Edit A, remove B, append D: [A, C, D].
                 let kids = split(game, lp, 2);
                 let xs = kid_xs(lp);
                 assert_eq!(kids.len(), 3);
-                assert_eq!(kids[0].yaw, 90.0);
-                assert_eq!(kids[1].yaw, YAWS[2]);
+                assert_eq!(kid_bases(lp)[0].yaw, 90.0);
+                assert_eq!(kid_bases(lp)[1].yaw, YAWS[2]);
                 assert_eq!(xs[1].to_bits(), (10.0 - SPLIT_DISPLACEMENT).to_bits());
-                assert_eq!((xs[2], kids[2].yaw, kids[2].extra.size), (3.0, 12.0, 2));
+                assert_eq!(
+                    (xs[2], kid_bases(lp)[2].yaw, kids[2].extra.size),
+                    (3.0, 12.0, 2)
+                );
                 // Replace C with E (and round-trip insert/remove at index 0).
                 let kids = split(game, lp, 3);
                 let xs = kid_xs(lp);
                 assert_eq!(kids.len(), 3);
-                assert_eq!(kids[0].yaw, YAWS[0]);
+                assert_eq!(kid_bases(lp)[0].yaw, YAWS[0]);
                 assert_eq!(kids[2].kind.id, "minecraft:magma_cube");
-                assert_eq!((xs[2], kids[2].yaw), (8.0, 33.0));
+                assert_eq!((xs[2], kid_bases(lp)[2].yaw), (8.0, 33.0));
                 // Invalid inputs (NaN pos, unknown kind, wrong dimension, out-of-bounds insert/replace,
                 // NaN move -> six Invalid=4 digits) refuse cleanly while the unbounded list grows to 70.
                 let kids = split(game, lp, 4);
                 assert_eq!(kids.len(), 70);
-                assert_eq!(kids[0].yaw, 444_444.0);
+                assert_eq!(kid_bases(lp)[0].yaw, 444_444.0);
                 // Clearing the list spawns no children.
                 assert!(split(game, lp, 5).is_empty());
 
@@ -119,8 +130,8 @@ pub(crate) fn matrix(mods: mod_api::Mods) {
                 assert_eq!(pig.kind.id, "minecraft:pig");
                 assert!(pig.extra.age < 0);
                 assert_eq!(pig.position, parent.position);
-                assert_eq!(pig.yaw, 0.0);
-                assert_eq!(pig.head_pitch, 0.0);
+                assert_eq!(pig.base.yaw, 0.0);
+                assert_eq!(pig.base.pitch, 0.0);
                 assert!(
                     game.tags_of(lp, Target::Mob(pig.id))
                         .iter()
@@ -133,7 +144,7 @@ pub(crate) fn matrix(mods: mod_api::Mods) {
                 let baby = find(game, lp, child.unwrap());
                 assert_eq!(baby.kind.id, "minecraft:pig");
                 assert_eq!(baby.extra.age, -24000);
-                assert_eq!(baby.yaw, 0.0);
+                assert_eq!(baby.base.yaw, 0.0);
                 assert!(
                     game.tags_of(lp, Target::Mob(baby.id))
                         .iter()

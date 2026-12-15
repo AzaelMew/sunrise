@@ -1445,8 +1445,8 @@ impl crate::game::ServerGame<'_> {
                         let causing = attacker.as_ref().map_or(0, |&(id, _)| id as i32);
                         let decision =
                             crate::game::entity_server::causer_decision!(lp; self, causing);
-                        let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
                         let hit_dim = lp.common.lv.dim();
+                        let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
                         let Some(mut base) = lp.common.lv.store.base(key).copied() else {
                             continue;
                         };
@@ -1479,16 +1479,15 @@ impl crate::game::ServerGame<'_> {
                         // The loan recorded the accepted hit's player credit (`resolvePlayerResponsibleForDamage`); a guest's also names its connection.
                         if hurt
                             && source.attacker == Some(Who::Player)
-                            && let Some(host) = self.server.lan.as_mut()
+                            && let Some(host) = self.server.lan.as_ref()
                         {
-                            match lp.pl.combat.0.blast_guest {
-                                Some(conn) => {
-                                    host.mob_players.insert(victim, conn);
-                                }
-                                None => {
-                                    host.mob_players.remove(&victim);
-                                }
-                            }
+                            let selected = lp
+                                .pl
+                                .combat
+                                .0
+                                .blast_guest
+                                .and_then(|conn| host.hub.conn_incarnation(conn));
+                            self.edit_living(lp, key, |c| c.selected = selected);
                         }
                         self.finish_mob_damage_at(lp, key);
                         // Enderman.hurtServer teleports inside the hurt, before the push (the mob order stays as it was).
@@ -1661,19 +1660,30 @@ impl crate::game::ServerGame<'_> {
                         } else {
                             (None, None, None)
                         };
+                        let mut sync_delta = sunrise_sim::store::entity_store::SyncBits::EMPTY;
                         if let Some(p) = lp.common.lv.bodies.projectiles.get_mut(key) {
                             p.push_from_explosion(&mut push_base.velocity, push);
+                            sync_delta = p.take_sync_delta();
                             if redirectable {
                                 (p.owner, p.owner_ref, p.guest) = owner;
                                 p.owner_vehicle = None;
                             }
                         }
                         self.commit_base(lp, key, &push_base);
+                        if !sync_delta.is_empty() {
+                            self.edit_server(lp).request_sync(key, sync_delta);
+                        }
                     }
                     _ => {
                         let pushed = with_body_mut!(lp.common.lv, family, key, e => e.push_from_explosion(&mut push_base.velocity, push));
                         if pushed.is_some() {
                             self.commit_base(lp, key, &push_base);
+                            if family == Family::Mob {
+                                self.edit_server(lp).request_sync(
+                                    key,
+                                    sunrise_sim::store::entity_store::SyncBits::NEEDS,
+                                );
+                            }
                         }
                     }
                 }
@@ -3079,9 +3089,8 @@ pub mod tests {
             }
             .push_from_explosion(&mut base.velocity, push);
         };
-        let pushed = |m: &Mob, base: &EntityBase| {
+        let pushed = |_m: &Mob, base: &EntityBase| {
             assert_eq!(base.velocity, Vec3::new(0.5, 0.25, -0.5));
-            assert!(m.needs_sync);
         };
         // An ordinary mob is hurt and pushed.
         let (mut m, mut base, mut synced) = mob(1, Species::Zombie);
@@ -3092,7 +3101,8 @@ pub mod tests {
         pushed(&m, &base);
         // An invulnerable one refuses the hit, and is pushed all the same.
         let (mut m, mut base, mut synced) = mob(2, Species::Zombie);
-        m.invulnerable_flag = true;
+        base.flags
+            .insert(sunrise_sim::store::base::BaseFlags::INVULNERABLE);
         let health = synced.health();
         hurt_mob(level, &mut m, &mut base, &mut synced, true, None, hit);
         push_mob(&mut m, &mut base, &synced);

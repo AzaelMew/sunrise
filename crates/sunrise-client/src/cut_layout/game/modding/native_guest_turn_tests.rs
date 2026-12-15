@@ -1044,9 +1044,30 @@ fn velocity_writes_send_only_the_owning_player_the_replacement_motion() {
             // `push` sets `needs_sync` on the guest row for trackers only.
             assert!(take_motion(&a_packets).is_empty());
             assert!(take_motion(&b_packets).is_empty());
-            assert!(game.command_guest(12).unwrap().needs_sync);
-            assert!(!game.command_guest(12).unwrap().sync_velocity);
-            assert!(!game.command_guest(13).unwrap().needs_sync);
+            assert!(
+                resting_body(game, 12)
+                    .body
+                    .motion()
+                    .unwrap()
+                    .sync_bits()
+                    .contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+            );
+            assert!(
+                !resting_body(game, 12)
+                    .body
+                    .motion()
+                    .unwrap()
+                    .sync_bits()
+                    .contains(sunrise_sim::store::entity_store::SyncBits::VELOCITY)
+            );
+            assert!(
+                !resting_body(game, 13)
+                    .body
+                    .motion()
+                    .unwrap()
+                    .sync_bits()
+                    .contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+            );
             // The player's own level can be parked while the mod runs in another one.
             game.set_root_dim(lp, sunrise_gameplay_common::game::Dim::Nether)
                 .unwrap();
@@ -3127,8 +3148,6 @@ fn run_command_runs_from_the_players_own_place_inside_an_outer_command() {
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
-
-use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2 as _;
 
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1;
 

@@ -33,8 +33,12 @@ fn a_mob_the_listener_removed_is_not_sheared() {
                 gate.arm();
                 assert_eq!(game.player_shear(lp, sheep_key), Some(true));
                 assert!(gate.fired());
+                let lv = &lp.common.lv;
                 assert!(
-                    lp.common.lv.bodies.mobs.iter().all(|(_, m)| m.removed),
+                    lv.bodies
+                        .mobs
+                        .iter()
+                        .all(|(key, _)| lv.store.base(key).unwrap().is_removed()),
                     "the sheep is gone"
                 );
                 assert_eq!(

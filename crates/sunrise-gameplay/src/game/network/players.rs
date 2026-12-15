@@ -1769,6 +1769,7 @@ impl crate::game::ServerGame<'_> {
     /// Homes a settled `body` in `level` over `conn`: its directory row moves from any previous home, then its record home settles and the revisions it changed move.
     pub(in crate::game) fn register_player_home(
         &mut self,
+        lp: &mut ServerTurn,
         body: PlayerBody,
         level: LevelInstance,
         conn: ConnIncarnation,
@@ -1780,24 +1781,31 @@ impl crate::game::ServerGame<'_> {
             .ok_or(HomeRefusal::NoRecord)?;
         let uuid = identity.uuid;
         let id = EntityId::from_wire(identity.entity_id).ok_or(HomeRefusal::NoWireId)?;
-        let levels = &mut self.server.levels.0;
-        let prev = levels.player_homes().home(body.key);
+        let installed = lp.common.lv.store.instance();
+        let prev = self.server.levels.0.player_homes().home(body.key);
         if let Some(prev) = prev {
-            levels.directory_mut().remove_exact(
-                prev.level,
-                DirectoryRow {
-                    id,
-                    uuid: prev.uuid,
-                    at: ServerOccupant::Player(prev.body),
-                },
-            );
+            if prev.level == installed {
+                if self.pin_level(installed).is_some() {
+                    self.edit_server(lp)
+                        .unbind_player_directory(prev.body, id, prev.uuid);
+                }
+            } else {
+                self.server
+                    .levels
+                    .0
+                    .unbind_parked_player_directory(prev.level, prev.body, id, prev.uuid);
+            }
         }
-        let row = DirectoryRow {
-            id,
-            uuid,
-            at: ServerOccupant::Player(body),
+        let bind_result = if level == installed {
+            self.pin_level(installed)
+                .map(|_| self.edit_server(lp).bind_player_directory(body, id, uuid))
+        } else {
+            self.server
+                .levels
+                .0
+                .bind_parked_player_directory(level, body, id, uuid)
         };
-        if let Err(clash) = levels.directory_mut().insert(level, row) {
+        if let Some(Err(clash)) = bind_result {
             log::warn!(
                 "player {:?} homed in {level:?} over a clashing directory row: {clash:?}",
                 body.key
@@ -1809,7 +1817,7 @@ impl crate::game::ServerGame<'_> {
             uuid,
             conn,
         };
-        levels.player_homes_mut().register(home);
+        self.server.levels.0.player_homes_mut().register(home);
         self.server.players.note_home_settled(prev, home);
         Ok(())
     }
@@ -1830,8 +1838,10 @@ impl crate::game::ServerGame<'_> {
     fn forget_player_home(&mut self, key: PlayerKey, row: Option<HomeRow>) {
         let levels = &mut self.server.levels.0;
         levels.player_homes_mut().remove(key);
-        if let Some((level, row)) = row {
-            levels.directory_mut().remove_exact(level, row);
+        if let Some((level, row)) = row
+            && let ServerOccupant::Player(body) = row.at
+        {
+            levels.unbind_parked_player_directory(level, body, row.id, row.uuid);
         }
     }
 

@@ -88,13 +88,13 @@ impl ServerGame<'_> {
         }) else {
             return false;
         };
-        if let Some(base) =
-            general_key(&lp.common.lv, id).and_then(|key| lp.common.lv.store.base(key))
-        {
-            let at = base.position();
-            let at = [at.x, at.y, at.z];
+        if let Some((key, at)) = general_key(&lp.common.lv, id).and_then(|key| {
+            let at = lp.common.lv.store.base(key)?.position();
+            Some((key, [at.x, at.y, at.z]))
+        }) {
             if answer.mark_hurt {
-                lp.common.lv.persist.sync_velocity_entities.insert(id);
+                self.edit_server(lp)
+                    .request_sync(key, sunrise_sim::store::entity_store::SyncBits::VELOCITY);
             }
             if answer.damage_event {
                 self.sculk_prepare(lp);

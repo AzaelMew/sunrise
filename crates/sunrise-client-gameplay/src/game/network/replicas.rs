@@ -14,6 +14,7 @@ use sunrise_sim::{
         classes_generated::{EffectId, EqRule, SlotSpec, kind_spec},
         column::SlotColumn,
         entity_store::{EntityStore, StoreView, layout_slot},
+        family::Family,
         key::{EntityKey, Occupant},
         occupant::ClientOccupant,
         sim_caps::{Retire, RetireReason},
@@ -104,6 +105,60 @@ impl fmt::Display for TransitionRefused {
 }
 
 impl std::error::Error for TransitionRefused {}
+
+/// The storage column that holds a client replica after placement finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicaColumn {
+    Body(Family),
+    LocalPlayer,
+    Display,
+    Interaction,
+    General,
+    BaseOnly,
+}
+
+/// Why a registry refused to record a completed placement; a refusal leaves the registry untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementError {
+    /// The key is not bound to a live replica in this registry.
+    Absent(EntityKey),
+    /// The replica handle does not match the live replica currently bound to `key`.
+    Stale { replica: ReplicaId, key: EntityKey },
+    /// The replica already finished placement in `existing`.
+    AlreadyPlaced {
+        key: EntityKey,
+        existing: ReplicaColumn,
+    },
+}
+
+impl fmt::Display for PlacementError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Absent(key) => write!(
+                f,
+                "replica key ({}:{}) is not bound in this registry",
+                key.slot(),
+                key.r#gen()
+            ),
+            Self::Stale { replica, key } => write!(
+                f,
+                "replica ({}#{}) is stale for key ({}:{})",
+                replica.wire.get(),
+                replica.serial.get(),
+                key.slot(),
+                key.r#gen()
+            ),
+            Self::AlreadyPlaced { key, existing } => write!(
+                f,
+                "replica key ({}:{}) is already placed in {existing:?}",
+                key.slot(),
+                key.r#gen()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PlacementError {}
 
 /// Vanilla `LivingEntity` head-yaw easing (`lerpHeadTo` / `lerpHeadRotationStep`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -252,6 +307,7 @@ pub struct ReplicaRegistry {
     by_wire: FxHashMap<EntityId, (EntityKey, ReplicaSerial)>,
     by_key: FxHashMap<EntityKey, EntityId>, // LOOKUP
     local: Option<(EntityId, EntityKey, ReplicaSerial)>,
+    columns: SlotColumn<(ReplicaSerial, ReplicaColumn)>,
     live_poses: SlotColumn<LivePose>,
     present: SlotColumn<Presentation>,
     cart_lerps: SlotColumn<CartLerp>,
@@ -268,6 +324,7 @@ impl fmt::Debug for ReplicaRegistry {
             .field("by_wire", &self.by_wire)
             .field("by_key", &self.by_key)
             .field("local", &self.local)
+            .field("columns", &self.columns)
             .field("live_poses", &self.live_poses)
             .field("present", &self.present)
             .field("cart_lerps_len", &self.cart_lerps.len())
@@ -286,6 +343,7 @@ impl ReplicaRegistry {
             by_wire: FxHashMap::default(),
             by_key: FxHashMap::default(),
             local: None,
+            columns: SlotColumn::new(),
             live_poses: SlotColumn::new(),
             present: SlotColumn::new(),
             cart_lerps: SlotColumn::new(),
@@ -378,6 +436,81 @@ impl ReplicaRegistry {
             .map(|(&wire, &(key, serial))| (wire, key, serial))
     }
 
+    fn live_serial(&self, key: EntityKey) -> Option<ReplicaSerial> {
+        let &wire = self.by_key.get(&key)?;
+        let &(bound_key, serial) = self.by_wire.get(&wire)?;
+        (bound_key == key).then_some(serial)
+    }
+
+    /// The storage column recorded for `key`, or `None` when absent, stale, or still constructing.
+    pub fn column_of(&self, key: EntityKey) -> Option<ReplicaColumn> {
+        let serial = self.live_serial(key)?;
+        self.columns
+            .get(key)
+            .filter(|&&(placed_serial, _)| placed_serial == serial)
+            .map(|&(_, col)| col)
+    }
+
+    /// Whether `key` is bound to a live replica that has not yet finished placement.
+    pub fn is_constructing(&self, key: EntityKey) -> bool {
+        self.live_serial(key).is_some() && self.column_of(key).is_none()
+    }
+
+    /// Records the completed storage column for a live replica once; refuses absent keys or duplicate writes.
+    pub fn finish_placement(
+        &mut self,
+        key: EntityKey,
+        col: ReplicaColumn,
+    ) -> Result<(), PlacementError> {
+        let Some(serial) = self.live_serial(key) else {
+            return Err(PlacementError::Absent(key));
+        };
+        if let Some(&(placed_serial, existing)) = self.columns.get(key)
+            && placed_serial == serial
+        {
+            return Err(PlacementError::AlreadyPlaced { key, existing });
+        }
+        self.columns.insert(key, (serial, col));
+        Ok(())
+    }
+
+    /// Records the completed storage column for `replica` at `key` once; refuses absent keys, stale handles, or duplicate writes.
+    pub fn finish_placement_for(
+        &mut self,
+        replica: ReplicaId,
+        key: EntityKey,
+        col: ReplicaColumn,
+    ) -> Result<(), PlacementError> {
+        let Some(serial) = self.live_serial(key) else {
+            return Err(PlacementError::Absent(key));
+        };
+        if self.resolve_exact(replica) != Some(key) || serial != replica.serial {
+            return Err(PlacementError::Stale { replica, key });
+        }
+        if let Some(&(placed_serial, existing)) = self.columns.get(key)
+            && placed_serial == serial
+        {
+            return Err(PlacementError::AlreadyPlaced { key, existing });
+        }
+        self.columns.insert(key, (replica.serial, col));
+        Ok(())
+    }
+
+    /// Number of bound replicas whose placement has finished.
+    pub fn placed_len(&self) -> usize {
+        self.columns.len()
+    }
+
+    fn clear_local_wire(&mut self, wire: EntityId) {
+        if self
+            .local
+            .is_some_and(|(local_wire, ..)| local_wire == wire)
+        {
+            self.local = None;
+            self.pending_local_attributes = None;
+        }
+    }
+
     /// `AddEntity`: binds a new replica under a new serial and returns the one it retired, if any.
     pub fn attach(
         &mut self,
@@ -386,13 +519,22 @@ impl ReplicaRegistry {
         key: EntityKey,
     ) -> (ReplicaId, Option<ReplicaId>) {
         let serial = serials.mint();
+        if let Some(prev_wire) = self.by_key.remove(&key)
+            && prev_wire != wire
+        {
+            self.by_wire.remove(&prev_wire);
+            self.forget_key(key);
+            self.clear_local_wire(prev_wire);
+        }
         let retired = self
             .by_wire
             .insert(wire, (key, serial))
             .map(|(old_key, old)| {
                 self.forget_key(old_key);
+                self.clear_local_wire(wire);
                 ReplicaId { wire, serial: old }
             });
+        self.columns.remove(key);
         self.by_key.insert(key, wire);
         (ReplicaId { wire, serial }, retired)
     }
@@ -401,18 +543,13 @@ impl ReplicaRegistry {
     pub fn detach(&mut self, wire: EntityId) -> Option<ReplicaId> {
         let (key, serial) = self.by_wire.remove(&wire)?;
         self.forget_key(key);
-        if self
-            .local
-            .is_some_and(|(local_wire, ..)| local_wire == wire)
-        {
-            self.local = None;
-            self.pending_local_attributes = None;
-        }
+        self.clear_local_wire(wire);
         Some(ReplicaId { wire, serial })
     }
 
     fn forget_key(&mut self, key: EntityKey) {
         self.by_key.remove(&key);
+        self.columns.remove(key);
         self.live_poses.remove(key);
         self.present.remove(key);
         self.cart_lerps.remove(key);
@@ -450,14 +587,17 @@ impl ReplicaRegistry {
     ) -> (ReplicaId, Option<ReplicaId>) {
         let prior = self.local_id();
         let carry = self.pending_local_attributes.take();
-        let (fresh, mut retired) = self.attach(serials, wire, key);
-        if let Some(prior) = prior.filter(|prior| prior.wire != wire) {
-            retired = retired.or(self.detach(prior.wire));
-        }
+        let prior_retired = prior
+            .filter(|prior| prior.wire != wire)
+            .and_then(|prior| self.detach(prior.wire));
+        let (fresh, retired) = self.attach(serials, wire, key);
+        let retired = retired.or(prior_retired);
         self.local = Some((wire, key, fresh.serial));
         self.pending_local_attributes = carry
             .filter(|&(bound, _)| Some(bound) == prior)
             .map(|(_, pending)| (fresh, pending));
+        self.finish_placement_for(fresh, key, ReplicaColumn::LocalPlayer)
+            .expect("fresh local replica accepts LocalPlayer placement");
         (fresh, retired)
     }
 
@@ -469,9 +609,19 @@ impl ReplicaRegistry {
         if old_key == key {
             return true;
         }
+        if self.by_key.get(&key).is_some_and(|&w| w != replica.wire) {
+            return false;
+        }
         self.by_wire.insert(replica.wire, (key, replica.serial));
         self.by_key.remove(&old_key);
         self.by_key.insert(key, replica.wire);
+        if let Some((placed_serial, col)) = self.columns.remove(old_key)
+            && placed_serial == replica.serial
+        {
+            self.columns.insert(key, (placed_serial, col));
+        } else {
+            self.columns.remove(key);
+        }
         if let Some(pose) = self.live_poses.remove(old_key) {
             self.live_poses.insert(key, pose);
         }
@@ -511,6 +661,7 @@ impl ReplicaRegistry {
         self.by_wire.clear();
         self.by_key.clear();
         self.local = None;
+        self.columns = SlotColumn::new();
         self.live_poses = SlotColumn::new();
         self.present = SlotColumn::new();
         self.cart_lerps = SlotColumn::new();
@@ -652,6 +803,7 @@ impl ReplicaRegistry {
     /// Frees vacated slots in every per-replica column once the store's barrier allows it.
     pub fn compact(&mut self, barrier: &StoreBarrier) -> Result<usize, BarrierActive> {
         let mut freed = 0;
+        freed += self.columns.compact(barrier)?;
         freed += self.live_poses.compact(barrier)?;
         freed += self.present.compact(barrier)?;
         freed += self.cart_lerps.compact(barrier)?;
@@ -1085,5 +1237,528 @@ mod tests {
         let third = fresh.ensure_player_record(&mut serials, UUID);
         assert!(first.get() < second.get());
         assert!(second.get() < third.get());
+    }
+
+    #[test]
+    fn placement_is_bijective_through_rebind() {
+        use super::{PlacementError, ReplicaColumn, ReplicaId};
+        use mod_api::EntityId;
+        use sunrise_core::geometry::{Aabb, Vec3};
+        use sunrise_sim::store::{
+            barrier::BarrierActive,
+            base::{DEFAULT_MAX_AIR, EntityBase, RemovalReason},
+            cold::ColdBase,
+            entity_store::EntityStore,
+            family::Family,
+            key::EntityKey,
+            level_lifetime::LevelLives,
+            occupant::ClientOccupant,
+        };
+
+        fn assert_bijective(registry: &ReplicaRegistry) {
+            assert_eq!(registry.by_wire.len(), registry.by_key.len());
+            assert_eq!(registry.placed_len(), registry.columns.len());
+            assert!(registry.columns.len() <= registry.by_wire.len());
+            for (&wire, &(key, serial)) in &registry.by_wire {
+                assert_eq!(registry.by_key.get(&key), Some(&wire));
+                assert_eq!(registry.wire_of_key(key), Some(wire));
+                assert_eq!(registry.key_by_wire(wire), Some(key));
+                assert_eq!(registry.live_serial(key), Some(serial));
+                assert_eq!(
+                    registry.resolve_exact(ReplicaId { wire, serial }),
+                    Some(key)
+                );
+                match registry.columns.get(key) {
+                    Some(&(placed_serial, col)) => {
+                        assert_eq!(placed_serial, serial);
+                        assert_eq!(registry.column_of(key), Some(col));
+                        assert!(!registry.is_constructing(key));
+                    }
+                    None => {
+                        assert_eq!(registry.column_of(key), None);
+                        assert!(registry.is_constructing(key));
+                    }
+                }
+            }
+            for (&key, &wire) in &registry.by_key {
+                assert_eq!(registry.by_wire.get(&wire).map(|&(k, _)| k), Some(key));
+            }
+            for (key, &(placed_serial, col)) in registry.columns.iter() {
+                let wire = *registry
+                    .by_key
+                    .get(&key)
+                    .expect("every placed column key is live in by_key");
+                assert_eq!(
+                    registry.by_wire.get(&wire),
+                    Some(&(key, placed_serial)),
+                    "every placed column key and serial maps back through by_wire"
+                );
+                assert_eq!(registry.column_of(key), Some(col));
+                assert!(!registry.is_constructing(key));
+            }
+            if let Some((local_wire, local_key, local_serial)) = registry.local {
+                assert_eq!(
+                    registry.by_wire.get(&local_wire),
+                    Some(&(local_key, local_serial))
+                );
+                assert_eq!(registry.by_key.get(&local_key), Some(&local_wire));
+                assert_eq!(
+                    registry.columns.get(local_key),
+                    Some(&(local_serial, ReplicaColumn::LocalPlayer))
+                );
+                assert_eq!(
+                    registry.column_of(local_key),
+                    Some(ReplicaColumn::LocalPlayer)
+                );
+                assert!(!registry.is_constructing(local_key));
+            }
+        }
+
+        let mut store =
+            EntityStore::<ClientOccupant>::new(LevelLives::default().open(LevelKey::OVERWORLD));
+        let mut next_raw = 1u32;
+        let mut spawn =
+            |store: &mut EntityStore<ClientOccupant>, kind: EntityTypeKey| -> EntityKey {
+                let raw = next_raw;
+                next_raw += 1;
+                let pos = Vec3::new(0.5, 64.0, 0.5);
+                let base = EntityBase::new(
+                    EntityId::new(raw).expect("nonzero"),
+                    kind,
+                    [0, 0, 0, raw as i32],
+                    pos,
+                    DEFAULT_MAX_AIR,
+                );
+                let mut edit = store.edit();
+                let key = edit
+                    .spawn(base, ColdBase::new(), Aabb::new(pos, pos), true)
+                    .expect("fresh client store");
+                edit.commit();
+                key
+            };
+        let wire = |raw: u32| EntityId::new(raw).expect("nonzero wire id");
+
+        let mut serials = ReplicaSerials::default();
+        let mut registry = registry();
+        assert_bijective(&registry);
+
+        let unattached = spawn(&mut store, vt::ZOMBIE);
+        assert_eq!(registry.column_of(unattached), None);
+        assert!(!registry.is_constructing(unattached));
+        let absent_err = registry
+            .finish_placement(unattached, ReplicaColumn::Body(Family::Mob))
+            .unwrap_err();
+        assert_eq!(absent_err, PlacementError::Absent(unattached));
+        assert!(absent_err.to_string().contains("not bound"));
+        assert_bijective(&registry);
+
+        let mob_key = spawn(&mut store, vt::ZOMBIE);
+        let (mob_replica, retired) = registry.attach(&mut serials, wire(10), mob_key);
+        assert_eq!(retired, None);
+        assert_eq!(registry.column_of(mob_key), None);
+        assert!(registry.is_constructing(mob_key));
+        assert_eq!(registry.placed_len(), 0);
+        assert_bijective(&registry);
+        assert_eq!(
+            registry.finish_placement(mob_key, ReplicaColumn::Body(Family::Mob)),
+            Ok(())
+        );
+        assert_eq!(
+            registry.column_of(mob_key),
+            Some(ReplicaColumn::Body(Family::Mob))
+        );
+        assert!(!registry.is_constructing(mob_key));
+        assert_eq!(registry.placed_len(), 1);
+        let dup_err = registry
+            .finish_placement(mob_key, ReplicaColumn::Display)
+            .unwrap_err();
+        assert_eq!(
+            dup_err,
+            PlacementError::AlreadyPlaced {
+                key: mob_key,
+                existing: ReplicaColumn::Body(Family::Mob),
+            }
+        );
+        assert!(dup_err.to_string().contains("already placed"));
+        assert_eq!(
+            registry.finish_placement_for(mob_replica, mob_key, ReplicaColumn::Display),
+            Err(PlacementError::AlreadyPlaced {
+                key: mob_key,
+                existing: ReplicaColumn::Body(Family::Mob),
+            })
+        );
+        assert_eq!(
+            registry.column_of(mob_key),
+            Some(ReplicaColumn::Body(Family::Mob))
+        );
+        assert_bijective(&registry);
+
+        let rebound_mob = spawn(&mut store, vt::ZOMBIE);
+        assert!(registry.rebind_body(mob_replica, rebound_mob));
+        assert_eq!(registry.column_of(mob_key), None);
+        assert!(!registry.is_constructing(mob_key));
+        assert_eq!(
+            registry.column_of(rebound_mob),
+            Some(ReplicaColumn::Body(Family::Mob))
+        );
+        assert_eq!(
+            registry.finish_placement(mob_key, ReplicaColumn::BaseOnly),
+            Err(PlacementError::Absent(mob_key))
+        );
+        assert_eq!(
+            registry.finish_placement_for(mob_replica, mob_key, ReplicaColumn::BaseOnly),
+            Err(PlacementError::Absent(mob_key))
+        );
+        assert_eq!(
+            registry.finish_placement(rebound_mob, ReplicaColumn::BaseOnly),
+            Err(PlacementError::AlreadyPlaced {
+                key: rebound_mob,
+                existing: ReplicaColumn::Body(Family::Mob),
+            })
+        );
+        assert_eq!(
+            registry.finish_placement_for(mob_replica, rebound_mob, ReplicaColumn::BaseOnly),
+            Err(PlacementError::AlreadyPlaced {
+                key: rebound_mob,
+                existing: ReplicaColumn::Body(Family::Mob),
+            })
+        );
+        assert!(registry.rebind_body(mob_replica, rebound_mob));
+        assert_bijective(&registry);
+
+        let constructing_a = spawn(&mut store, vt::PIG);
+        let (other_replica, _) = registry.attach(&mut serials, wire(11), constructing_a);
+        assert_eq!(registry.column_of(constructing_a), None);
+        assert!(registry.is_constructing(constructing_a));
+        assert!(!registry.rebind_body(other_replica, rebound_mob));
+        assert_eq!(registry.key_by_wire(wire(10)), Some(rebound_mob));
+        assert_eq!(registry.key_by_wire(wire(11)), Some(constructing_a));
+        assert_bijective(&registry);
+
+        let constructing_b = spawn(&mut store, vt::PIG);
+        assert!(registry.rebind_body(other_replica, constructing_b));
+        assert_eq!(registry.column_of(constructing_a), None);
+        assert!(!registry.is_constructing(constructing_a));
+        assert_eq!(registry.column_of(constructing_b), None);
+        assert!(registry.is_constructing(constructing_b));
+        assert_eq!(
+            registry.finish_placement(constructing_a, ReplicaColumn::Interaction),
+            Err(PlacementError::Absent(constructing_a))
+        );
+        assert_eq!(
+            registry.finish_placement_for(
+                other_replica,
+                constructing_a,
+                ReplicaColumn::Interaction,
+            ),
+            Err(PlacementError::Absent(constructing_a))
+        );
+        assert_eq!(
+            registry.finish_placement(constructing_b, ReplicaColumn::Interaction),
+            Ok(())
+        );
+        assert_eq!(
+            registry.column_of(constructing_b),
+            Some(ReplicaColumn::Interaction)
+        );
+        assert_bijective(&registry);
+
+        {
+            let mut edit = store.edit();
+            assert!(edit.remove(rebound_mob, RemovalReason::Discarded).is_some());
+            edit.commit();
+        }
+        assert!(store.compact().is_ok());
+        let recycled_key = spawn(&mut store, vt::ZOMBIE);
+        assert_eq!(recycled_key.slot(), rebound_mob.slot());
+        assert!(recycled_key.r#gen() > rebound_mob.r#gen());
+
+        let (reused_replica, retired_reuse) = registry.attach(&mut serials, wire(10), recycled_key);
+        assert_eq!(retired_reuse, Some(mob_replica));
+        assert_ne!(reused_replica.serial, mob_replica.serial);
+        assert_eq!(registry.column_of(rebound_mob), None);
+        assert_eq!(registry.column_of(recycled_key), None);
+        assert!(registry.is_constructing(recycled_key));
+        assert_eq!(
+            registry.finish_placement(rebound_mob, ReplicaColumn::General),
+            Err(PlacementError::Absent(rebound_mob))
+        );
+        assert_eq!(
+            registry.finish_placement_for(mob_replica, recycled_key, ReplicaColumn::General),
+            Err(PlacementError::Stale {
+                replica: mob_replica,
+                key: recycled_key,
+            })
+        );
+        assert_eq!(registry.column_of(recycled_key), None);
+        assert!(!registry.rebind_body(mob_replica, unattached));
+        assert_bijective(&registry);
+        assert_eq!(
+            registry.finish_placement_for(reused_replica, recycled_key, ReplicaColumn::BaseOnly),
+            Ok(())
+        );
+        assert_eq!(
+            registry.column_of(recycled_key),
+            Some(ReplicaColumn::BaseOnly)
+        );
+        assert_bijective(&registry);
+
+        let (moved_replica, retired_move) = registry.attach(&mut serials, wire(12), constructing_b);
+        assert_eq!(retired_move, None);
+        assert_eq!(registry.key_by_wire(wire(11)), None);
+        assert_eq!(registry.key_by_wire(wire(12)), Some(constructing_b));
+        assert_eq!(registry.column_of(constructing_b), None);
+        assert!(registry.is_constructing(constructing_b));
+        assert_eq!(
+            registry.finish_placement_for(other_replica, constructing_b, ReplicaColumn::Display),
+            Err(PlacementError::Stale {
+                replica: other_replica,
+                key: constructing_b,
+            })
+        );
+        assert_eq!(registry.column_of(constructing_b), None);
+        assert_eq!(
+            registry.finish_placement_for(moved_replica, constructing_b, ReplicaColumn::Display),
+            Ok(())
+        );
+        assert_eq!(
+            registry.column_of(constructing_b),
+            Some(ReplicaColumn::Display)
+        );
+        assert_bijective(&registry);
+
+        let local_a = spawn(&mut store, vt::ZOMBIE);
+        let (local_id_a, retired_a) = registry.login_endpoint(&mut serials, wire(20), local_a);
+        assert_eq!(retired_a, None);
+        assert_eq!(
+            registry.column_of(local_a),
+            Some(ReplicaColumn::LocalPlayer)
+        );
+        assert_eq!(
+            registry.finish_placement(local_a, ReplicaColumn::General),
+            Err(PlacementError::AlreadyPlaced {
+                key: local_a,
+                existing: ReplicaColumn::LocalPlayer,
+            })
+        );
+        assert_bijective(&registry);
+
+        let local_rebound = spawn(&mut store, vt::ZOMBIE);
+        assert!(registry.rebind_body(local_id_a, local_rebound));
+        assert_eq!(registry.column_of(local_a), None);
+        assert_eq!(
+            registry.column_of(local_rebound),
+            Some(ReplicaColumn::LocalPlayer)
+        );
+        assert!(registry.is_local_key(local_rebound));
+        assert_bijective(&registry);
+
+        let local_b = spawn(&mut store, vt::ZOMBIE);
+        let (local_id_b, retired_b) = registry.respawn_local(&mut serials, wire(21), local_b);
+        assert_eq!(retired_b, Some(local_id_a));
+        assert_eq!(registry.column_of(local_rebound), None);
+        assert_eq!(
+            registry.column_of(local_b),
+            Some(ReplicaColumn::LocalPlayer)
+        );
+        assert_bijective(&registry);
+
+        let local_c = spawn(&mut store, vt::ZOMBIE);
+        let (local_id_c, retired_c) = registry.respawn_local(&mut serials, wire(21), local_c);
+        assert_eq!(retired_c, Some(local_id_b));
+        assert_eq!(registry.column_of(local_b), None);
+        assert_eq!(
+            registry.column_of(local_c),
+            Some(ReplicaColumn::LocalPlayer)
+        );
+        assert_bijective(&registry);
+
+        assert_eq!(registry.detach(wire(21)), Some(local_id_c));
+        assert_eq!(registry.column_of(local_c), None);
+        assert!(!registry.is_constructing(local_c));
+        assert_eq!(
+            registry.finish_placement(local_c, ReplicaColumn::LocalPlayer),
+            Err(PlacementError::Absent(local_c))
+        );
+        assert_eq!(
+            registry.finish_placement_for(local_id_c, local_c, ReplicaColumn::LocalPlayer),
+            Err(PlacementError::Absent(local_c))
+        );
+        assert_eq!(registry.local(), None);
+        assert_bijective(&registry);
+
+        let walk = store.barrier().hold_walk();
+        assert_eq!(
+            registry.compact(store.barrier()),
+            Err(BarrierActive {
+                walks: 1,
+                journals: 0,
+            })
+        );
+        drop(walk);
+        let freed = registry
+            .compact(store.barrier())
+            .expect("barrier is released");
+        assert!(freed > 0);
+        assert_bijective(&registry);
+
+        let local_overwritten = spawn(&mut store, vt::ZOMBIE);
+        let (local_id_overwritten, _) =
+            registry.login_endpoint(&mut serials, wire(22), local_overwritten);
+        assert_eq!(
+            registry.column_of(local_overwritten),
+            Some(ReplicaColumn::LocalPlayer)
+        );
+        let replacement = spawn(&mut store, vt::SNOWBALL);
+        let (_, retired_local) = registry.attach(&mut serials, wire(22), replacement);
+        assert_eq!(retired_local, Some(local_id_overwritten));
+        assert_eq!(registry.local(), None);
+        assert!(registry.pending_local_attributes().is_none());
+        assert_eq!(registry.column_of(local_overwritten), None);
+        assert_eq!(registry.column_of(replacement), None);
+        assert_eq!(
+            registry.finish_placement(replacement, ReplicaColumn::General),
+            Ok(())
+        );
+        assert_eq!(
+            registry.column_of(replacement),
+            Some(ReplicaColumn::General)
+        );
+        assert_bijective(&registry);
+
+        let local_d = spawn(&mut store, vt::ZOMBIE);
+        let _ = registry.login_endpoint(&mut serials, wire(31), local_d);
+        assert_bijective(&registry);
+
+        let reattach_key = spawn(&mut store, vt::PIG);
+        let reattach_wire = wire(40);
+        let (first, retired_first) = registry.attach(&mut serials, reattach_wire, reattach_key);
+        assert_eq!(retired_first, None);
+        assert!(registry.is_constructing(reattach_key));
+        assert_bijective(&registry);
+
+        let (second, retired_second) = registry.attach(&mut serials, reattach_wire, reattach_key);
+        assert_eq!(retired_second, Some(first));
+        assert_ne!(second.serial, first.serial);
+        assert!(registry.is_constructing(reattach_key));
+        let stale_err = registry
+            .finish_placement_for(first, reattach_key, ReplicaColumn::Body(Family::Mob))
+            .unwrap_err();
+        assert_eq!(
+            stale_err,
+            PlacementError::Stale {
+                replica: first,
+                key: reattach_key,
+            }
+        );
+        assert!(stale_err.to_string().contains("stale"));
+        assert_eq!(registry.column_of(reattach_key), None);
+        assert!(registry.is_constructing(reattach_key));
+        assert_bijective(&registry);
+
+        assert_eq!(
+            registry.finish_placement_for(second, reattach_key, ReplicaColumn::BaseOnly),
+            Ok(())
+        );
+        assert_eq!(
+            registry.column_of(reattach_key),
+            Some(ReplicaColumn::BaseOnly)
+        );
+        assert!(!registry.is_constructing(reattach_key));
+        assert_eq!(
+            registry.finish_placement_for(second, reattach_key, ReplicaColumn::Display),
+            Err(PlacementError::AlreadyPlaced {
+                key: reattach_key,
+                existing: ReplicaColumn::BaseOnly,
+            })
+        );
+        assert_bijective(&registry);
+
+        assert_eq!(registry.detach(reattach_wire), Some(second));
+        assert_eq!(registry.column_of(reattach_key), None);
+        assert!(!registry.is_constructing(reattach_key));
+        assert_eq!(
+            registry.finish_placement_for(second, reattach_key, ReplicaColumn::General),
+            Err(PlacementError::Absent(reattach_key))
+        );
+        let (third, retired_third) = registry.attach(&mut serials, reattach_wire, reattach_key);
+        assert_eq!(retired_third, None);
+        assert!(registry.is_constructing(reattach_key));
+        assert_eq!(
+            registry.finish_placement_for(second, reattach_key, ReplicaColumn::General),
+            Err(PlacementError::Stale {
+                replica: second,
+                key: reattach_key,
+            })
+        );
+        assert_eq!(registry.column_of(reattach_key), None);
+        assert_eq!(
+            registry.finish_placement_for(third, reattach_key, ReplicaColumn::General),
+            Ok(())
+        );
+        assert_eq!(
+            registry.column_of(reattach_key),
+            Some(ReplicaColumn::General)
+        );
+        assert_bijective(&registry);
+
+        let rebind_old = spawn(&mut store, vt::ZOMBIE);
+        let rebind_new = spawn(&mut store, vt::ZOMBIE);
+        let (rebind_replica, _) = registry.attach(&mut serials, wire(41), rebind_old);
+        assert!(registry.is_constructing(rebind_old));
+        assert!(registry.rebind_body(rebind_replica, rebind_new));
+        assert!(!registry.is_constructing(rebind_old));
+        assert!(registry.is_constructing(rebind_new));
+        assert_eq!(
+            registry.finish_placement_for(
+                rebind_replica,
+                rebind_old,
+                ReplicaColumn::Body(Family::Mob),
+            ),
+            Err(PlacementError::Absent(rebind_old))
+        );
+        let (rebound_slot_holder, _) = registry.attach(&mut serials, wire(42), rebind_old);
+        assert!(registry.is_constructing(rebind_old));
+        assert_eq!(
+            registry.finish_placement_for(
+                rebind_replica,
+                rebind_old,
+                ReplicaColumn::Body(Family::Mob),
+            ),
+            Err(PlacementError::Stale {
+                replica: rebind_replica,
+                key: rebind_old,
+            })
+        );
+        assert_eq!(registry.column_of(rebind_old), None);
+        assert_eq!(
+            registry.finish_placement_for(
+                rebind_replica,
+                rebind_new,
+                ReplicaColumn::Body(Family::Mob),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            registry.finish_placement_for(rebound_slot_holder, rebind_old, ReplicaColumn::BaseOnly),
+            Ok(())
+        );
+        assert_bijective(&registry);
+
+        registry.retire_all();
+        assert!(registry.is_empty());
+        assert_eq!(registry.placed_len(), 0);
+        assert_eq!(registry.local(), None);
+        assert_eq!(registry.column_of(recycled_key), None);
+        assert_eq!(registry.column_of(constructing_b), None);
+        assert_eq!(registry.column_of(replacement), None);
+        assert_eq!(registry.column_of(local_d), None);
+        assert_eq!(registry.column_of(reattach_key), None);
+        assert_eq!(registry.column_of(rebind_old), None);
+        assert_eq!(registry.column_of(rebind_new), None);
+        assert!(!registry.is_constructing(reattach_key));
+        assert!(!registry.is_constructing(rebind_old));
+        assert!(!registry.is_constructing(rebind_new));
+        assert_bijective(&registry);
     }
 }

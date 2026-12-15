@@ -73,8 +73,12 @@ fn converted_place(
                 assert!(game.run_command(lp, "tick step 1"));
                 game.tick_server(lp, false).unwrap();
                 assert!(
-                    !lp.common.lv.bodies.mobs.iter().any(|(key, m)| {
-                        lp.common.lv.store.base(key).is_some_and(|b| b.id == id) && !m.removed
+                    !lp.common.lv.bodies.mobs.iter().any(|(key, _)| {
+                        lp.common
+                            .lv
+                            .store
+                            .base(key)
+                            .is_some_and(|b| b.id == id && !b.is_removed())
                     }),
                     "the mob converted"
                 );

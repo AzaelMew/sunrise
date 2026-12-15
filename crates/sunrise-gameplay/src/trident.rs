@@ -42,6 +42,7 @@ mod tests {
     use super::{ThrownTrident, breeze_deflect};
     use sunrise_core::geometry::Vec3;
     use sunrise_core::random::LegacyRandom;
+    use sunrise_sim::store::entity_store::SyncBits;
 
     /// A trident summoned at rest still reads pitch 0 after its first tick
     /// and -17.999998 after the second, when it starts falling; one summoned
@@ -320,7 +321,7 @@ mod tests {
         trident.release_after_piston(&mut velocity, &mut random, true);
         assert!(!trident.in_ground);
         assert_eq!(velocity, expected);
-        assert!(trident.needs_sync);
+        assert!(trident.sync_delta.contains(SyncBits::NEEDS));
         assert!(trident.piston_release_bounds(pos).is_none());
     }
 

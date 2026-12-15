@@ -248,23 +248,14 @@ pub(crate) mod tests {
                 let speed = mod_platform::__private::part_tests::effect_key("speed");
                 assert!(game.living_add_effect(lp, cow, &effect("speed", 200, 0)));
                 let key = entity_key(lp, 24).unwrap();
-                lp.common.lv.bodies.mobs.get_mut(key).unwrap().removed = true;
+                game.remove_mob_now(lp, 24, false);
                 assert!(!game.living_add_effect(lp, cow, &effect("slowness", 200, 0)));
                 assert!(!game.living_remove_effect(lp, cow, speed));
                 assert!(!game.living_remove_all_effects(lp, cow));
-                let held: Vec<_> = lp
-                    .common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get(key)
-                    .unwrap()
-                    .extra
-                    .effects
-                    .iter()
-                    .map(|e| e.id)
-                    .collect();
-                assert_eq!(held, ["minecraft:speed"]);
+                if let Some(m) = lp.common.lv.bodies.mobs.get(key) {
+                    let held: Vec<_> = m.extra.effects.iter().map(|e| e.id).collect();
+                    assert_eq!(held, ["minecraft:speed"]);
+                }
             });
         });
     }

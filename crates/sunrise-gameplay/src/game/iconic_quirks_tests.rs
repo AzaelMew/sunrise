@@ -762,13 +762,12 @@ fn a_withers_kill_plants_a_wither_rose_or_drops_one() {
             m.ai.last_hurt_by = Some(Who::Mob(wither));
             m.ai.last_hurt_by_time = 0;
             m.ai.last_hurt_by_player = player_credit;
-            m.age = 10;
             m
         };
-        game.create_wither_rose(lp, &victim(0), [2.5, 64.0, 2.5]);
+        game.create_wither_rose(lp, &victim(0), 10, [2.5, 64.0, 2.5]);
         assert_eq!(block_name(game, lp, [2, 64, 2]), "minecraft:wither_rose");
         assert_eq!(dropped(lp, "minecraft:wither_rose"), 0);
-        game.create_wither_rose(lp, &victim(0), [6.5, 64.0, 2.5]);
+        game.create_wither_rose(lp, &victim(0), 10, [6.5, 64.0, 2.5]);
         assert_eq!(
             block_name(game, lp, [6, 64, 2]),
             "minecraft:air",
@@ -779,7 +778,7 @@ fn a_withers_kill_plants_a_wither_rose_or_drops_one() {
             1,
             "so it drops as an item"
         );
-        game.create_wither_rose(lp, &victim(100), [14.5, 64.0, 2.5]);
+        game.create_wither_rose(lp, &victim(100), 10, [14.5, 64.0, 2.5]);
         assert_eq!(
             block_name(game, lp, [14, 64, 2]),
             "minecraft:air",
@@ -787,7 +786,7 @@ fn a_withers_kill_plants_a_wither_rose_or_drops_one() {
         );
         assert_eq!(dropped(lp, "minecraft:wither_rose"), 1);
         run(game, lp, "gamerule mob_griefing false");
-        game.create_wither_rose(lp, &victim(0), [10.5, 64.0, 2.5]);
+        game.create_wither_rose(lp, &victim(0), 10, [10.5, 64.0, 2.5]);
         assert_eq!(
             block_name(game, lp, [10, 64, 2]),
             "minecraft:air",

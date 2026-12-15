@@ -8,11 +8,12 @@
 
 use super::super::Mob;
 use crate::store::base::EntityBase;
+use crate::store::entity_store::SyncBits;
 use sunrise_core::geometry::Vec3;
 
 /// `snapTo`: the position and the old position (`xo`) move together, and the motion stays.
-pub fn snap_to(m: &mut Mob, base: &mut EntityBase, at: Vec3) {
-    snap_to_with(m, base, at, None);
+pub fn snap_to(m: &mut Mob, base: &mut EntityBase, at: Vec3) -> SyncBits {
+    snap_to_with(m, base, at, None)
 }
 
 /// `snapTo` with a live section observer supplied by the owning mob tick.
@@ -21,14 +22,14 @@ pub fn snap_to_with(
     base: &mut EntityBase,
     at: Vec3,
     observer: Option<super::section_writes::Observer>,
-) {
+) -> SyncBits {
     m.previous = at;
-    set_pos_with(m, base, at, observer);
+    set_pos_with(m, base, at, observer)
 }
 
 /// `setPos`: the position moves, the old position (`xo`) stays.
-pub fn set_pos(m: &mut Mob, base: &mut EntityBase, at: Vec3) {
-    set_pos_with(m, base, at, None);
+pub fn set_pos(m: &mut Mob, base: &mut EntityBase, at: Vec3) -> SyncBits {
+    set_pos_with(m, base, at, None)
 }
 
 /// `setPos` with a live section observer supplied by the owning mob tick.
@@ -37,15 +38,20 @@ pub fn set_pos_with(
     base: &mut EntityBase,
     at: Vec3,
     observer: Option<super::section_writes::Observer>,
-) {
+) -> SyncBits {
     let from = base.position();
-    if m.species() == super::super::Species::Shulker {
+    let sync = if m.species() == super::super::Species::Shulker {
         let peek = m.extra.counter;
         super::super::shulker::set_pos(m, base, at);
-        m.needs_sync |= m.extra.counter != peek;
+        if m.extra.counter != peek {
+            SyncBits::NEEDS
+        } else {
+            SyncBits::EMPTY
+        }
     } else {
         super::super::set_base_position(base, at);
-    }
+        SyncBits::EMPTY
+    };
     let at = base.position();
     if let Some(emission) = &mut m.movement_emission {
         // Exclude only this write's displacement. A walk earlier in this
@@ -57,4 +63,5 @@ pub fn set_pos_with(
         ];
     }
     super::section_writes::record_with(base.id.get(), base.key(), from, at, observer);
+    sync
 }

@@ -5,7 +5,7 @@ use sunrise_gameplay_common::game::commands_common::Target;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use sunrise_sim::mobs::{Mob, path::Path};
 use sunrise_sim::store::{
-    base::{DEFAULT_MAX_AIR, EntityBase},
+    base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
     cold::ColdBase,
     occupant::ServerOccupant,
 };
@@ -52,7 +52,7 @@ fn command_stops_navigation_and_dismounts() {
                 reached: true,
             });
             mob.extra.passenger = true;
-            mob.fall_distance = 7.0;
+            base.fall_distance = 7.0;
             let zombie = game.admit_new_mob(lp, base, ColdBase::new(), mob);
             let kind = game
                 .res
@@ -85,9 +85,9 @@ fn command_stops_navigation_and_dismounts() {
                     .is_none()
             );
             assert!(!mob.extra.passenger);
-            assert_eq!(mob.fall_distance, 7.0);
+            assert_eq!(base.fall_distance, 7.0);
             assert_eq!(base.velocity, Vec3::ZERO);
-            assert!(mob.ground.on_ground);
+            assert!(base.flags.contains(BaseFlags::ON_GROUND));
             assert!(
                 lp.common
                     .lv
@@ -97,16 +97,22 @@ fn command_stops_navigation_and_dismounts() {
                     .is_none()
             );
             game.with_mob_synced(lp, zombie, |w| w.set_fall_flying(true));
-            let mob = lp.common.lv.bodies.mobs.get_mut(zombie).unwrap();
-            mob.ground.on_ground = false;
+            game.with_mob_turn(lp, zombie, |t| t.set_on_ground(false));
             set_velocity(game, lp, zombie, Vec3::new(1.0, -3.0, 2.0));
             assert!(game.run_command(lp, "tp @e[type=minecraft:zombie] ~ 70 ~"));
-            let mob = lp.common.lv.bodies.mobs.get(zombie).unwrap();
             assert_eq!(
                 lp.common.lv.store.base(zombie).unwrap().velocity,
                 Vec3::new(1.0, 0.0, 2.0)
             );
-            assert!(!mob.ground.on_ground);
+            assert!(
+                !lp.common
+                    .lv
+                    .store
+                    .base(zombie)
+                    .unwrap()
+                    .flags
+                    .contains(BaseFlags::ON_GROUND)
+            );
             set_velocity(game, lp, zombie, Vec3::new(1.0, -3.0, 2.0));
             assert!(game.run_command(lp, "tp @e[type=minecraft:zombie] 12 ~ 12"));
             assert_eq!(
@@ -119,12 +125,11 @@ fn command_stops_navigation_and_dismounts() {
             assert!(
                 lp.common
                     .lv
-                    .bodies
-                    .mobs
-                    .get(zombie)
+                    .store
+                    .base(zombie)
                     .unwrap()
-                    .ground
-                    .on_ground
+                    .flags
+                    .contains(BaseFlags::ON_GROUND)
             );
             assert!(game.run_command(
                 lp,

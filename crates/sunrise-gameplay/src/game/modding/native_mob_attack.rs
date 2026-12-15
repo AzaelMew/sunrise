@@ -1,6 +1,7 @@
 //! A mob's melee strike for native server mods, through a `MobRef`: `Mob.doHurtTarget` on a
 //! target the mod chooses, the strike a melee goal ends with.
-use super::native_mob_refs::{mob_body, mob_key};
+use super::native_living_flags::live_mob;
+use super::native_mob_refs::mob_key;
 use crate::game::{ServerGame, commands::Target};
 use crate::lan::mob_players::acts_on_player;
 use mod_api::{AttackRefused, EntityRef, MobRef};
@@ -111,9 +112,7 @@ impl ServerGame<'_> {
         who: Who,
     ) -> Result<(Vec<MobEvent>, Option<bool>), AttackRefused> {
         let key = mob_key(lp, id).ok_or(AttackRefused::Stale)?;
-        mob_body(lp, id)
-            .filter(|m| !m.removed)
-            .ok_or(AttackRefused::Stale)?;
+        live_mob(lp, id).ok_or(AttackRefused::Stale)?;
         let snapshot: Vec<_> = {
             let lv = &lp.common.lv;
             let rides = self.mob_rides(lp);

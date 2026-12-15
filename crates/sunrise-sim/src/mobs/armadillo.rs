@@ -14,7 +14,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{DamageKind, Species};
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use sunrise_core::{geometry::Vec3, random::RandomSource};
 use sunrise_game_data::tags::{DamageTypeTag, EntityTypeTag, TagGeneration};
 
@@ -259,8 +259,8 @@ pub fn state_by_name(name: Option<&str>) -> u8 {
 fn can_stay_rolled_up(m: &Mob, base: &EntityBase, rides: &dyn MobRides) -> bool {
     let id = base.id.get();
     !m.ai.panicking
-        && !m.fluids.in_water
-        && !m.fluids.in_lava
+        && !base.flags.contains(BaseFlags::IN_WATER)
+        && !base.flags.contains(BaseFlags::IN_LAVA)
         && m.extra.leash.is_none()
         && rides.vehicle(id).is_none()
         && rides.first_passenger(id).is_none()
@@ -371,7 +371,7 @@ fn scared_by_someone(m: &Mob, base: &EntityBase, w: &MobWorld) -> bool {
     let area = m.bounds(base).inflate(Vec3::new(7.0, 2.0, 7.0));
     let attacker =
         m.ai.last_hurt_by
-            .filter(|_| m.age as i32 - m.ai.last_hurt_by_time <= 100);
+            .filter(|_| base.tick_count as i32 - m.ai.last_hurt_by_time <= 100);
     if let Some(p) = w.selected_player()
         && p.alive
         && !p.spectator
@@ -413,8 +413,8 @@ pub fn server_ai_step(m: &mut Mob, cx: &mut Cx) {
     }
     if m.extra.armadillo.panic_activity
         && !m.extra.armadillo.ball_up
-        && m.ground.on_ground
-        && !liquid(m)
+        && cx.base.flags.contains(BaseFlags::ON_GROUND)
+        && !liquid(cx.base)
     {
         // ArmadilloBallUp.start.
         m.extra.armadillo.ball_up = true;
@@ -426,8 +426,8 @@ pub fn server_ai_step(m: &mut Mob, cx: &mut Cx) {
     let a = &mut m.extra.armadillo;
     a.panic_activity = a.danger > 0 && !m.ai.panicking;
 }
-fn liquid(m: &Mob) -> bool {
-    m.fluids.in_water || m.fluids.in_lava
+fn liquid(base: &EntityBase) -> bool {
+    base.flags.contains(BaseFlags::IN_WATER) || base.flags.contains(BaseFlags::IN_LAVA)
 }
 /// `ArmadilloBallUp.tickOrStop`.
 fn ball_up_tick(
@@ -451,7 +451,7 @@ fn ball_up_tick(
     }
     if a.state == ROLLING && a.in_state_ticks > animation_duration(ROLLING) {
         set_state(m, SCARED);
-        if m.ground.on_ground {
+        if base.flags.contains(BaseFlags::ON_GROUND) {
             play(base, synced, events, "entity.armadillo.land");
         }
         return;
@@ -464,7 +464,7 @@ fn ball_up_tick(
     m.extra.armadillo.danger_was_around = around;
     let state = m.extra.armadillo.state;
     if state == SCARED {
-        if m.extra.armadillo.next_peek == 0 && m.ground.on_ground && around {
+        if m.extra.armadillo.next_peek == 0 && base.flags.contains(BaseFlags::ON_GROUND) && around {
             peek(m, base, events);
             m.extra.armadillo.next_peek = next_peek_timer(m);
         }
@@ -501,8 +501,8 @@ pub fn entity_event(m: &mut Mob, event: u8) {
 
 /// `Armadillo.tick`: the animation states on a client, the ball's head held
 /// to its body, and `inStateTicks`. Server and client both run it.
-pub fn tick(m: &mut Mob) {
-    animate(m);
+pub fn tick(m: &mut Mob, base: &EntityBase) {
+    animate(m, base);
     if scared(m) {
         // clampHeadRotationToBody with getMaxHeadYRot 0.
         m.head_yaw += super::living::wrap(m.body_yaw - m.head_yaw);
@@ -510,8 +510,8 @@ pub fn tick(m: &mut Mob) {
     m.extra.armadillo.in_state_ticks += 1;
 }
 /// `Armadillo.setupAnimationStates`.
-fn animate(m: &mut Mob) {
-    let age = m.age as f32;
+fn animate(m: &mut Mob, base: &EntityBase) {
+    let age = base.tick_count as f32;
     let a = &mut m.extra.armadillo;
     let s = &mut m.anim.states;
     match a.state {
@@ -687,7 +687,7 @@ mod tests {
         k.id = "minecraft:armadillo".into();
         k.species = Species::Armadillo;
         let mut m = TestMob::new(1, kind, Vec3::ZERO, 0.0);
-        m.ground.on_ground = true;
+        m.base.flags.insert(BaseFlags::ON_GROUND);
         m
     }
 
@@ -728,7 +728,7 @@ mod tests {
         );
         // ArmadilloState.shouldHideInShell: the shell shows after five ticks.
         for _ in 0..6 {
-            tick(&mut m.mob);
+            tick(&mut m.mob, &m.base);
         }
         assert!(hiding_in_shell(&m), "the model shows the shell");
     }
@@ -788,7 +788,7 @@ mod tests {
             out = Some(at.map(|[x, y, z]| {
                 id += 1;
                 let mut m = TestMob::new(id, kind.clone(), Vec3::new(x, y, z), 0.0);
-                m.ground.on_ground = true;
+                m.base.flags.insert(BaseFlags::ON_GROUND);
                 m
             }));
         });

@@ -274,13 +274,13 @@ mod tests {
                 lp.common.pl.player.set_live(player);
                 bind_local_player(game, lp, 20, 123);
                 admit_absorbing_zombie(game, lp);
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get_mut(entity_key(lp, 12).unwrap())
-                    .unwrap()
-                    .needs_sync = false;
+                let mob_key = entity_key(lp, 12).unwrap();
+                let rest = lp.common.lv.store.level_at_rest().unwrap();
+                lp.common.lv.store.ack_sync(
+                    &rest,
+                    mob_key,
+                    sunrise_sim::store::entity_store::SyncBits::NEEDS,
+                );
                 let player = game.living(lp, game.entity(lp, 20).unwrap()).unwrap();
                 let mob = game.living(lp, game.entity(lp, 12).unwrap()).unwrap();
                 assert!(player.set_absorption(
@@ -292,13 +292,13 @@ mod tests {
                     2.0
                 ));
                 let events = lp.common.pl.player.as_ref().unwrap().events.len();
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get_mut(entity_key(lp, 12).unwrap())
-                    .unwrap()
-                    .needs_sync = false;
+                let mob_key = entity_key(lp, 12).unwrap();
+                let rest = lp.common.lv.store.level_at_rest().unwrap();
+                lp.common.lv.store.ack_sync(
+                    &rest,
+                    mob_key,
+                    sunrise_sim::store::entity_store::SyncBits::NEEDS,
+                );
                 game.storage_scope(lp, |game, lp, _| {
                     assert!(player.set_absorption(
                         &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
@@ -328,11 +328,11 @@ mod tests {
                 assert!(
                     !lp.common
                         .lv
-                        .bodies
-                        .mobs
-                        .get(entity_key(lp, 12).unwrap())
-                        .unwrap()
-                        .needs_sync
+                        .store
+                        .sync(entity_key(lp, 12).unwrap())
+                        .is_some_and(|bits| {
+                            bits.contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+                        })
                 );
                 game.storage_scope(lp, |game, lp, _| {
                     assert!(player.set_absorption(
@@ -362,11 +362,11 @@ mod tests {
                 assert!(
                     lp.common
                         .lv
-                        .bodies
-                        .mobs
-                        .get(entity_key(lp, 12).unwrap())
-                        .unwrap()
-                        .needs_sync
+                        .store
+                        .sync(entity_key(lp, 12).unwrap())
+                        .is_some_and(|bits| {
+                            bits.contains(sunrise_sim::store::entity_store::SyncBits::NEEDS)
+                        })
                 );
             });
         });

@@ -5,6 +5,7 @@
 //! and fall reset, the 0.2 climb against a wall, the ridden fall reset of
 //! `handleMoveVehicle`, and the `isPushable` veto.
 use super::*;
+use crate::store::base::BaseFlags;
 use std::sync::Arc;
 
 /// Every `AbstractHorse`: horses, donkeys, mules, the undead horses, camels
@@ -127,7 +128,7 @@ fn a_horse_in_vines_is_still_pushable() {
             let pushable_after_a_tick = |id: &str| {
                 let kind = Arc::new(types.types[id].clone());
                 let mut m = crate::mobs::TestMob::new(1, kind, Vec3::new(1.5, 2.0, 1.5), 0.0);
-                m.ground.on_ground = true;
+                m.base.flags.set(BaseFlags::ON_GROUND, true);
                 let mut events = Vec::new();
                 crate::mobs::ai::tick(
                     &mut m.turn(),
@@ -162,9 +163,9 @@ fn a_horse_falls_through_vines_at_full_speed() {
         crate::mobs::world::with_built_test_world(&[], build, |w, types| {
             let kind = Arc::new(types.types[id].clone());
             let mut m = crate::mobs::TestMob::new(1, kind, Vec3::new(1.5, 12.0, 1.1), 0.0);
-            m.ground.on_ground = false;
+            m.base.flags.set(BaseFlags::ON_GROUND, false);
             let mut drops = Vec::new();
-            while !m.ground.on_ground && drops.len() < 200 {
+            while !m.base.flags.contains(BaseFlags::ON_GROUND) && drops.len() < 200 {
                 let before = m.base.position().y;
                 m.mob.travel(
                     &mut m.base,
@@ -216,7 +217,7 @@ fn a_horse_pressed_into_a_ladder_gains_no_height() {
                 let kind = Arc::new(types.types[id].clone());
                 // In the ladder block, facing the wall at z = 2.
                 let mut m = crate::mobs::TestMob::new(1, kind, Vec3::new(1.5, 1.0, 1.0), 0.0);
-                m.ground.on_ground = true;
+                m.base.flags.set(BaseFlags::ON_GROUND, true);
                 // The speed its move control would ask for this tick.
                 m.ai.speed = 0.3;
                 let start = m.base.position().y;

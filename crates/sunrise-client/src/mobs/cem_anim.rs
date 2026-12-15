@@ -664,7 +664,7 @@ fn params(
             // EMF's getEntityRX/RY: radians, lerped within the tick (`Mth.rotLerp`) from the
             // pitch and the body yaw. A pack's turn-in-place counter-rotation reads it.
             RotX => (m.previous_head_pitch
-                + super::living::wrap(m.head_pitch - m.previous_head_pitch) * s.partial)
+                + super::living::wrap(base.pitch - m.previous_head_pitch) * s.partial)
                 .to_radians(),
             RotY => (m.previous_body_yaw
                 + super::living::wrap(m.body_yaw - m.previous_body_yaw) * s.partial)
@@ -701,22 +701,39 @@ fn params(
             // The synced `Mob.isAggressive`, which a client's mobs have too.
             Aggressive => flag(synced.aggressive()),
             Alive => flag(synced.alive()),
-            Burning => flag(m.is_on_fire_with_synced(flags.on_fire)),
+            Burning => flag(m.is_on_fire_with_synced(base, flags.on_fire)),
             Child => flag(s.baby),
             Glowing => flag(flags.glowing.unwrap_or_else(|| m.is_currently_glowing())),
             Hurt => flag(m.hurt_time > 0),
-            InWater => flag(m.fluids.in_water),
-            InLava => flag(m.fluids.in_lava),
+            InWater => flag(
+                base.flags
+                    .contains(sunrise_sim::store::base::BaseFlags::IN_WATER),
+            ),
+            InLava => flag(
+                base.flags
+                    .contains(sunrise_sim::store::base::BaseFlags::IN_LAVA),
+            ),
             // `isInWaterOrRain` without the rain: whether rain reaches the mob needs the
             // weather and the sky above it, which the draw doesn't have.
-            Wet => flag(m.fluids.in_water),
+            Wet => flag(
+                base.flags
+                    .contains(sunrise_sim::store::base::BaseFlags::IN_WATER),
+            ),
             Invisible => flag(synced.invisible()),
-            OnGround => flag(m.ground.on_ground),
+            OnGround => flag(
+                base.flags
+                    .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND),
+            ),
             Riding => flag(s.vehicle.is_some()),
             // `Entity.isVehicle`: the replica riding graph, or a player SetPassengers names.
             Ridden => flag(s.ridden || m.rider.is_some()),
             Climbing => flag(m.climbing),
-            Jumping => flag(!m.ground.on_ground && base.velocity.y > 0.0),
+            Jumping => flag(
+                !base
+                    .flags
+                    .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND)
+                    && base.velocity.y > 0.0,
+            ),
             Paused => flag(frame.paused),
             InGui => flag(IN_GUI.get()),
             FirstPerson => flag(frame.first_person),
@@ -731,7 +748,12 @@ fn params(
             // A player's `isBlocking`: the item in use blocks attacks.
             Blocking => flag(m.extra.use_animation == UseAnimation::Block),
             // `isVisuallyCrawling`: the swimming pose out of water.
-            Crawling => flag(swim_pose && !m.fluids.in_water),
+            Crawling => flag(
+                swim_pose
+                    && !base
+                        .flags
+                        .contains(sunrise_sim::store::base::BaseFlags::IN_WATER),
+            ),
             Swimming => flag(swim_pose),
             // DATA_LIVING_ENTITY_FLAGS' using bit (the client counts the ticks).
             UsingItem => flag(m.extra.using_item > 0),
@@ -976,8 +998,9 @@ mod tests {
         let mut m = Mob::new(crate::mobs::sensor_scan_tests::kind(), 0.0);
         let mut base = base_at(&m, sunrise_core::geometry::Vec3::new(3.0, 4.0, 0.0));
         m.hurt_time = 5;
-        m.fire_ticks = 3;
-        m.ground.on_ground = false;
+        base.fire_ticks = 3;
+        base.flags
+            .set(sunrise_sim::store::base::BaseFlags::ON_GROUND, false);
         base.velocity = sunrise_core::geometry::Vec3::new(0.0, 0.1, 0.0);
         let s = State {
             pos: 1.5,
@@ -1089,12 +1112,13 @@ mod tests {
         let model = bone("root", vec![]);
         let animation = animate(&model, &[("root.tx", "is_burning")]);
         for (fire_ticks, on_fire) in [(20, false), (0, true)] {
-            m.fire_ticks = fire_ticks;
+            let mut base = base_of(&m);
+            base.fire_ticks = fire_ticks;
             let mut poses = Poses::new(&model);
             animation.run_in(
                 &Frame::default(),
                 &m,
-                &base_of(&m),
+                &base,
                 synced_of(&m).read(),
                 &still(),
                 &mut poses,
@@ -1206,8 +1230,9 @@ mod tests {
     #[test]
     fn rot_y_and_rot_x_are_lerped_radians() {
         let mut m = mob();
+        let mut base = base_of(&m);
         (m.previous_body_yaw, m.body_yaw) = (170.0, -170.0);
-        (m.previous_head_pitch, m.head_pitch) = (10.0, 30.0);
+        (m.previous_head_pitch, base.pitch) = (10.0, 30.0);
         let model = bone("root", vec![]);
         let animation = animate(&model, &[("root.tx", "rot_y"), ("root.ty", "rot_x")]);
         let mut s = still();
@@ -1216,7 +1241,7 @@ mod tests {
         animation.run_in(
             &Frame::default(),
             &m,
-            &base_of(&m),
+            &base,
             synced_of(&m).read(),
             &s,
             &mut poses,
@@ -1233,13 +1258,15 @@ mod tests {
         m.extra.pose = 3;
         let model = bone("root", vec![]);
         let animation = animate(&model, &[("root.tx", "is_swimming + is_crawling * 2")]);
-        let mut read = |in_water: bool| {
-            m.fluids.in_water = in_water;
+        let read = |in_water: bool| {
+            let mut base = base_of(&m);
+            base.flags
+                .set(sunrise_sim::store::base::BaseFlags::IN_WATER, in_water);
             let mut poses = Poses::new(&model);
             animation.run_in(
                 &Frame::default(),
                 &m,
-                &base_of(&m),
+                &base,
                 synced_of(&m).read(),
                 &still(),
                 &mut poses,

@@ -147,9 +147,9 @@ impl crate::game::ServerGame<'_> {
             .bodies
             .mobs
             .iter()
-            .filter_map(|(key, m)| {
-                let id = lv.store.base(key)?.id.get();
-                Some((key, id, m.removed, lv.store.bounds(key)?))
+            .filter_map(|(key, _)| {
+                let base = lv.store.base(key)?;
+                Some((key, base.id.get(), base.is_removed(), lv.store.bounds(key)?))
             })
             .collect();
         let Some(index) = first_spin_target(

@@ -455,20 +455,18 @@ pub(crate) fn cancelled_mob(heal: bool) {
                     assert!(
                         lp.common
                             .lv
-                            .bodies
-                            .mobs
-                            .get(key)
-                            .is_some_and(|mob| !mob.removed)
+                            .store
+                            .base(key)
+                            .is_some_and(|base| !base.is_removed())
                     );
                 }
                 game.tick_creature_entities(lp).unwrap();
                 assert!(
                     !lp.common
                         .lv
-                        .bodies
-                        .mobs
-                        .get(key)
-                        .is_some_and(|mob| !mob.removed),
+                        .store
+                        .base(key)
+                        .is_some_and(|base| !base.is_removed()),
                     "body removed at tick 20"
                 );
             } else {
@@ -479,7 +477,8 @@ pub(crate) fn cancelled_mob(heal: bool) {
                 let health = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)
                     .unwrap()
                     .health();
-                assert_eq!((health, mob.death_time, mob.removed), (5.0, 0, false));
+                let removed = lp.common.lv.store.base(key).unwrap().is_removed();
+                assert_eq!((health, mob.death_time, removed), (5.0, 0, false));
             }
             for _ in 0..5 {
                 game.tick_creature_entities(lp).unwrap();

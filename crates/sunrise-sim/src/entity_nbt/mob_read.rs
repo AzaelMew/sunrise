@@ -23,12 +23,11 @@ fn mob_from_nbt_at(
     base.velocity = motion(tag);
     base.yaw = yaw;
     base.pitch = pitch;
-    m.head_pitch = pitch;
     // LivingEntity.readAdditionalSaveData: `setSharedFlag(7, getBooleanOr(FallFlying, false))`.
     synced.set_fall_flying(fields.fall_flying);
     read_mob_home(&mut m, tag);
-    m.ground.on_ground = flag(tag, "OnGround");
-    m.fall_distance = float(tag.get("fall_distance")).unwrap_or(0.0);
+    base.flags.set(BaseFlags::ON_GROUND, flag(tag, "OnGround"));
+    base.fall_distance = float(tag.get("fall_distance")).unwrap_or(0.0);
     // AbstractCubeMob.readAdditionalSaveData sizes before the living load, so saved bases win.
     if matches!(
         m.species(),
@@ -197,7 +196,7 @@ fn mob_from_nbt_at(
     m.persistent = fields.persistence_required;
     m.extra.death_loot_table = fields.death_loot_table;
     m.extra.death_table_seed = fields.death_loot_table_seed;
-    refs::read_last_hurt_by(&mut m, tag);
+    refs::read_last_hurt_by(&mut m, base, tag);
     // `NeutralMob.readPersistentAngerSaveData`: the anger end time and the
     // target come back with the mob.
     if persistent_anger(m.species()) {
@@ -324,7 +323,8 @@ fn mob_from_nbt_at(
         }
     }
     synced.set_silent(flag(tag, "Silent"));
-    m.invulnerable_flag = flag(tag, "Invulnerable");
+    base.flags
+        .set(BaseFlags::INVULNERABLE, flag(tag, "Invulnerable"));
     // Entity.load: `getIntOr("invulnerable_time", 0)` — the entity-level
     // window (#916); the hurt cooldown never loads.
     m.invulnerable_time = fields.invulnerable_time;
@@ -544,8 +544,7 @@ fn mob_from_nbt_at(
         restore_axolotl_memories(&mut m, base, tag);
     }
     read_variant(&mut m, &mut synced, tag);
-    m.fire_ticks = i32::from(number(tag.get("Fire")).unwrap_or(0) as i16);
-    base.fire_ticks = m.fire_ticks;
+    base.fire_ticks = i32::from(number(tag.get("Fire")).unwrap_or(0) as i16);
     // Entity.load: `input.getIntOr("Air", getMaxAirSupply())`, 4800 for a dolphin.
     synced.set_air(number(tag.get("Air")).map_or(m.max_air_supply(), |air| air as i32));
     if m.species() == crate::mobs::Species::Allay {
@@ -622,7 +621,7 @@ fn mob_from_nbt_at(
             Some(Tag::Long(v)) => *v,
             _ => 0,
         };
-        crate::mobs::camel::stand_up_instantly(&mut m);
+        crate::mobs::camel::stand_up_instantly(&mut m, base);
         m.extra.pose_change_tick = tick;
         m.extra.camel_sitting = tick < 0;
         // Camels are always tame (`Camel.register` in Sunrise).

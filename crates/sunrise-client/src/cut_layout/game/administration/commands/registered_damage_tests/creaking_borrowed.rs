@@ -266,11 +266,9 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
             game.mob_object_mut(lp, mob).unwrap().ai.last_hurt_by_player = 1;
             heard.lock().unwrap().mob = mob;
             game.remember_mob_player_credit(lp, mob);
-            assert!(game.server.last_hurt_by_player.contains_key(&mob));
+            assert!(super::has_credit(lp, mob));
             if case == "offline" {
-                game.server
-                    .last_hurt_by_player
-                    .insert(mob, PlayerCredit(0x23));
+                super::set_credit(lp, mob, Some(PlayerCredit(0x23)));
             }
             if case == "mismatched_protector" {
                 let Some(BlockEntity::CreakingHeart(heart)) =
@@ -285,7 +283,7 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
                 // following tick's in-wall check is still before reference expiry.
                 game.tick_creature_entities(lp).unwrap();
                 assert_eq!(game.mob_object(lp,mob).unwrap().ai.last_hurt_by_player, 0);
-                assert!(game.server.last_hurt_by_player.contains_key(&mob));
+                assert!(super::has_credit(lp, mob));
             }
             let peer = if case == "cramming" {
                 game.set_difficulty_forced(lp, 2);
@@ -420,7 +418,7 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
                     .collect::<Vec<_>>();
                 serde_json::json!({
                     "action": action, "flashes": flashes, "sounds": sounds, "emitter": heart.emitter,
-                    "animation": creaking.extra.ints[0], "remembered": game.server.last_hurt_by_player.contains_key(&mob),
+                    "animation": creaking.extra.ints[0], "remembered": super::has_credit(lp, mob),
                     "clock": creaking.ai.last_hurt_by_player,
                 })
             };
@@ -567,7 +565,7 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
                 }
             });
             if case == "expiry" {
-                assert!(!game.server.last_hurt_by_player.contains_key(&mob));
+                assert!(!super::has_credit(lp, mob));
                 // Remove cooldown, but leave the wall in place. With no reference
                 // there is neither a replay nor another environmental reaction.
                 game.mob_object_mut(lp, mob).unwrap().extra.ints[0] = 0;

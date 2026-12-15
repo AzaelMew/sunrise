@@ -13,8 +13,8 @@ use super::{
 };
 use crate::blocks::Fluid;
 use crate::health::DamageLevel;
-use crate::store::base::EntityBase;
-use crate::store::entity_store::MobSpeciesSlots;
+use crate::store::base::{BaseFlags, EntityBase, RemovalReason};
+use crate::store::entity_store::{MobSpeciesSlots, SyncBits};
 use std::f32::consts::PI;
 use std::ops::ControlFlow;
 use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
@@ -299,11 +299,11 @@ pub(super) fn no_ai_step(
 }
 /// `Tadpole.aiStep`: growing up into a frog after 24000 ticks. A negative
 /// loaded age counts up too (`setAge(age + 1)` has no sign check).
-fn grow_up(m: &mut Mob, base: &EntityBase, synced: &MobSyncedWork, events: &mut Vec<MobEvent>) {
+fn grow_up(m: &mut Mob, base: &EntityBase, synced: &mut MobSyncedWork, events: &mut Vec<MobEvent>) {
     if !synced.age_locked() {
         m.extra.age += 1;
-        if m.extra.age >= 24_000 && !m.removed {
-            m.removed = true;
+        if m.extra.age >= 24_000 && !base.is_removed() && synced.pending_removal().is_none() {
+            synced.mark_removed(RemovalReason::Discarded);
             // Tadpole.ageUp: playSound at its feet, volume 0.15 (not
             // when silent: Entity.playSound).
             if !synced.silent() {
@@ -333,7 +333,7 @@ fn grow_up(m: &mut Mob, base: &EntityBase, synced: &MobSyncedWork, events: &mut 
 pub(super) fn abstract_fish_ai_step(
     m: &mut Mob,
     base: &mut EntityBase,
-    synced: MobSyncedRef<'_>,
+    synced: &mut MobSyncedWork,
     events: &mut Vec<MobEvent>,
 ) {
     let flop = match m.species() {
@@ -344,7 +344,10 @@ pub(super) fn abstract_fish_ai_step(
         Species::Pufferfish => "entity.puffer_fish.flop",
         _ => return,
     };
-    if m.fluids.in_water || !m.ground.on_ground || !m.vertical_collision_below {
+    if base.flags.contains(BaseFlags::IN_WATER)
+        || !base.flags.contains(BaseFlags::ON_GROUND)
+        || !m.vertical_collision_below
+    {
         return;
     }
     let (a, b) = (m.random.next_float(), m.random.next_float());
@@ -353,10 +356,10 @@ pub(super) fn abstract_fish_ai_step(
         base.velocity.y + f64::from(0.4_f32),
         base.velocity.z + f64::from((b * 2.0 - 1.0) * 0.05),
     );
-    m.ground.on_ground = false;
+    base.flags.remove(BaseFlags::ON_GROUND);
     m.ground.clear_support();
-    m.needs_sync = true;
-    m.voice(base, synced, flop, events);
+    synced.request_sync(SyncBits::NEEDS);
+    m.voice(base, synced.read(), flop, events);
 }
 
 /// Species aiStep additions. True leaves a dry dolphin's hop to the tick tail,
@@ -385,7 +388,7 @@ pub(super) fn ai_step(
         S::Pufferfish => sting_touching_mobs(m, base, synced.read(), w, events),
         S::Dolphin => {
             // Dolphin.tick: moisture out of water, hop on land.
-            if m.fluids.in_water || super::ai::in_rain(m, base, w) {
+            if base.flags.contains(BaseFlags::IN_WATER) || super::ai::in_rain(m, base, w) {
                 m.extra.counter = 2400;
             } else {
                 m.extra.counter -= 1;
@@ -410,15 +413,15 @@ pub(super) fn ai_step(
 
 /// `Dolphin.tick`: after the dry-out hurt, a grounded dolphin hops and turns.
 pub(super) fn dolphin_hop(m: &mut Mob, base: &mut EntityBase) {
-    if m.ground.on_ground {
+    if base.flags.contains(BaseFlags::ON_GROUND) {
         let (a, b) = (m.random.next_float(), m.random.next_float());
         base.velocity = Vec3::new(
             base.velocity.x + f64::from((a * 2.0 - 1.0) * 0.2),
             base.velocity.y + 0.5,
             base.velocity.z + f64::from((b * 2.0 - 1.0) * 0.2),
         );
-        m.yaw = m.random.next_float() * 360.0;
-        m.ground.on_ground = false;
+        base.yaw = m.random.next_float() * 360.0;
+        base.flags.remove(BaseFlags::ON_GROUND);
     }
 }
 
@@ -585,7 +588,7 @@ fn squid_step(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>, clie
         }
     }
     let v = &mut m.anim.v;
-    if m.fluids.in_water {
+    if base.flags.contains(BaseFlags::IN_WATER) {
         if v[TENTACLE_MOVEMENT] < PI {
             let scale = v[TENTACLE_MOVEMENT] / PI;
             v[TENTACLE_ANGLE] = (scale * scale * PI).msin() * PI * 0.25;
@@ -614,7 +617,7 @@ fn squid_step(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>, clie
         m.body_yaw += (-(sunrise_core::geometry::trig::atan2(mv.x, mv.z) as f32) * 57.295776
             - m.body_yaw)
             * 0.1;
-        m.yaw = m.body_yaw;
+        base.yaw = m.body_yaw;
         let v = &mut m.anim.v;
         v[Z_BODY_ROT] += PI * v[ROTATE_SPEED] * 1.5;
         v[X_BODY_ROT] += (-(sunrise_core::geometry::trig::atan2(horizontal, mv.y) as f32)
@@ -723,8 +726,8 @@ pub(crate) fn fish_move_control(m: &mut Mob, base: &mut EntityBase, synced: MobS
         }
         if xd != 0.0 || zd != 0.0 {
             let y_rot = sunrise_core::geometry::trig::atan2_degrees(zd, xd) - 90.0;
-            m.yaw = super::control::rotlerp(m.yaw, y_rot, 90.0);
-            m.body_yaw = m.yaw;
+            base.yaw = super::control::rotlerp(base.yaw, y_rot, 90.0);
+            m.body_yaw = base.yaw;
         }
     } else {
         m.set_speed(0.0);
@@ -744,7 +747,7 @@ impl Goal for SquidRandomMovement {
         true
     }
     #[inline]
-    fn tick(&mut self, m: &mut Mob, _: &mut Cx) {
+    fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         if m.ai.no_action_time > 100 {
             m.extra.vector = [0.0; 3];
         } else if m
@@ -752,7 +755,7 @@ impl Goal for SquidRandomMovement {
             .next_int_bound(super::goals::reduced(50))
             .unwrap_or(1)
             == 0
-            || !m.fluids.in_water
+            || !cx.base.flags.contains(BaseFlags::IN_WATER)
             || m.extra.vector == [0.0; 3]
         {
             let angle = m.random.next_float() * PI * 2.0;
@@ -781,7 +784,7 @@ impl Goal for SquidFlee {
         let Some(by) = m.ai.last_hurt_by.and_then(|w| cx.w.target_info(w)) else {
             return false;
         };
-        m.fluids.in_water && m.distance_sqr(cx.base, by.position) < 100.0
+        cx.base.flags.contains(BaseFlags::IN_WATER) && m.distance_sqr(cx.base, by.position) < 100.0
     }
     #[inline]
     fn start(&mut self, _: &mut Mob, _: &mut Cx) {
@@ -862,7 +865,7 @@ pub(crate) fn start_following(mobs: &mut impl super::MobRows, fish: u32, leader:
     let alive = |id: u32| {
         mobs.key_of(id)
             .and_then(|key| mobs.row(key))
-            .is_some_and(|r| r.synced.alive() && !r.mob.removed)
+            .is_some_and(|r| r.synced.alive() && !r.is_removed())
     };
     if current.is_some_and(alive) {
         return;
@@ -1149,7 +1152,8 @@ pub fn finalize(m: &mut Mob, r: &mut impl RandomSource) {
 /// Model animation for the water mobs.
 pub fn anim(m: &Mob, base: &EntityBase, s: &State, p: &mut Poses) {
     use Species as S;
-    let amp = if m.fluids.in_water { 1.0 } else { 1.5 };
+    let in_water = base.flags.contains(BaseFlags::IN_WATER);
+    let amp = if in_water { 1.0 } else { 1.5 };
     match m.species() {
         S::Squid | S::GlowSquid => {
             let angle = m.anim.lerp(TENTACLE_ANGLE, s.partial);
@@ -1160,16 +1164,12 @@ pub fn anim(m: &Mob, base: &EntityBase, s: &State, p: &mut Poses) {
         S::Cod => p.yrot("tail_fin", -amp * 0.45 * (0.6 * s.age).msin()),
         // TadpoleModel: a stronger tail swing out of water.
         S::Tadpole => {
-            let a = if m.fluids.in_water { 1.0 } else { 1.5 };
+            let a = if in_water { 1.0 } else { 1.5 };
             p.yrot("tail", -a * 0.25 * (0.3 * s.age).msin())
         }
         S::TropicalFish => p.yrot("tail", -amp * 0.45 * (0.6 * s.age).msin()),
         S::Salmon => {
-            let (a, k) = if m.fluids.in_water {
-                (1.0, 1.0)
-            } else {
-                (1.3, 1.7)
-            };
+            let (a, k) = if in_water { (1.0, 1.0) } else { (1.3, 1.7) };
             p.yrot("body_back", -a * 0.25 * (k * 0.6 * s.age).msin());
         }
         S::Pufferfish => {
@@ -1197,9 +1197,10 @@ pub fn anim(m: &Mob, base: &EntityBase, s: &State, p: &mut Poses) {
     }
 }
 /// Renderer setupRotations for the water mobs (replacing or extending the default).
-pub fn rotations(m: &Mob, alpha: f32, body: f32) -> Option<glam::Mat4> {
+pub fn rotations(m: &Mob, base: &EntityBase, alpha: f32, body: f32) -> Option<glam::Mat4> {
     use Species as S;
-    let age = m.age as f32 + alpha;
+    let age = base.tick_count as f32 + alpha;
+    let in_water = base.flags.contains(BaseFlags::IN_WATER);
     match m.species() {
         S::Squid | S::GlowSquid => {
             let baby = m.is_baby();
@@ -1221,14 +1222,14 @@ pub fn rotations(m: &Mob, alpha: f32, body: f32) -> Option<glam::Mat4> {
             )
         }
         S::Cod | S::Salmon | S::TropicalFish => {
-            let (a, k) = if m.species() == S::Salmon && !m.fluids.in_water {
+            let (a, k) = if m.species() == S::Salmon && !in_water {
                 (1.3, 1.7)
             } else {
                 (1.0, 1.0)
             };
             let mut t = glam::Mat4::from_rotation_y((180.0 - body) * DEG_TO_RAD)
                 * glam::Mat4::from_rotation_y((a * 4.3 * (k * 0.6 * age).msin()) * DEG_TO_RAD);
-            if !m.fluids.in_water {
+            if !in_water {
                 let off = if m.species() == S::Cod {
                     glam::Vec3::new(0.1, 0.1, -0.1)
                 } else {
@@ -1496,10 +1497,10 @@ mod school_tests {
         let mut synced = MobSyncedWork::for_mob(&m, None);
         m.extra.age = -100;
         let mut events = Vec::new();
-        grow_up(&mut m, &base, &synced, &mut events);
+        grow_up(&mut m, &base, &mut synced, &mut events);
         assert_eq!(m.extra.age, -99);
         assert!(synced.set_age_locked(true));
-        grow_up(&mut m, &base, &synced, &mut events);
+        grow_up(&mut m, &base, &mut synced, &mut events);
         assert_eq!(m.extra.age, -99);
         assert!(events.is_empty());
     }
@@ -1816,9 +1817,9 @@ mod pufferfish_sting_tests {
                     let (mut fish, mut fish_base, mut fish_synced) =
                         make_mob(1, "minecraft:pufferfish", Vec3::new(0.5, 64.0, 0.5));
                     fish.extra.size = 2;
-                    let (mut invuln_pig, invuln_pig_base, invuln_pig_synced) =
+                    let (invuln_pig, mut invuln_pig_base, invuln_pig_synced) =
                         make_mob(2, "minecraft:pig", Vec3::new(0.5, 64.0, 0.5));
-                    invuln_pig.invulnerable_flag = true;
+                    invuln_pig_base.flags.insert(BaseFlags::INVULNERABLE);
                     let seen = [invuln_pig.seen(
                         &invuln_pig_base,
                         invuln_pig_synced.read(),
@@ -2291,7 +2292,7 @@ mod tadpole_flop_tests {
                 Vec3::new(0.0, 1.0, 0.0),
                 0.0,
             );
-            m.ground.on_ground = false;
+            m.base.flags.remove(BaseFlags::ON_GROUND);
             m.persistent = true;
             let mut test_level = crate::health::TestLevel::new(0);
             let level = &mut test_level.level();
@@ -2303,7 +2304,7 @@ mod tadpole_flop_tests {
                 Vec3::new(0.0, after_air_travel(0.0), 0.0),
                 "a zero-motion move cannot collide, so the first tick only falls"
             );
-            assert!(!m.ground.on_ground);
+            assert!(!m.base.flags.contains(BaseFlags::ON_GROUND));
 
             events.clear();
             m.tick(&world, level, &mut events);
@@ -2312,7 +2313,10 @@ mod tadpole_flop_tests {
                 Vec3::new(0.0, after_air_travel(0.0), 0.0),
                 "the landing zeroes the fall, so only gravity is left"
             );
-            assert!(m.ground.on_ground, "the second tick's fall lands it");
+            assert!(
+                m.base.flags.contains(BaseFlags::ON_GROUND),
+                "the second tick's fall lands it"
+            );
             assert!(
                 flop_sounds(&events).is_empty(),
                 "the tick that ends on the floor has not flopped yet"
@@ -2338,7 +2342,7 @@ mod tadpole_flop_tests {
                 vec![([0.0, 1.0, 0.0], 1.0)],
                 "makeSound at the feet, before the travel moves it"
             );
-            assert!(!m.ground.on_ground);
+            assert!(!m.base.flags.contains(BaseFlags::ON_GROUND));
             assert_eq!(m.ground.supporting_block, None);
             assert!(!m.ground.on_ground_no_blocks);
         });
@@ -2366,7 +2370,7 @@ mod tadpole_flop_tests {
             );
             m.synced.set_no_ai(true);
             m.persistent = true;
-            m.ground.on_ground = true;
+            m.base.flags.insert(BaseFlags::ON_GROUND);
             m.ground.on_ground_no_blocks = true;
             m.ground.supporting_block = Some(sunrise_core::position::BlockPos::new(1, 0, 1));
             m.vertical_collision_below = true;
@@ -2378,7 +2382,7 @@ mod tadpole_flop_tests {
             );
             assert_eq!(flop_sounds(&events).len(), 1, "a NoAI tadpole flops");
             assert!(m.base.velocity.y > 0.0, "the hop is in its motion");
-            assert!(!m.ground.on_ground);
+            assert!(!m.base.flags.contains(BaseFlags::ON_GROUND));
             assert_eq!(m.ground.supporting_block, None);
             assert!(!m.ground.on_ground_no_blocks);
         });

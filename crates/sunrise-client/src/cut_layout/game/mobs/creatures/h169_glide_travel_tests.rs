@@ -4,6 +4,7 @@ use sunrise_gameplay_common::game::GameGameExt1;
 use sunrise_gameplay_common::game::creatures::{Vec3, source_damage_type};
 use sunrise_gameplay_common::game::tables::GameItems;
 use sunrise_sim::mobs::mob_synced_ref;
+use sunrise_sim::store::base::BaseFlags;
 use sunrise_sim::store::key::EntityKey;
 pub(crate) fn with_game(test: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>)) {
     with_role_game(
@@ -43,7 +44,7 @@ fn h169_registered_eligible_husk_actually_travels_as_a_glider() {
         assert!(mob_synced_ref(&lp.common.lv.store, main).unwrap().fall_flying());
         assert!(
             !mob_synced_ref(&lp.common.lv.store, main).unwrap().no_ai()
-                && !lp.common.lv.bodies.mobs.get(main).unwrap().ground.on_ground
+                && !lp.common.lv.store.base(main).unwrap().flags.contains(BaseFlags::ON_GROUND)
         );
         let stack = sunrise_sim::mobs::finalize::equipment_stack(
             lp.common.lv.bodies.mobs.get(main).unwrap(),
@@ -107,7 +108,7 @@ fn h169_added_actual_wall_collision_uses_mob_damage_source() {
         game.tick_creature_entities(lp).unwrap();
         let m = lp.common.lv.bodies.mobs.get(index).unwrap();
         let base = lp.common.lv.store.base(index).unwrap();
-        assert!(m.ground.horizontal_collision, "actual wall collision");
+        assert!(base.flags.contains(BaseFlags::HORIZONTAL_COLLISION), "actual wall collision");
         assert!(base.position().x > 4.5 && base.position().x < 6.0);
         assert_eq!(
             base.velocity.x, 0.0,

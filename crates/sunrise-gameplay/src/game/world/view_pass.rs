@@ -155,7 +155,6 @@ impl crate::game::ServerGame<'_> {
         };
         host.hub.console_rider = console_rider;
         self.lan_entities(lp, &mut states, true, 0);
-        self.lan_entity_sync_marks(lp, &mut states);
         (states, true)
     }
 }

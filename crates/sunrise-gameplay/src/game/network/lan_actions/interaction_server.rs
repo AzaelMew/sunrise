@@ -367,11 +367,15 @@ impl crate::game::ServerGame<'_> {
                         .pl
                         .player
                         .as_mut()
-                        .is_some_and(|p| std::mem::take(&mut p.health.sync_velocity));
+                        .is_some_and(|p| p.health.take_sync_velocity());
                     g.attack_mob(lp, mob);
                     g.swing_arm(lp);
                     let p = lp.common.pl.player.as_mut()?;
-                    let sent = std::mem::replace(&mut p.health.sync_velocity, marked);
+                    let sent = p.health.take_sync_velocity();
+                    if marked {
+                        p.health
+                            .request_sync(sunrise_sim::store::entity_store::SyncBits::VELOCITY);
+                    }
                     sent.then_some(p.velocity)
                 })
                 .ok()
@@ -379,10 +383,19 @@ impl crate::game::ServerGame<'_> {
             self.send_guest_motion(conn, sent);
             // The mob now answers to this guest (game/network/lan_mobs.rs).
             if let Ok(id) = u32::try_from(id)
-                && let Some(host) = self.server.lan.as_mut()
-                && host.hub.guests[gi].participates_in_player_simulation()
+                && let Some(selected) = self
+                    .server
+                    .lan
+                    .as_ref()
+                    .filter(|host| host.hub.guests[gi].participates_in_player_simulation())
+                    .and_then(|host| host.hub.conn_incarnation(conn))
+                && let Some(key) =
+                    sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                        &lp.common.lv.store,
+                        id,
+                    )
             {
-                host.mob_players.insert(id, conn);
+                self.edit_living(lp, key, |c| c.selected = Some(selected));
             }
             return Ok(Struck::Landed);
         }
@@ -423,7 +436,7 @@ impl crate::game::ServerGame<'_> {
                     .pl
                     .player
                     .as_mut()
-                    .is_some_and(|p| std::mem::take(&mut p.health.sync_velocity));
+                    .is_some_and(|p| p.health.take_sync_velocity());
                 if let Some(boat) = boat {
                     g.strike_boat(lp, boat);
                     g.swing_arm(lp);
@@ -435,7 +448,11 @@ impl crate::game::ServerGame<'_> {
                     g.attack(lp);
                 }
                 let p = lp.common.pl.player.as_mut()?;
-                let sent = std::mem::replace(&mut p.health.sync_velocity, marked);
+                let sent = p.health.take_sync_velocity();
+                if marked {
+                    p.health
+                        .request_sync(sunrise_sim::store::entity_store::SyncBits::VELOCITY);
+                }
                 sent.then_some(p.velocity)
             })
             .ok()
@@ -446,15 +463,25 @@ impl crate::game::ServerGame<'_> {
             return Ok(Struck::Spent);
         }
         // The mob now answers to this guest (game/network/lan_mobs.rs).
-        let Some(host) = self.server.lan.as_mut() else {
+        let Some((key, selected)) = self.server.lan.as_ref().map(|host| {
+            let selected = host.hub.guests[gi]
+                .participates_in_player_simulation()
+                .then(|| host.hub.conn_incarnation(conn))
+                .flatten();
+            (host.hub.guests[gi].player, selected)
+        }) else {
             return Err(ActionRefused::Stale);
         };
-        if host.hub.guests[gi].participates_in_player_simulation()
+        if let Some(selected) = selected
             && let Ok(id) = u32::try_from(id)
+            && let Some(mob_key) =
+                sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                    &lp.common.lv.store,
+                    id,
+                )
         {
-            host.mob_players.insert(id, conn);
+            self.edit_living(lp, mob_key, |c| c.selected = Some(selected));
         }
-        let key = host.hub.guests[gi].player;
         let mut players =
             ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
         if let Some(body) = players.body_parts(key) {

@@ -679,11 +679,11 @@ impl<'r> crate::game::ServerGame<'r> {
                     base.fire_ticks = base.fire_ticks.max(ticks);
                     self.commit_base(lp, key, &base);
                 }
-                if let Some(sunrise_core::nbt::Tag::Compound(map)) =
-                    lp.common.lv.persist.raw.get_mut(&id)
-                {
-                    map.remove(&"TicksFrozen".into());
-                }
+                self.edit_server(lp).mutate_raw(key, |slot| {
+                    if let Some(sunrise_core::nbt::Tag::Compound(map)) = slot {
+                        map.remove(&"TicksFrozen".into());
+                    }
+                });
             }
             let hurt = self.hurt_armor_stand(
                 lp,
@@ -1027,10 +1027,9 @@ impl<'r> crate::game::ServerGame<'r> {
             let Some(synced) = sunrise_sim::mobs::mob_synced_ref(store, key) else {
                 continue;
             };
-            let pickable = !m.removed
-                && synced.alive()
-                && !(&*m.kind.id == "minecraft:player" && m.extra.spectator);
-            if pickable && (!query.skip_no_physics || !m.no_physics) {
+            let pickable =
+                synced.alive() && !(&*m.kind.id == "minecraft:player" && m.extra.spectator);
+            if pickable && allows(base) {
                 visit(candidate(base.id.get(), m.bounds(base), base.position()));
             }
         }
@@ -1158,7 +1157,7 @@ impl<'r> crate::game::ServerGame<'r> {
             let id = base.id.get();
             if !base.is_removed()
                 && row.is_pickable()
-                && !lv.persist.removals.contains(&Target::General(id))
+                && !lv.persist.contains_removal(&Target::General(id))
                 && (!query.skip_no_physics || !row.no_physics())
             {
                 visit(candidate(id, bounds, base.position()));

@@ -91,10 +91,36 @@ impl ServerAtRef<'_, '_> {
         in_turn.then_some(&self.lp.common.pl.player)
     }
 
+    fn live_player_body(&self, level: LevelInstance, body: PlayerBody) -> bool {
+        let levels = &self.g.server.levels.0;
+        self.body_state(body.key)
+            .is_some_and(|state| state.current_guard() == Some(body.guard))
+            && levels
+                .player_homes()
+                .home(body.key)
+                .is_some_and(|home| home.body == body && home.level == level)
+    }
+
+    pub(in crate::game) fn target(&self, id: EntityId) -> Option<ServerTarget> {
+        let levels = &self.g.server.levels.0;
+        let level = levels.directory().route(id)?;
+        if !levels.lives().is_open(level) {
+            return None;
+        }
+        self.store_of(level)?.resolve_in(level, id)
+    }
+
     /// The live entity `id` names, located in its open level.
     fn locate_entity(&self, id: EntityId) -> Result<(LevelInstance, EntityKey), ActorResolveError> {
         let levels = &self.g.server.levels.0;
-        let entry = match levels.directory().resolve(id) {
+        let Some(level) = levels.directory().route(id) else {
+            return Err(ActorResolveError::Removed);
+        };
+        if !levels.lives().is_open(level) {
+            return Err(ActorResolveError::LevelClosed);
+        }
+        let store = self.store_of(level).ok_or(ActorResolveError::LevelClosed)?;
+        let entry = match store.resolve_in(level, id) {
             Some(ServerTarget::Entity(entry)) => entry,
             Some(ServerTarget::Part(_)) => return Err(ActorResolveError::Replaced),
             None => return Err(ActorResolveError::Removed),
@@ -102,12 +128,6 @@ impl ServerAtRef<'_, '_> {
         let ServerOccupant::Entity(key) = entry.occupant else {
             return Err(ActorResolveError::Replaced);
         };
-        if !levels.lives().is_open(entry.level) {
-            return Err(ActorResolveError::LevelClosed);
-        }
-        let store = self
-            .store_of(entry.level)
-            .ok_or(ActorResolveError::LevelClosed)?;
         if !store.view().is_live(key) {
             return Err(ActorResolveError::Removed);
         }
@@ -117,11 +137,18 @@ impl ServerAtRef<'_, '_> {
 
 impl Actors for ServerAtRef<'_, '_> {
     fn mint_by_wire(&self, id: EntityId) -> Option<ActorRef> {
-        match self.g.server.levels.0.directory().resolve(id)? {
-            ServerTarget::Entity(entry) => Some(match entry.occupant {
-                ServerOccupant::Entity(_) => ActorRef::Entity(id),
-                ServerOccupant::Player(body) => ActorRef::Player(body),
-            }),
+        match self.target(id)? {
+            ServerTarget::Entity(entry) => match entry.occupant {
+                ServerOccupant::Entity(key) => self
+                    .store_of(entry.level)?
+                    .is_live(key)
+                    .then_some(ActorRef::Entity(id)),
+                ServerOccupant::Player(body) => {
+                    (self.store_of(entry.level)?.player_body(body).is_some()
+                        && self.live_player_body(entry.level, body))
+                    .then_some(ActorRef::Player(body))
+                }
+            },
             ServerTarget::Part(alias) => Some(ActorRef::Part {
                 dragon: alias.dragon,
                 part: alias.part,
@@ -130,12 +157,20 @@ impl Actors for ServerAtRef<'_, '_> {
     }
 
     fn mint_by_uuid(&self, level: LevelInstance, uuid: u128) -> Option<ActorRef> {
-        match self.g.server.levels.0.directory().by_uuid(level, uuid)? {
-            ServerOccupant::Entity(key) => self
-                .store_of(level)?
-                .base(key)
-                .map(|base| ActorRef::Entity(base.id)),
-            ServerOccupant::Player(body) => Some(ActorRef::Player(body)),
+        if !self.g.server.levels.0.lives().is_open(level) {
+            return None;
+        }
+        let store = self.store_of(level)?;
+        match store.directory().by_uuid(uuid)? {
+            ServerOccupant::Entity(key) => {
+                if !store.is_live(key) {
+                    return None;
+                }
+                store.base(key).map(|base| ActorRef::Entity(base.id))
+            }
+            ServerOccupant::Player(body) => (store.player_body(body).is_some()
+                && self.live_player_body(level, body))
+            .then_some(ActorRef::Player(body)),
         }
     }
 
@@ -152,11 +187,7 @@ impl Actors for ServerAtRef<'_, '_> {
             ActorRef::Part { dragon, part } => {
                 let (level, key) = self.locate_entity(dragon)?;
                 let store = self.store_of(level).ok_or(ActorResolveError::LevelClosed)?;
-                if !store
-                    .part_aliases(key)
-                    .iter()
-                    .any(|(_, alias)| alias.part == part)
-                {
+                if !store.parts_of(key).any(|entry| entry.part == part) {
                     return Err(ActorResolveError::Removed);
                 }
                 Ok(Located {

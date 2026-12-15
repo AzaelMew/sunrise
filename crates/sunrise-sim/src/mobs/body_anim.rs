@@ -9,7 +9,7 @@ use super::{
     anim::{Poses, State, quadruped, rot_lerp_rad},
     keyframes::{Animation, AnimationState},
 };
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::{collections::HashMap, f64::consts::PI};
 use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
 
@@ -970,7 +970,8 @@ pub fn anim(
             p,
             s,
             &Turtle {
-                on_land: !m.fluids.in_water && m.ground.on_ground,
+                on_land: !base.flags.contains(BaseFlags::IN_WATER)
+                    && base.flags.contains(BaseFlags::ON_GROUND),
                 laying_egg: m.extra.flag2,
                 has_egg: m.extra.flag,
             },
@@ -987,7 +988,7 @@ pub fn anim(
                 ParrotPose::Party
             } else if m.extra.sitting_pose {
                 ParrotPose::Sitting
-            } else if !m.ground.on_ground {
+            } else if !base.flags.contains(BaseFlags::ON_GROUND) {
                 ParrotPose::Flying
             } else {
                 ParrotPose::Standing
@@ -999,7 +1000,8 @@ pub fn anim(
             s,
             &Bee {
                 has_stinger: !super::bee::has_stung(m),
-                on_ground: m.ground.on_ground && base.velocity.length_squared() < 1.0e-7,
+                on_ground: base.flags.contains(BaseFlags::ON_GROUND)
+                    && base.velocity.length_squared() < 1.0e-7,
                 // The anger end time is cleared the tick after it passes.
                 angry: super::bee::get(m).is_some_and(|b| b.anger_end > 0),
                 // Bee.getRollAmount(partialTick).
@@ -1024,7 +1026,7 @@ pub fn anim(
             p,
             s,
             &Frog {
-                swimming: m.fluids.in_water,
+                swimming: base.flags.contains(BaseFlags::IN_WATER),
                 jump: st[0],
                 croak: st[1],
                 tongue: st[2],
@@ -1033,7 +1035,7 @@ pub fn anim(
             a,
         ),
         Species::Rabbit => rabbit(p, s, &st[0], &st[1], a),
-        Species::Fox => fox(p, s, &super::fox::pose(m, s.partial), a),
+        Species::Fox => fox(p, s, &super::fox::pose(m, base, s.partial), a),
         _ => return false,
     }
     true

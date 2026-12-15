@@ -208,8 +208,6 @@ pub(crate) mod tests {
                     .unwrap()
                     .clone();
                 let mut mob = Mob::new(ty, 0.0);
-                sunrise_sim::mobs::sync::set_pose(&mut mob, sunrise_sim::mobs::sync::DIGGING);
-                mob.extra.model_scale = 2.0;
                 let base = EntityBase::new(
                     EntityId::new(55).unwrap(),
                     mob.kind.type_key,
@@ -217,6 +215,12 @@ pub(crate) mod tests {
                     Vec3::ZERO,
                     DEFAULT_MAX_AIR,
                 );
+                sunrise_sim::mobs::sync::set_pose(
+                    &mut mob,
+                    &base,
+                    sunrise_sim::mobs::sync::DIGGING,
+                );
+                mob.extra.model_scale = 2.0;
                 game.admit_new_mob(lp, base, ColdBase::new(), mob);
                 let living = game.living(lp, game.entity(lp, 55).unwrap()).unwrap();
                 assert_eq!(
@@ -699,8 +703,9 @@ pub(crate) mod tests {
                 game.admit_new_mob(lp, base, ColdBase::new(), mob);
                 let warden = game.living(lp, game.entity(lp, 22).unwrap()).unwrap();
                 let key = entity_key(lp, 22).unwrap();
+                let base = lp.common.lv.store.base(key).unwrap();
                 let mob = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
-                sunrise_sim::mobs::sync::set_pose(mob, sunrise_sim::mobs::sync::DIGGING);
+                sunrise_sim::mobs::sync::set_pose(mob, base, sunrise_sim::mobs::sync::DIGGING);
                 // Warden.getDefaultDimensions reads its own state, not the pose
                 // asked for: a metre tall, its eyes at 0.85, however asked —
                 // except the fixed 0.2 box every pose sleeps in.

@@ -55,7 +55,7 @@ fn silent_sniffer_mutes_the_state_and_seed_sounds() {
             let mut m = sniffer(types);
             m.synced.set_silent(silent);
             set_state(&mut m, DIGGING);
-            m.age = 120;
+            m.base.tick_count = 120;
             m.extra.ints[3] = 120;
             let mut events = Vec::new();
             ai_step(&mut m.mob, &m.base, m.synced.read(), &mut events);

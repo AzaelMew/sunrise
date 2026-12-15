@@ -18,6 +18,7 @@ use sunrise_sim::mobs::MobEvent;
 use sunrise_sim::mobs::Who;
 use sunrise_sim::motion::PlayerMotion;
 use sunrise_sim::projectiles::ProjectileKind;
+use sunrise_sim::store::base::BaseFlags;
 use sunrise_sim::store::key::EntityKey;
 use {
     sunrise_gameplay::game::native_entity_refs::tests::bind_local_player,
@@ -93,13 +94,10 @@ fn last_hurt_mob_follows_the_attacking_entity() {
 
             match std::env::var(CASE).unwrap().as_str() {
                 "arrow" => {
-                    lp.common
-                        .lv
-                        .bodies
-                        .mobs
-                        .get_mut(pig_key)
-                        .unwrap()
-                        .invulnerable_flag = true;
+                    game.with_mob_turn(lp, pig_key, |t| {
+                        t.base.flags.set(BaseFlags::INVULNERABLE, true)
+                    })
+                    .unwrap();
                     let health = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, pig_key)
                         .unwrap()
                         .health();
@@ -165,14 +163,12 @@ fn last_hurt_mob_follows_the_attacking_entity() {
                 "wind_charge" => {
                     add_mob(game, lp, MOB, "minecraft:breeze", 2.0);
                     let breeze_key = entity_key(lp, MOB).unwrap();
-                    lp.common.lv.bodies.mobs.get_mut(breeze_key).unwrap().age = MOB_AGE;
-                    lp.common
-                        .lv
-                        .bodies
-                        .mobs
-                        .get_mut(pig_key)
-                        .unwrap()
-                        .invulnerable_flag = true;
+                    game.with_mob_turn(lp, breeze_key, |t| t.base.tick_count = MOB_AGE)
+                        .unwrap();
+                    game.with_mob_turn(lp, pig_key, |t| {
+                        t.base.flags.set(BaseFlags::INVULNERABLE, true)
+                    })
+                    .unwrap();
                     let health = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, pig_key)
                         .unwrap()
                         .health();
@@ -226,13 +222,10 @@ fn last_hurt_mob_follows_the_attacking_entity() {
                     assert_eq!(breeze.last_hurt_mob, None, "the mob's base tick cleared it");
                 }
                 "melee" => {
-                    lp.common
-                        .lv
-                        .bodies
-                        .mobs
-                        .get_mut(pig_key)
-                        .unwrap()
-                        .invulnerable_flag = true;
+                    game.with_mob_turn(lp, pig_key, |t| {
+                        t.base.flags.set(BaseFlags::INVULNERABLE, true)
+                    })
+                    .unwrap();
                     lp.pl.attack_ticks = 20;
                     game.attack_mob(lp, pig_key);
                     assert_eq!(
@@ -243,13 +236,10 @@ fn last_hurt_mob_follows_the_attacking_entity() {
                         None,
                         "a refused hit cannot set it"
                     );
-                    lp.common
-                        .lv
-                        .bodies
-                        .mobs
-                        .get_mut(pig_key)
-                        .unwrap()
-                        .invulnerable_flag = false;
+                    game.with_mob_turn(lp, pig_key, |t| {
+                        t.base.flags.set(BaseFlags::INVULNERABLE, false)
+                    })
+                    .unwrap();
                     lp.pl.attack_ticks = 20;
                     game.attack_mob(lp, pig_key);
                     assert_eq!(
@@ -262,7 +252,8 @@ fn last_hurt_mob_follows_the_attacking_entity() {
 
                     add_mob(game, lp, MOB, "minecraft:zombie", 3.0);
                     let zombie_key = entity_key(lp, MOB).unwrap();
-                    lp.common.lv.bodies.mobs.get_mut(zombie_key).unwrap().age = MOB_AGE;
+                    game.with_mob_turn(lp, zombie_key, |t| t.base.tick_count = MOB_AGE)
+                        .unwrap();
                     let zombie = living(game, lp, MOB);
                     let swing = MobEvent::AttackMob {
                         target: PIG,
@@ -270,13 +261,10 @@ fn last_hurt_mob_follows_the_attacking_entity() {
                         source: Damage::mob(MOB, [3.0, 80.0, 0.5]),
                         remember_target: true,
                     };
-                    lp.common
-                        .lv
-                        .bodies
-                        .mobs
-                        .get_mut(pig_key)
-                        .unwrap()
-                        .invulnerable_flag = true;
+                    game.with_mob_turn(lp, pig_key, |t| {
+                        t.base.flags.set(BaseFlags::INVULNERABLE, true)
+                    })
+                    .unwrap();
                     game.handle_mob_events(lp, vec![swing.clone()]).unwrap();
                     assert_eq!(
                         zombie.last_hurt_mob(&sunrise_gameplay::game::server_side::ServerAtRef {
@@ -285,13 +273,10 @@ fn last_hurt_mob_follows_the_attacking_entity() {
                         }),
                         None
                     );
-                    lp.common
-                        .lv
-                        .bodies
-                        .mobs
-                        .get_mut(pig_key)
-                        .unwrap()
-                        .invulnerable_flag = false;
+                    game.with_mob_turn(lp, pig_key, |t| {
+                        t.base.flags.set(BaseFlags::INVULNERABLE, false)
+                    })
+                    .unwrap();
                     lp.common
                         .lv
                         .bodies
@@ -311,7 +296,8 @@ fn last_hurt_mob_follows_the_attacking_entity() {
                 "spear_order" => {
                     add_mob(game, lp, MOB, "minecraft:zombie", 3.0);
                     let zombie_key = entity_key(lp, MOB).unwrap();
-                    lp.common.lv.bodies.mobs.get_mut(zombie_key).unwrap().age = MOB_AGE;
+                    game.with_mob_turn(lp, zombie_key, |t| t.base.tick_count = MOB_AGE)
+                        .unwrap();
                     let zombie = living(game, lp, MOB);
                     let stab = |target, contact, attempted_damage, otherwise_affected| {
                         vec![MobEvent::StabMemory {

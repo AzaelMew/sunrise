@@ -252,14 +252,21 @@ pub mod fake_action_tests {
                 let dealt = 0.208f32 * (1.0 - (2.0 - 0.208 / 2.0) / 25.0);
                 assert!((full - health(game, lp, 5000) - dealt).abs() < 1e-4);
                 // No mob takes the fake as the player to answer.
-                let bound = game
-                    .server
-                    .lan
-                    .as_ref()
-                    .unwrap()
-                    .mob_players
-                    .get(&5000)
-                    .copied();
+                let bound = sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
+                    &lp.common.lv.store,
+                    5000,
+                )
+                .and_then(|key| lp.common.lv.bodies.living(key)?.selected)
+                .and_then(|inc| {
+                    game.server
+                        .lan
+                        .as_ref()
+                        .unwrap()
+                        .hub
+                        .guests
+                        .by_incarnation(inc)
+                        .map(|g| g.conn)
+                });
                 assert_ne!(bound, Some(fake_conn));
                 assert_eq!(bound, None);
                 // Ten blocks off is past the attack range; the fake itself isn't a target, nor is

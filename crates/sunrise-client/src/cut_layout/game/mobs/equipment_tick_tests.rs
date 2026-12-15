@@ -127,7 +127,17 @@ fn a_mobs_compass_loses_a_broken_lodestone_and_keeps_the_others() {
             .expect("the zombie keeps its compass")
     };
     for &(_, id) in &ids {
-        assert!(game.creatures.ticked.contains(&id), "the zombie ticked");
+        let key = lp
+            .common
+            .lv
+            .store
+            .by_id(mod_api::EntityId::new(id).unwrap())
+            .and_then(|occupant| occupant.entity_key())
+            .unwrap();
+        assert!(
+            lp.lv.was_ticked(&lp.common.lv.bodies, key),
+            "the zombie ticked"
+        );
     }
     let mainhand = sunrise_items::equipment::MAINHAND;
     let head = sunrise_items::equipment::HEAD;

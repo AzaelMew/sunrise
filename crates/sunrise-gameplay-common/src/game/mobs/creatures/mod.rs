@@ -34,7 +34,7 @@ pub use sunrise_items::{
     blocks::Fluid,
     items::{ItemStack, Items},
 };
-use sunrise_level::fast_hash::{FxHashMap, FxHashSet};
+use sunrise_level::fast_hash::FxHashMap;
 #[allow(unused_imports)]
 pub use sunrise_sim::{
     crafting::Recipes,
@@ -144,11 +144,21 @@ pub struct NormalActionFrame {
     pub broke: Vec<u32>,
     pub actor: Option<u32>,
 }
+
+impl NormalActionFrame {
+    pub fn clear_keep_capacity(&mut self) {
+        self.events.clear();
+        self.broke.clear();
+        self.actor = None;
+    }
+}
+
 #[derive(Default)]
 pub struct NormalMobActions {
     pub root: NormalActionFrame,
     pub nested: Vec<NormalActionFrame>,
 }
+
 impl NormalMobActions {
     pub fn new(events: Vec<MobEvent>) -> Self {
         Self {
@@ -160,40 +170,320 @@ impl NormalMobActions {
             nested: Vec::new(),
         }
     }
-}
-pub struct MobOutputBatch {
-    pub normal: NormalMobActions,
-    pub guests: Vec<(u32, u32, MobEvent)>,
-}
-#[derive(Default)]
-pub struct PendingMobBatch {
-    pub batches: std::collections::VecDeque<MobOutputBatch>,
-    pub pushes: sunrise_sim::mobs::PendingPushes,
-}
 
-/// Remove the current action before dispatch; retain only the unentered tail on unwind.
-pub struct RemainingActions<'a, T> {
-    pub(in crate::game) remaining: std::vec::IntoIter<T>,
-    pub(in crate::game) target: &'a mut Vec<T>,
-}
-impl<'a, T> RemainingActions<'a, T> {
-    pub fn new(target: &'a mut Vec<T>) -> Self {
-        Self {
-            remaining: std::mem::take(target).into_iter(),
-            target,
+    pub fn clear_keep_capacity(&mut self) {
+        self.root.clear_keep_capacity();
+        self.nested.clear();
+    }
+
+    pub fn reset_root_context(&mut self) {
+        self.root.broke.clear();
+        self.root.actor = None;
+    }
+
+    pub fn has_nested(&self) -> bool {
+        !self.nested.is_empty()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.root.events.is_empty() && self.nested.is_empty()
+    }
+
+    pub fn pop_step(&mut self) -> Option<(MobEvent, Option<u32>)> {
+        loop {
+            if let Some(frame) = self.nested.last_mut() {
+                if let Some(event) = frame.events.pop_front() {
+                    return Some((event, frame.actor));
+                }
+                self.nested.pop();
+                continue;
+            }
+            return self
+                .root
+                .events
+                .pop_front()
+                .map(|event| (event, self.root.actor));
         }
     }
-}
-impl<T> Iterator for RemainingActions<'_, T> {
-    type Item = T;
-    fn next(&mut self) -> Option<T> {
-        self.remaining.next()
+
+    pub fn active_broke_mut(&mut self) -> &mut Vec<u32> {
+        if let Some(frame) = self.nested.last_mut() {
+            &mut frame.broke
+        } else {
+            &mut self.root.broke
+        }
+    }
+
+    pub fn push_nested(&mut self, actor: u32, events: Vec<MobEvent>) {
+        self.nested.push(NormalActionFrame {
+            events: events.into(),
+            broke: Vec::new(),
+            actor: Some(actor),
+        });
     }
 }
-impl<T> Drop for RemainingActions<'_, T> {
-    fn drop(&mut self) {
-        let remaining = std::mem::replace(&mut self.remaining, Vec::new().into_iter());
-        *self.target = remaining.collect();
+
+pub type GuestAction = (u32, u32, MobEvent);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchSpan {
+    pub normal: std::ops::Range<usize>,
+    pub guest: std::ops::Range<usize>,
+}
+
+#[derive(Default)]
+pub struct MobOutputLog {
+    pub events: Vec<Option<MobEvent>>,
+    pub guests: Vec<Option<GuestAction>>,
+    pub spans: Vec<BatchSpan>,
+    pub front: usize,
+    pub actions: NormalMobActions,
+    pub pushes: sunrise_sim::mobs::PendingPushes,
+    delivering: bool,
+}
+
+impl MobOutputLog {
+    pub fn is_empty(&self) -> bool {
+        !self.has_batches() && self.pushes.is_empty()
+    }
+
+    pub fn has_batches(&self) -> bool {
+        self.front < self.spans.len() || !self.actions.nested.is_empty()
+    }
+
+    pub fn has_front_span(&self) -> bool {
+        self.front < self.spans.len()
+    }
+
+    pub fn is_delivering(&self) -> bool {
+        self.delivering
+    }
+
+    pub fn append(&mut self, normal: &mut Vec<MobEvent>, guest: &mut Vec<GuestAction>) {
+        if normal.is_empty() && guest.is_empty() {
+            return;
+        }
+        let n_start = self.events.len();
+        if !normal.is_empty() {
+            self.events.reserve(normal.len());
+            self.events.extend(normal.drain(..).map(Some));
+        }
+        let n_end = self.events.len();
+        let g_start = self.guests.len();
+        if !guest.is_empty() {
+            self.guests.reserve(guest.len());
+            self.guests.extend(guest.drain(..).map(Some));
+        }
+        let g_end = self.guests.len();
+        self.spans.push(BatchSpan {
+            normal: n_start..n_end,
+            guest: g_start..g_end,
+        });
+    }
+
+    pub fn append_owned(&mut self, mut normal: Vec<MobEvent>, mut guest: Vec<GuestAction>) {
+        self.append(&mut normal, &mut guest);
+    }
+
+    pub fn pop_normal(&mut self) -> Option<MobEvent> {
+        let span = self.spans.get_mut(self.front)?;
+        while span.normal.start < span.normal.end {
+            let idx = span.normal.start;
+            span.normal.start += 1;
+            if let Some(event) = self.events[idx].take() {
+                return Some(event);
+            }
+        }
+        None
+    }
+
+    pub fn pop_normal_step(&mut self) -> Option<(MobEvent, Option<u32>)> {
+        loop {
+            if let Some(frame) = self.actions.nested.last_mut() {
+                if let Some(event) = frame.events.pop_front() {
+                    return Some((event, frame.actor));
+                }
+                self.actions.nested.pop();
+                continue;
+            }
+            return self
+                .pop_normal()
+                .map(|event| (event, self.actions.root.actor));
+        }
+    }
+
+    pub fn pop_guest(&mut self) -> Option<GuestAction> {
+        let span = self.spans.get_mut(self.front)?;
+        while span.guest.start < span.guest.end {
+            let idx = span.guest.start;
+            span.guest.start += 1;
+            if let Some(action) = self.guests[idx].take() {
+                return Some(action);
+            }
+        }
+        None
+    }
+
+    pub fn finish_front_span(&mut self) {
+        self.actions.reset_root_context();
+        if self.front < self.spans.len() {
+            self.front += 1;
+        }
+        if !self.has_batches() {
+            self.clear_drained_keep_capacity();
+        }
+    }
+
+    pub fn clear_drained_keep_capacity(&mut self) {
+        self.events.clear();
+        self.guests.clear();
+        self.spans.clear();
+        self.front = 0;
+        self.actions.clear_keep_capacity();
+    }
+
+    pub fn compact(&mut self) {
+        if self.front >= self.spans.len() {
+            self.events.clear();
+            self.guests.clear();
+            self.spans.clear();
+            self.front = 0;
+            if !self.actions.has_nested() {
+                self.actions.clear_keep_capacity();
+            }
+            return;
+        }
+        if self.front == 0 && self.spans[0].normal.start == 0 && self.spans[0].guest.start == 0 {
+            return;
+        }
+        let mut write_event = 0usize;
+        let mut write_guest = 0usize;
+        let mut write_span = 0usize;
+        let span_count = self.spans.len();
+        for read_span in self.front..span_count {
+            let normal_range = self.spans[read_span].normal.clone();
+            let guest_range = self.spans[read_span].guest.clone();
+            let new_normal_start = write_event;
+            for idx in normal_range {
+                if self.events[idx].is_some() {
+                    if write_event != idx {
+                        self.events[write_event] = self.events[idx].take();
+                    }
+                    write_event += 1;
+                }
+            }
+            let new_normal_end = write_event;
+            let new_guest_start = write_guest;
+            for idx in guest_range {
+                if self.guests[idx].is_some() {
+                    if write_guest != idx {
+                        self.guests[write_guest] = self.guests[idx].take();
+                    }
+                    write_guest += 1;
+                }
+            }
+            let new_guest_end = write_guest;
+            // Always keep the front span even when empty because `actions.nested` may still be active.
+            let keep = read_span == self.front
+                || new_normal_start != new_normal_end
+                || new_guest_start != new_guest_end;
+            if keep {
+                self.spans[write_span] = BatchSpan {
+                    normal: new_normal_start..new_normal_end,
+                    guest: new_guest_start..new_guest_end,
+                };
+                write_span += 1;
+            }
+        }
+        self.events.truncate(write_event);
+        self.guests.truncate(write_guest);
+        self.spans.truncate(write_span);
+        self.front = 0;
+    }
+
+    pub fn take_for_delivery(&mut self) -> Self {
+        let mut taken = std::mem::take(self);
+        taken.delivering = false;
+        self.delivering = true;
+        taken
+    }
+
+    pub fn merge_enqueued(&mut self, mut enqueued: Self) {
+        debug_assert!(enqueued.actions.nested.is_empty());
+        if enqueued.front < enqueued.spans.len() {
+            for span in enqueued.spans.drain(enqueued.front..) {
+                let n_start = self.events.len();
+                let normal_len = span.normal.len();
+                if normal_len != 0 {
+                    self.events.reserve(normal_len);
+                    for slot in &mut enqueued.events[span.normal] {
+                        if let Some(event) = slot.take() {
+                            self.events.push(Some(event));
+                        }
+                    }
+                }
+                let n_end = self.events.len();
+                let g_start = self.guests.len();
+                let guest_len = span.guest.len();
+                if guest_len != 0 {
+                    self.guests.reserve(guest_len);
+                    for slot in &mut enqueued.guests[span.guest] {
+                        if let Some(action) = slot.take() {
+                            self.guests.push(Some(action));
+                        }
+                    }
+                }
+                let g_end = self.guests.len();
+                if n_start != n_end || g_start != g_end {
+                    self.spans.push(BatchSpan {
+                        normal: n_start..n_end,
+                        guest: g_start..g_end,
+                    });
+                }
+            }
+        }
+        if !enqueued.pushes.is_empty() {
+            self.pushes.append(enqueued.pushes);
+        }
+    }
+
+    pub fn reinstall_after_delivery(&mut self, mut taken: Self) {
+        self.delivering = false;
+        taken.delivering = false;
+        let enqueued = std::mem::take(self);
+        if taken.has_batches() {
+            taken.compact();
+        } else {
+            taken.clear_drained_keep_capacity();
+        }
+        if !enqueued.is_empty() {
+            taken.merge_enqueued(enqueued);
+        }
+        *self = taken;
+        self.delivering = false;
+    }
+
+    pub fn take_pushes(&mut self) -> sunrise_sim::mobs::PendingPushes {
+        std::mem::take(&mut self.pushes)
+    }
+
+    pub fn restore_pushes(&mut self, pushes: sunrise_sim::mobs::PendingPushes) {
+        if self.pushes.is_empty() {
+            self.pushes = pushes;
+        } else if !pushes.is_empty() {
+            let incoming = std::mem::replace(&mut self.pushes, pushes);
+            self.pushes.append(incoming);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.events.clear();
+        self.guests.clear();
+        self.spans.clear();
+        self.front = 0;
+        self.actions.clear_keep_capacity();
+        self.pushes = Default::default();
+        self.delivering = false;
     }
 }
 
@@ -283,19 +573,9 @@ pub struct Creatures {
     /// Emptied event buffers kept for the next mob turn.
     pub event_buf_pool: Vec<Vec<MobEvent>>,
     /// Emptied guest-event buffers kept for the next mob turn.
-    pub guest_buf_pool: Vec<Vec<(u32, u32, MobEvent)>>,
+    pub guest_buf_pool: Vec<Vec<GuestAction>>,
     pub arrow_hit_scratch: sunrise_sim::entities::arrows::ArrowHitScratch,
-    pub pending: FxHashMap<&'static str, PendingMobBatch>, // LOOKUP
-    /// The mobs whose own tick ran in the last `tick_creature_entities`:
-    /// `ServerLevel.tick` ticks only the entities in entity-ticking range, so
-    /// what the passes after the loop do for a mob's `aiStep`, goals or brain
-    /// (pickups, item searches) is for these alone.
-    pub ticked: FxHashSet<u32>, // LOOKUP
     pub deferred_hits: bool,
-    /// The game time of the spear rows below, and for each attacker the latest contact
-    /// whose `setLastHurtMob` was applied then. A player's row is delivered after the
-    /// attacker's other rows, so an earlier contact never overwrites a later one.
-    pub(in crate::game) stab_memory: (i64, FxHashMap<u32, usize>), // LOOKUP
     /// When each player last put a parrot on a shoulder (`timeEntitySatOnShoulder`).
     pub shoulder_time: FxHashMap<[i32; 4], i64>, // LOOKUP
     /// Each level's custom spawners, built when the level opens and dropped on unload.
@@ -321,11 +601,11 @@ impl Creatures {
         }
     }
 
-    pub fn take_guest_buf(&mut self) -> Vec<(u32, u32, MobEvent)> {
+    pub fn take_guest_buf(&mut self) -> Vec<GuestAction> {
         self.guest_buf_pool.pop().unwrap_or_default()
     }
 
-    pub fn recycle_guest_buf(&mut self, mut buf: Vec<(u32, u32, MobEvent)>) {
+    pub fn recycle_guest_buf(&mut self, mut buf: Vec<GuestAction>) {
         buf.clear();
         if buf.capacity() != 0 && self.guest_buf_pool.len() < Self::BUF_POOL_CAP {
             self.guest_buf_pool.push(buf);
@@ -467,7 +747,7 @@ pub fn apply_setup(t: &mut sunrise_sim::mobs::MobTurn<'_>, setup: &SpawnSetup) {
     if setup.size > 0 {
         t.mob.extra.size = setup.size;
     }
-    t.mob.yaw = setup.yaw;
+    t.base.yaw = setup.yaw;
     t.mob.body_yaw = setup.yaw;
     t.mob.head_yaw = setup.yaw;
     t.base.velocity = Vec3::new(setup.velocity[0], setup.velocity[1], setup.velocity[2]);
@@ -592,7 +872,7 @@ pub trait CreaturesControlGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                     "variant": m.extra.variant,
                     "color": m.extra.color,
                     "sheared": synced.species().and_then(|s| s.sheared()),
-                    "burning": m.fire_ticks > 0,
+                    "burning": base.fire_ticks > 0,
                     "size": m.extra.size,
                     "leash": m.extra.leash.map(|h| format!("{h:?}")),
                     "tame": m.extra.tame,
@@ -725,22 +1005,26 @@ impl crate::game::CommonGame<'_> {
     /// Whether `contact` is the attacker's latest affected spear contact applied this tick.
     pub fn latest_stab_contact(
         &mut self,
-        _lp: &mut crate::game::CommonTurn,
+        lp: &mut crate::game::CommonTurn,
         attacker: u32,
         contact: usize,
     ) -> bool {
         let now = self.level_data.game_time;
-        let (at, latest) = &mut self.creatures.stab_memory;
-        if *at != now {
-            *at = now;
-            latest.clear();
+        if let Some(key) = mod_api::EntityId::new(attacker)
+            .and_then(|id| lp.lv.store.by_id(id))
+            .and_then(|occupant| occupant.entity_key())
+        {
+            return lp.lv.bodies.record_stab_contact(key, now, contact);
         }
-        let seen = latest.entry(attacker).or_insert(contact);
-        if contact < *seen {
-            return false;
+        if let Some(player) = lp
+            .pl
+            .player
+            .as_mut()
+            .filter(|p| p.entity_id as u32 == attacker)
+        {
+            return player.health.record_stab_contact(now, contact);
         }
-        *seen = contact;
-        true
+        false
     }
     /// Shared peaceful-mode eligibility for spawn eggs.
     pub fn spawn_egg_allowed(&self, kind: &str) -> bool {
@@ -985,12 +1269,12 @@ pub fn hostile_species(species: sunrise_sim::mobs::Species) -> bool {
 }
 
 pub fn breeding_credit(
-    love_cause: &mut FxHashMap<u32, Option<u32>>, // LOOKUP
-    parent: u32,
-    partner: u32,
+    mut take_love: impl FnMut(sunrise_sim::store::key::EntityKey) -> Option<Option<u32>>,
+    parent: Option<sunrise_sim::store::key::EntityKey>,
+    partner: Option<sunrise_sim::store::key::EntityKey>,
 ) -> Option<Option<u32>> {
-    let from_parent = love_cause.remove(&parent);
-    let from_partner = love_cause.remove(&partner);
+    let from_parent = parent.and_then(&mut take_love);
+    let from_partner = partner.and_then(&mut take_love);
     from_parent.or(from_partner)
 }
 
@@ -1221,5 +1505,376 @@ mod mob_hook_mask_tests {
             assert_eq!(restored, MobHookMask::poll());
             assert_eq!(restored, baseline);
         });
+    }
+}
+
+#[cfg(test)]
+mod mob_output_log_tests {
+    use super::*;
+
+    fn jump(mob: u32) -> MobEvent {
+        MobEvent::Jump { mob }
+    }
+
+    fn jump_mob(event: MobEvent) -> u32 {
+        match event {
+            MobEvent::Jump { mob } => mob,
+            other => panic!("unexpected mob event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn append_omits_doubly_empty_preserves_fifo_and_source_capacity() {
+        let mut log = MobOutputLog::default();
+        assert!(log.is_empty());
+        assert!(!log.has_batches());
+        assert!(!log.has_front_span());
+
+        let mut normal = Vec::with_capacity(8);
+        let mut guest = Vec::with_capacity(8);
+        let normal_cap = normal.capacity();
+        let guest_cap = guest.capacity();
+        log.append(&mut normal, &mut guest);
+        assert!(log.is_empty());
+        assert!(log.spans.is_empty());
+        assert_eq!(normal.capacity(), normal_cap);
+        assert_eq!(guest.capacity(), guest_cap);
+
+        normal.push(jump(1));
+        normal.push(jump(2));
+        guest.push((10, 100, jump(11)));
+        log.append(&mut normal, &mut guest);
+        assert!(normal.is_empty());
+        assert!(guest.is_empty());
+        assert_eq!(normal.capacity(), normal_cap);
+        assert_eq!(guest.capacity(), guest_cap);
+
+        guest.push((20, 200, jump(21)));
+        guest.push((20, 201, jump(22)));
+        log.append(&mut normal, &mut guest);
+        log.append_owned(vec![jump(3)], Vec::new());
+        assert_eq!(log.spans.len(), 3);
+        assert!(log.has_front_span());
+
+        assert_eq!(log.pop_normal().map(jump_mob), Some(1));
+        assert_eq!(log.pop_normal().map(jump_mob), Some(2));
+        assert!(log.pop_normal().is_none());
+        let (conn, mob, ev) = log.pop_guest().unwrap();
+        assert_eq!((conn, mob, jump_mob(ev)), (10, 100, 11));
+        assert!(log.pop_guest().is_none());
+        log.finish_front_span();
+
+        assert!(log.pop_normal().is_none());
+        let (conn, mob, ev) = log.pop_guest().unwrap();
+        assert_eq!((conn, mob, jump_mob(ev)), (20, 200, 21));
+        let (conn, mob, ev) = log.pop_guest().unwrap();
+        assert_eq!((conn, mob, jump_mob(ev)), (20, 201, 22));
+        assert!(log.pop_guest().is_none());
+        log.finish_front_span();
+
+        assert_eq!(log.pop_normal().map(jump_mob), Some(3));
+        assert!(log.pop_normal().is_none());
+        assert!(log.pop_guest().is_none());
+        log.finish_front_span();
+
+        assert!(log.is_empty());
+        assert!(!log.has_front_span());
+        assert_eq!(log.front, 0);
+        assert!(log.events.is_empty() && log.guests.is_empty() && log.spans.is_empty());
+    }
+
+    #[test]
+    fn pop_normal_step_prioritizes_nested_and_finish_clears_context_keeping_capacity() {
+        let mut log = MobOutputLog::default();
+        log.append_owned(vec![jump(1), jump(2)], Vec::new());
+        log.append_owned(vec![jump(3)], Vec::new());
+
+        log.actions.root.actor = Some(9);
+        log.actions.active_broke_mut().push(42);
+        let (ev, actor) = log.pop_normal_step().unwrap();
+        assert_eq!((jump_mob(ev), actor), (1, Some(9)));
+        assert_eq!(log.actions.active_broke_mut().as_slice(), &[42]);
+
+        log.actions.push_nested(77, vec![jump(10), jump(11)]);
+        assert!(log.actions.has_nested());
+        log.actions.active_broke_mut().push(88);
+        assert_eq!(log.actions.root.broke.as_slice(), &[42]);
+
+        let (ev, actor) = log.pop_normal_step().unwrap();
+        assert_eq!((jump_mob(ev), actor), (10, Some(77)));
+        assert_eq!(log.actions.active_broke_mut().as_slice(), &[88]);
+
+        log.actions.push_nested(78, vec![jump(12)]);
+        let (ev, actor) = log.pop_normal_step().unwrap();
+        assert_eq!((jump_mob(ev), actor), (12, Some(78)));
+        assert!(log.actions.active_broke_mut().is_empty());
+
+        let (ev, actor) = log.pop_normal_step().unwrap();
+        assert_eq!((jump_mob(ev), actor), (11, Some(77)));
+        assert_eq!(log.actions.active_broke_mut().as_slice(), &[88]);
+
+        let (ev, actor) = log.pop_normal_step().unwrap();
+        assert_eq!((jump_mob(ev), actor), (2, Some(9)));
+        assert!(!log.actions.has_nested());
+        assert_eq!(log.actions.active_broke_mut().as_slice(), &[42]);
+        assert!(log.pop_normal_step().is_none());
+
+        let events_cap = log.events.capacity();
+        let spans_cap = log.spans.capacity();
+        let broke_cap = log.actions.root.broke.capacity();
+        assert!(events_cap > 0 && spans_cap > 0 && broke_cap > 0);
+
+        log.finish_front_span();
+        assert_eq!(log.actions.root.actor, None);
+        assert!(log.actions.root.broke.is_empty());
+        assert_eq!(log.front, 1);
+
+        let (ev, actor) = log.pop_normal_step().unwrap();
+        assert_eq!((jump_mob(ev), actor), (3, None));
+        log.finish_front_span();
+        assert!(log.is_empty());
+        assert_eq!(log.events.capacity(), events_cap);
+        assert_eq!(log.spans.capacity(), spans_cap);
+        assert_eq!(log.actions.root.broke.capacity(), broke_cap);
+
+        let mut actions = NormalMobActions::new(vec![jump(50), jump(51)]);
+        actions.root.actor = Some(5);
+        assert!(!actions.is_empty());
+        assert_eq!(
+            actions.pop_step().map(|(e, a)| (jump_mob(e), a)),
+            Some((50, Some(5)))
+        );
+        actions.push_nested(6, vec![jump(60)]);
+        assert_eq!(
+            actions.pop_step().map(|(e, a)| (jump_mob(e), a)),
+            Some((60, Some(6)))
+        );
+        assert_eq!(
+            actions.pop_step().map(|(e, a)| (jump_mob(e), a)),
+            Some((51, Some(5)))
+        );
+        assert!(actions.pop_step().is_none());
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn delivery_reinstall_compacts_preserves_unentered_and_merges_enqueued() {
+        let mut log = MobOutputLog::default();
+        log.append_owned(
+            vec![jump(1), jump(2)],
+            vec![(1, 10, jump(101)), (1, 11, jump(102))],
+        );
+        log.append_owned(vec![jump(3), jump(4)], vec![(2, 20, jump(201))]);
+        log.append_owned(vec![jump(5)], vec![(3, 30, jump(301))]);
+        log.pushes.push(7, Vec3::new(1.0, 0.0, 0.0));
+
+        let mut taken = log.take_for_delivery();
+        assert!(log.is_delivering());
+        assert!(!taken.is_delivering());
+        assert!(log.is_empty());
+
+        assert_eq!(taken.pop_normal_step().map(|(e, _)| jump_mob(e)), Some(1));
+        assert_eq!(taken.pop_normal_step().map(|(e, _)| jump_mob(e)), Some(2));
+        assert!(taken.pop_normal_step().is_none());
+        let (c, m, e) = taken.pop_guest().unwrap();
+        assert_eq!((c, m, jump_mob(e)), (1, 10, 101));
+        let (c, m, e) = taken.pop_guest().unwrap();
+        assert_eq!((c, m, jump_mob(e)), (1, 11, 102));
+        taken.finish_front_span();
+
+        taken.actions.root.actor = Some(55);
+        taken.actions.root.broke.push(55);
+        assert_eq!(
+            taken.pop_normal_step().map(|(e, a)| (jump_mob(e), a)),
+            Some((3, Some(55)))
+        );
+        taken.actions.push_nested(88, vec![jump(880), jump(881)]);
+        assert_eq!(
+            taken.pop_normal_step().map(|(e, a)| (jump_mob(e), a)),
+            Some((880, Some(88)))
+        );
+
+        log.append_owned(vec![jump(6)], vec![(4, 40, jump(401))]);
+        log.pushes.push(8, Vec3::new(0.0, 1.0, 0.0));
+        assert!(log.is_delivering());
+
+        log.reinstall_after_delivery(taken);
+        assert!(!log.is_delivering());
+        assert_eq!(log.front, 0);
+        assert_eq!(log.events.len(), 3);
+        assert_eq!(log.guests.len(), 3);
+        assert_eq!(
+            log.spans,
+            vec![
+                BatchSpan {
+                    normal: 0..1,
+                    guest: 0..1,
+                },
+                BatchSpan {
+                    normal: 1..2,
+                    guest: 1..2,
+                },
+                BatchSpan {
+                    normal: 2..3,
+                    guest: 2..3,
+                },
+            ]
+        );
+        assert!(!log.pushes.is_empty());
+
+        assert_eq!(
+            log.pop_normal_step().map(|(e, a)| (jump_mob(e), a)),
+            Some((881, Some(88)))
+        );
+        assert_eq!(
+            log.pop_normal_step().map(|(e, a)| (jump_mob(e), a)),
+            Some((4, Some(55)))
+        );
+        assert!(log.pop_normal_step().is_none());
+        assert_eq!(log.actions.root.broke.as_slice(), &[55]);
+        let (c, m, e) = log.pop_guest().unwrap();
+        assert_eq!((c, m, jump_mob(e)), (2, 20, 201));
+        assert!(log.pop_guest().is_none());
+        log.finish_front_span();
+
+        assert_eq!(
+            log.pop_normal_step().map(|(e, a)| (jump_mob(e), a)),
+            Some((5, None))
+        );
+        let (c, m, e) = log.pop_guest().unwrap();
+        assert_eq!((c, m, jump_mob(e)), (3, 30, 301));
+        log.finish_front_span();
+
+        assert_eq!(
+            log.pop_normal_step().map(|(e, a)| (jump_mob(e), a)),
+            Some((6, None))
+        );
+        let (c, m, e) = log.pop_guest().unwrap();
+        assert_eq!((c, m, jump_mob(e)), (4, 40, 401));
+        log.finish_front_span();
+
+        assert!(!log.has_batches());
+        assert!(!log.is_empty());
+        let old_pushes = log.take_pushes();
+        assert!(log.is_empty());
+        log.pushes.push(9, Vec3::new(0.0, 0.0, 1.0));
+        log.restore_pushes(old_pushes);
+        assert!(!log.pushes.is_empty());
+        log.clear();
+        assert!(log.is_empty());
+
+        // Preserves an empty front span across compaction while nested actions are active.
+        let mut nested_log = MobOutputLog::default();
+        nested_log.append_owned(vec![jump(1)], Vec::new());
+        nested_log.append_owned(vec![jump(2)], Vec::new());
+        let mut nested_taken = nested_log.take_for_delivery();
+        assert_eq!(
+            nested_taken.pop_normal_step().map(|(e, _)| jump_mob(e)),
+            Some(1)
+        );
+        nested_taken.actions.push_nested(99, vec![jump(990)]);
+        nested_log.reinstall_after_delivery(nested_taken);
+        assert_eq!(
+            nested_log.spans,
+            vec![
+                BatchSpan {
+                    normal: 0..0,
+                    guest: 0..0,
+                },
+                BatchSpan {
+                    normal: 0..1,
+                    guest: 0..0,
+                },
+            ]
+        );
+        assert_eq!(
+            nested_log.pop_normal_step().map(|(e, a)| (jump_mob(e), a)),
+            Some((990, Some(99)))
+        );
+        assert!(nested_log.pop_normal_step().is_none());
+        nested_log.finish_front_span();
+        assert_eq!(
+            nested_log.pop_normal_step().map(|(e, a)| (jump_mob(e), a)),
+            Some((2, None))
+        );
+        nested_log.finish_front_span();
+        assert!(nested_log.is_empty());
+    }
+
+    #[test]
+    fn warmed_delivery_cycles_zero_alloc() {
+        let mut log = MobOutputLog::default();
+        let mut normal = Vec::with_capacity(4);
+        let mut guest = Vec::with_capacity(4);
+
+        let run_cycle =
+            |log: &mut MobOutputLog, normal: &mut Vec<MobEvent>, guest: &mut Vec<GuestAction>| {
+                normal.push(jump(1));
+                normal.push(jump(2));
+                guest.push((7, 70, jump(71)));
+                log.append(normal, guest);
+                normal.push(jump(3));
+                log.append(normal, guest);
+
+                let mut taken = log.take_for_delivery();
+                let mut normal_seen = 0u32;
+                let mut guest_seen = 0u32;
+                while taken.has_front_span() {
+                    while taken.pop_normal_step().is_some() {
+                        normal_seen += 1;
+                    }
+                    while taken.pop_guest().is_some() {
+                        guest_seen += 1;
+                    }
+                    taken.finish_front_span();
+                }
+                log.reinstall_after_delivery(taken);
+                (normal_seen, guest_seen)
+            };
+
+        assert_eq!(run_cycle(&mut log, &mut normal, &mut guest), (3, 1));
+        assert_eq!(run_cycle(&mut log, &mut normal, &mut guest), (3, 1));
+
+        let (totals, allocs) = sunrise_threads::allocation_count::measure(|| {
+            let mut total_normal = 0u32;
+            let mut total_guest = 0u32;
+            for _ in 0..8 {
+                let (n, g) = run_cycle(&mut log, &mut normal, &mut guest);
+                total_normal += n;
+                total_guest += g;
+            }
+            (total_normal, total_guest)
+        });
+        assert_eq!(totals, (24, 8));
+        assert_eq!(allocs, 0);
+
+        let (resumed, compact_allocs) = sunrise_threads::allocation_count::measure(|| {
+            normal.push(jump(1));
+            normal.push(jump(2));
+            guest.push((7, 70, jump(71)));
+            log.append(&mut normal, &mut guest);
+            normal.push(jump(3));
+            log.append(&mut normal, &mut guest);
+
+            let mut taken = log.take_for_delivery();
+            let mut normal_seen = u32::from(taken.pop_normal_step().is_some());
+            log.reinstall_after_delivery(taken);
+
+            let mut taken = log.take_for_delivery();
+            let mut guest_seen = 0u32;
+            while taken.has_front_span() {
+                while taken.pop_normal_step().is_some() {
+                    normal_seen += 1;
+                }
+                while taken.pop_guest().is_some() {
+                    guest_seen += 1;
+                }
+                taken.finish_front_span();
+            }
+            log.reinstall_after_delivery(taken);
+            (normal_seen, guest_seen)
+        });
+        assert_eq!(resumed, (3, 1));
+        assert_eq!(compact_allocs, 0);
     }
 }

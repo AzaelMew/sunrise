@@ -27,9 +27,9 @@ impl ServerGame<'_> {
             }
             Target::Mob(id) => {
                 let key = super::native_mob_refs::mob_key(lp, id)?;
-                let mob = super::native_mob_refs::mob_body(lp, id).filter(|m| !m.removed)?;
+                let base = lp.common.lv.store.base(key).filter(|b| !b.is_removed())?;
                 let synced = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)?;
-                (false, false, mob.fall_distance, synced.fall_flying())
+                (false, false, base.fall_distance, synced.fall_flying())
             }
             Target::Stand(_) | Target::Dragon(_) => (false, false, 0.0, false),
             _ => return None,

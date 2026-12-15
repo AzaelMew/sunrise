@@ -361,8 +361,8 @@ impl Hub {
         });
         self.sync_hidden(&*players);
         let should_track = store_pass.is_some()
-            || (!self.levels[level].store_backed && publish_players)
-            || !ctx.entities.is_empty();
+            || (!self.levels[level].is_store_backed()
+                && (publish_players || !ctx.entities.is_empty()));
         if should_track {
             self.sync_level_guest_live_metadata(level, players);
             crate::spans::time("lan_track_entities", || {
@@ -375,7 +375,7 @@ impl Hub {
                         entity_attachments,
                         players,
                     );
-                } else {
+                } else if !self.levels[level].is_store_backed() {
                     self.track_level_entities(ctx.level, ctx.entities, entity_attachments, players);
                 }
             });
@@ -473,7 +473,8 @@ impl Hub {
     ) -> Guest {
         let behind = self.guests.iter().take(i).map(|g| g.conn).collect();
         let mut g = self.guests.remove(i, slab);
-        self.player_attribute_dirt.remove(&g.entity_id);
+        self.player_attributes_ready
+            .retain(|body| body.key != g.player);
         self.record_guest_left(&g);
         g.listed_behind = behind;
         super::super::chunk_watch::unwatch_all(&mut self.chunk_watches, &mut g);

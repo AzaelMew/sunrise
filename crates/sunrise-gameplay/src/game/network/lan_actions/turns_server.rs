@@ -679,7 +679,7 @@ impl crate::game::ServerGame<'_> {
             let _ = self.edit_server(lp).register_player_body(body, initial);
         }
         self.sync_player_store_body(lp, body);
-        if let Err(why) = self.register_player_home(body, level, conn) {
+        if let Err(why) = self.register_player_home(lp, body, level, conn) {
             log::warn!("guest {key:?} settled without a home: {why:?}");
         }
     }

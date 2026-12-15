@@ -1493,7 +1493,11 @@ impl crate::game::ServerGame<'_> {
         t: Target,
     ) -> bool {
         if self.target_removed(lp, &t)
-            || lp.common.lv.persist.preparing_vehicle_removals.contains(&t)
+            || sunrise_gameplay_common::game::resident_memory::is_preparing_vehicle_removal(
+                &lp.common.lv.store,
+                &lp.common.lv.persist,
+                &t,
+            )
         {
             return false;
         }
@@ -1510,7 +1514,7 @@ impl crate::game::ServerGame<'_> {
                 .is_some_and(|g| !g.body.death.dead),
             Target::Mob(id) => entity_key_of(&lp.common.lv.store, id)
                 .and_then(|key| mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, key))
-                .is_some_and(|r| !r.mob.removed && r.synced.alive()),
+                .is_some_and(|r| !r.base.is_removed() && r.synced.alive()),
             _ => self.target_position(lp, t).is_some(),
         }
     }
@@ -1606,18 +1610,20 @@ impl crate::game::ServerGame<'_> {
                                 let source = sunrise_sim::mobs::Damage::of(
                                     sunrise_sim::mobs::DamageKind::GenericKill,
                                 );
-                                t.mob.record_damage(source, f32::MAX);
-                                t.mob.last_damage = Some((source, i64::from(t.mob.age)));
+                                t.mob.record_damage(t.base, source, f32::MAX);
+                                t.mob.last_damage = Some((source, i64::from(t.base.tick_count)));
                             }
                             t.synced.set_health(0.0);
-                            alive.then(|| t.mob.clone())
+                            alive.then(|| (key, t.mob.clone(), t.base.is_removed()))
                         })
                     })
                     .flatten();
                 // The hit runs LivingEntity.die before the command returns:
                 // its ENTITY_DIE, loot and experience come now, not in the
                 // next tick's deaths, which skip it (as a frog's bite does).
-                let Some(m) = killed.filter(|m| !m.removed && self.server.died.insert(id)) else {
+                let Some((_, m, _)) = killed
+                    .filter(|(key, _, removed)| !*removed && self.latch_entity_died(lp, *key))
+                else {
                     return false;
                 };
                 let Some(base) = mob_row(lp, id).map(|(_, base)| *base) else {
@@ -1631,7 +1637,9 @@ impl crate::game::ServerGame<'_> {
                 self.mob_die(lp, &m, &base, synced.read());
                 if entity_key_of(&lp.common.lv.store, id)
                     .and_then(|key| mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, key))
-                    .is_some_and(|r| !r.mob.removed && (r.synced.alive() || r.mob.death_canceled))
+                    .is_some_and(|r| {
+                        !r.base.is_removed() && (r.synced.alive() || r.mob.death_canceled)
+                    })
                 {
                     return false;
                 }
@@ -2764,10 +2772,9 @@ fn selectable_mobs(
     out.extend(
         mobs.iter()
             .filter(|(key, m)| {
-                !m.removed
-                    && m.death_time == 0
+                m.death_time == 0
                     && (!alive_only || mob_synced_ref(store, *key).is_some_and(MobSyncedRef::alive))
-                    && store.base(*key).is_some()
+                    && store.base(*key).is_some_and(|base| !base.is_removed())
             })
             .filter_map(|(key, _)| entity_id_of(store, key))
             .map(Target::Mob),

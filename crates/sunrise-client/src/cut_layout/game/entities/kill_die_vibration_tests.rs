@@ -193,8 +193,14 @@ fn a_killed_mob_posts_its_death_before_the_command_returns() {
             assert_eq!(later, [], "no next-tick duplicate");
             assert!(
                 entity_key(lp, pig)
-                    .and_then(|key| lp.common.lv.bodies.mobs.get(key))
-                    .is_some_and(|m| !m.removed),
+                    .and_then(|key| lp
+                        .common
+                        .lv
+                        .bodies
+                        .mobs
+                        .get(key)
+                        .and(lp.common.lv.store.base(key)))
+                    .is_some_and(|base| !base.is_removed()),
                 "the body stays"
             );
             // The rest of the death still runs once: the pig's loot is on the ground.

@@ -128,10 +128,10 @@ pub trait NativeEntityPreviousCommonGameExt<'__sg>: crate::game::SideGame<'__sg>
             Target::Dragon(_) => Some(lp.common.lv.bodies.dragons.get(key?)?.health > 0.0),
             Target::Mob(_) => {
                 let key = key?;
-                let mob = lp.common.lv.bodies.mobs.get(key)?;
+                lp.common.lv.bodies.mobs.get(key)?;
                 let removed = self.side_entity_base(lp, key)?.is_removed();
                 let synced = self.side_mob_synced(lp, key)?;
-                Some(!removed && !mob.removed && synced.alive())
+                Some(!removed && synced.alive())
             }
             Target::Item(_) => self.column_alive(lp, &lp.common.lv.bodies.items, key),
             Target::Orb(_) => self.column_alive(lp, &lp.common.lv.bodies.orbs, key),

@@ -25,7 +25,7 @@ pub trait GoalHost {
     /// The handles' epoch: a handle of an earlier world refuses.
     fn epoch(&self) -> Option<WorldEpoch>;
     /// Whether a merchant lent to this tick remains available to server hooks.
-    fn merchant_is_live(&self, mob: &Mob) -> bool;
+    fn merchant_is_live(&self, base: &EntityBase) -> bool;
     /// Read the current offers, including a guest's more recent trade session.
     fn merchant_offers_lent(
         &self,

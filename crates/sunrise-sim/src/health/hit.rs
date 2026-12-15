@@ -896,7 +896,11 @@ impl<'a> DamageLevel<'a> {
     pub fn causing_body(&self) -> Option<LivingBody<'_>> {
         let body = self.effects.as_ref()?.lent_body_with(self.reads.as_ref())?;
         let id = match body {
-            LivingBody::Mob(mob, _, _) if mob.removed => return None,
+            LivingBody::Mob(_, base, synced)
+                if base.is_removed() || synced.pending_removal().is_some() =>
+            {
+                return None;
+            }
             LivingBody::Mob(_, base, _) => base.id.get(),
             LivingBody::Player(player) => player.id as u32,
             LivingBody::Stand(_) | LivingBody::Dragon(_) => return None,

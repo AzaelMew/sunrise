@@ -49,15 +49,15 @@ pub(crate) mod tests {
                     .get("minecraft:zombie")
                     .unwrap()
                     .clone();
-                let mut zombie = Mob::new(kind, 0.0);
-                zombie.fall_distance = 12.0;
-                let base = EntityBase::new(
+                let zombie = Mob::new(kind, 0.0);
+                let mut base = EntityBase::new(
                     mod_api::EntityId::new(40).unwrap(),
                     zombie.kind.type_key,
                     [0, 0, 0, 40],
                     Vec3::ZERO,
                     DEFAULT_MAX_AIR,
                 );
+                base.fall_distance = 12.0;
                 game.admit_new_mob(lp, base, ColdBase::new(), zombie);
                 let mut cart = Minecart::new(CartKind::Rideable, Vec3::ZERO);
                 cart.fall_distance = 7.0;
@@ -75,9 +75,8 @@ pub(crate) mod tests {
                 assert_eq!(
                     lp.common
                         .lv
-                        .bodies
-                        .mobs
-                        .get(entity_key(lp, 40).unwrap())
+                        .store
+                        .base(entity_key(lp, 40).unwrap())
                         .unwrap()
                         .fall_distance,
                     0.0

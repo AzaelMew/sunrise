@@ -1,5 +1,8 @@
 use super::*;
-use crate::game::client_side::{replica_facts::EndpointFact, replicas::LivePose};
+use crate::game::client_side::{
+    replica_facts::EndpointFact,
+    replicas::{LivePose, ReplicaColumn, ReplicaId},
+};
 use mod_api::{__private::entity_types as vt, EntityId, EntityTypeKey};
 use sunrise_client::particles::TrackingBody;
 use sunrise_core::geometry::Aabb;
@@ -224,7 +227,9 @@ impl crate::game::ClientGame<'_> {
         } else {
             0.0
         };
-        let mob_type = if kind == "minecraft:player" {
+        let mob_type = if kind == "minecraft:ender_dragon" {
+            None
+        } else if kind == "minecraft:player" {
             self.client
                 .remote
                 .as_ref()
@@ -247,14 +252,14 @@ impl crate::game::ClientGame<'_> {
                 mob.extra.spectator = r.remote_player_info_game_mode(id) == Some(SPECTATOR);
             }
             mob.previous = at;
-            (mob.yaw, mob.previous_yaw) = (yaw, yaw);
-            (mob.head_pitch, mob.previous_head_pitch) = (pitch, pitch);
+            mob.previous_yaw = yaw;
+            mob.previous_head_pitch = pitch;
             mob
         });
         let bounds = mob
             .as_ref()
             .map_or_else(|| self.spawn_bounds(kind, at), |mob| mob.bounds_at(at));
-        let key = self.admit_replica(
+        let admitted = self.admit_replica(
             id,
             kind,
             mob_kind_key,
@@ -265,25 +270,43 @@ impl crate::game::ClientGame<'_> {
             at,
             [tracked_yaw, tracked_pitch, head],
         );
-        if let Some(key) = key {
+        if let Some((replica, key)) = admitted {
             if kind == "minecraft:ender_dragon" {
-                self.spawn_remote_dragon(lp, id, position, yaw);
-                if let Some(d) = lp.common.lv.bodies.dragons.get_mut(key) {
+                if self.spawn_remote_dragon_for(lp, replica, key, position, yaw)
+                    && let Some(d) = lp.common.lv.bodies.dragons.get_mut(key)
+                {
                     d.head_yaw = head;
                 }
-            }
-            if kind == "minecraft:experience_orb" {
+            } else if kind == "minecraft:experience_orb" {
                 // Its value (ExperienceOrb.DATA_VALUE) follows in SetEntityData.
                 lp.common
                     .lv
                     .bodies
                     .orbs
                     .insert(key, ExperienceOrb::new(at, 1));
-            }
-            if kind == "minecraft:item" {
-                self.spawn_item_body(lp, key, id, at);
-            }
-            if let Some(mut mob) = mob {
+                if let Err(err) = self.client.replicas.finish_placement_for(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Orb),
+                ) {
+                    log::warn!(
+                        "Sunrise: failed to finish placement for entity {id} ({kind}): {err}"
+                    );
+                    lp.common.lv.bodies.orbs.remove(key);
+                }
+            } else if kind == "minecraft:item" {
+                self.spawn_item_body(lp, replica, key, id, at);
+            } else if kind == "minecraft:marker" {
+                if let Err(err) =
+                    self.client
+                        .replicas
+                        .finish_placement_for(replica, key, ReplicaColumn::BaseOnly)
+                {
+                    log::warn!(
+                        "Sunrise: failed to finish placement for entity {id} ({kind}): {err}"
+                    );
+                }
+            } else if let Some(mut mob) = mob {
                 if mob.species() == sunrise_sim::mobs::Species::Shulker
                     && let Some(mut base) = self.client.replica_store.base(key).copied()
                 {
@@ -297,18 +320,29 @@ impl crate::game::ClientGame<'_> {
                     }
                 }
                 lp.common.lv.bodies.mobs.insert(key, mob);
+                if let Err(err) = self.client.replicas.finish_placement_for(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Mob),
+                ) {
+                    log::warn!(
+                        "Sunrise: failed to finish placement for entity {id} ({kind}): {err}"
+                    );
+                    lp.common.lv.bodies.mobs.remove(key);
+                }
             }
         }
         if let Some(r) = self.client.remote.as_mut() {
             r.synced_attributes.remove(&id);
         }
-        key
+        admitted.map(|(_, key)| key)
     }
 
     /// `ItemEntity(EntityType, Level)` on `recreateFromPacket`: the body exists from AddEntity with an empty stack, and its data sets the stack.
     fn spawn_item_body(
         &mut self,
         lp: &mut crate::game::ClientTurn,
+        replica: ReplicaId,
         key: EntityKey,
         id: i32,
         at: Vec3,
@@ -329,6 +363,16 @@ impl crate::game::ClientGame<'_> {
             .bodies
             .items
             .insert(key, ItemEntity::new(empty, at, bob));
+        if let Err(err) = self.client.replicas.finish_placement_for(
+            replica,
+            key,
+            ReplicaColumn::Body(Family::Item),
+        ) {
+            log::warn!(
+                "Sunrise: failed to finish placement for entity {id} (minecraft:item): {err}"
+            );
+            lp.common.lv.bodies.items.remove(key);
+        }
     }
 
     /// The feet position of the replica under storage key `key`, as the store holds it.
@@ -365,7 +409,7 @@ impl crate::game::ClientGame<'_> {
         bounds: Aabb,
         at: Vec3,
         [yaw, pitch, head]: [f32; 3],
-    ) -> Option<EntityKey> {
+    ) -> Option<(ReplicaId, EntityKey)> {
         let id = EntityId::from_wire(wire)?;
         let Some(kind_key) = vt::vanilla_key(kind)
             .or(mob_kind_key)
@@ -418,6 +462,6 @@ impl crate::game::ClientGame<'_> {
                 ..EndpointFact::new(kind_key)
             },
         );
-        Some(key)
+        Some((replica, key))
     }
 }

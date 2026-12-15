@@ -6,11 +6,11 @@ use std::sync::Arc;
 fn species_fire_immunity_blocks_both_sources_of_on_fire() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     Arc::make_mut(&mut kind).flags.fire_immune = true;
-    let mut mob = Mob::new(kind, 0.0);
+    let mut mob = TestMob::new(1, kind, Vec3::ZERO, 0.0);
 
     for (fire_ticks, synced_on_fire) in [(20, false), (0, true)] {
-        mob.fire_ticks = fire_ticks;
-        assert!(!mob.is_on_fire_with_synced(synced_on_fire));
+        mob.base.fire_ticks = fire_ticks;
+        assert!(!mob.is_on_fire_with_synced(&mob.base, synced_on_fire));
     }
 }
 
@@ -23,7 +23,7 @@ fn pig(types: &crate::mobs::MobTypes, no_ai: bool, immune: bool, fire: i32) -> T
     mob.persistent = true;
     mob.ai.goals = GoalSelector::default();
     mob.ai.targets = GoalSelector::default();
-    mob.fire_ticks = fire;
+    mob.base.fire_ticks = fire;
     mob.random = sunrise_core::random::LegacyRandom::new(1);
     mob
 }
@@ -55,7 +55,7 @@ fn step(mob: &mut TestMob, w: &MobWorld, environment: &str) -> (f32, i32, usize)
         .iter()
         .filter(|event| matches!(event, MobEvent::Sound("entity.generic.extinguish_fire", ..)))
         .count();
-    (mob.synced.health(), mob.fire_ticks, sounds)
+    (mob.synced.health(), mob.base.fire_ticks, sounds)
 }
 
 #[test]

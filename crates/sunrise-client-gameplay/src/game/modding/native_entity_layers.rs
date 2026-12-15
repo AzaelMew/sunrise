@@ -1101,6 +1101,7 @@ impl ClientGame<'_> {
                 owned = self.extract_living_render_state(
                     lp,
                     mob,
+                    base,
                     synced,
                     id,
                     replica_pose,

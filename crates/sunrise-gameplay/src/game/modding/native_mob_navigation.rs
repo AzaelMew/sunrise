@@ -1,6 +1,6 @@
 //! Navigation helpers for native mod mob handles.
 use super::commands::Target;
-use super::native_mob_refs::{mob_body, mob_body_mut, mob_key};
+use super::native_mob_refs::{mob_body, mob_body_mut, mob_key, mob_row, mob_row_mut};
 use mod_api::{MobRef, MoveToPathError, PathType};
 use sunrise_sim::mobs::MobRows as _;
 
@@ -201,7 +201,7 @@ impl crate::game::ServerGame<'_> {
         let Target::Mob(id) = self.native_entity_target(lp, mob.entity())? else {
             return None;
         };
-        let mob = mob_body(lp, id).filter(|m| !m.removed)?;
+        let (mob, _) = mob_row(lp, id).filter(|(_, b)| !b.is_removed())?;
         navigation_flags_supported(mob).then_some(mob.ai.nav.can_open_doors)
     }
 
@@ -215,7 +215,7 @@ impl crate::game::ServerGame<'_> {
         let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return false;
         };
-        let Some(mob) = mob_body_mut(lp, id).filter(|m| !m.removed) else {
+        let Some((mob, _)) = mob_row_mut(lp, id).filter(|(_, b)| !b.is_removed()) else {
             return false;
         };
         if !navigation_flags_supported(mob) {
@@ -234,7 +234,7 @@ impl crate::game::ServerGame<'_> {
         let Target::Mob(id) = self.native_entity_target(lp, mob.entity())? else {
             return None;
         };
-        let mob = mob_body(lp, id).filter(|m| !m.removed)?;
+        let (mob, _) = mob_row(lp, id).filter(|(_, b)| !b.is_removed())?;
         navigation_flags_supported(mob).then_some(mob.ai.nav.can_pass_doors)
     }
 
@@ -248,7 +248,7 @@ impl crate::game::ServerGame<'_> {
         let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return false;
         };
-        let Some(mob) = mob_body_mut(lp, id).filter(|m| !m.removed) else {
+        let Some((mob, _)) = mob_row_mut(lp, id).filter(|(_, b)| !b.is_removed()) else {
             return false;
         };
         if !navigation_flags_supported(mob) {
@@ -267,7 +267,7 @@ impl crate::game::ServerGame<'_> {
         let Target::Mob(id) = self.native_entity_target(lp, mob.entity())? else {
             return None;
         };
-        let mob = mob_body(lp, id).filter(|m| !m.removed)?;
+        let (mob, _) = mob_row(lp, id).filter(|(_, b)| !b.is_removed())?;
         navigation_flags_supported(mob).then_some(mob.ai.nav.can_float)
     }
 
@@ -281,7 +281,7 @@ impl crate::game::ServerGame<'_> {
         let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return false;
         };
-        let Some(mob) = mob_body_mut(lp, id).filter(|m| !m.removed) else {
+        let Some((mob, _)) = mob_row_mut(lp, id).filter(|(_, b)| !b.is_removed()) else {
             return false;
         };
         if !navigation_flags_supported(mob) {
@@ -304,7 +304,8 @@ impl crate::game::ServerGame<'_> {
         let Target::Mob(id) = self.native_entity_target(lp, mob.entity())? else {
             return None;
         };
-        Some(mob_body(lp, id).filter(|m| !m.removed)?.malus(kind))
+        let (mob, _) = mob_row(lp, id).filter(|(_, b)| !b.is_removed())?;
+        Some(mob.malus(kind))
     }
 
     /// `Mob.setPathfindingMalus`: what the mob's next paths cost through
@@ -325,9 +326,9 @@ impl crate::game::ServerGame<'_> {
         let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return false;
         };
-        mob_body_mut(lp, id)
-            .filter(|m| !m.removed)
-            .map(|m| m.set_malus(kind, malus))
+        mob_row_mut(lp, id)
+            .filter(|(_, b)| !b.is_removed())
+            .map(|(m, _)| m.set_malus(kind, malus))
             .is_some()
     }
 

@@ -87,7 +87,7 @@ impl crate::game::ServerGame<'_> {
             &lp.common.lv.store,
             mob_key(lp, id)?,
         )
-        .filter(|r| r.synced.alive() && !r.mob.removed)?;
+        .filter(|r| r.synced.alive() && !r.base.is_removed())?;
         let stack = |s: &Option<ItemStack>| s.as_ref().map(|s| json!([s.item.as_ref(), s.count]));
         let session = &gm.merchant.session;
         Some((

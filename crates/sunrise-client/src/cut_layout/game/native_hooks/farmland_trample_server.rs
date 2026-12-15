@@ -103,7 +103,7 @@ pub(crate) mod tests {
                                     );
                                     assert!(mob.ground.on_ground);
                                     assert_eq!(base.position().y, LANDING_Y);
-                                    assert_eq!(mob.fall_distance, 0.0);
+                                    assert_eq!(base.fall_distance, 0.0);
                                     assert_eq!(base.position().x > 1.5, walking);
                                 }
                             }

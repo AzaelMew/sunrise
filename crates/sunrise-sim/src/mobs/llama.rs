@@ -214,7 +214,7 @@ pub fn ai_step(m: &mut Mob, base: &EntityBase, synced: &mut MobSyncedWork, w: &M
         m.heal(base, synced, w.loop_context, &|| w.side.hit_reads(), 1.0);
     }
     if is_trader(m) {
-        super::caravan::trader_llama_tick(m, synced.read(), w);
+        super::caravan::trader_llama_tick(m, synced, w);
     }
 }
 /// The llama's own save fields, over the horse ones: `Variant` (the coat id),
@@ -275,6 +275,7 @@ pub fn decor(m: &Mob) -> Option<(String, String)> {
 mod tests {
     use super::*;
     use crate::mobs::TestMob;
+    use crate::store::base::BaseFlags;
     use sunrise_core::random::LegacyRandom;
 
     #[test]
@@ -321,7 +322,7 @@ mod tests {
         let Some(kind) = kind else { return };
         let llama = |id, x| {
             let mut m = TestMob::new(id, kind.clone(), Vec3::new(x, 64.0, 0.5), 0.0);
-            m.ground.on_ground = true;
+            m.base.flags.set(BaseFlags::ON_GROUND, true);
             // AbstractHorse.canParent: tame and in love.
             m.extra.tame = true;
             m.extra.in_love = 600;

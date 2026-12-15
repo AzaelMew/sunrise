@@ -309,8 +309,9 @@ impl crate::game::ClientGame<'_> {
                 if flag("chest") {
                     let store = &self.client.replica_store;
                     let mob = lp.common.lv.bodies.mobs.get(key).ok_or("no horse around")?;
+                    let base = *store.base(key).ok_or("no horse around")?;
                     let mut work = sunrise_sim::mobs::MobSyncedWork::lend(
-                        store.base(key).ok_or("no horse around")?,
+                        &base,
                         store.cold(key).ok_or("no horse around")?,
                         store.body(key).ok_or("no horse around")?,
                     )
@@ -322,7 +323,7 @@ impl crate::game::ClientGame<'_> {
                     let mut synced = edit
                         .synced(sunrise_sim::store::occupant::ClientOccupant(key))
                         .ok_or("no horse around")?;
-                    work.write_back(mob, &mut synced);
+                    work.write_back(mob, &base, &mut synced);
                 }
                 let tags = self
                     .client

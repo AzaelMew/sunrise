@@ -792,10 +792,14 @@ pub(crate) mod tests {
                     mob.extra.flag = true;
                     let mut events = Vec::new();
                     let base = lp.common.lv.store.base(key).unwrap();
-                    let synced =
-                        sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key).unwrap();
-                    sunrise_sim::mobs::hostile::creeper_tick(mob, base, synced, &mut events);
-                    assert!(mob.removed);
+                    let mut synced = sunrise_sim::mobs::MobSyncedWork::lend(
+                        base,
+                        lp.common.lv.store.cold(key).unwrap(),
+                        lp.common.lv.store.body(key).unwrap(),
+                    )
+                    .unwrap();
+                    sunrise_sim::mobs::hostile::creeper_tick(mob, base, &mut synced, &mut events);
+                    assert!(synced.pending_removal().is_some());
                     discard_ids(game, lp, vec![id]);
                     game.server.pending_sounds.clear();
                     let particles = particle_count(game, lp);
