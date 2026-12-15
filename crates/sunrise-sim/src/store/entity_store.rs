@@ -78,8 +78,8 @@ use crate::{
         PlayerEntity,
         player_record::PlayerBody,
         track::{
-            ConnIncarnation, DataEntry, LevelAtRest, TrackKey, TrackOrder, TrackOutput,
-            TrackerUndo, TrackingView,
+            ConnIncarnation, DataEntry, LevelAtRest, TrackKey, TrackOrder, TrackOutput, TrackedRow,
+            TrackerMapUndo, TrackerUndo, TrackingView,
         },
     },
     turn_changes::{
@@ -88,7 +88,10 @@ use crate::{
     },
 };
 use sunrise_items::items::ItemStack;
-use sunrise_protocol::entity_data::{PaintingHolder, Value};
+use sunrise_protocol::{
+    entity_data::{PaintingHolder, Value},
+    packets::play::Clientbound,
+};
 
 pub use super::synced::family_slots::{
     ArmorStandBody, ArrowBody, BoatBody, CushionBody, DisplayKindSlots, EndCrystalBody,
@@ -5018,6 +5021,86 @@ impl EntityStore<ServerOccupant> {
                 changes,
             },
         )
+    }
+
+    /// The tracker and its I/O for `ChunkMap.addEntity` at an add point: an at-rest view onto the level stream, or, inside a scope, one journaling into it; the flag is true when scoped.
+    pub fn split_for_join(&mut self) -> (TrackingView<'_, PlayerBody>, StoreTrackIo<'_>, bool) {
+        self.journal.flush_pending_tag_undo();
+        let Self {
+            bases,
+            runtime,
+            cold,
+            bodies,
+            players,
+            directory,
+            riding,
+            tracker,
+            tracker_stream,
+            changes,
+            journal,
+            ..
+        } = self;
+        let scoped = journal.is_open();
+        let view = if scoped {
+            TrackingView::with_sink(tracker, journal)
+        } else {
+            TrackingView::unscoped(tracker, tracker_stream)
+        };
+        (
+            view,
+            StoreTrackIo {
+                bases,
+                runtime,
+                cold,
+                bodies,
+                players,
+                directory,
+                riding,
+                changes,
+            },
+            scoped,
+        )
+    }
+
+    /// `sendToTrackingPlayers` for live entity `key`: `packet` to the viewers its row has paired by now, in tracker order (the stream at rest, the open scope's journal inside one); false when it has no row.
+    pub fn broadcast_to_trackers(&mut self, key: EntityKey, packet: Clientbound) -> bool {
+        let Some((id, row)) = self.admitted_row(key) else {
+            return false;
+        };
+        let to = row.seen_by().to_audience();
+        if to.is_empty() {
+            return true;
+        }
+        self.tracking_inner()
+            .emit(TrackOutput::Broadcast { id, to, packet });
+        true
+    }
+
+    /// True when live entity `key`'s tracker row was inserted inside the open transaction, so its pairings are still staged in the journal.
+    pub fn admitted_in_open_scope(&self, key: EntityKey) -> bool {
+        if !self.journal.is_open() {
+            return false;
+        }
+        let Some((id, _)) = self.admitted_row(key) else {
+            return false;
+        };
+        self.journal.inverse().iter().any(|inverse| {
+            matches!(
+                inverse,
+                Inverse::Tracker(TrackerUndo::Map(
+                    TrackerMapUndo::Inserted { key: row_id, .. }
+                        | TrackerMapUndo::InsertedWithGrow { key: row_id, .. }
+                        | TrackerMapUndo::Replaced { key: row_id, .. }
+                )) if *row_id == id
+            )
+        })
+    }
+
+    fn admitted_row(&self, key: EntityKey) -> Option<(u32, &TrackedRow<PlayerBody>)> {
+        let base = self.bases.get(key).filter(|b| !b.is_removed())?;
+        let id = base.id.get();
+        let row = self.tracker.get(id)?;
+        (row.admitted_key() == Some(key)).then_some((id, row))
     }
 
     /// Opens a pinned transactional server root scope bound to the shared `ServerDirectory`.

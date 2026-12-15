@@ -155,6 +155,7 @@ impl crate::game::ServerGame<'_> {
         lp.common.lv.bodies.paintings.insert(key, candidate);
         self.sync_family_slots(lp, key);
         self.native_joins_flush(lp, false, 0);
+        self.lan_add_joined(lp, key);
         lp.common
             .lv
             .world

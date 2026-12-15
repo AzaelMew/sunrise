@@ -1174,7 +1174,11 @@ impl crate::game::ServerGame<'_> {
             portal: Default::default(),
         };
         let key = self.admit_new_falling(lp, base, sunrise_sim::store::cold::ColdBase::new(), body);
-        self.announce_fresh_join(lp, key, id).then_some(id)
+        if !self.announce_fresh_join(lp, key, id) {
+            return None;
+        }
+        self.lan_add_joined(lp, key);
+        Some(id)
     }
 
     pub fn server_process_level_events(

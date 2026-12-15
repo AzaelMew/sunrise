@@ -92,6 +92,7 @@ fn fresh_new_mob(
         mob,
         synced,
         rides: Vec::new(),
+        created: Vec::new(),
     }
 }
 
@@ -371,6 +372,7 @@ impl crate::game::ServerGame<'_> {
                 Planned::Loaded(tree, key) => loads.push((tree, key)),
             }
         }
+        let before_spawn = self.server.next_entity;
         // Real ids in spawn order with riding links rewritten: the map the events resolve with.
         let mut ids = self.resolve_spawn_ids(lp, [&mut finalized, &mut created], &rides);
         for NewMob {
@@ -391,6 +393,7 @@ impl crate::game::ServerGame<'_> {
                     .expect("an installed spawn tree has a nonzero entity id"),
             );
         }
+        self.lan_add_joined_since(lp, before_spawn);
         ids
     }
     /// Decode the configured tree and assign its root a provisional ID.
@@ -520,6 +523,7 @@ impl crate::game::ServerGame<'_> {
                         mob,
                         synced,
                         rides: Vec::new(),
+                        created: Vec::new(),
                     };
                     l.record_pending(&new);
                     l.spawned.borrow_mut().push(new);

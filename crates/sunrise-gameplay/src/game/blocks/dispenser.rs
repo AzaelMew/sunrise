@@ -43,6 +43,7 @@ use sunrise_sim::store::{
     base::{DEFAULT_MAX_AIR, EntityBase},
     cold::ColdBase,
     key::EntityKey,
+    occupant::ServerOccupant,
 };
 use sunrise_world::loot::access::{
     LootFacts, LootOps, LootParam, LootSequences, LootStreams, ParamSet,
@@ -960,7 +961,7 @@ impl crate::game::ServerGame<'_> {
             f64::from(p.1) + y_off,
             f64::from(p.2) + 0.5,
         ];
-        let id = self.spawn_mob(
+        let mob = self.create_mob_reason(
             lp,
             &name,
             at,
@@ -968,8 +969,30 @@ impl crate::game::ServerGame<'_> {
             sunrise_gameplay_common::game::creatures::SpawnSite::Finalizing(
                 sunrise_sim::mobs::spawn_rules::Reason::Dispenser,
             ),
+            None,
         )?;
-        Some(id)
+        Some(self.insert_spawned_mob(lp, mob)?.id)
+    }
+    /// `addFreshEntityWithPassengers` for a placed mob: the mob and the riders it spawned with, once its configuration is done.
+    fn lan_add_placed_mob(&mut self, lp: &mut crate::game::server_side::ServerTurn, id: u32) {
+        if self.server.lan.is_none() {
+            return;
+        }
+        let Some(root) = mob_key_of(lp, id) else {
+            return;
+        };
+        let mut keys = vec![root];
+        let mut next = 0;
+        let riding = lp.common.lv.store.riding();
+        while let Some(&key) = keys.get(next) {
+            next += 1;
+            for &rider in riding.passengers_of(ServerOccupant::Entity(key)) {
+                if let ServerOccupant::Entity(rider) = rider {
+                    keys.push(rider);
+                }
+            }
+        }
+        self.lan_add_joined_batch(lp, &keys);
     }
     /// `Player.setItemSlot` of a dispensed piece for the player in place:
     /// `onEquipItem` plays the sound and the event; the modifiers follow.
@@ -1081,6 +1104,7 @@ impl crate::game::ServerGame<'_> {
         if let Some((key, base, synced)) = written {
             self.settle_mob_row(lp, key, Some(&base), Some(&synced));
         }
+        self.lan_add_placed_mob(lp, id);
         self.mob_ambient(lp, id)
     }
     /// `SpawnEggItemBehavior.execute`: spawn the type selected by the stack's entity data.
@@ -1135,6 +1159,7 @@ impl crate::game::ServerGame<'_> {
         // (`/give @s pig_spawn_egg[minecraft:entity_data={…}]`) spawns the mob
         // it describes from a dispenser too, not only from a player's hand.
         self.apply_spawn_egg_entity_data(lp, id, &data);
+        self.lan_add_placed_mob(lp, id);
         self.mob_ambient(lp, id)?;
         // SpawnEggItemBehavior: the entity was placed by the dispenser.
         self.post_block_game_event(
@@ -1336,7 +1361,7 @@ impl crate::game::ServerGame<'_> {
             .world
             .modified
             .insert((front.0 >> 4, front.2 >> 4));
-        self.admit_new_armor_stand(lp, base, ColdBase::with_random(random), stand);
+        let key = self.admit_new_armor_stand(lp, base, ColdBase::with_random(random), stand);
         // EntityType.appendDefaultStackConfig: the dispenser's yaw first, then
         // the item's createDefaultStackConfig with no user.
         self.apply_item_stack_config(
@@ -1346,6 +1371,7 @@ impl crate::game::ServerGame<'_> {
             stack,
             false,
         );
+        self.lan_add_joined(lp, key);
     }
     /// A tame donkey, mule or llama in front without a chest gets it.
     pub(in crate::game::server_side) fn dispense_chest(
@@ -1443,11 +1469,12 @@ impl crate::game::ServerGame<'_> {
             .world
             .modified
             .insert((front.0 >> 4, front.2 >> 4));
-        self.admit_new_boat(lp, base, ColdBase::new(), boat);
+        let key = self.admit_new_boat(lp, base, ColdBase::new(), boat);
         // BoatDispenseItemBehavior: createDefaultStackConfig with no user,
         // then setYRot(direction.toYRot()).
         self.apply_item_stack_config(lp, super::commands::Target::Boat(id), &kind, &stack, false);
         self.set_boat_yaw(lp, id, yaw);
+        self.lan_add_joined(lp, key);
         if self.server.serving.is_some() || self.common.options.dedicated.is_some() {
             self.native_vehicle_create(lp, &kind, [at.x, at.y, at.z]);
         }
@@ -1514,7 +1541,7 @@ impl crate::game::ServerGame<'_> {
             .world
             .modified
             .insert((front.0 >> 4, front.2 >> 4));
-        self.admit_new_cart(lp, base, cold, super::minecarts::Minecart::new(kind, at));
+        let key = self.admit_new_cart(lp, base, cold, super::minecarts::Minecart::new(kind, at));
         // AbstractMinecart.createMinecart: createDefaultStackConfig with no user.
         self.apply_item_stack_config(
             lp,
@@ -1523,6 +1550,7 @@ impl crate::game::ServerGame<'_> {
             &stack,
             false,
         );
+        self.lan_add_joined(lp, key);
         if self.server.serving.is_some() || self.common.options.dedicated.is_some() {
             self.native_vehicle_create(lp, kind.id(), [at.x, at.y, at.z]);
         }

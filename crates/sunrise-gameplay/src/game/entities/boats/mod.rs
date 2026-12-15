@@ -1116,10 +1116,11 @@ impl crate::game::ServerGame<'_> {
         base.yaw = yaw;
         let chunk = (at.x.floor() as i32 >> 4, at.z.floor() as i32 >> 4);
         lp.common.lv.world.modified.insert(chunk);
-        self.admit_new_boat(lp, base, ColdBase::new(), boat);
+        let key = self.admit_new_boat(lp, base, ColdBase::new(), boat);
         self.apply_item_stack_config(lp, super::commands::Target::Boat(id), &kind, stack, true);
         // BoatItem.use: setYRot(player.getYRot()) after the stack's config.
         self.set_boat_yaw(lp, id, yaw);
+        self.lan_add_joined(lp, key);
         if self.server.serving.is_some() || self.common.options.dedicated.is_some() {
             self.native_vehicle_create(lp, &kind, [at.x, at.y, at.z]);
         }

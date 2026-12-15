@@ -279,9 +279,10 @@ impl crate::game::ServerGame<'_> {
         trident.previous_yaw = trident.yaw;
         trident.previous_pitch = trident.pitch;
         let id = base.id.get();
-        if self.spawn_trident(lp, base, trident, own).is_none() {
+        let Some(key) = self.spawn_trident(lp, base, trident, own) else {
             return;
-        }
+        };
+        self.lan_add_joined(lp, key);
         self.player_projectile_shot(lp);
         // level.playSound(null, trident, sound, PLAYERS, 1, 1).
         let throw = LevelSound::new(

@@ -122,7 +122,16 @@ impl crate::game::ServerGame<'_> {
                     return None;
                 }
                 let site = SpawnSite::Finalizing(*reason);
-                self.spawn_mob_spawned_moving(lp, &kind, pos, site, velocity, spawn.rotation)?
+                let joined = self.spawn_mob_spawned_moving_joined(
+                    lp,
+                    &kind,
+                    pos,
+                    site,
+                    velocity,
+                    spawn.rotation,
+                )?;
+                self.lan_add_joined_batch(lp, &joined.keys);
+                joined.id
             }
             SpawnBody::General => {
                 let owner = match owner {
@@ -262,7 +271,13 @@ impl crate::game::ServerGame<'_> {
         // fresh spawn's: told now, or at the root commit inside a transaction.
         let tag = record.to_tag();
         let id = self.admit_general_record(lp, record, &tag).ok()??;
-        self.native_joins_flush(lp, false, id).then_some(id)
+        if !self.native_joins_flush(lp, false, id) {
+            return None;
+        }
+        if let Some(key) = self.level_occupant(lp, id).and_then(|at| at.entity_key()) {
+            self.lan_add_joined(lp, key);
+        }
+        Some(id)
     }
     /// The level's natural spawning limits. None for a stale handle or on a client.
     pub fn level_spawn_limits(

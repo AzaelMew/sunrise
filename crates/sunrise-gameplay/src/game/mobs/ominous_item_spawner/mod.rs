@@ -137,7 +137,9 @@ impl ServerGame<'_> {
         at: [f64; 3],
         body: OminousItemSpawner,
     ) -> Option<EntityKey> {
-        self.spawn_ominous_spawner_with_cold(lp, entity, at, body, ColdBase::new())
+        let key = self.spawn_ominous_spawner_with_cold(lp, entity, at, body, ColdBase::new())?;
+        self.lan_add_joined(lp, key);
+        Some(key)
     }
     /// `spawn_ominous_spawner` keeping the unknown saved keys a loaded spawner carried in `cold`.
     fn spawn_ominous_spawner_with_cold(

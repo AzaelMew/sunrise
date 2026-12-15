@@ -629,12 +629,23 @@ impl ServerGame<'_> {
         (replacement, flags)
     }
 
-    /// Queues an effect at once, or defers its delivery to the root commit while a transaction is open, so an abort never publishes it. A transactional sound's `play_level_sound_at_*` hooks run here, in the entered level.
+    /// Queues an effect at once, or defers its delivery to the root commit while a transaction is open, so an abort never publishes it; a tracked store entity's event instead journals into its tracker stream at emission. A transactional sound's `play_level_sound_at_*` hooks run here, in the entered level.
     pub(in crate::game::server_side) fn emit_level_effect(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         write: PendingWrite,
     ) {
+        if let PendingWrite::EntityEvent {
+            level,
+            entity_id,
+            event,
+            ..
+        } = &write
+            && *level == lp.common.lv.dim()
+            && self.route_tracked_entity_event(lp, *entity_id, *event)
+        {
+            return;
+        }
         if self.has_open_transaction() {
             let write = match write {
                 PendingWrite::Sound { sound, seed } => match self.resolve_native_sound(lp, sound) {

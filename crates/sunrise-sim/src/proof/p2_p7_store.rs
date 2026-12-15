@@ -298,7 +298,7 @@ mod tests {
             leash_holder: None,
             tracked: Arc::new(crate::lan::entity::Tracked {
                 uuid: u128::from(id),
-                kind: Arc::from("minecraft:zombie"),
+                kind: "minecraft:zombie".into(),
                 holder: sunrise_mod_runtime::attachments::Holder::Entity(id),
             }),
             general: None,

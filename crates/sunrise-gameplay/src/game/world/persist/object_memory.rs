@@ -858,6 +858,7 @@ impl crate::game::ServerGame<'_> {
                 mob: m,
                 synced,
                 rides: Vec::new(),
+                created: Vec::new(),
             };
             self.finalize_plain(
                 lp,

@@ -2897,13 +2897,7 @@ pub(in crate::game) mod tests {
                     .as_ref()
                     .clone();
                 let in_fire_id = {
-                    let bare = crate::game::client_side::remote_tags::bind_synced_tag_generation(
-                        &sunrise_protocol::registry::Builtin::default(),
-                        &sunrise_protocol::registry::Dynamic::default(),
-                    );
-                    let built_in = sunrise_sim::mobs::DamageKind::require_rows(&bare)
-                        .unwrap_err()
-                        .0;
+                    let built_in = sunrise_sim::mobs::DamageKind::built_in_type_ids();
                     let entries = dyn_with_heat
                         .registries
                         .entry("minecraft:damage_type".into())

@@ -1090,7 +1090,7 @@ impl crate::game::ServerGame<'_> {
         }
         self.native_raid_spawn_wave(lp, raid_id, pos, wave, spawns.len());
     }
-    /// `Raid.joinRaid` for a new raider: placed at the block's centre one above, finalized for an event, joined and grounded before admission, its raid buffs applied.
+    /// `Raid.joinRaid` for a new raider: placed at the block's centre one above, finalized for an event, joined and grounded before admission, its raid buffs applied, then added (`addFreshEntityWithPassengers`).
     pub(in crate::game::server_side) fn spawn_raider(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -1109,9 +1109,10 @@ impl crate::game::ServerGame<'_> {
         let mut mob =
             self.create_event_mob(lp, kind.entity(), at, leader, raider::Reason::Event)?;
         join_raid_before_admission(&mut mob, raid_id, wave);
-        let id = self.insert_spawned_mob(lp, mob)?;
-        self.apply_raid_buffs(lp, id, kind, wave, odds);
-        Some(id)
+        let joined = self.insert_spawned_mob(lp, mob)?;
+        self.apply_raid_buffs(lp, joined.id, kind, wave, odds);
+        self.lan_add_joined_batch(lp, &joined.keys);
+        Some(joined.id)
     }
     /// `EntityType.create` then `finalizeSpawn` for a patrol or a raid, then admission.
     pub(in crate::game::server_side) fn spawn_event_mob(
@@ -1123,7 +1124,9 @@ impl crate::game::ServerGame<'_> {
         reason: raider::Reason,
     ) -> Option<u32> {
         let mob = self.create_event_mob(lp, kind, at, leader, reason)?;
-        self.insert_spawned_mob(lp, mob)
+        let joined = self.insert_spawned_mob(lp, mob)?;
+        self.lan_add_joined_batch(lp, &joined.keys);
+        Some(joined.id)
     }
     /// `EntityType.create` then `finalizeSpawn` for a patrol or a raid, not yet admitted: default rotation, and a leader set before finalizing wears the banner.
     pub(in crate::game::server_side) fn create_event_mob(
@@ -1664,7 +1667,9 @@ impl crate::game::ServerGame<'_> {
         let mut own = random_source::entity();
         let (base, rocket) =
             self.new_rocket(Vec3::new(at[0], at[1], at[2]), &stack, false, &mut own);
-        self.spawn_rocket(lp, base, rocket, own);
+        if let Some(key) = self.spawn_rocket(lp, base, rocket, own) {
+            self.lan_add_joined(lp, key);
+        }
     }
     /// `BehaviorUtils.throwItem`: a hero's gift tossed toward the player.
     pub(in crate::game::server_side) fn throw_gift(

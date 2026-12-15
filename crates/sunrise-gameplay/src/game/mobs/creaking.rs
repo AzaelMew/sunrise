@@ -169,13 +169,14 @@ impl crate::game::ServerGame<'_> {
         self.server.next_entity = next_entity;
         *lp.common.lv.world.random.get_mut() = random;
         for new_mob in added {
-            self.admit_new_mob_with_synced(
+            let key = self.admit_new_mob_with_synced(
                 lp,
                 new_mob.base,
                 new_mob.cold,
                 new_mob.mob,
                 &new_mob.synced,
             );
+            self.lan_add_joined(lp, key);
         }
         let mut mob_events = Vec::new();
         for e in events {

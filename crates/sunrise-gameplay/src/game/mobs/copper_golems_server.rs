@@ -516,6 +516,7 @@ impl ServerGame<'_> {
                 base.yaw = yaw;
                 self.commit_base(lp, key, &base);
             }
+            self.lan_add_joined(lp, key);
         }
         self.damage_held(lp, 1);
         self.server_play_sound("minecraft:entity.copper_golem.spawn", at, 1.0, 1.0);

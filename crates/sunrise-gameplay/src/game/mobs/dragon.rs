@@ -1461,6 +1461,7 @@ impl crate::game::ServerGame<'_> {
             },
         )?;
         self.sync_crystal_slots(lp, key);
+        self.lan_add_joined(lp, key);
         Some(key)
     }
     /// Writes the End crystal `key`'s beam target and show-bottom slots from its row.
@@ -3574,6 +3575,7 @@ impl crate::game::ServerGame<'_> {
             },
         )?;
         self.sync_family_slots(lp, key);
+        self.lan_add_joined(lp, key);
         Some(key)
     }
     /// Writes the cloud `key`'s `DATA_RADIUS` and `DATA_WAITING` from its row, as `setRadius` and `serverTick` do.
@@ -4796,7 +4798,10 @@ impl crate::game::ServerGame<'_> {
             target: None,
             clockwise: false,
         };
-        assert!(self.admit_dragon(lp, dragon, None).is_some());
+        let key = self
+            .admit_dragon(lp, dragon, None)
+            .expect("dragon entity admitted");
+        self.lan_add_joined(lp, key);
         lp.lv.fight.dragon_uuid = Some(self.uuid_for(lp, id));
         lp.lv.fight.dirty = true;
     }
@@ -5019,10 +5024,14 @@ impl crate::game::ServerGame<'_> {
         dragon.id = id;
         // Finalization listeners can install another dragon after the initial
         // refusal check. Keep the constructor's existing replacement order.
-        self.replace_resident_dragon(lp, dragon)?;
+        let key = self.replace_resident_dragon(lp, dragon)?;
         self.common.place_dragon_parts(&mut lp.common);
         self.sync_dragon_pose(lp);
-        self.native_joins_flush(lp, false, id).then_some(id)
+        let kept = self.native_joins_flush(lp, false, id);
+        if kept {
+            self.lan_add_joined(lp, key);
+        }
+        kept.then_some(id)
     }
 }
 

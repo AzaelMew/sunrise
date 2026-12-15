@@ -177,6 +177,7 @@ impl ServerGame<'_> {
             mob,
             synced,
             rides: Vec::new(),
+            created: Vec::new(),
         }
     }
 
@@ -287,11 +288,14 @@ impl ServerGame<'_> {
                 mob,
                 synced,
                 rides,
+                ..
             } = self.issue_pending_child(lp, child, action);
             let id = base.id.get();
             let key = self.admit_new_mob_with_synced(lp, base, cold, mob, &synced);
             self.seat_pending_rides(lp, &rides);
-            self.announce_fresh_join(lp, key, id);
+            if self.announce_fresh_join(lp, key, id) {
+                self.lan_add_joined(lp, key);
+            }
         }
     }
 

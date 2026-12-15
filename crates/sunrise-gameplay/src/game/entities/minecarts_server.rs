@@ -1988,7 +1988,7 @@ impl crate::game::ServerGame<'_> {
             .world
             .modified
             .insert((hit.pos[0] >> 4, hit.pos[2] >> 4));
-        self.admit_new_cart(lp, base, cold, Minecart::new(kind, at));
+        let key = self.admit_new_cart(lp, base, cold, Minecart::new(kind, at));
         self.apply_item_stack_config(
             lp,
             super::commands::Target::Cart(id),
@@ -1996,6 +1996,7 @@ impl crate::game::ServerGame<'_> {
             stack,
             true,
         );
+        self.lan_add_joined(lp, key);
         if self.server.serving.is_some() || self.common.options.dedicated.is_some() {
             self.native_vehicle_create(lp, kind.id(), [at.x, at.y, at.z]);
         }

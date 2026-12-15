@@ -489,6 +489,7 @@ impl crate::game::ServerGame<'_> {
             stand,
         );
         self.edit_server(lp).replace_raw(stand_key, Some(raw));
+        self.lan_add_joined(lp, stand_key);
         if !lp.common.pl.creative {
             self.consume_held(lp);
         }

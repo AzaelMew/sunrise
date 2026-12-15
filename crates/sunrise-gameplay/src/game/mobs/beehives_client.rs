@@ -63,8 +63,10 @@ impl HiveHost for GameHive<'_, '_> {
         Some((base, mob, synced))
     }
     fn add(&mut self, base: EntityBase, m: Mob, synced: MobSyncedWork) -> bool {
-        self.game
-            .admit_new_mob_with_synced(&mut *self.lp, base, ColdBase::new(), m, &synced);
+        let key =
+            self.game
+                .admit_new_mob_with_synced(&mut *self.lp, base, ColdBase::new(), m, &synced);
+        self.game.lan_add_joined(&mut *self.lp, key);
         true
     }
     fn sound(&mut self, name: &'static str, at: [f64; 3]) {

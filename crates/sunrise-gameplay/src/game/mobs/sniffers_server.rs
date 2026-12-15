@@ -27,6 +27,7 @@ impl ServerGame<'_> {
             m.head_yaw = yaw;
             base.yaw = yaw;
             self.commit_base(lp, key, &base);
+            self.lan_add_joined(lp, key);
         }
     }
     /// The egg item at the parent (`Sniffer.spawnChildFromBreeding`).

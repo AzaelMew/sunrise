@@ -276,6 +276,7 @@ impl crate::game::ServerGame<'_> {
         edit.commit().expect("a knot spawn commits");
         lp.common.lv.bodies.knots.insert(key, knot);
         self.native_joins_flush(lp, false, 0);
+        self.lan_add_joined(lp, key);
         id
     }
     /// The authoritative fence of the knot with entity id `id`, until a last-holder notification retires it.

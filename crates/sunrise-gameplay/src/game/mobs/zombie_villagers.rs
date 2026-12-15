@@ -82,17 +82,22 @@ impl crate::game::ServerGame<'_> {
         let Some(old_synced) = lend_mob_synced(&lp.common.lv.store, v) else {
             return;
         };
-        let Some(id) = self.spawn_mob(
-            lp,
-            "minecraft:zombie_villager",
-            old_base.position().components(),
-            old.persistent,
-            sunrise_gameplay_common::game::creatures::SpawnSite::Finalizing(
-                sunrise_sim::mobs::spawn_rules::Reason::Conversion,
-            ),
-        ) else {
+        let Some(joined) = self
+            .create_mob_reason(
+                lp,
+                "minecraft:zombie_villager",
+                old_base.position().components(),
+                old.persistent,
+                sunrise_gameplay_common::game::creatures::SpawnSite::Finalizing(
+                    sunrise_sim::mobs::spawn_rules::Reason::Conversion,
+                ),
+                None,
+            )
+            .and_then(|mob| self.insert_spawned_mob(lp, mob))
+        else {
             return;
         };
+        let id = joined.id;
         let (old, old_base, old_synced) = match self.mob_key_by_id(lp, victim) {
             Some(vkey) => {
                 self.ensure_offers(lp, vkey);
@@ -129,6 +134,7 @@ impl crate::game::ServerGame<'_> {
         self.settle_mob_row(lp, zkey, Some(&zombie_base), Some(&zombie_synced));
         self.convert_riding(lp, old_base.id.get(), id);
         self.seat_mob(lp, id);
+        self.lan_add_joined_batch(lp, &joined.keys);
         if let Some(vkey) = self.mob_key_by_id(lp, victim) {
             self.discard_converted_mob(lp, vkey);
         }
@@ -214,17 +220,22 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         let at = old_base.position().components();
-        let Some(vid) = self.spawn_mob(
-            lp,
-            "minecraft:villager",
-            at,
-            old.persistent,
-            sunrise_gameplay_common::game::creatures::SpawnSite::Finalizing(
-                sunrise_sim::mobs::spawn_rules::Reason::Conversion,
-            ),
-        ) else {
+        let Some(joined) = self
+            .create_mob_reason(
+                lp,
+                "minecraft:villager",
+                at,
+                old.persistent,
+                sunrise_gameplay_common::game::creatures::SpawnSite::Finalizing(
+                    sunrise_sim::mobs::spawn_rules::Reason::Conversion,
+                ),
+                None,
+            )
+            .and_then(|mob| self.insert_spawned_mob(lp, mob))
+        else {
             return;
         };
+        let vid = joined.id;
         // The villager's `addEffect(CONFUSION, 200)` asks `canBeAffected` first, on the fresh villager.
         let nausea = self.can_be_affected(
             lp,
@@ -256,6 +267,7 @@ impl crate::game::ServerGame<'_> {
         self.settle_mob_row(lp, vkey, Some(&villager_base), Some(&villager_synced));
         self.convert_riding(lp, old_base.id.get(), vid);
         self.seat_mob(lp, vid);
+        self.lan_add_joined_batch(lp, &joined.keys);
         self.discard_converted_mob(lp, key);
         for stack in drops {
             self.spawn_item(lp, stack, at, [0.0; 3], 10);

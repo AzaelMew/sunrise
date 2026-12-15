@@ -366,22 +366,30 @@ impl ServerGame<'_> {
         let position = base.position();
         let at = [position.x, position.y, position.z];
         self.spawn_bolt(lp, at, true);
-        let Some(skeleton) = self.trap_skeleton(lp, at) else {
+        let mut keys = Vec::new();
+        let Some(skeleton) = self.trap_skeleton(lp, at, &mut keys) else {
+            self.lan_add_joined_batch(lp, &keys);
             return;
         };
         self.mount_with_cause(lp, skeleton, id, RideCause::Trap);
         for _ in 0..3 {
-            let Some(other) = self.spawn_mob(
-                lp,
-                "minecraft:skeleton_horse",
-                at,
-                true,
-                sunrise_gameplay_common::game::creatures::SpawnSite::Finalizing(
-                    sunrise_sim::mobs::spawn_rules::Reason::Triggered,
-                ),
-            ) else {
+            let Some(other) = self
+                .create_mob_reason(
+                    lp,
+                    "minecraft:skeleton_horse",
+                    at,
+                    true,
+                    sunrise_gameplay_common::game::creatures::SpawnSite::Finalizing(
+                        sunrise_sim::mobs::spawn_rules::Reason::Triggered,
+                    ),
+                    None,
+                )
+                .and_then(|mob| self.insert_spawned_mob(lp, mob))
+            else {
                 continue;
             };
+            keys.extend_from_slice(&other.keys);
+            let other = other.id;
             if let Some(other_key) = self.mob_entity_key(lp, other)
                 && let Some(h) = lp.common.lv.bodies.mobs.get_mut(other_key)
             {
@@ -389,7 +397,7 @@ impl ServerGame<'_> {
                 h.extra.tame = true;
                 h.extra.age = 0;
             }
-            if let Some(rider) = self.trap_skeleton(lp, at) {
+            if let Some(rider) = self.trap_skeleton(lp, at, &mut keys) {
                 self.mount_with_cause(lp, rider, other, RideCause::Trap);
                 let Some(horse_key) = self.mob_entity_key(lp, id) else {
                     continue;
@@ -415,15 +423,18 @@ impl ServerGame<'_> {
                 }
             }
         }
+        // `addFreshEntityWithPassengers` of the first skeleton and of each horse tree, after their equipment, seats and push.
+        self.lan_add_joined_batch(lp, &keys);
     }
 
-    /// `SkeletonTrapGoal.createSkeleton`: an iron helmet unless it already has a helm.
+    /// `SkeletonTrapGoal.createSkeleton`: an iron helmet unless it already has a helm; its tree's keys go to `keys` for the caller's add point.
     pub(in crate::game::server_side) fn trap_skeleton(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         at: [f64; 3],
+        keys: &mut Vec<EntityKey>,
     ) -> Option<u32> {
-        let id = self.spawn_mob(
+        let mob = self.create_mob_reason(
             lp,
             "minecraft:skeleton",
             at,
@@ -431,7 +442,11 @@ impl ServerGame<'_> {
             sunrise_gameplay_common::game::creatures::SpawnSite::Finalizing(
                 sunrise_sim::mobs::spawn_rules::Reason::Triggered,
             ),
+            None,
         )?;
+        let joined = self.insert_spawned_mob(lp, mob)?;
+        keys.extend_from_slice(&joined.keys);
+        let id = joined.id;
         let key = self.mob_entity_key(lp, id)?;
         let m = lp.common.lv.bodies.mobs.get_mut(key)?;
         m.invulnerable = TRAP_INVULNERABLE;

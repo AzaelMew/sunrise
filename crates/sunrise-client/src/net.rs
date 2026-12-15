@@ -2234,7 +2234,7 @@ fn receive_play(
                     payloads,
                     inventory,
                 )?;
-                registries = Arc::new(snapshot);
+                registries = Arc::new(snapshot.reconfigured(&registries));
                 io = new_listener();
                 send.send_wait(Event::Reconfigured {
                     registries: registries.clone(),

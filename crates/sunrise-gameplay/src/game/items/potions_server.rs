@@ -109,16 +109,20 @@ impl crate::game::ServerGame<'_> {
         velocities: Vec<Vec3>,
     ) {
         for velocity in velocities {
-            if let Some(id) = self.spawn_mob(
+            if let Some(mut mob) = self.create_mob_reason(
                 lp,
                 "minecraft:silverfish",
                 at,
                 false,
                 sunrise_gameplay_common::game::creatures::SpawnSite::Plain,
-            ) && let Some(key) = mob_key_of(lp, id)
-                && let Some((mut actor, _)) = self.edit_server(lp).turn_view(key)
-            {
-                actor.set_velocity(velocity);
+                None,
+            ) {
+                mob.base.velocity = velocity;
+                if let Some(joined) = self.insert_spawned_mob(lp, mob)
+                    && let Some(key) = mob_key_of(lp, joined.id)
+                {
+                    self.lan_add_joined(lp, key);
+                }
             }
             self.server_play_sound("minecraft:entity.silverfish.hurt", at, 1.0, 1.0);
         }
@@ -737,6 +741,7 @@ impl crate::game::ServerGame<'_> {
         lp.common.lv.bodies.clouds.insert(key, cloud);
         self.sync_family_slots(lp, key);
         self.native_joins_flush(lp, false, 0);
+        self.lan_add_joined(lp, key);
         Some((id, key))
     }
     pub fn apply_effect_action(
@@ -1310,17 +1315,20 @@ impl crate::game::ServerGame<'_> {
             }
             for _ in 0..count {
                 // spawnSlimeOffspring: a size 2 slime half a block up.
-                if let Some(id) = self.spawn_mob(
+                if let Some(mob) = self.create_mob_reason(
                     lp,
                     "minecraft:slime",
                     [feet.x, feet.y + 0.5, feet.z],
                     false,
                     sunrise_gameplay_common::game::creatures::SpawnSite::Plain,
-                ) && let Some(key) = mob_key_of(lp, id)
+                    None,
+                ) && let Some(joined) = self.insert_spawned_mob(lp, mob)
+                    && let Some(key) = mob_key_of(lp, joined.id)
                 {
                     self.with_mob_turn(lp, key, |t| {
                         sunrise_sim::mobs::cube::set_size(t.mob, t.synced, 2);
                     });
+                    self.lan_add_joined(lp, key);
                 }
             }
         }

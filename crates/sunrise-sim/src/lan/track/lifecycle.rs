@@ -380,6 +380,10 @@ impl<P> TrackedRow<P> {
         &self.seen_by
     }
 
+    pub(crate) fn admitted_key(&self) -> Option<crate::store::key::EntityKey> {
+        self.aux.admitted_key()
+    }
+
     pub(crate) fn add_viewer_at_rest(
         &mut self,
         _rest: &LevelAtRest,

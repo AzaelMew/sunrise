@@ -59,6 +59,9 @@ impl crate::game::ServerGame<'_> {
                 && let Some(c) = self.mob_object_mut(lp, copy)
             {
                 c.extra.egg_time = 6000;
+                if let Some(copy_key) = self.mob_key_by_id(lp, copy) {
+                    self.lan_add_joined(lp, copy_key);
+                }
             }
             // Allay.duplicateAllay: entity event 18, three spawnHeartParticle.
             self.mob_event_particles(lp, id, 18);

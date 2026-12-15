@@ -370,12 +370,16 @@ fn full_precision_required(f: &TrackFacts, delta: [i64; 3]) -> bool {
 }
 
 impl ServerEntity {
+    pub(crate) fn admitted_key(&self) -> Option<EntityKey> {
+        self.admitted_key
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(uuid: u128) -> Self {
         Self {
             tracked: Arc::new(Tracked {
                 uuid,
-                kind: Arc::from(""),
+                kind: "".into(),
                 holder: AttachmentHolder::Entity(0),
             }),
             spawn: RowSpawn::Type(0),
@@ -463,9 +467,9 @@ pub(crate) fn build_row(
         }
         None => RowSpawn::Type(kind(facts.kind, identity.custom_kind)?),
     };
-    let registry_name: Arc<str> = match identity.custom_kind {
-        Some(custom) => Arc::from(custom),
-        None => Arc::from(
+    let registry_name = match identity.custom_kind {
+        Some(custom) => std::borrow::Cow::Owned(custom.to_owned()),
+        None => std::borrow::Cow::Borrowed(
             crate::store::classes_generated::kind_spec(facts.kind).map_or("", |spec| spec.id),
         ),
     };
@@ -1058,8 +1062,8 @@ pub(crate) fn write_back_transient_order(
 #[derive(Debug, PartialEq, Eq)]
 pub struct Tracked {
     pub uuid: u128,
-    /// Its type's registry id (`minecraft:zombie`).
-    pub kind: Arc<str>,
+    /// Its type's registry id (`minecraft:zombie`), borrowed from the kind table for vanilla kinds.
+    pub kind: std::borrow::Cow<'static, str>,
     /// Who its synced attachments belong to: the player's UUID, or the entity's id.
     pub holder: AttachmentHolder,
 }
@@ -1798,14 +1802,16 @@ impl Entities {
         delivery: Delivery,
         source: &mut S,
         initial_viewers: Audience,
+        seen: u64,
         kind: impl FnMut(EntityTypeKey, Option<&str>) -> Option<i32>,
     ) -> bool {
         if view.order().contains(key.id()) {
             return false;
         }
-        let Some(row) = build_row(key, delivery, source, kind) else {
+        let Some(mut row) = build_row(key, delivery, source, kind) else {
             return false;
         };
+        row.aux.seen = seen;
         if initial_viewers.is_empty() {
             view.insert_row(row);
             return true;
@@ -1830,7 +1836,7 @@ impl Entities {
         out.append(&mut self.inaccessible);
     }
 
-    /// Admits each of `admitted` (in order) not yet tracked and pairs it with the uncapped viewers that see it now; capped views start it in their next visibility pass.
+    /// Admits each of `admitted` (in order) not yet tracked and pairs it with the uncapped viewers that see it now, then delivers the level stream; capped views start it in their next visibility pass.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::lan) fn admit_k9_batch<S: TrackSource>(
         &mut self,
@@ -1843,11 +1849,37 @@ impl Entities {
         viewers: &mut [Viewer],
         viewer_meta: &[(ConnIncarnation, ViewerCaps)],
         attachments: Option<&InitialAttachmentLookup<'_>>,
+        consult_client_tracker: bool,
+        kind: impl FnMut(EntityTypeKey, Option<&str>) -> Option<i32>,
+    ) {
+        let mut view = TrackingView::at_rest(order, rest, stream);
+        self.admit_k9_keys(
+            &mut view,
+            admitted,
+            source,
+            viewers,
+            viewer_meta,
+            consult_client_tracker,
+            kind,
+        );
+        self.deliver_outputs_to_viewers(stream, codec_context, viewers, viewer_meta, attachments);
+    }
+
+    /// `ChunkMap.addEntity` for each of `admitted` (in order) not yet tracked: its row and its pairings with the uncapped viewers that see it now go to `view`'s sink, undelivered. `consult_client_tracker` also skips viewers whose client tracker still holds the id (standalone levels, which have no store order).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::lan) fn admit_k9_keys<S: TrackSource>(
+        &mut self,
+        view: &mut TrackingView<'_, PlayerBody>,
+        admitted: &[RowKey],
+        source: &mut S,
+        viewers: &[Viewer],
+        viewer_meta: &[(ConnIncarnation, ViewerCaps)],
+        consult_client_tracker: bool,
         mut kind: impl FnMut(EntityTypeKey, Option<&str>) -> Option<i32>,
     ) {
         for &key in admitted {
             let id = key.id();
-            if order.contains(id) {
+            if view.order().contains(id) {
                 continue;
             }
             let identity = source.identity(key);
@@ -1862,7 +1894,7 @@ impl Entities {
             source.riding().passengers(f.id, &mut seats);
             let mut pending = seats.to_vec();
             while let Some(passenger_id) = pending.pop() {
-                if let Some(passenger) = order.get(passenger_id as u32) {
+                if let Some(passenger) = view.order().get(passenger_id as u32) {
                     range = range.max(passenger.aux.range);
                 } else if let Some(&passenger) =
                     admitted.iter().find(|k| k.id() == passenger_id as u32)
@@ -1891,7 +1923,7 @@ impl Entities {
             for (v, &(conn, caps)) in viewers.iter().zip(viewer_meta) {
                 if v.capped()
                     || v.entity_id == f.id
-                    || v.tracker.is_tracking(f.id)
+                    || (consult_client_tracker && v.tracker.is_tracking(f.id))
                     || !sees(v, &probe, &chunks, &mut [0])
                 {
                     continue;
@@ -1907,24 +1939,20 @@ impl Entities {
                     initial_viewers.push(conn, caps);
                 }
             }
-            let mut view = TrackingView::at_rest(order, rest, stream);
-            if self.admit_k9(
-                &mut view,
+            self.admit_k9(
+                view,
                 key,
                 Delivery::Trackers,
                 source,
                 initial_viewers,
+                self.tick,
                 |t, c| match resolved_kind {
                     Some(Some(Kind::Type(id))) => Some(id),
                     Some(None) => None,
                     _ => kind(t, c),
                 },
-            ) && let Some(row) = order.get_mut(id)
-            {
-                row.aux.seen = self.tick;
-            }
+            );
         }
-        self.deliver_outputs_to_viewers(stream, codec_context, viewers, viewer_meta, attachments);
     }
 
     /// `ChunkMap.addEntity` after this tick's tracking pass: pair now without advancing either clock.
@@ -1952,6 +1980,7 @@ impl Entities {
             viewers,
             &viewer_meta,
             attachments,
+            true,
             kind,
         );
         self.standalone_order = Some(order);
@@ -2085,7 +2114,15 @@ impl Entities {
                 } else {
                     Delivery::Trackers
                 };
-                self.admit_k9(&mut view, key, delivery, source, Audience::new(), &mut kind);
+                self.admit_k9(
+                    &mut view,
+                    key,
+                    delivery,
+                    source,
+                    Audience::new(),
+                    0,
+                    &mut kind,
+                );
             }
         }
         self.gone.clear();
@@ -3325,6 +3362,7 @@ mod tests {
                 Delivery::Trackers,
                 &mut fx,
                 Audience::new(),
+                0,
                 |_, _| Some(99),
             ));
         }
@@ -3644,6 +3682,7 @@ mod tests {
             Delivery::Trackers,
             &mut fx,
             Audience::new(),
+            0,
             |_, _| None,
         ));
         assert!(!order.contains(7));
@@ -3703,6 +3742,7 @@ mod tests {
             Delivery::Trackers,
             fx,
             Audience::new(),
+            0,
             |_, _| Some(99),
         ));
     }
@@ -4434,6 +4474,7 @@ mod tests {
                 Delivery::Trackers,
                 &mut fx,
                 Audience::new(),
+                0,
                 |_, _| Some(99),
             ));
         }
@@ -4617,6 +4658,7 @@ mod tests {
                 Delivery::Trackers,
                 &mut fx,
                 audience.clone(),
+                0,
                 |_, _| Some(99),
             ));
             assert!(level.retire_k9(&mut view, 50));
@@ -4627,6 +4669,7 @@ mod tests {
                 Delivery::Trackers,
                 &mut fx,
                 audience,
+                0,
                 |_, _| Some(99),
             ));
         }
@@ -4689,6 +4732,7 @@ mod tests {
                     Delivery::Trackers,
                     &mut fx,
                     Audience::new(),
+                    0,
                     |_, _| Some(100),
                 ));
             }
@@ -4722,6 +4766,7 @@ mod tests {
                 Delivery::Trackers,
                 &mut fx,
                 Audience::new(),
+                0,
                 |_, _| Some(100),
             ));
         }

@@ -54,7 +54,7 @@ pub fn hit_is<A>(
     causing: Option<A>,
     tag: DamageTypeTag,
 ) -> Result<bool, MissingDamageTypes> {
-    let source = level_sources(published)?.resolve(kind, direct, causing, None);
+    let source = level_sources(published)?.resolve(kind, direct, causing, None)?;
     Ok(source.is(tag, published))
 }
 
@@ -66,16 +66,7 @@ mod tests {
     use sunrise_world::rows::RowRegistry;
 
     fn required() -> Vec<&'static str> {
-        let mut ids = Vec::new();
-        for kind in DamageKind::BUILT_IN {
-            for (direct, causing) in [(false, false), (true, false), (false, true), (true, true)] {
-                let id = damage_type_id(kind, direct, causing);
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-        }
-        ids
+        DamageKind::built_in_type_ids()
     }
 
     /// A generation bound over `order`, as a server syncs its damage type registry: rows are network ids.
@@ -107,6 +98,7 @@ mod tests {
             let sources = level_sources(generation).unwrap();
             sources
                 .resolve(DamageKind::Explosion, Some(1_u64), Some(2), None)
+                .unwrap()
                 .row
         };
         assert_ne!(row(&first), row(&second));
@@ -130,10 +122,16 @@ mod tests {
     }
 
     #[test]
-    fn a_generation_missing_a_built_in_type_is_never_read() {
-        let order = required();
-        let partial = synced(&order[1..]);
-        assert_eq!(level_sources(&partial).unwrap_err().0, [order[0]]);
+    fn a_generation_missing_an_eager_type_is_never_read() {
+        let partial: Vec<_> = required()
+            .into_iter()
+            .filter(|id| *id != "minecraft:in_fire")
+            .collect();
+        let partial = synced(&partial);
+        assert_eq!(
+            level_sources(&partial).unwrap_err().0,
+            ["minecraft:in_fire"]
+        );
     }
 
     #[test]

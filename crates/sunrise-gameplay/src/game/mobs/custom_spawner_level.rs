@@ -1,7 +1,9 @@
 //! `Game` as the `CustomSpawnerLevel` the custom spawners run on: each service forwards to the game's own method.
 use std::collections::HashSet;
 use sunrise_game_data::gamerules::RuleIndex;
-use sunrise_gameplay::custom_spawner::{CustomSpawnerLevel, SpawnerParts, SpawnerPlayer};
+use sunrise_gameplay::custom_spawner::{
+    CreatedMob, CustomSpawnerLevel, SpawnerParts, SpawnerPlayer,
+};
 use sunrise_gameplay_common::game::creatures::SpawnSite;
 use sunrise_sim::mobs::{Species, raider, spawn_rules};
 
@@ -48,28 +50,26 @@ impl CustomSpawnerLevel for crate::game::server_side::ServerAt<'_, '_> {
             pos[2],
         )
     }
-    fn spawn_mob(
+    fn create_mob(
         &mut self,
         kind: &str,
         at: [f64; 3],
         persistent: bool,
         reason: spawn_rules::Reason,
         yaw: Option<f32>,
-    ) -> Option<u32> {
+    ) -> Option<CreatedMob> {
         let site = SpawnSite::Finalizing(reason);
-        match yaw {
-            Some(y) => self
-                .g
-                .spawn_mob_facing(&mut *self.lp, kind, at, persistent, site, y),
-            None => crate::game::ServerGame::spawn_mob(
-                self.g,
-                &mut *self.lp,
-                kind,
-                at,
-                persistent,
-                site,
-            ),
-        }
+        let mob = self
+            .g
+            .create_mob_reason(&mut *self.lp, kind, at, persistent, site, yaw)?;
+        let joined = self.g.insert_spawned_mob(&mut *self.lp, mob)?;
+        Some(CreatedMob {
+            id: joined.id,
+            keys: joined.keys,
+        })
+    }
+    fn add_fresh_entity_with_passengers(&mut self, mob: CreatedMob) {
+        self.g.lan_add_joined_batch(&mut *self.lp, &mob.keys);
     }
     fn spawn_event_mob(
         &mut self,

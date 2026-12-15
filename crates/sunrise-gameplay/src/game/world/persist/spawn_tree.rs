@@ -210,6 +210,7 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         pack: Vec<sunrise_sim::vanillagen::GeneratedMob>,
     ) {
+        let before_pack = self.server.next_entity;
         let mut ids = Vec::new();
         for sunrise_sim::vanillagen::GeneratedMob {
             id: provisional,
@@ -243,5 +244,6 @@ impl crate::game::ServerGame<'_> {
             };
             ids.push((provisional, id));
         }
+        self.lan_add_joined_since(lp, before_pack);
     }
 }

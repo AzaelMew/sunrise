@@ -68,6 +68,13 @@ use {
     sunrise_sim::projectiles::Projectile, sunrise_sim::projectiles::ProjectileKind,
 };
 
+/// A mob a create-type helper put in the store but not yet added (`addFreshEntity`): its wire id, and its tree's keys for `lan_add_joined_batch` at the flow's add point.
+#[must_use]
+pub(in crate::game) struct JoinedMob {
+    pub id: u32,
+    pub keys: Vec<EntityKey>,
+}
+
 struct ProjectileFlight {
     id: u32,
     pos: Vec3,
@@ -284,7 +291,11 @@ impl crate::game::ServerGame<'_> {
             projectile.guest = self.server.players.actor_conn();
         }
         let (key, id) = self.add_projectile(lp, projectile, velocity, random)?;
-        self.announce_fresh_join(lp, key, id).then_some(id)
+        if !self.announce_fresh_join(lp, key, id) {
+            return None;
+        }
+        self.lan_add_joined(lp, key);
+        Some(id)
     }
 
     /// The store key of the mob with wire id `id`, removed or not.
@@ -1254,7 +1265,10 @@ impl crate::game::ServerGame<'_> {
             self.breeding_orb(lp, parent, at, experience);
         }
         let child = self.issue_pending_child(lp, pending, action);
-        let joined = self.insert_spawned_mob(lp, child);
+        let joined = self.insert_spawned_mob(lp, child).map(|joined| {
+            self.lan_add_joined_batch(lp, &joined.keys);
+            joined.id
+        });
         if order == OrbOrder::AfterChild {
             self.mob_event_particles(lp, parent, 18);
             self.breeding_orb(lp, parent, at, experience);
@@ -1467,6 +1481,7 @@ impl crate::game::ServerGame<'_> {
             mob,
             synced,
             rides,
+            mut created,
         } = new;
         let key = self.admit_new_mob_with_synced(lp, base, cold, mob, &synced);
         self.seat_pending_rides(lp, &rides);
@@ -1491,6 +1506,8 @@ impl crate::game::ServerGame<'_> {
         if let (Some(from_kind), Some(transformed_kind)) = (from_kind, transformed_kind) {
             self.native_living_conversion_post(lp, from_id, &from_kind, id, &transformed_kind);
         }
+        created.insert(0, key);
+        self.lan_add_joined_batch(lp, &created);
         self.discard_converted_mob(lp, from_key);
         Some(id)
     }
@@ -1517,6 +1534,7 @@ impl crate::game::ServerGame<'_> {
             mob,
             synced,
             rides: Vec::new(),
+            created: Vec::new(),
         })
     }
     pub(in crate::game) fn create_mob_reason(
@@ -2997,7 +3015,9 @@ impl crate::game::ServerGame<'_> {
                     base.velocity = velocity;
                     base.yaw = trident.yaw;
                     base.pitch = trident.pitch;
-                    self.spawn_trident(lp, base, trident, random);
+                    if let Some(key) = self.spawn_trident(lp, base, trident, random) {
+                        self.lan_add_joined(lp, key);
+                    }
                 }
                 MobEvent::CrossbowShot {
                     ammo,
@@ -3037,27 +3057,25 @@ impl crate::game::ServerGame<'_> {
                     }) = Self::unadmitted_mob(id, sunrise_sim::save::random_uuid(), at, *mob)
                     {
                         let key = self.admit_new_mob_with_synced(lp, base, cold, mob, &synced);
-                        self.announce_fresh_join(lp, key, id);
+                        if self.announce_fresh_join(lp, key, id) {
+                            self.lan_add_joined(lp, key);
+                        }
                     }
                 }
                 MobEvent::SpawnKind { kind, at, setup } => {
-                    if let Some(id) = self.spawn_mob(
-                        lp,
-                        &kind,
-                        at,
-                        setup.persistent,
-                        if setup.skip_finalize {
-                            SpawnSite::Raw
-                        } else {
-                            SpawnSite::Finalizing(
-                                sunrise_sim::mobs::spawn_rules::Reason::MobSummoned,
-                            )
-                        },
-                    ) && let Some(key) = self.mob_key_by_id(lp, id)
+                    let site = if setup.skip_finalize {
+                        SpawnSite::Raw
+                    } else {
+                        SpawnSite::Finalizing(sunrise_sim::mobs::spawn_rules::Reason::MobSummoned)
+                    };
+                    if let Some(mob) =
+                        self.create_mob_reason(lp, &kind, at, setup.persistent, site, None)
+                        && let Some(joined) = self.insert_spawned_mob(lp, mob)
                     {
-                        self.with_mob_turn(lp, key, |t| {
+                        self.with_mob_turn(lp, joined.keys[0], |t| {
                             sunrise_gameplay_common::game::creatures::apply_setup(t, &setup);
                         });
+                        self.lan_add_joined_batch(lp, &joined.keys);
                     }
                 }
                 MobEvent::Convert {
@@ -6287,6 +6305,7 @@ impl crate::game::ServerGame<'_> {
                                     species.set_chicken_variant(v);
                                 }
                             });
+                            self.lan_add_joined(lp, key);
                         }
                     }
                 }
@@ -6365,12 +6384,15 @@ impl crate::game::ServerGame<'_> {
                         && let Some(pl) = lp.common.pl.player.as_ref()
                     {
                         let from = pl.position;
-                        self.spawn_mob_raw(
+                        if let Some(id) = self.spawn_mob_raw(
                             lp,
                             "minecraft:endermite",
                             [from.x, from.y, from.z],
                             false,
-                        );
+                        ) && let Some(key) = self.mob_key_by_id(lp, id)
+                        {
+                            self.lan_add_joined(lp, key);
+                        }
                     }
                     section_steps::teleport_player(lp, self, to);
                     self.hurt_player_by(lp, "minecraft:ender_pearl", damage);
@@ -7389,7 +7411,7 @@ impl crate::game::ServerGame<'_> {
             f64::from(p[1]),
             f64::from(p[2]) + 0.5,
         ];
-        let Some(id) = self.spawn_mob_spawned(
+        let Some(joined) = self.spawn_mob_spawned_joined(
             lp,
             &data.kind,
             at,
@@ -7397,6 +7419,7 @@ impl crate::game::ServerGame<'_> {
         ) else {
             return Ok(false);
         };
+        let id = joined.id;
         // SpawnEggItem.spawnMob: `EntityType.create` finalizes the mob, then
         // `PostSpawnProcessor` puts the egg's components on it.
         let variants = self.server.world_tables.0.as_ref().map_or_else(
@@ -7419,6 +7442,7 @@ impl crate::game::ServerGame<'_> {
             self.settle_mob_row(lp, key, Some(&base), Some(&synced));
         }
         self.apply_spawn_egg_entity_data(lp, id, &data);
+        self.lan_add_joined_batch(lp, &joined.keys);
         self.post_block_game_event(lp, "minecraft:entity_place", p, Some(Who::Player), None);
         self.award_stat(lp, "used", &stack.item, 1);
         self.swing_arm(lp);
@@ -7672,24 +7696,12 @@ impl crate::game::ServerGame<'_> {
         site: SpawnSite,
     ) -> Option<u32> {
         let mob = self.create_mob_reason(lp, kind, at, persistent, site, None)?;
-        self.insert_spawned_mob(lp, mob)
-    }
-    /// [`spawn_mob`](Self::spawn_mob) for a creation that snaps the mob to a
-    /// yaw (`snapTo(pos, yaw, 0)`): the facing takes no draw from the level.
-    pub(in crate::game) fn spawn_mob_facing(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-        kind: &str,
-        at: [f64; 3],
-        persistent: bool,
-        site: SpawnSite,
-        yaw: f32,
-    ) -> Option<u32> {
-        let mob = self.create_mob_reason(lp, kind, at, persistent, site, Some(yaw))?;
-        self.insert_spawned_mob(lp, mob)
+        let joined = self.insert_spawned_mob(lp, mob)?;
+        self.lan_add_joined_batch(lp, &joined.keys);
+        Some(joined.id)
     }
     /// Create a mob of `kind` at a position without `finalizeSpawn`'s rolls,
-    /// matching vanilla `EntityType.create(level, reason)`.
+    /// matching vanilla `EntityType.create(level, reason)`; the caller adds it at its `addFreshEntity`.
     pub fn spawn_mob_raw(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -7697,7 +7709,8 @@ impl crate::game::ServerGame<'_> {
         at: [f64; 3],
         persistent: bool,
     ) -> Option<u32> {
-        self.spawn_mob(lp, kind, at, persistent, SpawnSite::Raw)
+        let mob = self.create_mob_reason(lp, kind, at, persistent, SpawnSite::Raw, None)?;
+        self.insert_spawned_mob(lp, mob).map(|joined| joined.id)
     }
     /// `SummonCommand` and `SpawnEggItem`: vanilla spawns the mob, but it
     /// never calls `Mob.setPersistenceRequired` for it, so the mob is not
@@ -7710,9 +7723,21 @@ impl crate::game::ServerGame<'_> {
         at: [f64; 3],
         site: SpawnSite,
     ) -> Option<u32> {
+        self.spawn_mob_spawned_joined(lp, kind, at, site)
+            .map(|joined| joined.id)
+    }
+    /// [`spawn_mob_spawned`](Self::spawn_mob_spawned) for a flow that configures the mob before vanilla's `addFreshEntity`: the caller adds `keys` after its setup.
+    pub(in crate::game) fn spawn_mob_spawned_joined(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        kind: &str,
+        at: [f64; 3],
+        site: SpawnSite,
+    ) -> Option<JoinedMob> {
         // Dragons have a separate entity implementation, but eggs use the same spawn path.
         if matches!(kind, "ender_dragon" | "minecraft:ender_dragon") {
-            return self.spawn_dragon_spawned(lp, at, site);
+            let id = self.spawn_dragon_spawned(lp, at, site)?;
+            return Some(Self::joined_dragon(id));
         }
         // The spawn is not a natural one (no jockeys, the patrol leader roll
         // stays), but the mob is not persistent: vanilla's SummonCommand
@@ -7721,7 +7746,8 @@ impl crate::game::ServerGame<'_> {
         // entity_join hook survives it - clearing it after the join would
         // wipe what the hook set (Mob.setPersistenceRequired from
         // entity_join_level).
-        self.spawn_mob(lp, kind, at, false, site)
+        let mob = self.create_mob_reason(lp, kind, at, false, site, None)?;
+        self.insert_spawned_mob(lp, mob)
     }
     /// [`spawn_mob_spawned`](Self::spawn_mob_spawned) for a mob that starts
     /// moving or turned: `velocity` (`Entity.setDeltaMovement`) and, when
@@ -7730,7 +7756,7 @@ impl crate::game::ServerGame<'_> {
     /// `minecraft:cow`), and the ender dragon takes its own creation, facing
     /// the given yaw; it has no momentum or pitch of its own here, so a
     /// dragon given a velocity or a pitch is refused.
-    pub(in crate::game) fn spawn_mob_spawned_moving(
+    pub(in crate::game) fn spawn_mob_spawned_moving_joined(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         kind: &str,
@@ -7738,12 +7764,13 @@ impl crate::game::ServerGame<'_> {
         site: SpawnSite,
         velocity: Vec3,
         rotation: Option<[f32; 2]>,
-    ) -> Option<u32> {
+    ) -> Option<JoinedMob> {
         if matches!(kind, "ender_dragon" | "minecraft:ender_dragon") {
             if velocity != Vec3::ZERO || rotation.is_some_and(|[_, pitch]| pitch != 0.0) {
                 return None;
             }
-            return self.spawn_dragon_facing(lp, at, site, rotation.map(|[yaw, _]| yaw));
+            let id = self.spawn_dragon_facing(lp, at, site, rotation.map(|[yaw, _]| yaw))?;
+            return Some(Self::joined_dragon(id));
         }
         // Not persistent, as `spawn_mob_spawned`'s mob.
         let mut mob = self.create_mob_reason(lp, kind, at, false, site, rotation.map(|r| r[0]))?;
@@ -7757,12 +7784,12 @@ impl crate::game::ServerGame<'_> {
         self.insert_spawned_mob(lp, mob)
     }
 
-    /// `Level.addFreshEntity` for a mob the server built: admitted, then its join told; None once a listener removed it.
+    /// A mob the server built into the store, its join told; the caller adds the returned tree (`lan_add_joined_batch`) at its `addFreshEntity`. None once a listener removed it.
     pub(in crate::game) fn insert_spawned_mob(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         new_mob: NewMob,
-    ) -> Option<u32> {
+    ) -> Option<JoinedMob> {
         let id = new_mob.base.id.get();
         let NewMob {
             base,
@@ -7770,18 +7797,26 @@ impl crate::game::ServerGame<'_> {
             mob,
             synced,
             rides,
+            mut created,
         } = new_mob;
         let key = self.admit_new_mob_with_synced(lp, base, cold, mob, &synced);
         self.seat_pending_rides(lp, &rides);
         if !self.announce_fresh_join(lp, key, id) {
             return None;
         }
-        lp.common
-            .lv
-            .store
-            .base(key)
-            .is_some_and(|b| !b.is_removed())
-            .then_some(id)
+        let base = lp.common.lv.store.base(key);
+        if !base.is_some_and(|b| !b.is_removed()) {
+            return None;
+        }
+        created.insert(0, key);
+        Some(JoinedMob { id, keys: created })
+    }
+    /// The [`JoinedMob`] of a dragon `spawn_dragon_facing` placed: that spawn adds it itself, so nothing is left to add.
+    fn joined_dragon(id: u32) -> JoinedMob {
+        JoinedMob {
+            id,
+            keys: Vec::new(),
+        }
     }
     /// `Mob.burnUndead` for a mob in daylight with an item on its sun
     /// protection slot (the head, or the body for a zombie horse or
@@ -8001,9 +8036,10 @@ impl crate::game::ServerGame<'_> {
             Some(a) => a,
             None => self.common.default_summon_position(&lp.common)?,
         };
-        let id = self
-            .spawn_mob_spawned(lp, kind, at, SpawnSite::Finalizing(SpawnReason::Command))
+        let joined = self
+            .spawn_mob_spawned_joined(lp, kind, at, SpawnSite::Finalizing(SpawnReason::Command))
             .ok_or_else(|| format!("unknown or unsupported mob {kind}"))?;
+        let id = joined.id;
         if baby && let Some(m) = self.mob_object_mut(lp, id) {
             m.extra.age = if m.species() == Species::Sniffer {
                 sunrise_sim::mobs::sniffer::BABY_START_AGE
@@ -8011,6 +8047,7 @@ impl crate::game::ServerGame<'_> {
                 -24000
             };
         }
+        self.lan_add_joined_batch(lp, &joined.keys);
         Ok(id)
     }
 
@@ -8731,6 +8768,7 @@ impl crate::game::ServerGame<'_> {
             m.head_yaw = 0.0;
             base.yaw = 0.0;
             self.commit_base(lp, key, &base);
+            self.lan_add_joined(lp, key);
         }
     }
 
@@ -10134,9 +10172,10 @@ impl crate::game::ServerGame<'_> {
         else {
             return false;
         };
-        let Some(id) = self.insert_spawned_mob(lp, child) else {
+        let Some(joined) = self.insert_spawned_mob(lp, child) else {
             return false;
         };
+        let id = joined.id;
         if let Some(child_key) = self.mob_key_by_id(lp, id) {
             self.with_mob_turn(lp, child_key, |t| {
                 sunrise_sim::mobs::finalize::spawn_egg_offspring(
@@ -10158,6 +10197,7 @@ impl crate::game::ServerGame<'_> {
                 }
             });
         }
+        self.lan_add_joined_batch(lp, &joined.keys);
         // `Mob.checkAndHandleImportantInteractions` then calls
         // `onOffspringSpawnedFromEgg`: `Fox`'s makes the baby trust the player
         // who used the egg (a fox egg used on a block trusts nobody).

@@ -180,7 +180,7 @@ impl crate::game::ServerGame<'_> {
     /// Immediate counterpart to `entity_broadcast_event` for unjournaled direct writes whose
     /// mutation takes effect immediately even inside an open transaction (such as non-player
     /// `living_hurt_and_break`), keeping the write and its notification on the same side of the
-    /// rollback boundary.
+    /// rollback boundary. An entity admitted inside the open scope still has its `Pair` journaled, so its event rides the same journal behind it.
     pub(in crate::game::server_side) fn broadcast_entity_event_immediate(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -190,7 +190,15 @@ impl crate::game::ServerGame<'_> {
         let Some((entity_id, at)) = self.resolve_entity_broadcast_event(lp, entity) else {
             return false;
         };
-        self.lan_entity_event(lp, entity_id, id as i8, at);
+        let scoped_pair = u32::try_from(entity_id)
+            .ok()
+            .and_then(|wire| super::lan_entities::live_store_entity(lp, wire))
+            .is_some_and(|key| lp.common.lv.store.admitted_in_open_scope(key));
+        if !self.has_open_transaction() || scoped_pair {
+            self.lan_entity_event(lp, entity_id, id as i8, at);
+        } else {
+            self.lan_queue_entity_event(lp, entity_id, id as i8, at);
+        }
         true
     }
     /// `Entity.isSpectator`: true for a player in spectator mode, false for
@@ -213,6 +221,8 @@ use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2 as _;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt5 as _;
+
+use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
 
 #[cfg(test)]
 mod issue_6335_tests {

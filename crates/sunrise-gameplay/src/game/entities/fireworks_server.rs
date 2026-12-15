@@ -328,6 +328,7 @@ impl crate::game::ServerGame<'_> {
         if let Some(key) = self.spawn_rocket(lp, base, rocket, own) {
             let target = self.own_entity_id(lp) as u32;
             self.sync_rocket_target(lp, key, Some(target));
+            self.lan_add_joined(lp, key);
         }
         if !lp.common.pl.creative {
             self.consume_held(lp);
@@ -620,7 +621,9 @@ impl crate::game::ServerGame<'_> {
             .players
             .actor_conn()
             .filter(|_| owner == Some(Who::Player));
-        self.spawn_rocket(lp, base, rocket, own);
+        if let Some(key) = self.spawn_rocket(lp, base, rocket, own) {
+            self.lan_add_joined(lp, key);
+        }
     }
     /// `FireworkRocketItem.useOn`: launch from the clicked point.
     pub fn launch_firework(
@@ -643,7 +646,9 @@ impl crate::game::ServerGame<'_> {
         let (base, mut rocket) = self.new_rocket(at, stack, false, &mut own);
         rocket.owner = Some(Who::Player);
         rocket.guest = self.server.players.actor_conn();
-        self.spawn_rocket(lp, base, rocket, own);
+        if let Some(key) = self.spawn_rocket(lp, base, rocket, own) {
+            self.lan_add_joined(lp, key);
+        }
         if !lp.common.pl.creative {
             self.consume_held(lp);
         }

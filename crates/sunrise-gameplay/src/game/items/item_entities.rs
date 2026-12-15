@@ -1277,6 +1277,7 @@ impl crate::game::ServerGame<'_> {
         lp.common.lv.bodies.orbs.insert(key, orb);
         // ServerLevel.addFreshEntity.
         self.native_joins_flush(lp, false, 0);
+        self.lan_add_joined(lp, key);
     }
 
     /// The host player's orb pickup, `Player.aiStep`'s touch: the orbs' own turns run in the entity walk.
@@ -1500,12 +1501,17 @@ impl crate::game::ServerGame<'_> {
                 count,
                 position,
             ));
-            if in_removal {
+            let kept = if in_removal {
                 self.flush_removal_join(lp, id)
             } else {
                 self.native_joins_flush(lp, false, id)
+            };
+            if kept {
+                self.lan_add_joined(lp, key);
             }
+            kept
         } else if self.native_joins_flush(lp, false, id) {
+            self.lan_add_joined(lp, key);
             self.native_item_spawn(lp, id, &item, count, position);
             true
         } else {

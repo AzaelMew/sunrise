@@ -1226,7 +1226,8 @@ impl crate::game::ServerGame<'_> {
             if !self.warden_fits(lp, new.bounds()) {
                 continue;
             }
-            self.admit_new_mob_with_synced(lp, new.base, new.cold, new.mob, &new.synced);
+            let key = self.admit_new_mob_with_synced(lp, new.base, new.cold, new.mob, &new.synced);
+            self.lan_add_joined(lp, key);
             return true;
         }
         false

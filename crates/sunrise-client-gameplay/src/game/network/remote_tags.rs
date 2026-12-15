@@ -96,13 +96,9 @@ pub(in crate::game) fn bind_synced_tag_generation(
 #[cfg(any(test, feature = "test-support"))]
 pub fn built_in_damage_types() -> sunrise_protocol::packets::configuration::RegistryData {
     use sunrise_protocol::packets::configuration::{RegistryData, RegistryEntry};
-    let bare = bind_synced_tag_generation(&Builtin::default(), &Dynamic::default());
-    let missing = sunrise_sim::mobs::DamageKind::require_rows(&bare)
-        .expect_err("an empty damage type registry lacks every built-in type");
     RegistryData {
         registry: DAMAGE_TYPE.into(),
-        entries: missing
-            .0
+        entries: sunrise_sim::mobs::DamageKind::built_in_type_ids()
             .into_iter()
             .map(|id| RegistryEntry {
                 id: id.into(),
@@ -118,7 +114,7 @@ pub(in crate::game) struct StagedTags {
     generation: Arc<TagGeneration>,
 }
 
-/// Binds the synced registries' generation and refuses one lacking a damage type a built-in constructor can pick.
+/// Binds the synced registries' generation and refuses one lacking a type `ClientLevel`'s `new DamageSources` looks up eagerly.
 pub(in crate::game) fn bind_valid_generation(
     builtin: &Builtin,
     registries: &Dynamic,
@@ -933,12 +929,8 @@ mod staged_tags_tests {
     const HEAT: &str = "test:heat";
     const IN_FIRE: &str = "minecraft:in_fire";
 
-    /// Every damage type id a built-in constructor can pick, read off the refusal of an empty registry.
     fn required() -> Vec<&'static str> {
-        let bare = bind_synced_tag_generation(&Builtin::default(), &Dynamic::default());
-        sunrise_sim::mobs::DamageKind::require_rows(&bare)
-            .unwrap_err()
-            .0
+        sunrise_sim::mobs::DamageKind::built_in_type_ids()
     }
 
     fn synced(order: &[&str]) -> Arc<Dynamic> {
@@ -1004,6 +996,40 @@ mod staged_tags_tests {
                 Some(&[i32::try_from(at).unwrap()][..])
             );
         }
+    }
+
+    #[test]
+    fn a_sync_lacking_lazily_looked_up_damage_types_binds() {
+        let lazy = [
+            "minecraft:spit",
+            "minecraft:sulfur_cube_hot",
+            "minecraft:wind_charge",
+            "minecraft:arrow",
+            "minecraft:player_attack",
+        ];
+        let lacking: Vec<_> = required()
+            .into_iter()
+            .filter(|name| !lazy.contains(name))
+            .collect();
+        let held = synced(&lacking);
+        let generation = bind_valid_generation(&Builtin::default(), &held).unwrap();
+        assert!(generation.damage_row_of("minecraft:spit").is_none());
+        assert!(generation.damage_row_of(IN_FIRE).is_some());
+    }
+
+    #[test]
+    fn a_sync_lacking_an_eager_damage_type_names_it() {
+        let lacking: Vec<_> = required()
+            .into_iter()
+            .filter(|name| *name != "minecraft:generic")
+            .collect();
+        let error = bind_valid_generation(&Builtin::default(), &synced(&lacking))
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            "the damage type registry lacks built-in types: minecraft:generic"
+        );
     }
 
     #[test]

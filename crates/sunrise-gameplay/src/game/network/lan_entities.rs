@@ -4,6 +4,7 @@ use crate::game::server_side::maps_server::{FrameMaps, framed_map_id};
 use crate::game::server_side::players::ServerPlayersRef;
 use std::{cell::RefCell, sync::Arc};
 use sunrise_core::equipment_slot::EquipmentSlot;
+use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
 use sunrise_gameplay_common::game::{
     minecarts::MinecartRailGameExt as _, resident_state::LevelBodies,
 };
@@ -31,7 +32,7 @@ use sunrise_sim::{
     store::{
         base::{BaseFlags, EntityBase, SHARED_FLAG_FALL_FLYING},
         classes_generated::kind_spec,
-        entity_store::{Notice, StoreTrackIo, SyncBits},
+        entity_store::{StoreTrackIo, SyncBits},
         family::Family,
         key::EntityKey,
         occupant::ServerOccupant,
@@ -308,6 +309,21 @@ pub(in crate::game::server_side) struct LiveInputs {
     speeds: RefCell<super::lan_attributes::SpeedByType>,
 }
 
+/// The guest and rider buffers an add point's [`LiveInputs`] borrow, kept warm on the host between add points.
+#[derive(Default)]
+pub(in crate::game::server_side) struct LiveScratch {
+    guests: Vec<GuestWire>,
+    riders: Vec<(PlayerBody, i32)>,
+}
+
+#[cfg(test)]
+impl LiveScratch {
+    /// The guest and rider buffers' capacities.
+    pub(in crate::game::server_side) fn capacities(&self) -> (usize, usize) {
+        (self.guests.capacity(), self.riders.capacity())
+    }
+}
+
 /// `ServerEntity`'s live view of a store-backed level's entity rows: facts are read on demand from the store and the family bodies, never snapshotted.
 pub struct LiveWorld<'s> {
     io: StoreTrackIo<'s>,
@@ -315,6 +331,15 @@ pub struct LiveWorld<'s> {
     inputs: LiveInputs,
     /// The game's maps a scheduled pass's item frames tick; None for passes that send no changes.
     frame_maps: Option<FrameMaps<'s>>,
+    /// Admission inside a journal scope, whose `updateDataBeforeSync` ran journaled before the split.
+    scoped: bool,
+}
+
+/// How an add point orders its keys: `getSelfAndPassengers` per tree, or exactly as given.
+#[derive(Clone, Copy)]
+enum JoinOrder {
+    Trees,
+    Given,
 }
 
 /// The tracker family of `key`: a mod's general row first, then the kind's own family.
@@ -388,7 +413,14 @@ impl<'s> LiveWorld<'s> {
             bodies,
             inputs,
             frame_maps: None,
+            scoped: false,
         }
+    }
+
+    /// This adapter for an add point's admission; `scoped` (inside a journal scope) makes `before_sync` a no-op.
+    pub(in crate::game::server_side) fn scoped(mut self, scoped: bool) -> Self {
+        self.scoped = scoped;
+        self
     }
 
     /// This adapter for a scheduled pass, whose `sendChanges` ticks the item frames' maps over `frame_maps`.
@@ -403,6 +435,17 @@ impl<'s> LiveWorld<'s> {
     /// The pass's movement-speed scratch, handed back to the host for the next pass.
     pub(in crate::game::server_side) fn finish(self) -> super::lan_attributes::SpeedByType {
         self.inputs.speeds.into_inner()
+    }
+
+    /// An add point's speed scratch and guest and rider buffers, handed back to the host for the next one.
+    fn finish_join(self) -> (super::lan_attributes::SpeedByType, LiveScratch) {
+        let LiveInputs {
+            guests,
+            riders,
+            speeds,
+            ..
+        } = self.inputs;
+        (speeds.into_inner(), LiveScratch { guests, riders })
     }
 
     fn resolve(&self, k: RowKey) -> Option<EntityKey> {
@@ -633,6 +676,9 @@ impl TrackSource for LiveWorld<'_> {
 
     /// `Entity.updateDataBeforeSync`: a mob's `LivingEntity.updateDirtyEffects`.
     fn before_sync(&mut self, k: RowKey) {
+        if self.scoped {
+            return;
+        }
         let (key, _) = self.live(k);
         if let Some(m) = self.bodies.mobs.get_mut(key)
             && m.effects_dirty
@@ -810,26 +856,53 @@ impl ServerGame<'_> {
         &mut self,
         lp: &crate::game::server_side::ServerTurn,
     ) -> Option<LiveInputs> {
+        self.live_inputs_in(lp, LiveScratch::default(), true)
+    }
+
+    /// The inputs of an add point's admission in the host's warm scratch, the hub's console rider refreshed first; unless `watched`, no guest is copied and the console rider is the only rider.
+    fn lan_live_inputs_for_join(
+        &mut self,
+        lp: &crate::game::server_side::ServerTurn,
+        watched: bool,
+    ) -> Option<LiveInputs> {
+        let console_rider = self.console_rider_body(lp);
+        let host = self.server.lan.as_mut()?;
+        host.hub.console_rider = console_rider;
+        let scratch = std::mem::take(&mut host.live_scratch);
+        self.live_inputs_in(lp, scratch, watched)
+    }
+
+    /// [`LiveInputs`] built into `scratch`'s buffers: every guest and rider when `watched`, else only the hub's console rider.
+    fn live_inputs_in(
+        &mut self,
+        lp: &crate::game::server_side::ServerTurn,
+        scratch: LiveScratch,
+        watched: bool,
+    ) -> Option<LiveInputs> {
         let improved_carts = self.minecart_improvements();
         let level = lp.lv.hub_level();
         let host = self.server.lan.as_mut()?;
-        let guests = host
-            .hub
-            .guests
-            .iter()
-            .map(|g| GuestWire {
+        let LiveScratch {
+            mut guests,
+            mut riders,
+        } = scratch;
+        guests.clear();
+        riders.clear();
+        if watched {
+            guests.extend(host.hub.guests.iter().map(|g| GuestWire {
                 conn: g.conn,
                 incarnation: g.incarnation(),
                 uuid: g.uuid,
                 entity_id: g.entity_id,
                 here: host.hub.here(level, g),
-            })
-            .collect();
-        let mut riders = Vec::new();
-        host.hub.fill_rider_wires(
-            &ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl),
-            &mut riders,
-        );
+            }));
+            host.hub.fill_rider_wires(
+                &ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl),
+                &mut riders,
+            );
+        } else {
+            riders.extend(host.hub.console_rider);
+        }
         let mut speeds = std::mem::take(&mut host.speeds);
         speeds.clear();
         Some(LiveInputs {
@@ -858,9 +931,307 @@ impl ServerGame<'_> {
             host.speeds = speeds;
         }
     }
+
+    /// Hands an add point's scratch back to the host, cleared.
+    fn lan_keep_join_scratch(
+        &mut self,
+        speeds: Option<super::lan_attributes::SpeedByType>,
+        scratch: Option<LiveScratch>,
+        mut rows: Vec<RowKey>,
+    ) {
+        if let Some(speeds) = speeds {
+            self.lan_keep_speeds(speeds);
+        }
+        rows.clear();
+        let Some(host) = self.server.lan.as_mut() else {
+            return;
+        };
+        host.join_rows = rows;
+        if let Some(mut scratch) = scratch {
+            scratch.guests.clear();
+            scratch.riders.clear();
+            host.live_scratch = scratch;
+        }
+    }
+
+    /// `ChunkMap.addEntity` at an add point (`addFreshEntity`) for live store entity `key`.
+    pub(in crate::game) fn lan_add_joined(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) {
+        self.lan_add_joined_batch(lp, &[key]);
+    }
+
+    /// Admits a flow's tree in `getSelfAndPassengers` order (`addFreshEntityWithPassengers`), each tree root first; removed keys were never added, keys in inaccessible sections park.
+    pub(in crate::game) fn lan_add_joined_batch(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        keys: &[EntityKey],
+    ) {
+        self.lan_add_joined_keys(lp, keys, JoinOrder::Trees);
+    }
+
+    /// Admits `keys` in the given order (a teleport's child-first `addDuringTeleport` arrivals).
+    pub(in crate::game) fn lan_add_joined_in_order(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        keys: &[EntityKey],
+    ) {
+        self.lan_add_joined_keys(lp, keys, JoinOrder::Given);
+    }
+
+    /// Admits the live store entities whose ids this flow minted in `(after, next_entity]` (every id of the flow minted inside it), as one batch.
+    pub(in crate::game) fn lan_add_joined_since(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        after: u32,
+    ) {
+        let next = self.server.next_entity;
+        let Some(host) = self.server.lan.as_mut() else {
+            return;
+        };
+        if !host
+            .tracked_levels
+            .contains_key(&lp.common.lv.store.instance())
+        {
+            return;
+        }
+        let mut keys = std::mem::take(&mut host.join_keys);
+        keys.clear();
+        let turn = &*lp;
+        keys.extend((after.saturating_add(1)..=next).filter_map(|id| live_store_entity(turn, id)));
+        self.lan_add_joined_batch(lp, &keys);
+        keys.clear();
+        if let Some(host) = self.server.lan.as_mut() {
+            host.join_keys = keys;
+        }
+    }
+
+    /// The add point's admission: rows (and, when a guest watches the level, pairings) into the level stream at rest, or into the open scope's journal.
+    fn lan_add_joined_keys(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        keys: &[EntityKey],
+        order: JoinOrder,
+    ) {
+        let (rows, watched) = {
+            let Some(host) = self.server.lan.as_mut() else {
+                return;
+            };
+            let Some(parked) = host.tracked_levels.get_mut(&lp.common.lv.store.instance()) else {
+                return;
+            };
+            let mut rows = std::mem::take(&mut host.join_rows);
+            rows.clear();
+            classify_joins(lp, keys, order, &mut rows, parked);
+            (rows, host.hub.level_has_watchers(lp.lv.hub_level()))
+        };
+        if rows.is_empty() {
+            self.lan_keep_join_scratch(None, None, rows);
+            return;
+        }
+        // Rows of an add point inside a host transaction journal with it, so an abort leaves no row.
+        self.ensure_host_store_scope(lp);
+        let inputs = self
+            .lan_live_inputs_for_join(lp, watched)
+            .expect("lan checked above");
+        let level = lp.lv.hub_level();
+        let host = self.server.lan.as_mut().expect("lan checked above");
+        let (mut view, io, scoped) = lp.common.lv.store.split_for_join();
+        let mut live = LiveWorld::new(io, &mut lp.common.lv.bodies, inputs).scoped(scoped);
+        host.hub.admit_joined_in_store(
+            level,
+            &mut view,
+            &mut live,
+            &rows,
+            watched,
+            &ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl),
+        );
+        let (speeds, scratch) = live.finish_join();
+        if watched {
+            for row in &rows {
+                let paired = lp
+                    .common
+                    .lv
+                    .store
+                    .tracker()
+                    .get(row.id())
+                    .is_some_and(|tracked| !tracked.seen_by().is_empty());
+                if let Some(key) = live_store_entity(lp, row.id()).filter(|_| paired) {
+                    self.sync_mob_effects_after_pairing(lp, key);
+                }
+            }
+        }
+        self.lan_keep_join_scratch(Some(speeds), Some(scratch), rows);
+    }
+
+    /// `Entity.updateDataBeforeSync` in `sendPairingData` after pairing a cached snapshot: a mob's dirty effects projected through a journaled edit; inside a scope `effects_dirty` stays set, so a later sync re-projects identically after a rollback.
+    fn sync_mob_effects_after_pairing(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) {
+        if !lp
+            .common
+            .lv
+            .bodies
+            .mobs
+            .get(key)
+            .is_some_and(|m| m.effects_dirty)
+        {
+            return;
+        }
+        self.ensure_host_store_scope(lp);
+        let pin = self.installed_level_pin(lp);
+        let lv = &mut lp.common.lv;
+        let scoped = lv.store.journal().is_open();
+        let mut edit = lv
+            .store
+            .edit_server_direct(self.server.levels.0.directory_mut(), pin);
+        let (Some(m), Some(mut synced)) = (
+            lv.bodies.mobs.get_mut(key),
+            edit.synced(ServerOccupant::Entity(key)),
+        ) else {
+            return;
+        };
+        sunrise_sim::mobs::turn::project_effect_slots(m, &mut synced);
+        if !scoped {
+            m.effects_dirty = false;
+        }
+    }
+
+    /// `ServerLevel.broadcastEntityEvent` for a live store entity under LAN: the event enters its tracker stream at emission (journaled with an open transaction), ordered after its `Pair` and before its `Unpair`; false for players and without LAN.
+    pub(in crate::game::server_side) fn route_tracked_entity_event(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        entity_id: i32,
+        event: i8,
+    ) -> bool {
+        if self.server.lan.is_none() {
+            return false;
+        }
+        let Some(key) = u32::try_from(entity_id)
+            .ok()
+            .and_then(|id| live_store_entity(lp, id))
+        else {
+            return false;
+        };
+        let packet = play::Clientbound::EntityEvent(play::EntityEvent {
+            id: entity_id,
+            event,
+        });
+        self.lan_broadcast_tracked(lp, key, packet)
+    }
+
+    /// `ChunkMap.broadcast` (`sendToTrackingPlayers`) for live store entity `key` under LAN: `packet` enters the tracker stream for the viewers its row has paired (journaled with an open transaction); false without LAN.
+    pub(in crate::game::server_side) fn lan_broadcast_tracked(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        packet: play::Clientbound,
+    ) -> bool {
+        if self.server.lan.is_none() {
+            return false;
+        }
+        if self.has_open_transaction() {
+            self.ensure_host_store_scope(lp);
+        }
+        lp.common.lv.store.broadcast_to_trackers(key, packet);
+        true
+    }
 }
 
-/// `ChunkMap.addEntity` keys in commit order: `parked` arrivals whose section became accessible, then every live entity when the level's tracker starts (`initial`), else its store's released `Joined` notices, each taken once; an arrival in an inaccessible section waits in `parked` by exact key and id.
+/// The live store entity (not a player) with wire id `id` in the turn level.
+pub(in crate::game::server_side) fn live_store_entity(
+    lp: &crate::game::server_side::ServerTurn,
+    id: u32,
+) -> Option<EntityKey> {
+    let store = &lp.common.lv.store;
+    match store.by_id(mod_api::EntityId::new(id)?)? {
+        ServerOccupant::Entity(key) => store
+            .base(key)
+            .is_some_and(|base| !base.is_removed())
+            .then_some(key),
+        ServerOccupant::Player(_) => None,
+    }
+}
+
+/// Sorts an add point's `keys` into admitted rows (in `order`) and parked arrivals; a tree is visited once, from its root.
+fn classify_joins(
+    lp: &crate::game::server_side::ServerTurn,
+    keys: &[EntityKey],
+    order: JoinOrder,
+    rows: &mut Vec<RowKey>,
+    parked: &mut Vec<(EntityKey, u32)>,
+) {
+    let mut take = |key: EntityKey| {
+        let Some(id) = lp.common.lv.store.base(key).map(|base| base.id.get()) else {
+            return;
+        };
+        if lp.common.lv.store.tracker().contains(id) {
+            return;
+        }
+        match arrival(lp, key, id) {
+            Arrival::Admit(row) => rows.push(row),
+            Arrival::Park if !parked.contains(&(key, id)) => parked.push((key, id)),
+            Arrival::Park | Arrival::Drop => {}
+        }
+    };
+    let riding = lp.common.lv.store.riding();
+    for (i, &key) in keys.iter().enumerate() {
+        let me = ServerOccupant::Entity(key);
+        if matches!(order, JoinOrder::Given)
+            || !(riding.is_passenger(me) || riding.has_passengers(me))
+        {
+            take(key);
+            continue;
+        }
+        let root = riding.root_of(me);
+        if keys[..i]
+            .iter()
+            .any(|&k| riding.root_of(ServerOccupant::Entity(k)) == root)
+        {
+            continue;
+        }
+        self_and_passengers(riding, root, keys, &mut take);
+    }
+}
+
+/// `Entity.getSelfAndPassengers` from `o`, depth first, calling `take` for each node among `keys`.
+fn self_and_passengers(
+    riding: &sunrise_sim::store::riding::RidingGraph<ServerOccupant>,
+    o: ServerOccupant,
+    keys: &[EntityKey],
+    take: &mut impl FnMut(EntityKey),
+) {
+    if let ServerOccupant::Entity(key) = o
+        && keys.contains(&key)
+    {
+        take(key);
+    }
+    for &passenger in riding.passengers_of(o) {
+        self_and_passengers(riding, passenger, keys, take);
+    }
+}
+
+/// The base tracking range a row would admit with (`base_range`): a mod's general type's, else its kind's; 0 means never tracked.
+#[cfg(debug_assertions)]
+fn lan_tracking_range(lp: &crate::game::server_side::ServerTurn, key: EntityKey) -> i32 {
+    let lv = &lp.common.lv;
+    match lv.bodies.general.get(key) {
+        Some(row) => {
+            super::general::general_type_catalog()
+                .tracking(row.type_slot)
+                .range
+        }
+        None => lv.store.base(key).map_or(0, |base| {
+            i32::from(sunrise_sim::lan::track::settings_for_kind(base.kind).0)
+        }),
+    }
+}
+
+/// `ChunkMap.addEntity` keys a delivery point still admits, in commit order: `parked` arrivals whose section became accessible, then every live entity when the level's tracker starts (`initial`); every other arrival was admitted at its add point. Released `Joined` notices are drained (debug builds check each was admitted).
 pub(in crate::game::server_side) fn lan_admission_keys(
     lp: &mut crate::game::server_side::ServerTurn,
     initial: bool,
@@ -868,6 +1239,7 @@ pub(in crate::game::server_side) fn lan_admission_keys(
     out: &mut Vec<RowKey>,
 ) {
     out.clear();
+    #[cfg(debug_assertions)]
     let joined: Vec<(EntityKey, u32)> = lp
         .common
         .lv
@@ -875,7 +1247,7 @@ pub(in crate::game::server_side) fn lan_admission_keys(
         .notices_mut()
         .drain_released()
         .filter_map(|notice| match notice {
-            Notice::Joined {
+            sunrise_sim::store::entity_store::Notice::Joined {
                 at: ServerOccupant::Entity(key),
                 id,
                 ..
@@ -883,6 +1255,13 @@ pub(in crate::game::server_side) fn lan_admission_keys(
             _ => None,
         })
         .collect();
+    #[cfg(not(debug_assertions))]
+    lp.common
+        .lv
+        .store
+        .notices_mut()
+        .drain_released()
+        .for_each(drop);
     let lp = &*lp;
     parked.retain(|&(key, id)| match arrival(lp, key, id) {
         Arrival::Admit(row) => {
@@ -892,18 +1271,28 @@ pub(in crate::game::server_side) fn lan_admission_keys(
         Arrival::Park => true,
         Arrival::Drop => false,
     });
-    let mut take = |key: EntityKey, id: u32| match arrival(lp, key, id) {
-        Arrival::Admit(row) => out.push(row),
-        Arrival::Park => parked.push((key, id)),
-        Arrival::Drop => {}
-    };
     if initial {
         for (key, base) in lp.common.lv.store.iter_live_bases() {
-            take(key, base.id.get());
+            let id = base.id.get();
+            match arrival(lp, key, id) {
+                Arrival::Admit(row) => out.push(row),
+                Arrival::Park => parked.push((key, id)),
+                Arrival::Drop => {}
+            }
         }
-    } else {
+    }
+    #[cfg(debug_assertions)]
+    if !initial {
         for (key, id) in joined {
-            take(key, id);
+            let exempt = parked.iter().any(|&(k, _)| k == key)
+                || out.iter().any(|row| row.id() == id)
+                || lan_tracking_range(lp, key) == 0;
+            debug_assert!(
+                exempt
+                    || !matches!(arrival(lp, key, id), Arrival::Admit(_))
+                    || lp.common.lv.store.tracker().contains(id),
+                "entity {id} joined with no ChunkMap.addEntity"
+            );
         }
     }
 }

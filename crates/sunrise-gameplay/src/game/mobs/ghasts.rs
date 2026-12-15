@@ -46,7 +46,7 @@ impl ServerGame<'_> {
         });
         self.publish_happy_ghast_still_edge(lp, key);
     }
-    /// The `ClientboundEntityPositionSyncPacket.of(this)` a latched positive still-timeout edge owes the ghast's trackers, sent now.
+    /// The `ClientboundEntityPositionSyncPacket.of(this)` a latched positive still-timeout edge owes the ghast's trackers, entering its tracker stream now (journaled with an open transaction), after its `Pair`.
     pub(in crate::game) fn publish_happy_ghast_still_edge(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -71,9 +71,7 @@ impl ServerGame<'_> {
             pitch: base.pitch,
             on_ground,
         });
-        if let Some(host) = &self.server.lan {
-            host.hub.send_to_tracking(lp.lv.hub_level(), id, &packet);
-        }
+        self.lan_broadcast_tracked(lp, key, packet);
     }
     /// `DriedGhastBlock.spawnGhastling`: a ghastling facing the way the block did.
     pub(in crate::game) fn spawn_ghastling(
@@ -111,6 +109,7 @@ impl ServerGame<'_> {
                 t.base.position()
             })
         {
+            self.lan_add_joined(lp, key);
             // DriedGhastBlock.spawnGhastling: level.playSound(null, ghastling, GHASTLING_SPAWN, BLOCKS, 1, 1).
             let sound = LevelSound::new(
                 "minecraft:entity.ghastling.spawn",

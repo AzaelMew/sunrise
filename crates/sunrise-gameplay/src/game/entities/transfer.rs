@@ -2197,10 +2197,17 @@ pub(in crate::game) fn commit(
         commit_subtree(0, &mut ctx);
     }
     let committed_nodes: Vec<CommittedNode> = ctx
-        .committed
-        .into_iter()
-        .map(|slot| slot.expect("every admitted node commits"))
+        .commit_order
+        .iter()
+        .map(|step| {
+            let slot = slot_by_plan[usize::from(step.plan_index)]
+                .expect("every committed step has an admitted slot");
+            ctx.committed[slot]
+                .take()
+                .expect("every admitted node commits once")
+        })
         .collect();
+    debug_assert!(ctx.committed.iter().all(Option::is_none));
     ctx.settlement.commit_into(
         ledger,
         from_pin,
@@ -3269,7 +3276,9 @@ impl GamePublisher<'_, '_, '_> {
             if let Err(payload) = constructed {
                 std::panic::resume_unwind(payload);
             }
-            g.announce_fresh_join(lp, key, new);
+            if g.announce_fresh_join(lp, key, new) {
+                g.lan_add_joined_in_order(lp, &[key]);
+            }
         });
     }
 

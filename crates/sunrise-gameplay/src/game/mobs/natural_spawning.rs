@@ -86,6 +86,8 @@ pub struct NewMob {
     pub synced: MobSyncedWork,
     /// finalizeSpawn's `startRiding`s that wait for this mob's admission; the admitting site seats them.
     pub rides: Vec<PendingRide>,
+    /// The bodies finalizeSpawn put in the store for this mob (a jockey's mount); its add point adds them with it.
+    pub created: Vec<EntityKey>,
 }
 
 /// finalizeSpawn's rides between the bodies one call made (`primary` and `created`); one onto a mob already in the level (a free chicken jockey) goes through [`GameLevel::rides`].
@@ -155,6 +157,7 @@ impl NewMob {
             synced: MobSyncedWork::for_mob(&mob, None),
             mob,
             rides: Vec::new(),
+            created: Vec::new(),
         }
     }
 
@@ -176,6 +179,7 @@ impl NewMob {
             synced: MobSyncedWork::for_mob(&mob, None),
             mob,
             rides: Vec::new(),
+            created: Vec::new(),
         })
     }
 
@@ -1047,6 +1051,7 @@ impl<'g> GameLevel<'g, '_> {
                         mob,
                         synced,
                         rides: Vec::new(),
+                        created: Vec::new(),
                     }),
             );
         }
@@ -1951,6 +1956,7 @@ impl<'a> crate::game::ServerGame<'a> {
             mob,
             synced,
             rides: made,
+            ..
         } in pending.into_iter().chain(created)
         {
             self.admit_new_mob_with_synced(lp, base, cold, mob, &synced);
@@ -2640,6 +2646,7 @@ impl<'a> crate::game::ServerGame<'a> {
         let saved = self.server.natural_admission.take();
         let admitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut primary_id = None;
+            let mut group_keys: smallvec::SmallVec<[EntityKey; 4]> = smallvec::SmallVec::new();
             // addFreshEntityWithPassengers inserts one body at a time, each taking its id at its own turn so the join mark never passes a passenger not yet in the level.
             for (
                 turn,
@@ -2698,6 +2705,7 @@ impl<'a> crate::game::ServerGame<'a> {
                         continue;
                     }
                 };
+                group_keys.push(key);
                 if turn == 0 {
                     self.server.natural_admission = Some(NaturalAdmission::Placed {
                         level: lp.common.lv.dim(),
@@ -2715,6 +2723,7 @@ impl<'a> crate::game::ServerGame<'a> {
                 self.join_spawn_tags(lp, key);
                 self.native_joins_flush(lp, false, 0);
             }
+            self.lan_add_joined_batch(lp, &group_keys);
             let outcome = self
                 .server
                 .natural_admission

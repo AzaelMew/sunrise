@@ -205,6 +205,7 @@ impl ServerGame<'_> {
                 t.mob.persistent = true;
                 sunrise_sim::mobs::wither::make_invulnerable(t.mob, t.synced);
             });
+            self.lan_add_joined(lp, key);
         }
         // SUMMONED_ENTITY for each player within 50 blocks of the wither's box.
         self.trigger_summoned(lp, id, 50.0);

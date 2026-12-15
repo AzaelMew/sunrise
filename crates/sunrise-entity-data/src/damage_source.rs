@@ -1,5 +1,5 @@
 //! A resolved damage source: its registry row and the entities it names, over the caller's own operand.
-use crate::damage::DamageKind;
+use crate::damage::{DamageKind, NamedDamage};
 use std::fmt;
 use sunrise_core::geometry::Vec3;
 use sunrise_game_data::tags::{DamageTypeTag, TagGeneration};
@@ -120,17 +120,59 @@ impl DamageKind {
         ]
     };
 
-    /// Refuses a generation lacking a type a built-in constructor can pick, before it is published.
-    pub fn require_rows(tags: &TagGeneration) -> Result<(), MissingDamageTypes> {
-        let mut missing = Vec::new();
-        for kind in Self::BUILT_IN {
+    /// The sources `new DamageSources(registries)` caches, in its order: the only types it looks up eagerly.
+    pub const EAGER: [DamageKind; 25] = {
+        use DamageKind as K;
+        [
+            K::InFire,
+            K::Campfire,
+            K::LightningBolt,
+            K::OnFire,
+            K::Lava,
+            K::HotFloor,
+            K::InWall,
+            K::Cramming,
+            K::Drown,
+            K::Starve,
+            K::Cactus,
+            K::Fall,
+            K::Named(NamedDamage::new("minecraft:ender_pearl")),
+            K::FlyIntoWall,
+            K::OutOfWorld,
+            K::Generic,
+            K::Magic,
+            K::Wither,
+            K::Named(NamedDamage::new("minecraft:dragon_breath")),
+            K::DryOut,
+            K::SweetBerryBush,
+            K::Freeze,
+            K::Stalagmite,
+            K::OutsideBorder,
+            K::GenericKill,
+        ]
+    };
+
+    /// Every type a built-in kind can pick, then the eager types no kind picks, each once.
+    pub fn built_in_type_ids() -> Vec<&'static str> {
+        let mut ids = Vec::new();
+        for kind in Self::BUILT_IN.into_iter().chain(Self::EAGER) {
             for (direct, causing) in [(false, false), (true, false), (false, true), (true, true)] {
                 let id = damage_type_id(kind, direct, causing);
-                if tags.damage_row_of(id).is_none() && !missing.contains(&id) {
-                    missing.push(id);
+                if !ids.contains(&id) {
+                    ids.push(id);
                 }
             }
         }
+        ids
+    }
+
+    /// Refuses a generation lacking a type `new DamageSources` looks up eagerly; the rest resolve on demand.
+    pub fn require_rows(tags: &TagGeneration) -> Result<(), MissingDamageTypes> {
+        let missing: Vec<&'static str> = Self::EAGER
+            .into_iter()
+            .map(|kind| damage_type_id(kind, false, false))
+            .filter(|id| tags.damage_row_of(id).is_none())
+            .collect();
         if missing.is_empty() {
             Ok(())
         } else {
@@ -139,7 +181,7 @@ impl DamageKind {
     }
 }
 
-/// The built-in damage types a bound registry lacks (vanilla's `DamageSources` throws on the first).
+/// The damage types a bound registry lacks (vanilla's `Registry.getOrThrow` throws on the first).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingDamageTypes(pub Vec<&'static str>);
 
@@ -179,7 +221,7 @@ pub struct DamageSources<'g> {
 }
 
 impl<'g> DamageSources<'g> {
-    /// The level's sources over `tags`, refused unless every built-in constructor has its row.
+    /// The level's sources over `tags` (`Level`'s `new DamageSources`), refused unless every eager type has its row.
     pub fn bind(tags: &'g TagGeneration) -> Result<Self, MissingDamageTypes> {
         DamageKind::require_rows(tags)?;
         Ok(Self { tags })
@@ -191,24 +233,25 @@ impl<'g> DamageSources<'g> {
 }
 
 impl DamageSources<'_> {
-    /// Builds a source the way vanilla's constructors do: the type follows which entities are present.
+    /// Builds a source the way vanilla's constructors do: the type follows which entities are present, and a lazily looked-up type the registry lacks is refused (`getOrThrow`).
     pub fn resolve<A>(
         &self,
         kind: DamageKind,
         direct: Option<A>,
         causing: Option<A>,
         at: Option<Vec3>,
-    ) -> DamageSourceRef<A> {
+    ) -> Result<DamageSourceRef<A>, MissingDamageTypes> {
         let id = damage_type_id(kind, direct.is_some(), causing.is_some());
-        let Some(row) = self.tags.damage_row_of(id) else {
-            panic!("damage type {id} is not in the bound registry");
-        };
-        DamageSourceRef {
+        let row = self
+            .tags
+            .damage_row_of(id)
+            .ok_or_else(|| MissingDamageTypes(vec![id]))?;
+        Ok(DamageSourceRef {
             row,
             direct,
             causing,
             at,
-        }
+        })
     }
 }
 
@@ -222,12 +265,9 @@ mod tests {
     /// Every built-in id once, `explosion` and `player_explosion` first, then `extra`.
     fn types(extra: &[&'static str]) -> Vec<&'static str> {
         let mut ids = vec!["minecraft:explosion", "minecraft:player_explosion"];
-        for kind in DamageKind::BUILT_IN {
-            for (direct, causing) in [(false, false), (true, false), (false, true), (true, true)] {
-                let id = damage_type_id(kind, direct, causing);
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
+        for id in DamageKind::built_in_type_ids() {
+            if !ids.contains(&id) {
+                ids.push(id);
             }
         }
         ids.extend_from_slice(extra);
@@ -259,8 +299,8 @@ mod tests {
         let blasts = generation(&ids, &["minecraft:explosion", "minecraft:player_explosion"]);
         let sources = DamageSources::bind(&blasts).unwrap();
         let kind = DamageKind::Explosion;
-        let lit = sources.resolve(kind, Some(1_u8), Some(2), None);
-        let redstone = sources.resolve(kind, Some(1_u8), None, None);
+        let lit = sources.resolve(kind, Some(1_u8), Some(2), None).unwrap();
+        let redstone = sources.resolve(kind, Some(1_u8), None, None).unwrap();
         assert_eq!(lit.row, DamageTypeRow(1));
         assert_eq!(redstone.row, DamageTypeRow(0));
         assert!(lit.is(DamageTypeTag::IsExplosion, &blasts));
@@ -271,14 +311,47 @@ mod tests {
     }
 
     #[test]
-    fn a_registry_without_a_built_in_type_is_refused() {
+    fn a_registry_without_a_lazily_looked_up_type_binds_and_refuses_only_that_lookup() {
+        let lazy = [
+            "minecraft:spit",
+            "minecraft:sulfur_cube_hot",
+            "minecraft:wind_charge",
+            "minecraft:arrow",
+            "minecraft:unattributed_fireball",
+        ];
         let ids = types(&["test:shock"]);
         let without = ids
             .iter()
             .copied()
-            .filter(|id| *id != "minecraft:unattributed_fireball")
+            .filter(|id| !lazy.contains(id))
+            .collect::<Vec<_>>();
+        let bound = generation(&without, &[]);
+        let sources = DamageSources::bind(&bound).unwrap();
+        let spit = sources.resolve(DamageKind::Spit, Some(1_u8), Some(2), None);
+        assert_eq!(spit.unwrap_err().0, ["minecraft:spit"]);
+        let unowned = sources.resolve(DamageKind::Fireball, Some(1_u8), None, None);
+        assert_eq!(unowned.unwrap_err().0, ["minecraft:unattributed_fireball"]);
+        assert!(
+            sources
+                .resolve(DamageKind::Fireball, Some(1_u8), Some(2), None)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_registry_without_an_eager_type_is_refused_with_each_missing_id() {
+        let ids = types(&["test:shock"]);
+        let eager = ["minecraft:generic", "minecraft:ender_pearl"];
+        let without = ids
+            .iter()
+            .copied()
+            .filter(|id| !eager.contains(id))
             .collect::<Vec<_>>();
         let refused = DamageSources::bind(&generation(&without, &[])).unwrap_err();
-        assert_eq!(refused.0, ["minecraft:unattributed_fireball"]);
+        assert_eq!(refused.0, ["minecraft:ender_pearl", "minecraft:generic"]);
+        assert_eq!(
+            refused.to_string(),
+            "the damage type registry lacks built-in types: minecraft:ender_pearl, minecraft:generic"
+        );
     }
 }

@@ -234,7 +234,7 @@ impl crate::game::ServerGame<'_> {
                 }
             }
         }
-        // ChunkMap.addEntity: what joined after the pass is paired before the tick ends.
+        // ChunkMap.addEntity: what add points admitted after the pass is delivered before the tick ends.
         self.lan_note_joined(lp);
         if !lp.common.lv.store.departures().released().is_empty() {
             let _ = lp.common.lv.store.departures_mut().drain_released();

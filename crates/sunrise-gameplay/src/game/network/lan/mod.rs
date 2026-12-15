@@ -131,6 +131,12 @@ pub struct LanHost {
     pub(in crate::game) chunk_map_entry: Option<sunrise_sim::lan::hub::levels::HubLevelId>,
     /// The live K9 pass's movement-speed lookup scratch, reused across ticks.
     pub(in crate::game) speeds: super::lan_attributes::SpeedByType,
+    /// An add point's admitted rows, reused across add points.
+    pub(in crate::game::server_side) join_rows: Vec<sunrise_sim::lan::entity::RowKey>,
+    /// `lan_add_joined_since`'s collected keys, reused across add points.
+    pub(in crate::game::server_side) join_keys: Vec<sunrise_sim::store::key::EntityKey>,
+    /// An add point's guest and rider buffers, reused across add points.
+    pub(in crate::game::server_side) live_scratch: super::lan_entities::LiveScratch,
 }
 
 impl crate::game::ServerGame<'_> {
@@ -571,6 +577,9 @@ impl crate::game::ServerGame<'_> {
             tracked_levels: Default::default(),
             chunk_map_entry: None,
             speeds: Default::default(),
+            join_rows: Vec::new(),
+            join_keys: Vec::new(),
+            live_scratch: Default::default(),
         });
         self.refresh_attachment_codec_context(lp);
         self.start_audio_capture();
@@ -2580,7 +2589,7 @@ impl crate::game::ServerGame<'_> {
 
     /// `ChunkMap.tick`'s entity pass, its packets in the viewers' outboxes before `Step::Entities`; `tick_lan` then skips it.
     fn lan_chunk_map_entities(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
-        self.lan_admit_entities(lp);
+        self.lan_deliver_arrivals(lp);
         if self.lan_prepare_track_pass(lp) {
             self.lan_track_entities(lp, TrackPhase::Scheduled);
         }
@@ -2703,8 +2712,8 @@ impl crate::game::ServerGame<'_> {
         self.lan_keep_speeds(speeds);
     }
 
-    /// `ChunkMap.addEntity` for the turn level's arrivals since the last call (every live entity when its tracker starts, and parked ones whose section became accessible), paired from the live world after the tick's events of entities already gone; false when its store is mid-edit and they wait.
-    pub(in crate::game::server_side) fn lan_admit_entities(
+    /// Delivers the turn level's tracker stream (rows and pairings its add points admitted) after the tick's events of entities already gone, admitting first every live entity when its tracker starts and parked ones whose section became accessible; false when its store is mid-edit and they wait.
+    pub(in crate::game::server_side) fn lan_deliver_arrivals(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
     ) -> bool {
@@ -2730,7 +2739,7 @@ impl crate::game::ServerGame<'_> {
             .take_inaccessible_entities(lp.lv.hub_level(), parked);
         let mut keys = Vec::new();
         super::lan_entities::lan_admission_keys(lp, initial, parked, &mut keys);
-        if keys.is_empty() {
+        if keys.is_empty() && lp.common.lv.store.tracker_stream().is_empty() {
             return true;
         }
         let console_rider = self.console_rider_body(lp);
@@ -2760,7 +2769,7 @@ impl crate::game::ServerGame<'_> {
         true
     }
 
-    /// The end of the level's tick: the entities that joined since the last admission (a falling block's drop, a spawner's mob, the host's snowball) are paired without another tracking tick.
+    /// The end of the level's tick: the pairings of entities admitted at their add points since the last delivery (a falling block's drop, a spawner's mob, the host's snowball) are delivered without another tracking tick.
     pub(in crate::game::server_side) fn lan_note_joined(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -2780,7 +2789,7 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
     ) {
         loop {
-            self.lan_pair_joined(lp);
+            self.lan_deliver_arrivals(lp);
             let Some(host) = self.server.lan.as_mut() else {
                 return;
             };
@@ -2790,14 +2799,6 @@ impl crate::game::ServerGame<'_> {
             }
             self.run_native_tracking(lp);
         }
-    }
-
-    /// Pair late arrivals before a sound flush as well as at the end of the tick; each arrival's notice is taken once, and no row's clock advances.
-    pub(in crate::game::server_side) fn lan_pair_joined(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-    ) {
-        self.lan_admit_entities(lp);
     }
 
     /// Run the level's hub pass while holding post-broadcast block changes for the next tick.
@@ -2922,7 +2923,7 @@ impl crate::game::ServerGame<'_> {
             // Captured sounds first, so the removals admission sends wait for the sounds that still need them.
             self.lan_prepare_captured_sounds(lp);
             if chunk_map.is_none() {
-                self.lan_admit_entities(lp);
+                self.lan_deliver_arrivals(lp);
                 self.lan_prepare_track_pass(lp);
             }
             self.lan_flush_gone_entity_events(lp);
@@ -3645,8 +3646,21 @@ impl crate::game::ServerGame<'_> {
             lp.lv.lan_queues.block_events.push((pos, b0, b1, state));
         }
     }
-    /// `Level.broadcastEntityEvent` for the guests.
+    /// `Level.broadcastEntityEvent` for the guests: a tracked store entity's event enters its tracker stream at emission, a player's (or any without LAN) is queued.
     pub(in crate::game) fn lan_entity_event(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: i32,
+        event: i8,
+        at: [f64; 3],
+    ) {
+        if self.route_tracked_entity_event(lp, id, event) {
+            return;
+        }
+        self.lan_queue_entity_event(lp, id, event, at);
+    }
+    /// Queues `Level.broadcastEntityEvent` for the batch flush, outside the tracker stream and any journal.
+    pub(in crate::game::server_side) fn lan_queue_entity_event(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         id: i32,
@@ -3666,6 +3680,9 @@ impl crate::game::ServerGame<'_> {
         event: i8,
         _at: [f64; 3],
     ) {
+        if self.route_tracked_entity_event(lp, id, event) {
+            return;
+        }
         if let Some(host) = self.server.lan.as_ref() {
             host.hub.entity_event(lp.lv.hub_level(), id, event);
         } else if self.server.audio_capture_active {
@@ -4278,6 +4295,9 @@ impl LanHost {
             tracked_levels: Default::default(),
             chunk_map_entry: None,
             speeds: Default::default(),
+            join_rows: Vec::new(),
+            join_keys: Vec::new(),
+            live_scratch: Default::default(),
         }
     }
 }
@@ -4289,6 +4309,10 @@ thread_local! {
 
 #[cfg(test)]
 mod admission_tests;
+
+#[cfg(test)]
+#[path = "join_admission_tests.rs"]
+mod join_admission_tests;
 
 #[cfg(any(test, feature = "parity-fixtures"))]
 pub(in crate::game) mod tests {
@@ -6407,6 +6431,9 @@ pub(in crate::game) mod merchant_packet_tests {
                     tracked_levels: Default::default(),
                     chunk_map_entry: None,
                     speeds: Default::default(),
+                    join_rows: Vec::new(),
+                    join_keys: Vec::new(),
+                    live_scratch: Default::default(),
                         });
 
                 use sunrise_gameplay_common::game::trading_common::MerchantState;
@@ -6652,7 +6679,7 @@ pub(in crate::game) mod merchant_packet_tests {
                 assert_eq!(gm.slots[0].as_ref().unwrap().count, 4);
                 gm.merchant.session.offers[0].price_multiplier = 0.2;
                 let merchant_window = gm.window;
-                game.lan_admit_entities(lp);
+                game.lan_deliver_arrivals(lp);
                 let hub = &mut game.server.lan.as_mut().unwrap().hub;
                 assert!(hub.guests[0].tracker.is_tracking(77));
                 rx.try_iter().for_each(drop);

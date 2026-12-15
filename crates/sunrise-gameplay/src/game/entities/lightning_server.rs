@@ -267,7 +267,11 @@ impl crate::game::ServerGame<'_> {
         let id = self.take_entity_id();
         let (bolt, random, uuid) = Bolt::new(visual_only);
         let at = Vec3::new(at[0], at[1], at[2]);
-        self.admit_new_bolt(lp, id, uuid, at, ColdBase::with_random(random), bolt);
+        if let Some(key) =
+            self.admit_new_bolt(lp, id, uuid, at, ColdBase::with_random(random), bolt)
+        {
+            self.lan_add_joined(lp, key);
+        }
     }
 
     /// Admits a bolt into the level's store with its body in the bolt column.
@@ -1116,10 +1120,12 @@ impl crate::game::ServerGame<'_> {
                 // ServerLevel.tickChunk: a trap horse waits for a player.
                 if let Some(id) = self.spawn_mob_raw(lp, "minecraft:skeleton_horse", at, false)
                     && let Some(key) = self.mob_key_by_id(lp, id)
-                    && let Some(h) = lp.common.lv.bodies.mobs.get_mut(key)
                 {
-                    h.extra.trap = true;
-                    h.extra.age = 0;
+                    if let Some(h) = lp.common.lv.bodies.mobs.get_mut(key) {
+                        h.extra.trap = true;
+                        h.extra.age = 0;
+                    }
+                    self.lan_add_joined(lp, key);
                 }
             }
             let at = [

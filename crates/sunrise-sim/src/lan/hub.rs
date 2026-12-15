@@ -1104,6 +1104,11 @@ impl Hub {
 }
 
 impl Hub {
+    /// The kept `track_riders` buffer's capacity, so tests can pin that an add point does not grow it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn track_riders_capacity(&self) -> usize {
+        self.track_riders.capacity()
+    }
     /// PlayerList.placeNewPlayer's join line: `multiplayer.player.joined`, or
     /// `multiplayer.player.joined.renamed` with the cached old name when the
     /// player's name changed (ignoring case) since the user cache last saw it.
@@ -3748,6 +3753,7 @@ impl Hub {
                             delivery,
                             &mut source,
                             super::track::Audience::new(),
+                            0,
                             |kind, custom| entity_type(types, sync, kind, custom),
                         );
                     }
@@ -3758,6 +3764,7 @@ impl Hub {
                             delivery,
                             &mut source,
                             super::track::Audience::new(),
+                            0,
                             |kind, custom| entity_type(types, sync, kind, custom),
                         );
                     }
@@ -3775,6 +3782,7 @@ impl Hub {
                         super::track::Delivery::Trackers,
                         &mut source,
                         super::track::Audience::new(),
+                        0,
                         |kind, custom| entity_type(types, sync, kind, custom),
                     );
                 }
@@ -3859,6 +3867,12 @@ impl Hub {
         self.settle_guest_tracks(&tracks, store, players);
         self.track_guests = tracks;
         self.drain_retired_k9(order);
+    }
+
+    /// Whether any guest watches `level` from inside it: the uncapped viewers an add point pairs at once (remote views start arrivals in their visibility pass).
+    pub fn level_has_watchers(&self, level: HubLevelId) -> bool {
+        let dimension = self.row(level).key.id();
+        self.guests.iter().any(|g| g.watches_level(dimension))
     }
 
     /// The viewers of `dimension`'s tracker in guest order (its guests, and its remote viewers when `viewing`), and one empty output per guest in it.

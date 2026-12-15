@@ -233,7 +233,7 @@ impl ServerGame<'_> {
         self.finalize_spawn_event(lp, base, &mut cold, mob, synced, reason, None, &mut None)
             .0
     }
-    /// The game's own finalizeSpawn, with no event, over the live level and its random; the mobs it made join the level and the rides waiting for `new_mob` stay in its `rides`.
+    /// The game's own finalizeSpawn, with no event, over the live level and its random; the mobs it made join the store (their keys in `new_mob.created`, for its add point) and the rides waiting for `new_mob` stay in its `rides`.
     pub fn finalize_plain(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -281,6 +281,7 @@ impl ServerGame<'_> {
         for (base, cold, mob, synced) in created {
             let key = self.admit_new_mob_with_synced(lp, base, cold, mob, &synced);
             self.sync_and_drain_mob(lp, key);
+            new_mob.created.push(key);
         }
         self.seat_admitted_rides(lp, &mut rides);
         new_mob.rides.extend(rides);

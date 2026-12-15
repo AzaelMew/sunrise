@@ -151,6 +151,7 @@ impl ServerGame<'_> {
         self.sync_tnt_slots(lp, key);
         // ServerLevel.addFreshEntity.
         self.native_joins_flush(lp, false, 0);
+        self.lan_add_joined(lp, key);
     }
     /// Writes a turn's position, velocity, fall distance and ground flag back through the store.
     fn commit_tnt_state(

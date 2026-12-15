@@ -981,8 +981,8 @@ impl crate::game::ServerGame<'_> {
         }
         let name;
         if kind == "minecraft:ender_dragon" || mob_type.is_some() {
-            let id = self
-                .spawn_mob_spawned(
+            let joined = self
+                .spawn_mob_spawned_joined(
                     lp,
                     &short,
                     pos,
@@ -991,7 +991,8 @@ impl crate::game::ServerGame<'_> {
                     ),
                 )
                 .ok_or_else(|| err("commands.summon.failed.uuid", &[]))?;
-            name = self.target_name(lp, Target::Mob(id));
+            self.lan_add_joined_batch(lp, &joined.keys);
+            name = self.target_name(lp, Target::Mob(joined.id));
         } else {
             match short.as_str() {
                 "experience_orb" => {
@@ -1018,6 +1019,7 @@ impl crate::game::ServerGame<'_> {
                     if !self.native_joins_flush(lp, false, id) {
                         return Err(err("commands.summon.failed.uuid", &[]));
                     }
+                    self.lan_add_joined(lp, key);
                     name = self.target_name(lp, Target::Orb(id));
                 }
                 "lightning_bolt" => {
@@ -1055,6 +1057,7 @@ impl crate::game::ServerGame<'_> {
                     if !self.native_joins_flush(lp, false, id) {
                         return Err(err("commands.summon.failed.uuid", &[]));
                     }
+                    self.lan_add_joined(lp, key);
                     name = self.target_name(lp, Target::Crystal(id));
                 }
                 _ if super::minecarts::CartKind::from_id(&kind).is_some() => {
@@ -1084,10 +1087,11 @@ impl crate::game::ServerGame<'_> {
                         sunrise_sim::store::base::DEFAULT_MAX_AIR,
                     );
                     let cold = sunrise_sim::store::cold::ColdBase::with_random(random);
-                    self.admit_new_cart(lp, base, cold, cart);
+                    let key = self.admit_new_cart(lp, base, cold, cart);
                     if !self.native_joins_flush(lp, false, id) {
                         return Err(err("commands.summon.failed.uuid", &[]));
                     }
+                    self.lan_add_joined(lp, key);
                     name = self.target_name(lp, Target::Cart(id));
                 }
                 // SummonCommand.createEntity: any other type from an empty compound.

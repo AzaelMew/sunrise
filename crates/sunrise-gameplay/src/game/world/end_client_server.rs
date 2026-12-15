@@ -149,6 +149,7 @@ impl ServerGame<'_> {
         );
         if let Some(key) = key {
             self.sync_eye_item(lp, key);
+            self.lan_add_joined(lp, key);
         }
     }
 }

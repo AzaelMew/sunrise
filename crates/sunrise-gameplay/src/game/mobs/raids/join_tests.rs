@@ -18,7 +18,9 @@ fn a_raid_spawned_raider_is_admitted_on_the_ground() {
                 )
                 .expect("a pillager is created");
             join_raid_before_admission(&mut mob, 7, 2);
-            let id = game.insert_spawned_mob(lp, mob).expect("admitted");
+            let joined = game.insert_spawned_mob(lp, mob).expect("admitted");
+            game.lan_add_joined_batch(lp, &joined.keys);
+            let id = joined.id;
             let key = lp
                 .common
                 .lv

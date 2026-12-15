@@ -131,6 +131,9 @@ impl ServerGame<'_> {
                 }
             });
         }
+        if let Some(key) = id.and_then(|id| self.mob_key_by_id(lp, id)) {
+            self.lan_add_joined(lp, key);
+        }
         self.trigger_summoned(lp, id, 5.0);
         self.update_pattern_blocks(lp, &blocks)
     }
@@ -171,6 +174,14 @@ impl ServerGame<'_> {
             f64::from(head[2]) + 0.5,
         ];
         let id = self.create_triggered(lp, "minecraft:copper_golem", at, 0.0);
+        if let Some(id) = id
+            && let Some(m) = self.mob_object_mut(lp, id)
+        {
+            m.extra.variant = weather;
+        }
+        if let Some(key) = id.and_then(|id| self.mob_key_by_id(lp, id)) {
+            self.lan_add_joined(lp, key);
+        }
         self.trigger_summoned(lp, id, 5.0);
         self.update_pattern_blocks(lp, &cells)?;
         let direction = match facing.as_str() {
@@ -197,10 +208,7 @@ impl ServerGame<'_> {
                     .insert((below[0], below[1], below[2]), entity);
             }
         }
-        if let Some(id) = id
-            && let Some(m) = self.mob_object_mut(lp, id)
-        {
-            m.extra.variant = weather;
+        if let Some(id) = id {
             let at = self
                 .mob_and_base(lp, id)
                 .map(|(_, _, base)| base.position());

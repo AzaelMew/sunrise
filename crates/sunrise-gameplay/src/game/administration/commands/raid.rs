@@ -64,23 +64,28 @@ impl crate::game::ServerGame<'_> {
             },
             "raid.spawnleader" => {
                 let kind = "minecraft:pillager";
-                match self.spawn_mob(
-                    lp,
-                    kind,
-                    [player.x, player.y, player.z],
-                    true,
-                    sunrise_gameplay_common::game::creatures::SpawnSite::Finalizing(
-                        sunrise_sim::mobs::spawn_rules::Reason::Command,
-                    ),
-                ) {
-                    Some(id) => {
+                let joined = self
+                    .create_mob_reason(
+                        lp,
+                        kind,
+                        [player.x, player.y, player.z],
+                        true,
+                        sunrise_gameplay_common::game::creatures::SpawnSite::Finalizing(
+                            sunrise_sim::mobs::spawn_rules::Reason::Command,
+                        ),
+                        None,
+                    )
+                    .and_then(|mob| self.insert_spawned_mob(lp, mob));
+                match joined {
+                    Some(joined) => {
                         if let Some(m) = self
-                            .mob_key_by_id(lp, id)
+                            .mob_key_by_id(lp, joined.id)
                             .and_then(|key| lp.common.lv.bodies.mobs.get_mut(key))
                         {
                             raider::set_patrol_leader(m, true);
                             raider::finalize(m, raider::Reason::Other);
                         }
+                        self.lan_add_joined_batch(lp, &joined.keys);
                         self.feedback(lp, Text::literal("Spawned a raid captain"));
                         Ok(1)
                     }

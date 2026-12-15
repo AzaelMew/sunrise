@@ -273,10 +273,13 @@ impl ServerGame<'_> {
             mob,
             synced,
             rides,
+            ..
         } = new;
         let key = self.admit_new_mob_with_synced(lp, base, cold, mob, &synced);
         self.seat_pending_rides(lp, &rides);
-        self.announce_fresh_join(lp, key, id);
+        if self.announce_fresh_join(lp, key, id) {
+            self.lan_add_joined(lp, key);
+        }
         true
     }
 
@@ -330,6 +333,9 @@ impl ServerGame<'_> {
             child.extra.profession = Default::default();
             child.extra.age = -24000;
             child.extra.bed = Some(bed);
+        }
+        if let Some(key) = self.mob_key_by_id(lp, id) {
+            self.lan_add_joined(lp, key);
         }
         // VillagerMakeLove.giveBirth: entity event 12 for the child.
         self.mob_event_particles(lp, id, 12);

@@ -332,6 +332,7 @@ impl crate::game::ServerGame<'_> {
         lp.common.lv.bodies.item_frames.insert(key, frame);
         self.sync_frame_slots(lp, key);
         self.native_joins_flush(lp, false, 0);
+        self.lan_add_joined(lp, key);
         if !lp.common.pl.creative {
             self.consume_held(lp);
         }

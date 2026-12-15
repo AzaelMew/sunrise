@@ -5,7 +5,7 @@
 //! during configuration.
 use crate::{
     Error, Result,
-    packets::configuration::{RegistryData, UpdateTags},
+    packets::configuration::{RegistryData, RegistryEntry, UpdateTags},
 };
 use serde::{Deserialize, Deserializer, de};
 use std::{
@@ -331,9 +331,16 @@ impl crate::item::Names for Dynamic {
 impl Dynamic {
     /// Admit the server snapshot using the local codecs, but keep its ID order.
     pub fn add_consume_effects(&mut self, packet: RegistryData) -> crate::Result<()> {
-        self.consume_effect_codecs = Some(crate::item::consume_effects::Snapshot::resolve(
-            &packet.entries,
-        )?);
+        let earlier = self.registries.get(&packet.registry).into_iter().flatten();
+        let entries: Vec<RegistryEntry> = earlier
+            .map(|(id, data)| RegistryEntry {
+                id: id.clone(),
+                data: data.clone(),
+            })
+            .chain(packet.entries.iter().cloned())
+            .collect();
+        self.consume_effect_codecs =
+            Some(crate::item::consume_effects::Snapshot::resolve(&entries)?);
         self.add(packet);
         Ok(())
     }
@@ -415,9 +422,30 @@ impl Dynamic {
     pub fn tag(&self, registry: &str, tag: &str) -> Option<&[i32]> {
         self.tags.get(registry)?.get(tag).map(Vec::as_slice)
     }
+    /// `ContentsCollector.append`: a registry split over packets keeps every entry in order.
     pub fn add(&mut self, packet: RegistryData) {
-        let entries = packet.entries.into_iter().map(|e| (e.id, e.data)).collect();
-        self.registries.insert(packet.registry, entries);
+        let entries = packet.entries.into_iter().map(|e| (e.id, e.data));
+        self.registries
+            .entry(packet.registry)
+            .or_default()
+            .extend(entries);
+    }
+
+    /// `collectGameRegistries`: with no `RegistryData` the previous registries stay, new tags apply.
+    pub fn reconfigured(self, previous: &Dynamic) -> Dynamic {
+        if !self.registries.is_empty() {
+            return self;
+        }
+        let mut kept = previous.clone();
+        for (registry, tags) in self.tags {
+            if kept.tags.len() >= MAX_TAG_REGISTRIES && !kept.tags.contains_key(&registry) {
+                continue;
+            }
+            kept.tags.insert(registry, tags);
+        }
+        kept.custom_components = self.custom_components;
+        kept.menu_extra_revision = self.menu_extra_revision;
+        kept
     }
     pub fn name(&self, registry: &str, id: i32) -> Option<&str> {
         let i = usize::try_from(id).ok()?;
@@ -659,7 +687,6 @@ pub fn ceil_log2(n: usize) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packets::configuration::RegistryEntry;
 
     #[test]
     fn tags_replace_only_the_registries_a_packet_names() {
@@ -821,6 +848,69 @@ mod tests {
         }
     }
 
+    fn packet(registry: &str, ids: &[&str]) -> RegistryData {
+        RegistryData {
+            registry: registry.into(),
+            entries: ids
+                .iter()
+                .map(|id| RegistryEntry {
+                    id: (*id).into(),
+                    data: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_registry_split_over_packets_keeps_every_entry_in_order() {
+        let mut d = Dynamic::default();
+        d.add(packet("minecraft:damage_type", &["a:one", "a:two"]));
+        d.add(packet("minecraft:chat_type", &["c:only"]));
+        d.add(packet("minecraft:damage_type", &["a:three"]));
+        let names: Vec<_> = (0..3)
+            .map(|id| d.name("minecraft:damage_type", id).unwrap())
+            .collect();
+        assert_eq!(names, ["a:one", "a:two", "a:three"]);
+        assert_eq!(d.len("minecraft:chat_type"), 1);
+    }
+
+    #[test]
+    fn a_configuration_without_registry_data_keeps_the_previous_registries() {
+        let mut previous = Dynamic::default();
+        previous.add(packet("minecraft:damage_type", &["a:one", "a:two"]));
+        let mut tagged = Dynamic::default();
+        tagged.add_tags(&UpdateTags {
+            registries: vec![crate::packets::configuration::RegistryTags {
+                registry: "minecraft:damage_type".into(),
+                tags: vec![crate::packets::configuration::TagEntry {
+                    name: "minecraft:is_fire".into(),
+                    ids: vec![1],
+                }],
+            }],
+        });
+        let kept = tagged.reconfigured(&previous);
+        assert_eq!(kept.name("minecraft:damage_type", 1), Some("a:two"));
+        assert_eq!(
+            kept.tag("minecraft:damage_type", "minecraft:is_fire"),
+            Some(&[1][..])
+        );
+        let kept = Dynamic::default().reconfigured(&previous);
+        assert_eq!(kept.len("minecraft:damage_type"), 2);
+    }
+
+    #[test]
+    fn a_configuration_with_registry_data_replaces_the_previous_registries() {
+        let mut previous = Dynamic::default();
+        previous.add(packet("minecraft:damage_type", &["a:one", "a:two"]));
+        previous.add(packet("minecraft:chat_type", &["c:old"]));
+        let mut fresh = Dynamic::default();
+        fresh.add(packet("minecraft:damage_type", &["b:only"]));
+        let replaced = fresh.reconfigured(&previous);
+        assert_eq!(replaced.len("minecraft:damage_type"), 1);
+        assert_eq!(replaced.name("minecraft:damage_type", 0), Some("b:only"));
+        assert_eq!(replaced.len("minecraft:chat_type"), 0);
+    }
+
     #[test]
     fn dynamic_registries_follow_arrival_order() {
         let mut d = Dynamic::default();
@@ -968,6 +1058,7 @@ mod tests {
         assert_eq!(facts.height.height, 128);
         assert!(Dynamic::default().dimension_json(0).is_none());
         // Non-byte numeric flags (e.g. Double) normalize to JSON booleans, matching `dimension`.
+        d = Dynamic::default();
         d.add(RegistryData {
             registry: "minecraft:dimension_type".into(),
             entries: vec![RegistryEntry {
@@ -1002,6 +1093,7 @@ mod tests {
         });
         assert_eq!(d.dimension(0).ambient_light, 0.375);
         // A world pack's JSON number, as Sunrise's server sends it.
+        d = Dynamic::default();
         d.add(RegistryData {
             registry: "minecraft:dimension_type".into(),
             entries: vec![RegistryEntry {

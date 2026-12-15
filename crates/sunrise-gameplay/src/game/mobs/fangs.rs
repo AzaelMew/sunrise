@@ -31,7 +31,9 @@ impl ServerGame<'_> {
     ) {
         let id = self.take_entity_id();
         let uuid = sunrise_sim::save::insecure_uuid(&mut sunrise_level::random_source::entity());
-        self.spawn_fangs(lp, (id, uuid), (at, yaw), Fangs::new(delay, owner));
+        if let Some(key) = self.spawn_fangs(lp, (id, uuid), (at, yaw), Fangs::new(delay, owner)) {
+            self.lan_add_joined(lp, key);
+        }
     }
 
     /// Files `body` in the store and the fangs column as entity `id` at `at` facing `yaw`.

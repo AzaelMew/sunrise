@@ -467,15 +467,7 @@ pub fn test_generation(extra: &[(&'static str, &[DamageTypeTag])]) -> TagGenerat
             ]),
         ),
     ];
-    let mut ids: Vec<&'static str> = Vec::new();
-    for kind in DamageKind::BUILT_IN {
-        for (direct, causing) in [(false, false), (true, false), (false, true), (true, true)] {
-            let id = damage_type_id(kind, direct, causing);
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    }
+    let mut ids = DamageKind::built_in_type_ids();
     ids.extend(extra.iter().map(|(id, _)| *id));
     let id = |text: &str| Identifier::parse(text).unwrap();
     let mut tags: Vec<(Identifier, Vec<Identifier>)> = Vec::new();

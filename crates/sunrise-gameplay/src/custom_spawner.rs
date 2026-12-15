@@ -7,7 +7,9 @@ use sunrise_items::blocks::BlockFacts;
 use sunrise_level::world::World;
 use sunrise_sim::{
     mobs::{Mob, Species, raider, spawn_rules},
-    store::{column::SlotColumn, entity_store::EntityStore, occupant::ServerOccupant},
+    store::{
+        column::SlotColumn, entity_store::EntityStore, key::EntityKey, occupant::ServerOccupant,
+    },
 };
 
 /// `SectionPos` of a block position.
@@ -45,6 +47,13 @@ pub struct SpawnerPlayer {
     pub spectator: bool,
 }
 
+/// A mob [`CustomSpawnerLevel::create_mob`] put in the store but not yet added: its wire id and its tree's keys, root first.
+#[must_use]
+pub struct CreatedMob {
+    pub id: u32,
+    pub keys: Vec<EntityKey>,
+}
+
 /// What the custom spawners call on `ServerLevel`; cold, so used as `&mut dyn`.
 pub trait CustomSpawnerLevel {
     /// The level's data, borrowed for no longer than one statement between services.
@@ -59,7 +68,18 @@ pub trait CustomSpawnerLevel {
     fn village_centers(&self) -> HashSet<(i32, i32, i32)>;
     /// `SpawnPlacements.checkSpawnRules` at a block position.
     fn is_spawn_position_ok(&self, kind: &str, species: Species, pos: [i32; 3]) -> bool;
-    /// A mob spawned with `finalizeSpawn`, snapped to `yaw` when given; its facing then takes no draw.
+    /// `EntityType.create` then `finalizeSpawn`, snapped to `yaw` when given (its facing then takes no draw), in the store but not yet added: the caller adds it with [`add_fresh_entity_with_passengers`](Self::add_fresh_entity_with_passengers) after its setup.
+    fn create_mob(
+        &mut self,
+        kind: &str,
+        at: [f64; 3],
+        persistent: bool,
+        reason: spawn_rules::Reason,
+        yaw: Option<f32>,
+    ) -> Option<CreatedMob>;
+    /// `ServerLevel.addFreshEntityWithPassengers` of a mob [`create_mob`](Self::create_mob) made.
+    fn add_fresh_entity_with_passengers(&mut self, mob: CreatedMob);
+    /// `EntityType.spawn`: [`create_mob`](Self::create_mob), then added at once.
     fn spawn_mob(
         &mut self,
         kind: &str,
@@ -67,7 +87,12 @@ pub trait CustomSpawnerLevel {
         persistent: bool,
         reason: spawn_rules::Reason,
         yaw: Option<f32>,
-    ) -> Option<u32>;
+    ) -> Option<u32> {
+        let mob = self.create_mob(kind, at, persistent, reason, yaw)?;
+        let id = mob.id;
+        self.add_fresh_entity_with_passengers(mob);
+        Some(id)
+    }
     /// A raider or event mob created and added for a patrol, raid or siege.
     fn spawn_event_mob(
         &mut self,

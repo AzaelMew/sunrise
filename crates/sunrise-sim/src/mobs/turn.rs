@@ -1183,13 +1183,18 @@ fn effect_particles_of(m: &Mob, out: &mut EffectParticles) -> bool {
     all_ambient
 }
 
-/// `LivingEntity.updateDirtyEffects` (from `updateDataBeforeSync`): invisibility, effect particles and ambience, then glowing.
+/// `LivingEntity.updateDirtyEffects` (from `updateDataBeforeSync`) when `effects_dirty`, which it then clears.
 pub fn project_dirty_effects<O: Occupant>(m: &mut Mob, synced: &mut SyncedMut<'_, O>) {
+    if m.effects_dirty {
+        project_effect_slots(m, synced);
+        m.effects_dirty = false;
+    }
+}
+
+/// `updateDirtyEffects`' slot writes alone (invisibility, effect particles and ambience, then glowing), leaving `effects_dirty` to the caller; equal values write nothing new, so a repeat is idempotent.
+pub fn project_effect_slots<O: Occupant>(m: &Mob, synced: &mut SyncedMut<'_, O>) {
     use crate::store::synced::identity::IdentityAssign;
     use crate::store::synced::types::{Identified, SlotParticle, SlotParticles};
-    if !m.effects_dirty {
-        return;
-    }
     let any = !m.extra.effects.is_empty();
     if let Some(mut v) = synced.view::<LivingEntityC>() {
         if any {
@@ -1228,7 +1233,6 @@ pub fn project_dirty_effects<O: Occupant>(m: &mut Mob, synced: &mut SyncedMut<'_
             let _ = v.set(EntityC::DATA_SHARED_FLAGS_ID, want as i8);
         }
     }
-    m.effects_dirty = false;
 }
 
 fn pose_id(m: &Mob) -> i32 {

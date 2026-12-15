@@ -171,7 +171,7 @@ impl VillageSiege {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::custom_spawner::{SpawnerParts, SpawnerPlayer};
+    use crate::custom_spawner::{CreatedMob, SpawnerParts, SpawnerPlayer};
     use std::sync::Arc;
     use sunrise_core::LevelKey;
     use sunrise_core::random::{LegacyRandom, LevelRandom};
@@ -261,16 +261,17 @@ mod tests {
         fn is_spawn_position_ok(&self, _: &str, _: Species, _: [i32; 3]) -> bool {
             true
         }
-        fn spawn_mob(
+        fn create_mob(
             &mut self,
             _: &str,
             _: [f64; 3],
             _: bool,
             _: spawn_rules::Reason,
             _: Option<f32>,
-        ) -> Option<u32> {
+        ) -> Option<CreatedMob> {
             None
         }
+        fn add_fresh_entity_with_passengers(&mut self, _: CreatedMob) {}
         fn spawn_event_mob(
             &mut self,
             _: &str,

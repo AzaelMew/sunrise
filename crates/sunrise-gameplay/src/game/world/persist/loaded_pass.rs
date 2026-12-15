@@ -545,6 +545,7 @@ impl crate::game::ServerGame<'_> {
         } else {
             self.native_joins_flush(lp, from_disk, 0);
         }
+        self.lan_add_joined_since(lp, next_before);
         if let Some(outcome) = retained {
             return outcome;
         }
