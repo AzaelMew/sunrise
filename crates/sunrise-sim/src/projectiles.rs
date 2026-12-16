@@ -1121,23 +1121,21 @@ impl Projectile {
             ProjectileKind::WitherSkull { .. } | ProjectileKind::ShulkerBullet { .. }
         ) && (self.fire_ticks > 0 || self.synced_fire)
     }
-    /// `Entity.igniteForTicks`: the longer fire wins.
+    /// `Entity.igniteForTicks`: the longer fire wins; an arrow keeps its fire in its `AbstractArrow` state, every other kind in its own.
     pub fn ignite_for_ticks(&mut self, ticks: i32) {
-        if self.fire_ticks < ticks {
-            self.fire_ticks = ticks;
+        match self.arrow.as_mut() {
+            Some(a) => a.ignite_for_ticks(ticks),
+            None if self.fire_ticks < ticks => self.fire_ticks = ticks,
+            None => {}
         }
     }
     /// `Entity.clearFire`: it counts from below zero, which `on_fire` reads as out.
     pub fn clear_fire(&mut self) {
         self.fire_ticks = self.fire_ticks.min(0);
     }
-    /// `Entity.igniteForSeconds`: an arrow keeps its fire in its
-    /// `AbstractArrow` state, every other kind in its own.
+    /// `Entity.igniteForSeconds`.
     pub fn ignite_for_seconds(&mut self, seconds: f32) {
-        match self.arrow.as_mut() {
-            Some(a) => a.ignite_for_seconds(seconds),
-            None => self.ignite_for_ticks((seconds * 20.0).floor() as i32),
-        }
+        self.ignite_for_ticks((seconds * 20.0).floor() as i32);
     }
     /// `Entity.isOnFire` as the server counts it: no projectile is
     /// `fireImmune`, and `WitherSkull.isOnFire` and `ShulkerBullet.isOnFire`

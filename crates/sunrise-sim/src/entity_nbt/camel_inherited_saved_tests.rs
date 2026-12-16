@@ -80,10 +80,12 @@ fn camel_inherited_fields_decode_and_save_without_raw_or_with_stale_raw() {
             ] {
                 put(&mut stale, field, value);
             }
+            let mut live = entity([92, 0, 0, 1]);
+            live.flags = base.flags;
             for source in [None, Some(&raw), Some(&stale)] {
                 let saved = mob_to_nbt(
                     &mob,
-                    &entity([92, 0, 0, 1]),
+                    &live,
                     synced.read(),
                     source,
                     None,

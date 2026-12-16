@@ -963,7 +963,7 @@ mod hub_tests {
         data,
         entity::TrackPhase,
         guest::Guest,
-        hub::{Hub, HubConfig, TickCtx, levels::HubLevelId},
+        hub::{Hub, HubConfig, TickCtx, levels::HubLevelId, tests::settle_test_body},
     };
     use std::sync::mpsc::{Receiver, channel};
     use std::time::{Duration, Instant};
@@ -1488,12 +1488,14 @@ mod hub_tests {
         let border = crate::worldborder::WorldBorder::default();
         let (mut watcher, seen) = hub.guest(1, 1, "Watcher");
         watcher.placed = true;
+        settle_test_body(&mut hub.slab, watcher.player);
         hub.push(watcher);
         let (newcomer, mine) = hub.guest(2, 2, "Newcomer");
         hub.push(newcomer);
         // A second player in the world, to show that players are tracked at all.
         let (mut other, _other_rx) = hub.guest(3, 3, "Other");
         other.placed = true;
+        settle_test_body(&mut hub.slab, other.player);
         hub.push(other);
         table(&hub)
             .expect(2, Duration::from_secs(10), Instant::now())

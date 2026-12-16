@@ -230,7 +230,8 @@ mod tests {
         }
         track(&mut level, &mut tracker, &mut many);
         assert_eq!((tracker.len(), MAX_ENTITIES), (8192, 8192));
-        let first_left = (1..=8200).find(|&id| !tracker.is_tracking(id)).unwrap();
+        let order = level.order_ids_for_test();
+        let first_left = *order.iter().find(|&&id| !tracker.is_tracking(id)).unwrap();
         many.remove(1);
         track(&mut level, &mut tracker, &mut many);
         assert_eq!(tracker.len(), 8192);

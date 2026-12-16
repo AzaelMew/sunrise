@@ -3471,14 +3471,16 @@ mod tests {
                             &Default::default(),
                         ),
                         "minecraft:pig" => {
-                            let (_, mut mob, mut synced) =
+                            let (loaded, mut mob, mut synced) =
                                 mob_from_nbt(&raw, &types, 1, None).unwrap();
+                            let mut live = test_base(uuid, Vec3::new(4.5, 200.0, 4.5));
+                            live.flags = loaded.flags;
                             // The writer must use live state, even opposite stale raw values.
                             synced.set_no_ai(input != Some(1));
                             mob.persistent = input != Some(1);
                             mob_to_nbt(
                                 &mob,
-                                &test_base(uuid, Vec3::new(4.5, 200.0, 4.5)),
+                                &live,
                                 synced.read(),
                                 source,
                                 None,

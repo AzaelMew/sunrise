@@ -4864,7 +4864,11 @@ pub(super) mod tests {
         body.set_position([x, y, z]);
     }
 
-    fn settle_test_body(slab: &mut crate::lan::TestSlab, key: crate::lan::PlayerKey) {
+    /// Installs and settles a test body for `key`, as a placed player's record holds one.
+    pub(in crate::lan) fn settle_test_body(
+        slab: &mut crate::lan::TestSlab,
+        key: crate::lan::PlayerKey,
+    ) {
         let mut parts = slab.body_parts(key).unwrap();
         let pos = parts.body.view().position();
         parts.body.install(|_| {

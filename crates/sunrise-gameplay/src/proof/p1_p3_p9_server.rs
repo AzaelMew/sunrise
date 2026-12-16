@@ -401,6 +401,16 @@ mod tests {
         pins_after_publish: (Option<u32>, Option<u32>),
     }
 
+    impl PublishedSummary {
+        /// Where plan node `plan_index` sits in the published (vanilla post-order) node lists.
+        fn slot(&self, plan_index: u16) -> usize {
+            self.included
+                .iter()
+                .position(|&index| index == plan_index)
+                .expect("plan node published")
+        }
+    }
+
     struct TransferPublishSink<'a, 'q> {
         lives: &'a mut LevelLives,
         from: LevelLifetime,
@@ -1153,7 +1163,8 @@ mod tests {
         let names = order(&done.root_tags);
         let at_pos = |name: &str| names.iter().position(|n| n == name).unwrap();
         assert!(at_pos("p") < at_pos("a"));
-        let placed = done.relative_poses[1]
+        assert_eq!(done.included, [1, 0]);
+        let placed = done.relative_poses[done.slot(1)]
             .expect("passenger relative")
             .place(Pose {
                 position: Vec3::new(100.0, 70.0, -5.0),
@@ -1164,7 +1175,7 @@ mod tests {
             (102.0, 71.0, -5.0)
         );
         assert_eq!(placed.rotation, [190.0, 40.0]);
-        let dest_root = done.dest_occupants[0].entity_key().unwrap();
+        let dest_root = done.dest_occupants[done.slot(0)].entity_key().unwrap();
         let dest_tags = steps
             .store(steps.nether.instance)
             .cold(dest_root)
@@ -1215,7 +1226,8 @@ mod tests {
             boundary.drain_at_outer_boundary(&mut steps),
             [TransferOutcome::Completed { root: actor(1) }]
         );
-        assert_eq!(steps.completed[0].dest_poses[1].rotation[1], 90.0);
+        let done = &steps.completed[0];
+        assert_eq!(done.dest_poses[done.slot(1)].rotation[1], 90.0);
     }
 
     #[test]
@@ -1803,7 +1815,7 @@ mod tests {
             [TransferOutcome::Completed { root: actor(1) }]
         );
         let done = &steps.completed[0];
-        assert_eq!(done.included, [0, 1, 2, 3]);
+        assert_eq!(done.included, [1, 3, 2, 0]);
         assert!(done.excluded.is_empty());
         assert_eq!(
             done.commit_order
@@ -1830,10 +1842,10 @@ mod tests {
         }
 
         let [dest_boat, dest_player, dest_zombie, dest_chicken] = [
-            done.dest_occupants[0],
-            done.dest_occupants[1],
-            done.dest_occupants[2],
-            done.dest_occupants[3],
+            done.dest_occupants[done.slot(0)],
+            done.dest_occupants[done.slot(1)],
+            done.dest_occupants[done.slot(2)],
+            done.dest_occupants[done.slot(3)],
         ];
         let dest_pb = dest_player.player().expect("dest player body");
         assert_eq!(dest_pb.key, old_pb.key);
@@ -1932,7 +1944,8 @@ mod tests {
         ] {
             assert_eq!(dest.by_uuid(raw_uuid), Some(occ_ent));
         }
-        for &opt_id in &[done.dest_ids[0], done.dest_ids[2], done.dest_ids[3]] {
+        for plan_index in [0, 2, 3] {
+            let opt_id = done.dest_ids[done.slot(plan_index)];
             let id = opt_id.unwrap();
             assert_eq!(steps.directory.route(id), Some(nether.instance));
             assert!(dest.resolve_in(nether.instance, id).is_some());
@@ -2036,12 +2049,13 @@ mod tests {
             [TransferOutcome::Completed { root: actor(1) }]
         );
         let done = &dismount_case.completed[0];
-        assert_eq!(done.included, [0, 1]);
+        assert_eq!(done.included, [1, 0]);
         assert_eq!(done.excluded, [(2, TransferRefusal::Canceled)]);
         let dest = dismount_case.store(nether.instance);
         assert_eq!(
-            dest.riding().passengers_of(done.dest_occupants[0]),
-            [done.dest_occupants[1]]
+            dest.riding()
+                .passengers_of(done.dest_occupants[done.slot(0)]),
+            [done.dest_occupants[done.slot(1)]]
         );
         let src = dismount_case.store(ow.instance);
         assert_eq!(src.len(), 2);
@@ -2096,16 +2110,18 @@ mod tests {
             [TransferOutcome::Completed { root: actor(1) }]
         );
         let done = &replace_case.completed[0];
-        assert_eq!(done.included, [0, 2, 3]);
+        assert_eq!(done.included, [3, 2, 0]);
         assert_eq!(done.excluded, [(1, TransferRefusal::Canceled)]);
         let dest = replace_case.store(nether.instance);
         assert_eq!(
-            dest.riding().passengers_of(done.dest_occupants[0]),
-            [done.dest_occupants[1]]
+            dest.riding()
+                .passengers_of(done.dest_occupants[done.slot(0)]),
+            [done.dest_occupants[done.slot(2)]]
         );
         assert_eq!(
-            dest.riding().passengers_of(done.dest_occupants[1]),
-            [done.dest_occupants[2]]
+            dest.riding()
+                .passengers_of(done.dest_occupants[done.slot(2)]),
+            [done.dest_occupants[done.slot(3)]]
         );
         let src = replace_case.store(ow.instance);
         assert!(src.player_body(new_pb).is_some());
@@ -2466,7 +2482,8 @@ mod tests {
         assert_eq!(lives.close(ow.instance), Ok(ow));
         assert_eq!(lives.close(nether.instance), Ok(nether));
 
-        let dest_pb = dest_occupants[1].player().expect("dest player");
+        assert!(dest_occupants[1].entity_key().is_some());
+        let dest_pb = dest_occupants[0].player().expect("dest player");
         assert_eq!(dest_pb.key, old_pb.key);
         assert_eq!(dest_pb.guard, old_pb.guard.next().unwrap());
         assert_eq!(
@@ -2884,7 +2901,7 @@ mod tests {
             recovery.departures[0],
             DepartureEvent::Transferred(rec) if rec.id == EntityId::new(30).unwrap()
         ));
-        assert_eq!(recovery.post_nodes, [0, 1]);
+        assert_eq!(recovery.post_nodes, [1, 0]);
         assert!(ledger.is_empty());
         assert_eq!(lives.close(ow.instance), Ok(ow));
         assert_eq!(lives.close(nether.instance), Ok(nether));

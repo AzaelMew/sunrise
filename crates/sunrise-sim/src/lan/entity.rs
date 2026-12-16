@@ -2016,6 +2016,14 @@ impl Entities {
         self.active.capacity()
     }
 
+    /// The standalone level's tracked ids in its passes' (fastutil) order.
+    #[cfg(test)]
+    pub(in crate::lan) fn order_ids_for_test(&self) -> Vec<i32> {
+        self.standalone_order
+            .as_ref()
+            .map_or_else(Vec::new, |o| o.iter().map(|(id, _)| id as i32).collect())
+    }
+
     #[cfg(test)]
     pub(in crate::lan) fn reset_scratch_for_test(&mut self) {
         self.active = Vec::new();
