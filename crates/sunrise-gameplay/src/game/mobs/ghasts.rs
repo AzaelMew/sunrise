@@ -42,11 +42,11 @@ impl ServerGame<'_> {
         timeout: i32,
     ) {
         let _ = self.with_mob_turn(lp, key, |t| {
-            happy_ghast::set_still_timeout(t.mob, t.synced, timeout)
+            happy_ghast::set_still_timeout(t.mob, t.base, t.synced, timeout)
         });
         self.publish_happy_ghast_still_edge(lp, key);
     }
-    /// The `ClientboundEntityPositionSyncPacket.of(this)` a latched positive still-timeout edge owes the ghast's trackers, entering its tracker stream now (journaled with an open transaction), after its `Pair`.
+    /// The `ClientboundEntityPositionSyncPacket` a positive still-timeout edge owes the ghast's trackers, carrying the pose captured at the edge and entering its tracker stream now (journaled with an open transaction), after its `Pair`.
     pub(in crate::game) fn publish_happy_ghast_still_edge(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -56,20 +56,18 @@ impl ServerGame<'_> {
         let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
             return;
         };
-        if !happy_ghast::take_still_edge(m) {
+        let Some(pose) = happy_ghast::take_still_edge(m) else {
             return;
-        }
-        let on_ground = m.ground.on_ground;
+        };
         let Some(base) = lp.common.lv.store.base(key) else {
             return;
         };
-        let id = base.id.get() as i32;
         let packet = Clientbound::EntityPositionSync(EntityPositionSync {
-            id,
-            path: PositionPath::Linear(base.position().components()),
-            yaw: base.yaw,
-            pitch: base.pitch,
-            on_ground,
+            id: base.id.get() as i32,
+            path: PositionPath::Linear(pose.position),
+            yaw: pose.yaw,
+            pitch: pose.pitch,
+            on_ground: pose.on_ground,
         });
         self.lan_broadcast_tracked(lp, key, packet);
     }
@@ -148,7 +146,10 @@ mod tests {
                 game.dismount_happy_ghast(lp, id);
                 let m = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
                 assert_eq!(m.extra.counter, 10);
-                assert!(!happy_ghast::take_still_edge(m), "the edge was published");
+                assert!(
+                    happy_ghast::take_still_edge(m).is_none(),
+                    "the edge was published"
+                );
             });
         });
     }

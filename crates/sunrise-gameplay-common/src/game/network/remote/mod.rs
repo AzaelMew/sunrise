@@ -643,7 +643,7 @@ pub fn client_has_level(logged_in: bool, reconfiguring: Option<u64>) -> bool {
 #[cfg(test)]
 pub mod client_camera_tests;
 /// `Entity.baseTick`'s fluid update for a mob this window only displays (`fluids`, sampled before
-/// the tick), with the splash it draws, and the block it stands on.
+/// the tick), with the splash it draws, and the block it stands on, returning the replica's new `IN_WATER`/`IN_LAVA`.
 pub fn client_fluid_step(
     m: &mut sunrise_sim::mobs::Mob,
     base: &sunrise_sim::store::base::EntityBase,
@@ -652,24 +652,23 @@ pub fn client_fluid_step(
     standing: Option<String>,
     own: Option<i32>,
     fx: &mut Vec<sunrise_sim::mobs::MobEvent>,
-) {
-    if let Some(fluids) = fluids {
-        let was = m.fluids.in_water;
-        let first = m.first_tick;
-        // Entity.baseTick saves the preceding eye sample before the new fluid update.
-        m.was_eye_in_water = m.fluids.eye_in_water;
-        m.fluids = fluids;
-        // Entity.doWaterSplashEffect on the client copy. Particles
-        // only: ClientLevel draws addParticle, and playSeededSound
-        // drops Entity.playSound (the server broadcasts that).
-        if m.fluids.in_water && !was && !first && Some(base.id.wire()) != own {
-            sunrise_sim::mobs::living::client_water_splash(m, base, synced, fx);
-        }
-        m.first_tick = false;
-    }
+) -> Option<(bool, bool)> {
     if let Some(name) = standing {
         m.standing_on = Some(name);
     }
+    let fluids = fluids?;
+    let was = base
+        .flags
+        .contains(sunrise_sim::store::base::BaseFlags::IN_WATER);
+    // Entity.baseTick saves the preceding eye sample before the new fluid update.
+    m.was_eye_in_water = m.fluids.eye_in_water;
+    m.fluids = fluids;
+    // Entity.doWaterSplashEffect on the client copy: particles only, the server broadcasts the sound.
+    if fluids.in_water && !was && !m.first_tick && Some(base.id.wire()) != own {
+        sunrise_sim::mobs::living::client_water_splash(m, base, synced, fx);
+    }
+    m.first_tick = false;
+    Some((fluids.in_water, fluids.in_lava))
 }
 
 #[cfg(any(test, feature = "test-support"))]

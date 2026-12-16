@@ -6,6 +6,7 @@
 //! that is not in the level in place (a player in a parked level).
 use super::commands::{Target, body_by_id};
 use mod_api::{EntityRef, SoundSource};
+use sunrise_protocol::packets::play;
 use sunrise_sim::mobs::Species;
 
 pub(in crate::game::server_side) use sunrise_gameplay_common::game::creatures::hostile_species;
@@ -177,10 +178,7 @@ impl crate::game::ServerGame<'_> {
         );
         true
     }
-    /// Immediate counterpart to `entity_broadcast_event` for unjournaled direct writes whose
-    /// mutation takes effect immediately even inside an open transaction (such as non-player
-    /// `living_hurt_and_break`), keeping the write and its notification on the same side of the
-    /// rollback boundary. An entity admitted inside the open scope still has its `Pair` journaled, so its event rides the same journal behind it.
+    /// Immediate counterpart to `entity_broadcast_event` for an unjournaled write that holds even inside an open transaction (non-player `living_hurt_and_break`): a tracked store entity's event enters its tracker stream for viewers paired before the scope and the journal for those paired inside it, so Pair, event, Unpair stay ordered and the event shares the write's side of an abort; players and no-LAN runs queue it.
     pub(in crate::game::server_side) fn broadcast_entity_event_immediate(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -190,13 +188,21 @@ impl crate::game::ServerGame<'_> {
         let Some((entity_id, at)) = self.resolve_entity_broadcast_event(lp, entity) else {
             return false;
         };
-        let scoped_pair = u32::try_from(entity_id)
+        let key = u32::try_from(entity_id)
             .ok()
-            .and_then(|wire| super::lan_entities::live_store_entity(lp, wire))
-            .is_some_and(|key| lp.common.lv.store.admitted_in_open_scope(key));
-        if !self.has_open_transaction() || scoped_pair {
-            self.lan_entity_event(lp, entity_id, id as i8, at);
-        } else {
+            .filter(|_| self.server.lan.is_some())
+            .and_then(|wire| super::lan_entities::live_store_entity(lp, wire));
+        let packet = play::Clientbound::EntityEvent(play::EntityEvent {
+            id: entity_id,
+            event: id as i8,
+        });
+        let routed = key.is_some_and(|key| {
+            lp.common
+                .lv
+                .store
+                .broadcast_unjournaled_to_trackers(key, packet)
+        });
+        if !routed {
             self.lan_queue_entity_event(lp, entity_id, id as i8, at);
         }
         true
@@ -221,8 +227,6 @@ use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2 as _;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt5 as _;
-
-use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
 
 #[cfg(test)]
 mod issue_6335_tests {

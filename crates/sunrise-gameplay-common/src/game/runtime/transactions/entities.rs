@@ -209,26 +209,37 @@ impl crate::game::CommonGame<'_> {
         target: Target,
         killed: bool,
     ) -> bool {
+        if let Target::Mob(id) = target {
+            return self.journal_mob_removal(lp, id, killed);
+        }
         let key = LevelKey::of(&lp.lv);
         let Some(journal) = self.transactions.level_mut(key) else {
-            return self.queue_commit_removal(lp, entity, target, killed);
+            return self.queue_commit_removal(lp, entity.id().get(), Removal::Other(entity));
         };
-        match target {
-            Target::Mob(id) => {
-                let already = crate::game::commands_common::entity_key_of(&lp.lv.store, id)
-                    .and_then(|key| lp.lv.store.base(key))
-                    .is_some_and(|base| base.is_removed())
-                    || journal
-                        .lifetimes
-                        .removals
-                        .iter()
-                        .any(|r| matches!(r, Removal::Mob { id: r_id, .. } if *r_id == id));
-                if already {
-                    return true;
-                }
-                journal.lifetimes.removals.push(Removal::Mob { id, killed });
-            }
-            _ => journal.lifetimes.removals.push(Removal::Other(entity)),
+        journal.lifetimes.removals.push(Removal::Other(entity));
+        true
+    }
+    /// A mob's removal asked inside an open frame or behind a telling commit of this level: queued for the root commit; false when neither holds it.
+    pub fn journal_mob_removal(
+        &mut self,
+        lp: &mut crate::game::CommonTurn,
+        id: u32,
+        killed: bool,
+    ) -> bool {
+        let key = LevelKey::of(&lp.lv);
+        let Some(journal) = self.transactions.level_mut(key) else {
+            return self.queue_commit_removal(lp, id, Removal::Mob { id, killed });
+        };
+        let already = crate::game::commands_common::entity_key_of(&lp.lv.store, id)
+            .and_then(|key| lp.lv.store.base(key))
+            .is_some_and(|base| base.is_removed())
+            || journal
+                .lifetimes
+                .removals
+                .iter()
+                .any(|r| matches!(r, Removal::Mob { id: r_id, .. } if *r_id == id));
+        if !already {
+            journal.lifetimes.removals.push(Removal::Mob { id, killed });
         }
         true
     }
@@ -236,19 +247,14 @@ impl crate::game::CommonGame<'_> {
     fn queue_commit_removal(
         &mut self,
         lp: &mut crate::game::CommonTurn,
-        entity: EntityRef,
-        target: Target,
-        killed: bool,
+        id: u32,
+        removal: Removal,
     ) -> bool {
         let Some(commit) = committing_in(&mut self.transactions.committing, LevelKey::of(&lp.lv))
         else {
             return false;
         };
-        let removal = match target {
-            Target::Mob(id) => Removal::Mob { id, killed },
-            _ => Removal::Other(entity),
-        };
-        commit.removed.push(entity.id().get());
+        commit.removed.push(id);
         commit.queue.push(Step::Remove(vec![removal]));
         true
     }

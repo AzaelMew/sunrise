@@ -4,10 +4,12 @@
 use super::commands::Target;
 use crate::game::ServerGame;
 use crate::game::server_side::creatures_server::borrowed_tick::lend_mob_synced;
+use smallvec::SmallVec;
 use std::convert::Infallible;
 use std::sync::Arc;
 use sunrise_core::equipment_slot::EquipmentSlot;
 use sunrise_items::items::{ItemStack, Items};
+use sunrise_protocol::packets::play::{self, Clientbound as C};
 use sunrise_sim::lan::hub::{Hub, levels::HubLevelId};
 use sunrise_sim::living_attributes::{ModifierChanges, ModifierSnapshot};
 use sunrise_sim::mobs::{
@@ -223,8 +225,8 @@ impl ServerGame<'_> {
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
-        let level = lp.lv.hub_level();
         let lv = &lp.common.lv;
+        let out = &mut host.tracked_out;
         for (key, m) in lv.bodies.mobs.iter() {
             let Some(base) = lv.store.base(key).filter(|b| !b.is_removed()) else {
                 continue;
@@ -233,13 +235,11 @@ impl ServerGame<'_> {
             if !lp.lv.was_ticked(&lv.bodies, key) {
                 continue;
             }
-            send_living_equipment(
-                &mut host.hub,
-                level,
-                id,
-                m.extra.equipment.is_empty(),
-                |slot| finalize::equipment_slot(m, slot),
-            );
+            let packets =
+                living_equipment_packets(&mut host.hub, id, m.extra.equipment.is_empty(), |slot| {
+                    finalize::equipment_slot(m, slot)
+                });
+            out.extend(packets.into_iter().map(|p| (key, p)));
         }
         let ticks_at = |base: &sunrise_sim::store::base::EntityBase| {
             let pos = base.position();
@@ -249,26 +249,27 @@ impl ServerGame<'_> {
             let Some(base) = lv.store.base(key).filter(|b| ticks_at(b)) else {
                 continue;
             };
-            send_living_equipment(
+            let packets = living_equipment_packets(
                 &mut host.hub,
-                level,
                 base.id.get(),
                 a.equipment.is_empty(),
                 |slot| a.equipment.get(slot as usize).map(EquipmentRead::resident),
             );
+            out.extend(packets.into_iter().map(|p| (key, p)));
         }
         for (key, d) in lv.bodies.dragons.iter() {
             let Some(base) = lv.store.base(key).filter(|b| ticks_at(b)) else {
                 continue;
             };
-            send_living_equipment(
+            let packets = living_equipment_packets(
                 &mut host.hub,
-                level,
                 base.id.get(),
                 d.equipment.is_empty(),
                 |slot| d.equipment.get(slot as usize).map(EquipmentRead::resident),
             );
+            out.extend(packets.into_iter().map(|p| (key, p)));
         }
+        self.lan_drain_tracked_out(lp);
     }
 
     /// Snapshot before any write that can refresh or invalidate the live map.
@@ -354,8 +355,13 @@ impl EquipmentChanges {
         self.0.iter().all(Option::is_none)
     }
 
-    /// `handleHandSwap` (traded hands send entity event 55), then `handleEquipmentChanges`, to the trackers only.
-    pub(in crate::game::server_side) fn send(mut self, hub: &mut Hub, level: HubLevelId, id: i32) {
+    /// `handleHandSwap` (traded hands send entity event 55), then `handleEquipmentChanges`, in send order, stacks encoded by `hub`.
+    pub(in crate::game::server_side) fn into_packets(
+        mut self,
+        hub: &mut Hub,
+        id: i32,
+    ) -> SmallVec<[C; 2]> {
+        let mut packets = SmallVec::new();
         const MAIN: usize = EquipmentSlot::MainHand as usize;
         const OFF: usize = EquipmentSlot::OffHand as usize;
         if let (Some((previous_main, main)), Some((previous_off, off))) =
@@ -363,7 +369,7 @@ impl EquipmentChanges {
             && stacks_match(main.as_ref(), previous_off.as_ref())
             && stacks_match(off.as_ref(), previous_main.as_ref())
         {
-            hub.entity_event_to_trackers(level, id, 55);
+            packets.push(C::EntityEvent(play::EntityEvent { id, event: 55 }));
             self.0[MAIN] = None;
             self.0[OFF] = None;
         }
@@ -376,7 +382,15 @@ impl EquipmentChanges {
             })
             .collect();
         if !items.is_empty() {
-            hub.broadcast_equipment(level, id, items);
+            packets.push(C::SetEquipment(play::SetEquipment { id, slots: items }));
+        }
+        packets
+    }
+
+    /// The player path: [`Self::into_packets`] to the trackers through the hub.
+    pub(in crate::game::server_side) fn send(self, hub: &mut Hub, level: HubLevelId, id: i32) {
+        for packet in self.into_packets(hub, id) {
+            hub.send_to_tracking(level, id, &packet);
         }
     }
 }
@@ -389,17 +403,16 @@ fn stacks_match(a: Option<&ItemStack>, b: Option<&ItemStack>) -> bool {
     }
 }
 
-/// One entity's slots against what its trackers were last sent (`equipmentHasChanged`), cloning nothing while they match.
-fn send_living_equipment<'a>(
+/// One entity's slots against what its trackers were last sent (`equipmentHasChanged`): the packets to send, none (and nothing cloned) while they match.
+fn living_equipment_packets<'a>(
     hub: &mut Hub,
-    level: HubLevelId,
     id: u32,
     bare: bool,
     read: impl Fn(EquipmentSlot) -> Option<EquipmentRead<'a>>,
-) {
+) -> SmallVec<[C; 2]> {
     let sent = hub.equipment_sent.get(&id);
     if bare && sent.is_none() {
-        return;
+        return SmallVec::new();
     }
     let changed = EquipmentSlot::ALL.map(|slot| {
         let previous = sent.and_then(|sent| sent[slot as usize].as_ref());
@@ -407,7 +420,7 @@ fn send_living_equipment<'a>(
         (!EquipmentRead::matches_previous(now.as_ref(), previous)).then_some(now)
     });
     if changed.iter().all(Option::is_none) {
-        return;
+        return SmallVec::new();
     }
     let mut changes = EquipmentChanges::default();
     let sent = hub.equipment_sent.entry(id).or_default();
@@ -422,7 +435,7 @@ fn send_living_equipment<'a>(
     if sent.iter().all(Option::is_none) {
         hub.equipment_sent.remove(&id);
     }
-    changes.send(hub, level, id as i32);
+    changes.into_packets(hub, id as i32)
 }
 
 /// An item modifier the map refused (a bad modifier id) is logged, not lost.

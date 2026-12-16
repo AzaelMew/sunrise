@@ -19,7 +19,10 @@ use std::cell::RefCell;
 use sunrise_client::{block_entity_render::diffuse_lights, mesher::Vertex, mobs::render};
 use sunrise_level::fast_hash::FxHashSet;
 use sunrise_sim::mobs::{Mob, MobRides as _, MobSyncedRef, OldLiving, Species, anim, villager};
-use sunrise_sim::store::{base::EntityBase, key::EntityKey};
+use sunrise_sim::store::{
+    base::{BaseFlags, EntityBase},
+    key::EntityKey,
+};
 
 /// What the frame's entity pass decided about the mods' render hooks: whether any mod listens to
 /// the pair (asked once a frame), and the entities a pre hook canceled.
@@ -154,7 +157,7 @@ pub fn entity_render_state(
         age_scale: if baby { 0.5 } else { 1.0 },
         is_upside_down: upside_down,
         is_baby: baby,
-        is_in_water: m.fluids.in_water,
+        is_in_water: base.flags.contains(BaseFlags::IN_WATER),
         has_red_overlay: render::red_overlay(m),
         pose: m.pose(),
         // A sleeping villager, or a player or mannequin lying in a bed, as the model lays it.

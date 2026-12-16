@@ -29,8 +29,14 @@ const HARNESSES: &str = "minecraft:harnesses";
 // the end tick of the follow-an-adult range pick.
 // `scratch[1]` is `leashHolderTime` on the server and `IS_LEASH_HOLDER` (1 or 0) on a client.
 
-/// `scratch[2]` is 1 while a positive still-timeout edge waits for its exact pose to reach the trackers.
-const STILL_EDGE: usize = 2;
+/// The pose `ClientboundEntityPositionSyncPacket.of(this)` reads at a positive still-timeout edge, kept in `extra.still_edge` until the trackers get it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StillEdgePose {
+    pub position: [f64; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+}
 /// `HappyGhast.notifyLeashHolder` for a leashed mob that supports a quad lead.
 pub fn notify_leash_holder(m: &mut Mob) {
     if m.species() == super::Species::HappyGhast {
@@ -336,34 +342,41 @@ pub fn look_control(m: &mut Mob, base: &mut EntityBase) {
         m.body_yaw = base.yaw;
     }
 }
-/// `HappyGhast.setServerStillTimeout`, the one writer of the still timeout: its positive edge latches the exact pose for [`take_still_edge`] before the timeout changes.
-pub fn set_still_timeout(m: &mut Mob, synced: &mut MobSyncedWork, timeout: i32) {
+/// `HappyGhast.setServerStillTimeout`, the one writer of the still timeout: its positive edge captures `base`'s pose for [`take_still_edge`] before the timeout changes.
+pub fn set_still_timeout(m: &mut Mob, base: &EntityBase, synced: &mut MobSyncedWork, timeout: i32) {
     let was_still = on_still_timeout(m);
     if m.extra.counter <= 0 && timeout > 0 {
-        m.extra.scratch[STILL_EDGE] = 1;
+        m.extra.still_edge = Some(Box::new(StillEdgePose {
+            position: base.position().components(),
+            yaw: base.yaw,
+            pitch: base.pitch,
+            on_ground: base.flags.contains(BaseFlags::ON_GROUND),
+        }));
     }
     m.extra.counter = timeout;
     if on_still_timeout(m) != was_still {
         synced.request_sync(SyncBits::NEEDS);
     }
 }
-/// Takes a latched positive still-timeout edge: whether its `ClientboundEntityPositionSyncPacket` is still owed to the trackers.
-pub fn take_still_edge(m: &mut Mob) -> bool {
-    m.species() == super::Species::HappyGhast
-        && std::mem::take(&mut m.extra.scratch[STILL_EDGE]) != 0
+/// Takes the pose a positive still-timeout edge captured: its `ClientboundEntityPositionSyncPacket` is still owed to the trackers.
+pub fn take_still_edge(m: &mut Mob) -> Option<StillEdgePose> {
+    if m.species() != super::Species::HappyGhast {
+        return None;
+    }
+    m.extra.still_edge.take().map(|pose| *pose)
 }
 /// `HappyGhast.tick`'s still timeout: it runs out (after the first three
 /// seconds) unless a player stands on top (`scanPlayerAboveGhast`).
 pub fn still_tick(m: &mut Mob, base: &EntityBase, synced: &mut MobSyncedWork, w: &MobWorld) {
     if m.is_baby() {
-        set_still_timeout(m, synced, 0);
+        set_still_timeout(m, base, synced, 0);
         return;
     }
     if m.extra.counter > 0 && base.tick_count > 60 {
-        set_still_timeout(m, synced, m.extra.counter - 1);
+        set_still_timeout(m, base, synced, m.extra.counter - 1);
     }
     if player_above(m, base, w) {
-        set_still_timeout(m, synced, 10);
+        set_still_timeout(m, base, synced, 10);
     }
 }
 /// `scanPlayerAboveGhast`: a player (not one riding a happy ghast) within
@@ -1048,32 +1061,63 @@ mod cloud_heal_tests {
 #[cfg(test)]
 mod still_edge_tests {
     use super::*;
-    use crate::mobs::Species;
+    use crate::mobs::{Species, TestMob};
 
-    fn adult() -> (Mob, MobSyncedWork) {
+    fn adult() -> TestMob {
         let mut t = (*crate::mobs::sensor_scan_tests::kind()).clone();
         t.species = Species::HappyGhast;
-        let m = Mob::new(std::sync::Arc::new(t), 0.0);
-        let synced = MobSyncedWork::for_mob(&m, None);
-        (m, synced)
+        TestMob::new(1, std::sync::Arc::new(t), Vec3::new(1.5, 70.0, -2.5), 90.0)
+    }
+
+    fn set(g: &mut TestMob, timeout: i32) {
+        set_still_timeout(&mut g.mob, &g.base, &mut g.synced, timeout);
     }
 
     /// `setServerStillTimeout` owes the trackers an exact pose only on its `<= 0` to `> 0` edge, once.
     #[test]
     fn only_the_positive_still_timeout_edge_owes_a_position_sync() {
-        let (mut m, mut synced) = adult();
-        set_still_timeout(&mut m, &mut synced, 10);
-        assert!(take_still_edge(&mut m));
-        assert!(!take_still_edge(&mut m), "taken once");
-        set_still_timeout(&mut m, &mut synced, 9);
-        set_still_timeout(&mut m, &mut synced, 10);
-        assert!(!take_still_edge(&mut m), "a refresh while still is no edge");
-        set_still_timeout(&mut m, &mut synced, 0);
-        assert!(!take_still_edge(&mut m), "running out is no edge");
-        set_still_timeout(&mut m, &mut synced, 10);
+        let mut g = adult();
+        set(&mut g, 10);
+        assert!(take_still_edge(&mut g.mob).is_some());
+        assert!(take_still_edge(&mut g.mob).is_none(), "taken once");
+        set(&mut g, 9);
+        set(&mut g, 10);
         assert!(
-            take_still_edge(&mut m),
+            take_still_edge(&mut g.mob).is_none(),
+            "a refresh while still is no edge"
+        );
+        set(&mut g, 0);
+        assert!(
+            take_still_edge(&mut g.mob).is_none(),
+            "running out is no edge"
+        );
+        set(&mut g, 10);
+        assert!(
+            take_still_edge(&mut g.mob).is_some(),
             "the dismount's 0 -> 10 is an edge again"
+        );
+    }
+
+    /// `setServerStillTimeout` builds the packet at the edge, so a later move in the same tick leaves it at the edge's pose.
+    #[test]
+    fn the_edge_keeps_the_pose_it_was_taken_at_when_the_ghast_moves_on() {
+        let mut g = adult();
+        g.base.yaw = 123.0;
+        g.base.pitch = -7.5;
+        g.base.flags.insert(BaseFlags::ON_GROUND);
+        set(&mut g, 10);
+        g.base = g.base.with_position(Vec3::new(9.0, 80.0, 9.0));
+        g.base.yaw = 200.0;
+        g.base.pitch = 30.0;
+        g.base.flags.remove(BaseFlags::ON_GROUND);
+        assert_eq!(
+            take_still_edge(&mut g.mob),
+            Some(StillEdgePose {
+                position: [1.5, 70.0, -2.5],
+                yaw: 123.0,
+                pitch: -7.5,
+                on_ground: true,
+            })
         );
     }
 }

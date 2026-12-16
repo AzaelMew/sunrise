@@ -973,25 +973,23 @@ impl crate::game::ServerGame<'_> {
         )?;
         Some(self.insert_spawned_mob(lp, mob)?.id)
     }
-    /// `addFreshEntityWithPassengers` for a placed mob: the mob and the riders it spawned with, once its configuration is done.
+    /// `addFreshEntityWithPassengers` for a placed mob: its whole ride tree from the root vehicle (a baby zombie's chicken is created in `finalizeSpawn`), once its configuration is done.
     fn lan_add_placed_mob(&mut self, lp: &mut crate::game::server_side::ServerTurn, id: u32) {
         if self.server.lan.is_none() {
             return;
         }
-        let Some(root) = mob_key_of(lp, id) else {
+        let Some(placed) = mob_key_of(lp, id) else {
             return;
         };
-        let mut keys = vec![root];
-        let mut next = 0;
         let riding = lp.common.lv.store.riding();
-        while let Some(&key) = keys.get(next) {
-            next += 1;
-            for &rider in riding.passengers_of(ServerOccupant::Entity(key)) {
-                if let ServerOccupant::Entity(rider) = rider {
-                    keys.push(rider);
-                }
-            }
-        }
+        let root = riding.root_of(ServerOccupant::Entity(placed));
+        let keys: Vec<EntityKey> = std::iter::once(root)
+            .chain(riding.all_passengers_preorder(root))
+            .filter_map(|o| match o {
+                ServerOccupant::Entity(key) => Some(key),
+                ServerOccupant::Player(_) => None,
+            })
+            .collect();
         self.lan_add_joined_batch(lp, &keys);
     }
     /// `Player.setItemSlot` of a dispensed piece for the player in place:

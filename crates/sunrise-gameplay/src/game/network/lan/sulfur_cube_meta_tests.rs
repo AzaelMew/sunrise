@@ -236,7 +236,9 @@ pub(in crate::game::server_side) fn run_a_loaded_sulfur_cube_fuse_matches_the_pi
                 let (first, _) = cube_wire(lp, key);
                 for _ in 0..3 {
                     game.with_mob_turn(lp, key, |t| {
-                        sulfur_cube::tick_fuse(t.mob, &base, t.synced, &mut Vec::new())
+                        sulfur_cube::tick_fuse(t.mob, &base, t.synced, &mut Vec::new());
+                        // The oracle's detached cube stays readable after tickFuse's discard.
+                        t.clear_pending_removal()
                     })
                     .unwrap();
                 }

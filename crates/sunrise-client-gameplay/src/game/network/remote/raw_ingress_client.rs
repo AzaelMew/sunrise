@@ -490,6 +490,10 @@ impl crate::game::ClientGame<'_> {
                 datapacks,
                 custom_registries,
             } => {
+                let registries = match self.client.remote.as_ref() {
+                    Some(r) => registries.reconfigured(&r.registries),
+                    None => registries,
+                };
                 if let Err(error) =
                     self.publish_configured_registries(lp, registries, datapacks, custom_registries)
                 {

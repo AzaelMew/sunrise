@@ -791,9 +791,11 @@ impl crate::game::ClientGame<'_> {
     ) -> glam::DVec3 {
         let key = base.key();
         sampled_once(&mut self.client.mob_offsets.borrow_mut(), key, || {
-            let carts = self.renderer_offset(key, f64::from(alpha));
-            sunrise_client::mobs::render::sample_render_offset(m, base, alpha)
-                + glam::DVec3::new(carts.x, carts.y, carts.z)
+            mob_offset_with_carts(
+                m.species(),
+                sunrise_client::mobs::render::sample_render_offset(m, base, alpha),
+                || self.renderer_offset(key, f64::from(alpha)),
+            )
         })
     }
     /// [`Self::mob_render_offset`] as a world vector, for the shadow and flame submissions.
@@ -6498,3 +6500,39 @@ use sunrise_gameplay_common::game::held_items::HeldItemsGameExt1 as _;
 use sunrise_gameplay_common::game::integrated_common::IntegratedCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_hooks::build_creative_mode_tab_contents::GameHooks as _;
+
+/// `ShulkerRenderer.getRenderOffset` returns only its teleport offset; every other mob adds the riding cart's `passengerOffset`.
+fn mob_offset_with_carts(
+    species: sunrise_sim::mobs::Species,
+    own: glam::DVec3,
+    carts: impl FnOnce() -> Vec3,
+) -> glam::DVec3 {
+    if species == sunrise_sim::mobs::Species::Shulker {
+        return own;
+    }
+    let carts = carts();
+    own + glam::DVec3::new(carts.x, carts.y, carts.z)
+}
+
+#[cfg(test)]
+mod mob_offset_tests {
+    use super::mob_offset_with_carts;
+    use sunrise_core::geometry::Vec3;
+    use sunrise_sim::mobs::Species;
+
+    #[test]
+    fn a_riding_shulker_keeps_only_its_teleport_offset() {
+        let teleport = glam::DVec3::new(0.25, -1.5, 0.75);
+        let offset = mob_offset_with_carts(Species::Shulker, teleport, || {
+            panic!("a shulker never samples the cart passenger path")
+        });
+        assert_eq!(offset, teleport);
+    }
+
+    #[test]
+    fn other_mobs_add_the_riding_cart_offset() {
+        let own = glam::DVec3::new(0.25, 0.0, -0.5);
+        let offset = mob_offset_with_carts(Species::Enderman, own, || Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(offset, glam::DVec3::new(1.25, 2.0, 2.5));
+    }
+}

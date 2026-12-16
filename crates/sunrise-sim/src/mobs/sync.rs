@@ -122,7 +122,7 @@ pub fn client_tick(
         // Sheep.aiStep on a client: the eating head's clock.
         Species::Sheep if m.extra.anim_ticks > 0 => m.extra.anim_ticks -= 1,
         s if equine::grazes(s) => equine::client_tick(m),
-        Species::Drowned => undead::drowned_client_tick(m),
+        Species::Drowned => undead::drowned_client_tick(m, base),
         // Wolf.tick (alive only): the begging head tilt follows the synched flag.
         Species::Wolf if synced.alive() => tame::interest_tick(m),
         _ => {}

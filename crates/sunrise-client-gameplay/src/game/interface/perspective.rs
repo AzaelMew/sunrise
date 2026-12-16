@@ -690,9 +690,6 @@ impl crate::game::ClientGame<'_> {
         synced.set_crouching(crouching);
         // Guests and server players take their pose from DATA_POSE, not here.
         m.extra.avatar_pose = pose;
-        // What custom entity model animations read of the fluids (`is_in_water`, crawling).
-        m.fluids.in_water = in_water;
-        m.fluids.in_lava = in_lava;
         // Entity.DATA_TICKS_FROZEN: `isFullyFrozen` is the shiver of
         // `LivingEntityRenderer.isShaking` (#11217).
         synced.set_ticks_frozen(ticks_frozen);
@@ -705,6 +702,7 @@ impl crate::game::ClientGame<'_> {
                 let ticks = live.tick_count_mut();
                 *ticks = ticks.wrapping_add(1);
             }
+            // What custom entity model animations read of the fluids (`is_in_water`, crawling).
             live.set_in_water(in_water);
             live.set_in_lava(in_lava);
             live.set_velocity(velocity);

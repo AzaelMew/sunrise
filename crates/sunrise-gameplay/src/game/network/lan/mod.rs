@@ -137,6 +137,9 @@ pub struct LanHost {
     pub(in crate::game::server_side) join_keys: Vec<sunrise_sim::store::key::EntityKey>,
     /// An add point's guest and rider buffers, reused across add points.
     pub(in crate::game::server_side) live_scratch: super::lan_entities::LiveScratch,
+    /// Store-entity packets collected under a `host` borrow for `lan_broadcast_tracked` after it ends, reused across flushes.
+    pub(in crate::game::server_side) tracked_out:
+        Vec<(sunrise_sim::store::key::EntityKey, play::Clientbound)>,
 }
 
 impl crate::game::ServerGame<'_> {
@@ -579,6 +582,7 @@ impl crate::game::ServerGame<'_> {
             speeds: Default::default(),
             join_rows: Vec::new(),
             join_keys: Vec::new(),
+            tracked_out: Vec::new(),
             live_scratch: Default::default(),
         });
         self.refresh_attachment_codec_context(lp);
@@ -3877,7 +3881,13 @@ impl crate::game::ServerGame<'_> {
                         .damage_event(hub_level, id as i32, kind, cause, direct, at, &players);
                 }
                 if dead && !old.is_some_and(|o| o.dead) {
-                    host.hub.entity_event(hub_level, id as i32, 3);
+                    host.tracked_out.push((
+                        key,
+                        C::EntityEvent(play::EntityEvent {
+                            id: id as i32,
+                            event: 3,
+                        }),
+                    ));
                 }
                 let swing = m.ai.swinging.then_some(m.ai.swing_time);
                 if let Some(time) = swing
@@ -3961,6 +3971,24 @@ impl crate::game::ServerGame<'_> {
                 continue;
             };
             host.hub.critical_hit(hub_level, attacker, target, magic);
+        }
+        self.lan_drain_tracked_out(lp);
+    }
+
+    /// Sends what a flush collected in `LanHost::tracked_out` through `lan_broadcast_tracked`, in collection order, keeping the buffer warm.
+    pub(in crate::game::server_side) fn lan_drain_tracked_out(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        let Some(host) = self.server.lan.as_mut() else {
+            return;
+        };
+        let mut out = std::mem::take(&mut host.tracked_out);
+        for (key, packet) in out.drain(..) {
+            self.lan_broadcast_tracked(lp, key, packet);
+        }
+        if let Some(host) = self.server.lan.as_mut() {
+            host.tracked_out = out;
         }
     }
 
@@ -4297,6 +4325,7 @@ impl LanHost {
             speeds: Default::default(),
             join_rows: Vec::new(),
             join_keys: Vec::new(),
+            tracked_out: Vec::new(),
             live_scratch: Default::default(),
         }
     }
@@ -4313,6 +4342,10 @@ mod admission_tests;
 #[cfg(test)]
 #[path = "join_admission_tests.rs"]
 mod join_admission_tests;
+
+#[cfg(test)]
+#[path = "tracked_broadcast_tests.rs"]
+mod tracked_broadcast_tests;
 
 #[cfg(any(test, feature = "parity-fixtures"))]
 pub(in crate::game) mod tests {
@@ -6433,6 +6466,7 @@ pub(in crate::game) mod merchant_packet_tests {
                     speeds: Default::default(),
                     join_rows: Vec::new(),
                     join_keys: Vec::new(),
+                    tracked_out: Vec::new(),
                     live_scratch: Default::default(),
                         });
 

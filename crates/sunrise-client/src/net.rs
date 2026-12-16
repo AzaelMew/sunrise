@@ -204,6 +204,7 @@ pub enum Event {
     FinishConfiguration(Box<configuration::FinishConfiguration>),
     /// The server sent us back to configuration and finished it again.
     Reconfigured {
+        /// What configuration sent; the game merges it over its live registries with `Dynamic::reconfigured`.
         registries: Arc<Dynamic>,
         datapacks: crate::datapack_net::Receiver,
         custom_registries: crate::custom_registry_net::SyncedCustomRegistries,
@@ -2106,7 +2107,11 @@ fn receive_play(
                     id,
                 )
                 .unwrap_or("?");
-                log::warn!("Sunrise: play packet decode failed ({name}, id={id}): {err}");
+                log::warn!(
+                    "Sunrise: play packet decode failed ({name}, id={id}, len={}): {err}; head={:02x?}",
+                    payload.len(),
+                    &payload[..payload.len().min(64)]
+                );
                 return Err(packet_decode_reason(
                     sunrise_protocol::State::Play,
                     id,
@@ -2234,10 +2239,11 @@ fn receive_play(
                     payloads,
                     inventory,
                 )?;
-                registries = Arc::new(snapshot.reconfigured(&registries));
+                let sent = Arc::new(snapshot);
+                registries = sent.clone().reconfigured(&registries);
                 io = new_listener();
                 send.send_wait(Event::Reconfigured {
-                    registries: registries.clone(),
+                    registries: sent,
                     datapacks,
                     custom_registries,
                 })
@@ -5761,6 +5767,64 @@ mod tests {
         drop(session);
         assert!(thread.join().unwrap().is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_empty_reconfiguration_reports_only_what_configuration_sent() {
+        let timeout = Duration::from_secs(5);
+        let mut configured = Dynamic::default();
+        configured.add_tags(&cfg::UpdateTags {
+            registries: vec![cfg::RegistryTags {
+                registry: "minecraft:item".into(),
+                tags: vec![cfg::TagEntry {
+                    name: "test:configured".into(),
+                    ids: vec![1],
+                }],
+            }],
+        });
+        let (_dir, mut server, events, _writer, _done, thread) = spawn_play_harness_with_registries(
+            "empty-reconfig-delta",
+            Language::new(),
+            Arc::new(configured),
+        );
+        server
+            .send(&play::Clientbound::StartConfiguration(Empty).encode())
+            .unwrap();
+        let (event, _) = events.recv_timeout_owned(timeout).unwrap().into_parts();
+        let Event::Reconfiguring(resume) = event else {
+            panic!("missing configuration task")
+        };
+        resume.acknowledge();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            play::Serverbound::decode(id, &body).unwrap(),
+            play::Serverbound::ConfigurationAcknowledged(Empty)
+        );
+        server
+            .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
+            .unwrap();
+        let (event, _) = events.recv_timeout_owned(timeout).unwrap().into_parts();
+        let Event::FinishConfiguration(change) = event else {
+            panic!("missing configuration finish task")
+        };
+        change.acknowledge();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            cfg::Serverbound::decode(id, &body).unwrap(),
+            cfg::Serverbound::FinishConfiguration(Empty)
+        );
+        let (event, _) = events.recv_timeout_owned(timeout).unwrap().into_parts();
+        let Event::Reconfigured { registries, .. } = event else {
+            panic!("missing reconfigured event")
+        };
+        assert!(registries.registries.is_empty());
+        assert!(
+            registries.tags.is_empty(),
+            "the stale configuration snapshot is not replayed over the game's live tags"
+        );
+        drop(server);
+        drop(events);
+        let _ = thread.join();
     }
 
     #[test]

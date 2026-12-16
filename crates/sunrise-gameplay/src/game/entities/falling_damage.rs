@@ -203,12 +203,7 @@ impl crate::game::ServerGame<'_> {
         block: FallingBlock,
         pos: [i32; 3],
     ) -> Option<FallingBlock> {
-        let (id, position) = lp
-            .common
-            .lv
-            .store
-            .base(key)
-            .map(|base| (base.id.get(), base.position()))?;
+        let position = lp.common.lv.store.base(key).map(|base| base.position())?;
         // A moving piston's cell skips the place, drop and discard branch before cancelDrop is read.
         let at = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         if &*self.common.res.facts().get(at).name == "minecraft:moving_piston" {
@@ -292,13 +287,11 @@ impl crate::game::ServerGame<'_> {
             }
         }
         // The players tracking the entity are told to show the block for a moment, after the block update.
-        if let Landing::Placed(state) = landing
-            && let Some(host) = &self.server.lan
-        {
-            host.hub.send_to_tracking(
-                lp.lv.hub_level(),
-                id as i32,
-                &sunrise_protocol::packets::play::Clientbound::AddTransientBlock(
+        if let Landing::Placed(state) = landing {
+            self.lan_broadcast_tracked(
+                lp,
+                key,
+                sunrise_protocol::packets::play::Clientbound::AddTransientBlock(
                     sunrise_protocol::packets::play::AddTransientBlock {
                         pos,
                         state: state.0 as i32,

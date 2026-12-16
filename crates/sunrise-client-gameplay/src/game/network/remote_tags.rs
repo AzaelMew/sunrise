@@ -682,6 +682,86 @@ mod update_tags_rebind_tests {
         });
     }
 
+    fn reconfigure_with(
+        game: &mut ClientGame<'_>,
+        lp: &mut crate::game::ClientTurn,
+        sent: Dynamic,
+    ) {
+        let mut turn =
+            crate::game::client_side::remote_client::ingress_state::ListenerTurn::default();
+        game.handle_remote_event(
+            lp,
+            sunrise_client_lib::net::Event::Reconfigured {
+                registries: Arc::new(sent),
+                datapacks: Default::default(),
+                custom_registries: Default::default(),
+            },
+            &mut turn,
+        )
+        .unwrap();
+    }
+
+    /// Needs the `Event::Reconfigured` arm to merge over the live registries (`Dynamic::reconfigured`).
+    #[test]
+    #[ignore = "daily"]
+    fn empty_reconfiguration_keeps_play_tags_and_sent_tags_replace_them() {
+        if run_fresh_cases(
+            "game::client_side::remote_tags::update_tags_rebind_tests::empty_reconfiguration_keeps_play_tags_and_sent_tags_replace_them",
+            "SUNRISE_RECONFIG_LIVE_TAGS_CHILD",
+            &["game"],
+        ) {
+            return;
+        }
+        with_client_game(|game| {
+            game.with_here(|game, lp| {
+                let (client, _server) = Pipe::pair();
+                game.connect_local(lp, client, "ReconfigLiveTags").unwrap();
+                sync_damage_types(game);
+                let sword = game
+                    .client
+                    .remote
+                    .as_ref()
+                    .unwrap()
+                    .builtin
+                    .get("minecraft:item")
+                    .unwrap()
+                    .names
+                    .iter()
+                    .position(|name| name == "minecraft:diamond_sword")
+                    .unwrap() as i32;
+                game.remote_update_tags(lp, &item_tags("minecraft:play_accepted", sword));
+                let item = |game: &ClientGame<'_>, tag: &str| {
+                    game.client
+                        .remote
+                        .as_ref()
+                        .unwrap()
+                        .registries
+                        .tag("minecraft:item", tag)
+                        .map(<[i32]>::to_vec)
+                };
+                assert_eq!(item(game, "minecraft:play_accepted"), Some(vec![sword]));
+
+                reconfigure_with(game, lp, Dynamic::default());
+                assert_eq!(
+                    item(game, "minecraft:play_accepted"),
+                    Some(vec![sword]),
+                    "an empty reconfiguration keeps the live tags"
+                );
+                let remote = game.client.remote.as_ref().unwrap();
+                assert_eq!(
+                    remote.registries.len(DAMAGE_TYPE),
+                    built_in_damage_types().entries.len()
+                );
+
+                let mut sent = Dynamic::default();
+                sent.add_tags(&item_tags("minecraft:resent", sword));
+                reconfigure_with(game, lp, sent);
+                assert_eq!(item(game, "minecraft:play_accepted"), None);
+                assert_eq!(item(game, "minecraft:resent"), Some(vec![sword]));
+            });
+        });
+    }
+
     struct Guard;
     #[mod_api::sunrise_part]
     impl BlockPart for Guard {}

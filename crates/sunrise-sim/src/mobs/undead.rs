@@ -230,8 +230,10 @@ pub fn drowned_update_swimming(
 }
 /// A drowned on a client: `LivingEntity.updateSwimAmount` follows the
 /// swimming flag (`Drowned.isVisuallySwimming`).
-pub fn drowned_client_tick(m: &mut Mob) {
-    m.extra.swim.tick(m.extra.flag, m.fluids.in_water);
+pub fn drowned_client_tick(m: &mut Mob, base: &EntityBase) {
+    m.extra
+        .swim
+        .tick(m.extra.flag, base.flags.contains(BaseFlags::IN_WATER));
 }
 /// Drowned.DrownedMoveControl
 pub fn drowned_move_control(

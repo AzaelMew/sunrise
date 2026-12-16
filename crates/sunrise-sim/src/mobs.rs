@@ -866,6 +866,8 @@ pub struct Extra {
     pub oxygen_bonus_made: bool,
     /// The knockback resistance modifiers of the items it wears or holds.
     pub gear_knockback: Option<Box<GearKnockback>>,
+    /// The pose captured at a happy ghast's positive still-timeout edge ([`happy_ghast::set_still_timeout`]).
+    pub still_edge: Option<Box<happy_ghast::StillEdgePose>>,
 }
 /// The knockback resistance modifiers of the items a mob wears or holds, with
 /// the stacks they were read from: the game reads them again only when one

@@ -351,14 +351,8 @@ impl crate::game::ServerGame<'_> {
         r: &Rocket,
     ) {
         let at = [pos.x, pos.y, pos.z];
-        // FireworkRocketEntity.explode broadcasts before discard. Send now:
-        // tick_lan removes missing tracked entities before flushing effects.
-        if id != 0
-            && let Some(host) = &self.server.lan
-        {
-            host.hub
-                .entity_event(lp.lv.hub_level(), id as i32, FIREWORK_EXPLODE_EVENT);
-        }
+        // `FireworkRocketEntity.explode` broadcasts before the discard, so the event rides the stream ahead of its Unpair.
+        self.route_tracked_entity_event(lp, id as i32, FIREWORK_EXPLODE_EVENT);
         // `this.gameEvent(GameEvent.EXPLODE, this.getOwner())`, before the blast.
         self.rocket_explode_event(lp, r.owner, r.guest, at);
         if !r.explosions.is_empty() {

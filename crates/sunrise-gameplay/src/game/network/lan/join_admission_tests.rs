@@ -21,13 +21,13 @@ use crate::game::native_entity_refs::tests::with_resident_game;
 use crate::game::server_side::ServerTurn;
 
 /// Where the tests spawn: inside the guest's sent chunks.
-const AT: [f64; 3] = [1.5, 70.0, 1.5];
+pub(super) const AT: [f64; 3] = [1.5, 70.0, 1.5];
 /// A column no chunk is loaded for, so an entity there parks.
-const FAR: [f64; 3] = [640.5, 70.0, 0.5];
+pub(super) const FAR: [f64; 3] = [640.5, 70.0, 0.5];
 
 /// One tracker packet a guest received, removals one id each.
 #[derive(Clone, Debug, PartialEq)]
-enum Seen {
+pub(super) enum Seen {
     Add {
         id: i32,
         kind: i32,
@@ -53,7 +53,7 @@ enum Seen {
 }
 
 impl Seen {
-    fn id(&self) -> i32 {
+    pub(super) fn id(&self) -> i32 {
         match *self {
             Seen::Add { id, .. }
             | Seen::Event { id, .. }
@@ -66,13 +66,13 @@ impl Seen {
     }
 
     /// Whether the packet belongs to a `Pair`'s body after its `AddEntity` (`sendPairingData`).
-    fn pairing_detail(&self) -> bool {
+    pub(super) fn pairing_detail(&self) -> bool {
         matches!(self, Seen::Data { .. } | Seen::Equipment { .. })
     }
 }
 
 /// A host with one placed guest watching the overworld origin, its tracker started and its outbox drained.
-fn rig(game: &mut ServerGame<'_>, lp: &mut ServerTurn) -> mpsc::Receiver<Out> {
+pub(super) fn rig(game: &mut ServerGame<'_>, lp: &mut ServerTurn) -> mpsc::Receiver<Out> {
     let rx = rig_unwatched(game, lp);
     let mut player = None;
     let host = game.server.lan.as_mut().unwrap();
@@ -98,7 +98,7 @@ fn rig(game: &mut ServerGame<'_>, lp: &mut ServerTurn) -> mpsc::Receiver<Out> {
 }
 
 /// A host whose only guest is in another dimension, the turn level's tracker started.
-fn rig_unwatched(game: &mut ServerGame<'_>, lp: &mut ServerTurn) -> mpsc::Receiver<Out> {
+pub(super) fn rig_unwatched(game: &mut ServerGame<'_>, lp: &mut ServerTurn) -> mpsc::Receiver<Out> {
     let rx = super::world_spawn_sync_tests::host_for(game, lp);
     game.server.next_entity = game.server.next_entity.max(100);
     deliver(game, lp, &rx);
@@ -106,13 +106,17 @@ fn rig_unwatched(game: &mut ServerGame<'_>, lp: &mut ServerTurn) -> mpsc::Receiv
 }
 
 /// A delivery point, then everything the guest received.
-fn deliver(game: &mut ServerGame<'_>, lp: &mut ServerTurn, rx: &mpsc::Receiver<Out>) -> Vec<Seen> {
+pub(super) fn deliver(
+    game: &mut ServerGame<'_>,
+    lp: &mut ServerTurn,
+    rx: &mpsc::Receiver<Out>,
+) -> Vec<Seen> {
     assert!(game.lan_deliver_arrivals(lp));
     seen(rx)
 }
 
 /// The tracker packets the guest received so far, in order.
-fn seen(rx: &mpsc::Receiver<Out>) -> Vec<Seen> {
+pub(super) fn seen(rx: &mpsc::Receiver<Out>) -> Vec<Seen> {
     let mut out = Vec::new();
     for packet in rx.try_iter() {
         let bodies = match packet {
@@ -154,7 +158,7 @@ fn seen(rx: &mpsc::Receiver<Out>) -> Vec<Seen> {
 }
 
 /// The packets about `ids` without the pairing bodies: adds, events, passengers, pose syncs and removals.
-fn trace(seen: &[Seen], ids: &[u32]) -> Vec<Seen> {
+pub(super) fn trace(seen: &[Seen], ids: &[u32]) -> Vec<Seen> {
     seen.iter()
         .filter(|s| !s.pairing_detail() && ids.contains(&(s.id() as u32)))
         .cloned()
@@ -162,7 +166,7 @@ fn trace(seen: &[Seen], ids: &[u32]) -> Vec<Seen> {
 }
 
 /// The `Pair` of `id`: its `AddEntity` and the pairing packets that follow it.
-fn pair_of(seen: &[Seen], id: u32) -> Vec<Seen> {
+pub(super) fn pair_of(seen: &[Seen], id: u32) -> Vec<Seen> {
     let id = id as i32;
     let start = seen
         .iter()
@@ -180,7 +184,7 @@ fn pair_of(seen: &[Seen], id: u32) -> Vec<Seen> {
 }
 
 /// The data values the `Pair` of `id` carried.
-fn pair_data(seen: &[Seen], id: u32) -> Vec<(u8, i32, Value)> {
+pub(super) fn pair_data(seen: &[Seen], id: u32) -> Vec<(u8, i32, Value)> {
     pair_of(seen, id)
         .into_iter()
         .filter_map(|s| match s {
@@ -191,7 +195,7 @@ fn pair_data(seen: &[Seen], id: u32) -> Vec<(u8, i32, Value)> {
         .collect()
 }
 
-fn add(id: u32) -> Seen {
+pub(super) fn add(id: u32) -> Seen {
     Seen::Add {
         id: id as i32,
         kind: -1,
@@ -199,7 +203,7 @@ fn add(id: u32) -> Seen {
 }
 
 /// `trace` with every add's kind blanked, for comparing orders.
-fn order(seen: &[Seen], ids: &[u32]) -> Vec<Seen> {
+pub(super) fn order(seen: &[Seen], ids: &[u32]) -> Vec<Seen> {
     trace(seen, ids)
         .into_iter()
         .map(|s| match s {
@@ -209,26 +213,31 @@ fn order(seen: &[Seen], ids: &[u32]) -> Vec<Seen> {
         .collect()
 }
 
-fn event(id: u32, event: i8) -> Seen {
+pub(super) fn event(id: u32, event: i8) -> Seen {
     Seen::Event {
         id: id as i32,
         event,
     }
 }
 
-fn remove(id: u32) -> Seen {
+pub(super) fn remove(id: u32) -> Seen {
     Seen::Remove(id as i32)
 }
 
 /// A `minecraft:` mob spawned through its add point (`EntityType.spawn`): its wire id.
-fn spawn(game: &mut ServerGame<'_>, lp: &mut ServerTurn, kind: &str, at: [f64; 3]) -> u32 {
+pub(super) fn spawn(
+    game: &mut ServerGame<'_>,
+    lp: &mut ServerTurn,
+    kind: &str,
+    at: [f64; 3],
+) -> u32 {
     let reason = sunrise_sim::mobs::spawn_rules::Reason::Command;
     game.spawn_mob(lp, kind, at, false, SpawnSite::Finalizing(reason))
         .unwrap_or_else(|| panic!("{kind} spawns"))
 }
 
 /// A mob created into the store with no add point yet (`EntityType.create`): its wire id and key.
-fn create(
+pub(super) fn create(
     game: &mut ServerGame<'_>,
     lp: &mut ServerTurn,
     kind: &str,
@@ -241,13 +250,13 @@ fn create(
 }
 
 /// `Entity.discard` through the mod API's removal.
-fn discard(game: &mut ServerGame<'_>, lp: &mut ServerTurn, id: u32) {
+pub(super) fn discard(game: &mut ServerGame<'_>, lp: &mut ServerTurn, id: u32) {
     let entity = game.entity(lp, id).unwrap();
     assert!(game.entity_remove(lp, entity, mod_api::RemovalReason::Discarded));
 }
 
 /// A store entity of `kind` with wire id `id` and no family body or add point (`put_body`'s spawn).
-fn put_bare(
+pub(super) fn put_bare(
     game: &mut ServerGame<'_>,
     lp: &mut ServerTurn,
     id: u32,
@@ -276,17 +285,22 @@ fn put_bare(
 }
 
 /// A pig body with wire id `id` put in the store with no add point.
-fn put_pig(game: &mut ServerGame<'_>, lp: &mut ServerTurn, id: u32, at: [f64; 3]) -> EntityKey {
+pub(super) fn put_pig(
+    game: &mut ServerGame<'_>,
+    lp: &mut ServerTurn,
+    id: u32,
+    at: [f64; 3],
+) -> EntityKey {
     let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
     let mob = sunrise_sim::mobs::Mob::new(kind, 0.0);
     super::tests::put_mob_key(game, lp, id, vt::PIG, Vec3::new(at[0], at[1], at[2]), mob)
 }
 
-fn tracked(lp: &ServerTurn, id: u32) -> bool {
+pub(super) fn tracked(lp: &ServerTurn, id: u32) -> bool {
     lp.common.lv.store.tracker().contains(id)
 }
 
-fn load_column(lp: &mut ServerTurn, at: [f64; 3]) {
+pub(super) fn load_column(lp: &mut ServerTurn, at: [f64; 3]) {
     let (x, z) = ((at[0] as i32) >> 4, (at[2] as i32) >> 4);
     lp.common
         .lv
@@ -295,7 +309,7 @@ fn load_column(lp: &mut ServerTurn, at: [f64; 3]) {
         .insert((x, z), Arc::new(sunrise_level::chunk::Chunk::empty(x, z)));
 }
 
-fn summon(game: &mut ServerGame<'_>, lp: &mut ServerTurn, command: &str) {
+pub(super) fn summon(game: &mut ServerGame<'_>, lp: &mut ServerTurn, command: &str) {
     game.build_registries();
     assert!(
         game.as_console(lp, |g, lp| g.run_command(lp, command)),
@@ -304,7 +318,7 @@ fn summon(game: &mut ServerGame<'_>, lp: &mut ServerTurn, command: &str) {
 }
 
 /// The wire id of the live entity of `kind` the store lists first.
-fn mob_of(lp: &ServerTurn, kind: mod_api::EntityTypeKey) -> u32 {
+pub(super) fn mob_of(lp: &ServerTurn, kind: mod_api::EntityTypeKey) -> u32 {
     lp.common
         .lv
         .store
@@ -591,6 +605,105 @@ fn a_happy_ghast_still_edge_follows_its_pairing() {
                 order(&seen, &[ghast]),
                 [add(ghast), Seen::PositionSync(ghast as i32)]
             );
+        });
+    });
+}
+
+/// The `ClientboundEntityPositionSyncPacket`s a guest received so far.
+fn position_syncs(
+    rx: &mpsc::Receiver<Out>,
+) -> Vec<sunrise_protocol::packets::play::EntityPositionSync> {
+    let mut out = Vec::new();
+    for packet in rx.try_iter() {
+        let bodies = match packet {
+            Out::Packet(body) => vec![body],
+            Out::Packets(bodies) => bodies,
+            Out::Disconnect(reason) => panic!("the guest was disconnected: {reason:?}"),
+        };
+        for body in bodies {
+            let mut reader = Reader::new(&body);
+            let id = reader.varint().unwrap();
+            if let Clientbound::EntityPositionSync(p) =
+                Clientbound::decode(id, reader.rest()).unwrap()
+            {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_happy_ghast_still_edge_sends_the_pose_it_was_taken_at() {
+    use sunrise_sim::mobs::happy_ghast;
+    use sunrise_sim::store::base::BaseFlags;
+    with_resident_game(|game| {
+        game.with_turn(|game, lp| {
+            let rx = rig(game, lp);
+            let ghast = spawn(game, lp, "minecraft:happy_ghast", AT);
+            let key = game.mob_key_by_id(lp, ghast).unwrap();
+            deliver(game, lp, &rx);
+            game.with_mob_turn(lp, key, |t| {
+                t.base.yaw = 90.0;
+                t.base.pitch = 10.0;
+                t.base.flags.insert(BaseFlags::ON_GROUND);
+                happy_ghast::set_still_timeout(t.mob, t.base, t.synced, 10);
+                t.base.yaw = 180.0;
+                t.base.pitch = -20.0;
+                t.base.flags.remove(BaseFlags::ON_GROUND);
+            })
+            .unwrap();
+            game.publish_happy_ghast_still_edge(lp, key);
+            assert!(game.lan_deliver_arrivals(lp));
+            let syncs = position_syncs(&rx);
+            let [sync] = syncs.as_slice() else {
+                panic!("one pose sync expected: {syncs:?}");
+            };
+            assert_eq!(sync.id, ghast as i32);
+            assert_eq!(sync.path.end(), AT);
+            assert_eq!((sync.yaw, sync.pitch, sync.on_ground), (90.0, 10.0, true));
+            game.publish_happy_ghast_still_edge(lp, key);
+            assert!(game.lan_deliver_arrivals(lp));
+            assert!(position_syncs(&rx).is_empty(), "the edge was taken once");
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_placed_jockey_admits_its_vehicle_with_it() {
+    with_resident_game(|game| {
+        game.with_turn(|game, lp| {
+            let rx = rig(game, lp);
+            game.set_difficulty_forced(lp, 2);
+            let (chicken, _) = create(game, lp, "minecraft:chicken", AT);
+            let (zombie, _) = create(game, lp, "minecraft:zombie", AT);
+            game.seat_pending_rides(
+                lp,
+                &[sunrise_sim::mobs::finalize::PendingRide {
+                    rider: zombie,
+                    vehicle: chicken,
+                }],
+            );
+            let bucket = sunrise_items::items::ItemStack::new("minecraft:cod_bucket", 1);
+            game.mob_placed(lp, zombie, &bucket).unwrap();
+            assert!(
+                tracked(lp, chicken),
+                "the chicken vehicle has no tracker row"
+            );
+            assert!(tracked(lp, zombie));
+            let seen = deliver(game, lp, &rx);
+            let adds: Vec<Seen> = order(&seen, &[chicken, zombie])
+                .into_iter()
+                .filter(|s| matches!(s, Seen::Add { .. }))
+                .collect();
+            assert_eq!(adds, [add(chicken), add(zombie)], "{seen:?}");
+            let rides = Seen::Passengers {
+                vehicle: chicken as i32,
+                passengers: vec![zombie as i32],
+            };
+            assert!(seen.contains(&rides), "{seen:?}");
         });
     });
 }

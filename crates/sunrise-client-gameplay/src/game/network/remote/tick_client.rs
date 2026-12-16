@@ -46,9 +46,15 @@ impl crate::game::ClientGame<'_> {
             &facts,
         )
     }
-    /// The old living pose of the replica still bound at `key` takes its current body and turn (a skipped turn, or the observation before Pre); a removed or replaced row takes no write.
-    fn snap_skipped(&mut self, lp: &crate::game::ClientTurn, key: EntityKey) {
-        if let Some(base) = self.replica_base(key)
+    /// The old living pose of the replica still bound at `key` takes its current body and turn (a skipped turn, or the observation before Pre); a removed or replaced row takes no write, and the driven mount keeps its prior sample for `drive_mount`.
+    fn snap_skipped(
+        &mut self,
+        lp: &crate::game::ClientTurn,
+        key: EntityKey,
+        driven: Option<EntityKey>,
+    ) {
+        if driven != Some(key)
+            && let Some(base) = self.replica_base(key)
             && let Some(m) = lp.common.lv.bodies.mobs.get(key)
         {
             let _ = self
@@ -60,6 +66,41 @@ impl crate::game::ClientGame<'_> {
     /// The replica store's base row of `key`, copied.
     fn replica_base(&self, key: EntityKey) -> Option<EntityBase> {
         self.client.replica_store.view().base(key).copied()
+    }
+    /// [`client_fluid_step`] for mob `key`, then its `IN_WATER`/`IN_LAVA` written into the replica base when they changed.
+    fn client_mob_fluid_step(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: EntityKey,
+        fluids: Option<sunrise_sim::mobs::living::Fluids>,
+        standing: Option<String>,
+        own: Option<i32>,
+        fx: &mut Vec<sunrise_sim::mobs::MobEvent>,
+    ) {
+        let Some(base) = self.replica_base(key) else {
+            return;
+        };
+        let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
+            return;
+        };
+        let Some(synced) = mob_synced_ref(&self.client.replica_store, key) else {
+            return;
+        };
+        let Some((water, lava)) = client_fluid_step(m, &base, synced, fluids, standing, own, fx)
+        else {
+            return;
+        };
+        if base.flags.contains(BaseFlags::IN_WATER) == water
+            && base.flags.contains(BaseFlags::IN_LAVA) == lava
+        {
+            return;
+        }
+        let mut edit = self.client.replica_store.edit();
+        if let Some((mut live, _)) = edit.turn_view(key) {
+            live.set_in_water(water);
+            live.set_in_lava(lava);
+        }
+        edit.commit();
     }
     /// Clamps a replica's synched health to its maximum after attribute refresh.
     fn clamp_replica_health(&mut self, key: EntityKey, m: &sunrise_sim::mobs::Mob) {
@@ -1068,19 +1109,9 @@ impl crate::game::ClientGame<'_> {
             if round.pre() && fluids[i].is_some() && driven != Some(key) {
                 continue;
             }
-            let Some(base) = self.replica_base(key) else {
-                continue;
-            };
-            let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
-                continue;
-            };
-            let Some(synced) = mob_synced_ref(&self.client.replica_store, key) else {
-                continue;
-            };
-            client_fluid_step(
-                m,
-                &base,
-                synced,
+            self.client_mob_fluid_step(
+                lp,
+                key,
                 fluids[i].take(),
                 standings[i].take(),
                 own,
@@ -1233,13 +1264,13 @@ impl crate::game::ClientGame<'_> {
                     .is_some_and(|r| self.entity_ticks_while_frozen(lp, r, id));
             let passenger = match eligibility {
                 TickEligibility::Skip => {
-                    self.snap_skipped(lp, key);
+                    self.snap_skipped(lp, key, driven);
                     continue;
                 }
                 TickEligibility::Root => false,
                 TickEligibility::Passenger if ticks_frozen => true,
                 TickEligibility::Passenger => {
-                    self.snap_skipped(lp, key);
+                    self.snap_skipped(lp, key, driven);
                     continue;
                 }
             };
@@ -1248,7 +1279,7 @@ impl crate::game::ClientGame<'_> {
                 self.count_client_tick(id);
             }
             if round.canceled(id) {
-                self.snap_skipped(lp, key);
+                self.snap_skipped(lp, key, driven);
                 continue;
             }
             let kind = told.then(|| {
@@ -1262,26 +1293,20 @@ impl crate::game::ClientGame<'_> {
                 && round.pre()
             {
                 // `ClientLevel.tickNonPassenger` sets the old pose before Pre, which may read it.
-                self.snap_skipped(lp, key);
+                self.snap_skipped(lp, key, driven);
                 let ticks = self.native_tick_pre_one(lp, &mut round, id, kind.id());
                 if !ticks || lp.common.lv.bodies.mobs.get(key).is_none() {
-                    self.snap_skipped(lp, key);
+                    self.snap_skipped(lp, key, driven);
                     continue;
                 }
-                if let Some(base) = self.replica_base(key)
-                    && let Some(m) = lp.common.lv.bodies.mobs.get_mut(key)
-                    && let Some(synced) = mob_synced_ref(&self.client.replica_store, key)
-                {
-                    client_fluid_step(
-                        m,
-                        &base,
-                        synced,
-                        fluids[slot].take(),
-                        standings[slot].take(),
-                        own,
-                        &mut mob_fx,
-                    );
-                }
+                self.client_mob_fluid_step(
+                    lp,
+                    key,
+                    fluids[slot].take(),
+                    standings[slot].take(),
+                    own,
+                    &mut mob_fx,
+                );
             }
             // A root's own visit, once its Pre let it through.
             if !passenger {
@@ -2337,6 +2362,10 @@ use crate::game::client_side::remote_client::minecarts::CartLerpClientExt as _;
 use sunrise_gameplay_common::game::native_hooks::can_start_swimming::SprintGameExt as _;
 
 #[cfg(all(test, feature = "client"))]
+#[path = "mob_fluid_flags_tests.rs"]
+mod mob_fluid_flags_tests;
+
+#[cfg(all(test, feature = "client"))]
 mod previous_tests {
     use crate::game::client_side::native_client_session::tests::logged_client;
     use crate::game::client_side::native_entity_refs::tests::with_client_game;
@@ -2349,7 +2378,7 @@ mod previous_tests {
     use sunrise_sim::store::key::EntityKey;
     use sunrise_sim::store::occupant::ClientOccupant;
 
-    fn add_entity(
+    pub(super) fn add_entity(
         game: &mut ClientGame<'_>,
         lp: &mut ClientTurn,
         id: i32,
@@ -2401,7 +2430,7 @@ mod previous_tests {
             .expect("the spawned replica")
     }
 
-    fn move_to(game: &mut ClientGame<'_>, key: EntityKey, at: Vec3) {
+    pub(super) fn move_to(game: &mut ClientGame<'_>, key: EntityKey, at: Vec3) {
         let mut edit = game.client.replica_store.edit();
         let _ = edit.set_position(ClientOccupant(key), at);
         edit.flush();
@@ -2648,12 +2677,12 @@ mod previous_tests {
                     move_to(game, root, step(5));
                     turn(game, lp, root, 5);
                     let (_, ages, ticks) = pose_of(game, root);
-                    game.snap_skipped(lp, root);
+                    game.snap_skipped(lp, root, None);
                     assert_eq!(pose_of(game, root), (current(game, lp, root), ages, ticks));
                     let kept = game.client.replicas.live_pose(horse).unwrap().old_living();
                     let horse_body = lp.common.lv.bodies.mobs.remove(horse).unwrap();
                     move_to(game, horse, step(6));
-                    game.snap_skipped(lp, horse);
+                    game.snap_skipped(lp, horse, None);
                     let after = game.client.replicas.live_pose(horse).unwrap().old_living();
                     assert_eq!(after, kept, "removed during Pre");
                     lp.common.lv.bodies.mobs.insert(horse, horse_body);
@@ -2667,7 +2696,7 @@ mod previous_tests {
                     );
                     let reused = add_entity(game, lp, 525, "minecraft:zombie");
                     let fresh = game.client.replicas.live_pose(reused).unwrap().old_living();
-                    game.snap_skipped(lp, root);
+                    game.snap_skipped(lp, root, None);
                     assert_eq!(game.client.replicas.old_living(root), None);
                     assert_eq!(game.client.replicas.old_living(reused), Some(fresh));
                     lp.common.lv.bodies.mobs.get_mut(player).unwrap().extra.ints[1] = 1;

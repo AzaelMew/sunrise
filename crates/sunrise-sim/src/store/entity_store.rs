@@ -78,8 +78,8 @@ use crate::{
         PlayerEntity,
         player_record::PlayerBody,
         track::{
-            ConnIncarnation, DataEntry, LevelAtRest, TrackKey, TrackOrder, TrackOutput, TrackedRow,
-            TrackerMapUndo, TrackerUndo, TrackingView,
+            Audience, ConnIncarnation, DataEntry, LevelAtRest, SeenBy, TrackKey, TrackOrder,
+            TrackOutput, TrackedRow, TrackerMapUndo, TrackerUndo, TrackingView,
         },
     },
     turn_changes::{
@@ -5076,24 +5076,107 @@ impl EntityStore<ServerOccupant> {
         true
     }
 
-    /// True when live entity `key`'s tracker row was inserted inside the open transaction, so its pairings are still staged in the journal.
-    pub fn admitted_in_open_scope(&self, key: EntityKey) -> bool {
-        if !self.journal.is_open() {
-            return false;
-        }
-        let Some((id, _)) = self.admitted_row(key) else {
+    /// `sendToTrackingPlayers` for an unjournaled write to live entity `key`: viewers paired before the open scope get `packet` on the level stream now (surviving an abort, as the write does), viewers paired inside it get it journaled behind their `Pair`; false when it has no row.
+    pub fn broadcast_unjournaled_to_trackers(
+        &mut self,
+        key: EntityKey,
+        packet: Clientbound,
+    ) -> bool {
+        self.journal.flush_pending_tag_undo();
+        let Some((id, row)) = self.admitted_row(key) else {
             return false;
         };
-        self.journal.inverse().iter().any(|inverse| {
-            matches!(
-                inverse,
-                Inverse::Tracker(TrackerUndo::Map(
+        let current = row.seen_by().clone();
+        let at_rest = self.seen_by_at_rest(key, id, current.clone());
+        let mut scoped = Audience::new();
+        for &(conn, caps) in current.iter() {
+            if !at_rest.contains(conn) {
+                scoped.push(conn, caps);
+            }
+        }
+        let rest = at_rest.to_audience();
+        match (rest.is_empty(), scoped.is_empty()) {
+            (true, true) => {}
+            (false, true) => self.tracker_stream.push(TrackOutput::Broadcast {
+                id,
+                to: rest,
+                packet,
+            }),
+            (true, false) => self.journal.push_track_output(TrackOutput::Broadcast {
+                id,
+                to: scoped,
+                packet,
+            }),
+            (false, false) => {
+                self.tracker_stream.push(TrackOutput::Broadcast {
+                    id,
+                    to: rest,
+                    packet: packet.clone(),
+                });
+                self.journal.push_track_output(TrackOutput::Broadcast {
+                    id,
+                    to: scoped,
+                    packet,
+                });
+            }
+        }
+        true
+    }
+
+    /// The viewers of `key`'s row `id` when the outermost open scope began, rebuilt from `seen` (its viewers now) by walking its tracker undos back as an abort would.
+    fn seen_by_at_rest(&self, key: EntityKey, id: u32, mut seen: SeenBy) -> SeenBy {
+        let same_entity = |row: &TrackedRow<PlayerBody>| row.admitted_key() == Some(key);
+        for inverse in self.journal.inverse().iter().rev() {
+            let Inverse::Tracker(undo) = inverse else {
+                continue;
+            };
+            match undo {
+                TrackerUndo::Map(
                     TrackerMapUndo::Inserted { key: row_id, .. }
-                        | TrackerMapUndo::InsertedWithGrow { key: row_id, .. }
-                        | TrackerMapUndo::Replaced { key: row_id, .. }
-                )) if *row_id == id
-            )
-        })
+                    | TrackerMapUndo::InsertedWithGrow { key: row_id, .. },
+                ) if *row_id == id => seen.clear(),
+                TrackerUndo::Map(
+                    TrackerMapUndo::Replaced {
+                        key: row_id,
+                        old_value: was,
+                        ..
+                    }
+                    | TrackerMapUndo::Removed {
+                        key: row_id,
+                        value: was,
+                        ..
+                    }
+                    | TrackerMapUndo::RemovedWithShrink {
+                        key: row_id,
+                        value: was,
+                        ..
+                    },
+                ) if *row_id == id => {
+                    seen = if same_entity(was) {
+                        was.seen_by().clone()
+                    } else {
+                        SeenBy::new()
+                    };
+                }
+                TrackerUndo::Row { id: row_id, was } if *row_id == id => {
+                    seen = was.seen_by().clone();
+                }
+                TrackerUndo::SeenBy {
+                    id: row_id,
+                    conn,
+                    was,
+                } if *row_id == id => match was {
+                    Some(caps) => {
+                        seen.insert(*conn, *caps);
+                    }
+                    None => {
+                        seen.remove(*conn);
+                    }
+                },
+                _ => {}
+            }
+        }
+        seen
     }
 
     fn admitted_row(&self, key: EntityKey) -> Option<(u32, &TrackedRow<PlayerBody>)> {

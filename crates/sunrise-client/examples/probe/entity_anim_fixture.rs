@@ -21,7 +21,7 @@ use sunrise_client::mobs::{
 };
 use sunrise_client::mobs_render::{ClientMobData, ClientMobModels};
 use sunrise_core::geometry::Vec3;
-use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
+use sunrise_sim::store::base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase};
 
 fn walk(part: &Part, path: &str, poses: &Poses, out: &mut BTreeMap<String, Value>) {
     let p = poses.pose(part);
@@ -191,7 +191,7 @@ fn entity_state(
             }
         }
         Species::Cod | Species::Salmon | Species::TropicalFish | Species::Tadpole => {
-            mob.fluids.in_water = flag("isInWater");
+            body.flags.set(BaseFlags::IN_WATER, flag("isInWater"));
         }
         Species::Allay => {
             mob.extra.flag = flag("isDancing");
@@ -214,7 +214,7 @@ fn entity_state(
                 mob.anim.v[slot] = num(key);
                 mob.anim.vo[slot] = num(key);
             }
-            mob.fluids.in_water = flag("isInWater");
+            body.flags.set(BaseFlags::IN_WATER, flag("isInWater"));
             synced
                 .species_mut()
                 .map(|s| s.set_chested(flag("hasChest")));

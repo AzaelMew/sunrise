@@ -993,7 +993,7 @@ fn run_hostless(
         progress = match progress {
             TickProgress::Complete(kept) => return kept,
             TickProgress::Paused(pause) => {
-                settle_hostless(m, base, synced, w, level, events, pause)
+                settle_hostless(m, base, synced, w, level, events, pause, start)
             }
         };
     }
@@ -1023,7 +1023,7 @@ pub fn tick_until_stab(
             TickProgress::Complete(kept) => return UntilStab::Complete(kept),
             TickProgress::Paused(Pause::Stab { events }) => return UntilStab::Stabbed { events },
             TickProgress::Paused(pause) => {
-                settle_hostless(m, base, synced, w, level, events, pause)
+                settle_hostless(m, base, synced, w, level, events, pause, None)
             }
         };
     }
@@ -1042,13 +1042,13 @@ pub fn resume_hostless_after_stab(
         progress = match progress {
             TickProgress::Complete(kept) => return kept,
             TickProgress::Paused(pause) => {
-                settle_hostless(m, base, synced, w, level, events, pause)
+                settle_hostless(m, base, synced, w, level, events, pause, None)
             }
         };
     }
 }
 
-/// Settle one pause a hostless tick can reach, without an owning host, and run on to the next.
+/// Settle one pause a hostless tick can reach, without an owning host, and run on to the next. `start` is the pose a client prediction carries through the tick, `None` on the server.
 fn settle_hostless(
     m: &mut Mob,
     base: &mut EntityBase,
@@ -1057,16 +1057,17 @@ fn settle_hostless(
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
     pause: Pause,
+    start: Option<OldLiving>,
 ) -> TickProgress {
     match pause {
-        Pause::Stab { .. } => resume_after_stab(m, base, synced, w, level, events, None),
+        Pause::Stab { .. } => resume_after_stab_at(m, base, synced, w, level, events, None, start),
         Pause::Consumption { decision } => {
             super::fox::apply_consumption(&decision, w, m, base, synced, events);
-            resume_after_consumption(m, base, synced, w, level, events, None)
+            resume_after_consumption_at(m, base, synced, w, level, events, None, start)
         }
         Pause::Breathing { air, known_speed } => {
             let breath = Some(air.step.vanilla);
-            resume_after_breathing(
+            resume_after_breathing_at(
                 m,
                 base,
                 synced,
@@ -1077,6 +1078,7 @@ fn settle_hostless(
                 known_speed,
                 breath,
                 None,
+                start,
             )
         }
         Pause::Drink { stack, resume } => {
@@ -1091,10 +1093,10 @@ fn settle_hostless(
                 m.apply_consume_effect(synced, &crate::items::ConsumeEffect::ClearAllEffects);
             }
             m.extra.set_main_hand_stack(None);
-            resume_after_drink(m, base, synced, w, level, events, resume, None)
+            resume_after_drink_at(m, base, synced, w, level, events, resume, None, start)
         }
         Pause::AfterDamage(resume) => {
-            resume_after_damage(m, base, synced, w, level, events, resume, None)
+            resume_after_damage_at(m, base, synced, w, level, events, resume, None, start)
         }
         Pause::Equipment { .. }
         | Pause::Trample(_)
@@ -1157,13 +1159,9 @@ fn tick_until_pause(
     }
     let known_speed = known_speed(base, old_pos);
     face_body_to_yaw(m, base);
-    m.set_server_old(start.unwrap_or(OldLiving {
-        pos: base.position(),
-        yaw: base.yaw,
-        pitch: base.pitch,
-        head_yaw: m.head_yaw,
-        body_yaw: m.body_yaw,
-    }));
+    if start.is_none() {
+        m.snap_server_old(base);
+    }
     m.previous_swell = m.swell;
     m.anim.begin_tick();
     super::camel::tick_age(m, base, w.game_time);
@@ -1203,6 +1201,7 @@ fn tick_until_pause(
         progress,
         known_speed,
         movement,
+        start,
     )
 }
 
@@ -1216,9 +1215,20 @@ fn finish_base_progress(
     progress: BaseTick,
     known_speed: Vec3,
     movement: Option<&mut Option<MobMovement>>,
+    start: Option<OldLiving>,
 ) -> TickProgress {
     match progress {
-        BaseTick::Done => after_base_tick(m, base, synced, w, level, events, known_speed, movement),
+        BaseTick::Done => after_base_tick(
+            m,
+            base,
+            synced,
+            w,
+            level,
+            events,
+            known_speed,
+            movement,
+            start,
+        ),
         BaseTick::Air(air) => TickProgress::Paused(Pause::Breathing { air, known_speed }),
         BaseTick::AfterDamage { next } => TickProgress::Paused(Pause::AfterDamage(DamageResume {
             join: base.key(),
@@ -1239,6 +1249,34 @@ pub fn resume_after_breathing(
     known_speed: Vec3,
     breath: Option<Breath>,
     movement: Option<&mut Option<MobMovement>>,
+) -> TickProgress {
+    resume_after_breathing_at(
+        m,
+        base,
+        synced,
+        w,
+        level,
+        events,
+        air,
+        known_speed,
+        breath,
+        movement,
+        None,
+    )
+}
+
+fn resume_after_breathing_at(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+    air: AirPause,
+    known_speed: Vec3,
+    breath: Option<Breath>,
+    movement: Option<&mut Option<MobMovement>>,
+    start: Option<OldLiving>,
 ) -> TickProgress {
     if base.is_removed() || synced.pending_removal().is_some() {
         return TickProgress::Complete(false);
@@ -1265,6 +1303,7 @@ pub fn resume_after_breathing(
         progress,
         known_speed,
         movement,
+        start,
     )
 }
 
@@ -1278,6 +1317,20 @@ pub(super) fn resume_after_damage(
     events: &mut Vec<MobEvent>,
     resume: DamageResume,
     movement: Option<&mut Option<MobMovement>>,
+) -> TickProgress {
+    resume_after_damage_at(m, base, synced, w, level, events, resume, movement, None)
+}
+
+fn resume_after_damage_at(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+    resume: DamageResume,
+    movement: Option<&mut Option<MobMovement>>,
+    start: Option<OldLiving>,
 ) -> TickProgress {
     if base.is_removed() || synced.pending_removal().is_some() {
         return TickProgress::Complete(false);
@@ -1299,6 +1352,7 @@ pub(super) fn resume_after_damage(
                 progress,
                 known_speed,
                 movement,
+                start,
             )
         }
         DamageTail::Ai { next, no_ai } => continue_ai_tail(
@@ -1311,6 +1365,7 @@ pub(super) fn resume_after_damage(
             no_ai,
             movement.is_some(),
             next,
+            start,
         ),
         DamageTail::BeeServerAi { next } => {
             let progress = match bee_server_ai_step(m, base, synced, w, level, events, next) {
@@ -1319,7 +1374,7 @@ pub(super) fn resume_after_damage(
                 }
                 ControlFlow::Break(next) => ControlFlow::Break(AiPause::BeeDamage(next)),
             };
-            finish_ai_progress(m, base, synced, w, level, events, movement, progress)
+            finish_ai_progress(m, base, synced, w, level, events, movement, progress, start)
         }
         DamageTail::Movement => resume_movement(
             m,
@@ -1343,6 +1398,7 @@ fn after_base_tick(
     events: &mut Vec<MobEvent>,
     known_speed: Vec3,
     movement: Option<&mut Option<MobMovement>>,
+    start: Option<OldLiving>,
 ) -> TickProgress {
     if m.impulse_grace_time > 0 {
         m.impulse_grace_time -= 1;
@@ -1367,7 +1423,7 @@ fn after_base_tick(
             });
         }
     }
-    after_stab(m, base, synced, w, level, events, movement)
+    after_stab(m, base, synced, w, level, events, movement, start)
 }
 
 /// Continue `LivingEntity.tick` after `updatingUsingItem`, once its stabs are settled. A callback while settling them (an `EntityMount` of a dismounted target) may have discarded the attacker: then the tick ends there.
@@ -1380,10 +1436,23 @@ pub(super) fn resume_after_stab(
     events: &mut Vec<MobEvent>,
     movement: Option<&mut Option<MobMovement>>,
 ) -> TickProgress {
+    resume_after_stab_at(m, base, synced, w, level, events, movement, None)
+}
+
+fn resume_after_stab_at(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+    movement: Option<&mut Option<MobMovement>>,
+    start: Option<OldLiving>,
+) -> TickProgress {
     if base.is_removed() || synced.pending_removal().is_some() {
         return TickProgress::Complete(false);
     }
-    after_stab(m, base, synced, w, level, events, movement)
+    after_stab(m, base, synced, w, level, events, movement, start)
 }
 
 /// `LivingEntity.tick` after `updatingUsingItem`: a wandering trader's drink, then the rest.
@@ -1395,6 +1464,7 @@ fn after_stab(
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
     movement: Option<&mut Option<MobMovement>>,
+    start: Option<OldLiving>,
 ) -> TickProgress {
     if synced.alive()
         && m.species() == Species::WanderingTrader
@@ -1405,7 +1475,7 @@ fn after_stab(
             resume: DrinkResume::Trader,
         });
     }
-    after_using_item(m, base, synced, w, level, events, movement)
+    after_using_item(m, base, synced, w, level, events, movement, start)
 }
 
 fn after_using_item(
@@ -1416,6 +1486,7 @@ fn after_using_item(
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
     movement: Option<&mut Option<MobMovement>>,
+    start: Option<OldLiving>,
 ) -> TickProgress {
     // LivingEntity.tick -> detectEquipmentUpdates, before the sleep check and aiStep.
     if movement.is_some()
@@ -1430,7 +1501,7 @@ fn after_using_item(
     {
         return TickProgress::Paused(Pause::Equipment { first });
     }
-    resume_after_equipment(m, base, synced, w, level, events, movement)
+    resume_after_equipment_at(m, base, synced, w, level, events, movement, start)
 }
 
 /// Continue `finish_server_ai_step` after the owning game flushed staged `register_behaviors` for a freshly built or rebuilt brain.
@@ -1451,7 +1522,18 @@ pub(super) fn resume_after_register_behaviors(
         } else {
             AiStage::AfterWater
         };
-        return continue_ai_tail(m, base, synced, w, level, events, no_ai, pause_owner, next);
+        return continue_ai_tail(
+            m,
+            base,
+            synced,
+            w,
+            level,
+            events,
+            no_ai,
+            pause_owner,
+            next,
+            None,
+        );
     }
     let progress = match finish_server_ai_step_from(
         m,
@@ -1469,7 +1551,7 @@ pub(super) fn resume_after_register_behaviors(
         }
         ControlFlow::Break(next) => ControlFlow::Break(next),
     };
-    finish_ai_progress(m, base, synced, w, level, events, movement, progress)
+    finish_ai_progress(m, base, synced, w, level, events, movement, progress, None)
 }
 
 /// Continue without redoing base tick, item use or equipment detection.
@@ -1481,6 +1563,19 @@ pub(super) fn resume_after_equipment(
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
     movement: Option<&mut Option<MobMovement>>,
+) -> TickProgress {
+    resume_after_equipment_at(m, base, synced, w, level, events, movement, None)
+}
+
+fn resume_after_equipment_at(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+    movement: Option<&mut Option<MobMovement>>,
+    start: Option<OldLiving>,
 ) -> TickProgress {
     super::sulfur_cube::adopt_body(m);
     let sleep_answer = m
@@ -1505,7 +1600,7 @@ pub(super) fn resume_after_equipment(
     {
         return TickProgress::Paused(Pause::Consumption { decision });
     }
-    ai_and_finish_tick(m, base, synced, w, level, events, movement)
+    ai_and_finish_tick_at(m, base, synced, w, level, events, movement, start)
 }
 
 /// Resume a fox after its item effect, before the living AI/movement step.
@@ -1518,11 +1613,24 @@ pub fn resume_after_consumption(
     events: &mut Vec<MobEvent>,
     movement: Option<&mut Option<MobMovement>>,
 ) -> TickProgress {
+    resume_after_consumption_at(m, base, synced, w, level, events, movement, None)
+}
+
+fn resume_after_consumption_at(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+    movement: Option<&mut Option<MobMovement>>,
+    start: Option<OldLiving>,
+) -> TickProgress {
     if base.is_removed() || synced.pending_removal().is_some() {
         return TickProgress::Complete(false);
     }
     super::fox::before_living_ai_step(m, synced.read(), w);
-    ai_and_finish_tick(m, base, synced, w, level, events, movement)
+    ai_and_finish_tick_at(m, base, synced, w, level, events, movement, start)
 }
 
 /// Resume the exact tick site after `finishUsingItem` or a witch's potion.
@@ -1536,15 +1644,29 @@ pub(super) fn resume_after_drink(
     resume: DrinkResume,
     movement: Option<&mut Option<MobMovement>>,
 ) -> TickProgress {
+    resume_after_drink_at(m, base, synced, w, level, events, resume, movement, None)
+}
+
+fn resume_after_drink_at(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+    resume: DrinkResume,
+    movement: Option<&mut Option<MobMovement>>,
+    start: Option<OldLiving>,
+) -> TickProgress {
     if base.is_removed() || synced.pending_removal().is_some() {
         return TickProgress::Complete(false);
     }
     match resume {
-        DrinkResume::Trader => after_using_item(m, base, synced, w, level, events, movement),
+        DrinkResume::Trader => after_using_item(m, base, synced, w, level, events, movement, start),
         DrinkResume::Witch => {
             super::witch::after_drink(m, base, events);
             let progress = ai_step(m, base, synced, w, level, events, movement.is_some());
-            finish_ai_progress(m, base, synced, w, level, events, movement, progress)
+            finish_ai_progress(m, base, synced, w, level, events, movement, progress, start)
         }
     }
 }
@@ -1563,6 +1685,7 @@ pub fn drink_potion_effect(
     Some(crate::effects::EffectInstance::new(effect, 3600, 0))
 }
 
+#[cfg(test)]
 fn ai_and_finish_tick(
     m: &mut Mob,
     base: &mut EntityBase,
@@ -1571,6 +1694,19 @@ fn ai_and_finish_tick(
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
     movement: Option<&mut Option<MobMovement>>,
+) -> TickProgress {
+    ai_and_finish_tick_at(m, base, synced, w, level, events, movement, None)
+}
+
+fn ai_and_finish_tick_at(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+    movement: Option<&mut Option<MobMovement>>,
+    start: Option<OldLiving>,
 ) -> TickProgress {
     // `AbstractFish.aiStep` runs before `LivingEntity.aiStep`, so even NoAI fish flop before travel.
     super::aquatic::abstract_fish_ai_step(m, base, synced, events);
@@ -1599,7 +1735,7 @@ fn ai_and_finish_tick(
         // LivingEntity.aiStep: without AI there is no serverAiStep and no travel, but the motion below 0.003 is still dropped, the block walk and freezing still run, and pushEntities still runs, so a NoAI mob pushes what it overlaps (and is pushed back by its own push).
         drop_tiny_motion(m, base);
         let progress = ridden_without_ai(m, base, synced, w, level, events, movement.is_some());
-        return finish_ai_progress(m, base, synced, w, level, events, movement, progress);
+        return finish_ai_progress(m, base, synced, w, level, events, movement, progress, start);
     }
     // Witch.aiStep drinks before super.aiStep; resume at the following magic roll.
     if m.species() == Species::Witch {
@@ -1621,7 +1757,7 @@ fn ai_and_finish_tick(
         }
     }
     let progress = ai_step(m, base, synced, w, level, events, movement.is_some());
-    finish_ai_progress(m, base, synced, w, level, events, movement, progress)
+    finish_ai_progress(m, base, synced, w, level, events, movement, progress, start)
 }
 
 /// Resume the rest of the selector or brain, then movement and the rest of this tick.
@@ -1684,7 +1820,17 @@ pub(super) fn resume_after_birth(
             }
         }
     };
-    finish_ai_progress(m, base, synced, w, level, events, Some(movement), progress)
+    finish_ai_progress(
+        m,
+        base,
+        synced,
+        w,
+        level,
+        events,
+        Some(movement),
+        progress,
+        None,
+    )
 }
 
 fn finish_ai_progress(
@@ -1696,10 +1842,11 @@ fn finish_ai_progress(
     events: &mut Vec<MobEvent>,
     movement: Option<&mut Option<MobMovement>>,
     progress: ControlFlow<AiPause>,
+    start: Option<OldLiving>,
 ) -> TickProgress {
     match progress {
         ControlFlow::Continue(()) => {
-            start_ai_tail(m, base, synced, w, level, events, movement.is_some())
+            start_ai_tail(m, base, synced, w, level, events, movement.is_some(), start)
         }
         ControlFlow::Break(AiPause::Movement(phase)) => pause_movement(
             m,
@@ -1731,6 +1878,7 @@ fn start_ai_tail(
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
     pause_damage: bool,
+    start: Option<OldLiving>,
 ) -> TickProgress {
     let no_ai = synced.no_ai();
     let next = AiStage::BlockWalk;
@@ -1740,7 +1888,18 @@ fn start_ai_tail(
             tail: DamageTail::Ai { next, no_ai },
         }));
     }
-    continue_ai_tail(m, base, synced, w, level, events, no_ai, pause_damage, next)
+    continue_ai_tail(
+        m,
+        base,
+        synced,
+        w,
+        level,
+        events,
+        no_ai,
+        pause_damage,
+        next,
+        start,
+    )
 }
 
 fn continue_ai_tail(
@@ -1753,6 +1912,7 @@ fn continue_ai_tail(
     no_ai: bool,
     pause_damage: bool,
     mut next: AiStage,
+    start: Option<OldLiving>,
 ) -> TickProgress {
     loop {
         next = match next {
@@ -1910,7 +2070,9 @@ fn continue_ai_tail(
                         },
                     });
                 }
-                return TickProgress::Complete(finish_tick(m, base, synced, w, level, events));
+                return TickProgress::Complete(finish_tick(
+                    m, base, synced, w, level, events, start,
+                ));
             }
         };
         if pause_damage && m.hurt_needs_owner() {
@@ -1954,6 +2116,7 @@ pub(super) fn resume_after_inside_effects(
         no_ai,
         true,
         AiStage::Freeze,
+        None,
     )
 }
 
@@ -2041,7 +2204,17 @@ pub(super) fn resume_movement(
             }
         }
     };
-    finish_ai_progress(m, base, synced, w, level, events, Some(movement), progress)
+    finish_ai_progress(
+        m,
+        base,
+        synced,
+        w,
+        level,
+        events,
+        Some(movement),
+        progress,
+        None,
+    )
 }
 
 /// The constructors that set `setCanFloat` on a navigation (a floater rises 0.04 a tick, the others 0.3).
@@ -2126,7 +2299,12 @@ fn body_control(
     })
 }
 
-/// Resume the living tick after species AI (and the block walk and freezing in `LivingEntity.aiStep`), before animation. Kept as one continuation so an inline action can regain its owning host and then run the same remaining work, in the original order.
+/// The pose a tick's walk, body turn and animation read: a client prediction's own `start`, else the server's `Mob::server_old`.
+fn pose_since(m: &Mob, start: Option<OldLiving>) -> OldLiving {
+    start.unwrap_or_else(|| m.server_old())
+}
+
+/// Resume the living tick after species AI (and the block walk and freezing in `LivingEntity.aiStep`), before animation. Kept as one continuation so an inline action can regain its owning host and then run the same remaining work, in the original order. `start` is the pose a client prediction carries instead of writing the mob's server mirror.
 #[inline]
 pub fn finish_tick(
     m: &mut Mob,
@@ -2135,6 +2313,7 @@ pub fn finish_tick(
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
+    start: Option<OldLiving>,
 ) -> bool {
     count_fall_fly_ticks(m, synced.read());
     if m.species() == Species::SulfurCube && synced.alive() {
@@ -2144,13 +2323,13 @@ pub fn finish_tick(
     if m.species() == Species::Rabbit {
         super::rabbit::post_tick(m);
     }
-    let old = m.server_old();
+    let old = pose_since(m, start);
     // A mannequin keeps the generic turn here until its server tick routes `LivingEntity.tickHeadTurn`.
     if body_control(m, base, synced.read(), w.rides, old).is_none() && synced.alive() {
         m.body_rotation_tick(base, old);
     }
     events.append(&mut m.outbox);
-    let old = m.server_old();
+    let old = pose_since(m, start);
     m.update_walk_animation(base, synced.read(), old);
     super::axolotl::tick_animation(m, base, old);
     m.anim.end_tick(m.ai.swinging);
@@ -3340,3 +3519,74 @@ mod warden_push_tests;
 #[cfg(test)]
 #[path = "ai/tests/wither_block_slowdown_tests.rs"]
 mod wither_block_slowdown_tests;
+
+#[cfg(test)]
+mod client_old_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const AT: Vec3 = Vec3::new(2.5, 3.0, 2.5);
+
+    /// A client prediction (`drive`) animates the walk and turns the body from the pose it carries, and never writes the mob's server mirror.
+    #[test]
+    #[ignore = "daily"]
+    fn a_predicted_tick_reads_its_own_pose_and_leaves_the_server_mirror() {
+        let build = |world: &mut crate::world::World,
+                     _: &sunrise_world::registry::BlockRegistry| {
+            world
+                .chunks
+                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+        };
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let sentinel = OldLiving {
+                pos: Vec3::new(9.0, 9.0, 9.0),
+                yaw: 33.0,
+                pitch: 11.0,
+                head_yaw: 22.0,
+                body_yaw: 44.0,
+            };
+            let predict = |behind: f64| {
+                let kind = Arc::new(types.types["minecraft:pig"].clone());
+                let mut mob = Mob::new(kind, 0.0);
+                let mut base = crate::mobs::living::test_base(&mob, 1, AT);
+                base.yaw = 90.0;
+                let mut synced = MobSyncedWork::for_mob(&mob, None);
+                synced.set_no_ai(true);
+                synced.set_no_gravity(true);
+                mob.persistent = true;
+                mob.set_server_old(sentinel);
+                let start = OldLiving {
+                    pos: Vec3::new(AT.x - behind, AT.y, AT.z),
+                    yaw: base.yaw,
+                    pitch: base.pitch,
+                    head_yaw: 0.0,
+                    body_yaw: 0.0,
+                };
+                assert!(drive(
+                    &mut MobTurn {
+                        mob: &mut mob,
+                        base: &mut base,
+                        synced: &mut synced,
+                    },
+                    start.pos,
+                    start,
+                    w,
+                    &mut crate::health::TestLevel::new(0).level(),
+                    &mut Vec::new(),
+                ));
+                mob
+            };
+            let still = predict(0.0);
+            assert_eq!(still.server_old(), sentinel);
+            assert_eq!(still.limb_speed, 0.0);
+            assert_ne!(still.body_yaw, 90.0);
+            let walked = predict(0.05);
+            assert_eq!(walked.server_old(), sentinel);
+            assert!((walked.limb_speed - 0.08).abs() < 1.0e-6);
+            assert_eq!(walked.body_yaw, 90.0);
+        });
+        if !ran {
+            eprintln!("Prepared mob data unavailable; predicted-tick pose coverage did not run");
+        }
+    }
+}

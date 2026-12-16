@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeMap, HashMap, btree_map::Entry},
     fmt,
     path::Path,
+    sync::Arc,
 };
 use sunrise_core::identifier::{self, Identifier};
 use sunrise_core::nbt::{JavaString, Tag};
@@ -431,21 +432,21 @@ impl Dynamic {
             .extend(entries);
     }
 
-    /// `collectGameRegistries`: with no `RegistryData` the previous registries stay, new tags apply.
-    pub fn reconfigured(self, previous: &Dynamic) -> Dynamic {
+    /// `collectGameRegistries` over `previous`, the live registries: with no `RegistryData` they stay and the tags sent apply.
+    pub fn reconfigured(self: Arc<Self>, previous: &Dynamic) -> Arc<Dynamic> {
         if !self.registries.is_empty() {
             return self;
         }
         let mut kept = previous.clone();
-        for (registry, tags) in self.tags {
-            if kept.tags.len() >= MAX_TAG_REGISTRIES && !kept.tags.contains_key(&registry) {
+        for (registry, tags) in &self.tags {
+            if kept.tags.len() >= MAX_TAG_REGISTRIES && !kept.tags.contains_key(registry) {
                 continue;
             }
-            kept.tags.insert(registry, tags);
+            kept.tags.insert(registry.clone(), tags.clone());
         }
         kept.custom_components = self.custom_components;
         kept.menu_extra_revision = self.menu_extra_revision;
-        kept
+        Arc::new(kept)
     }
     pub fn name(&self, registry: &str, id: i32) -> Option<&str> {
         let i = usize::try_from(id).ok()?;
@@ -888,14 +889,66 @@ mod tests {
                 }],
             }],
         });
-        let kept = tagged.reconfigured(&previous);
+        let kept = Arc::new(tagged).reconfigured(&previous);
         assert_eq!(kept.name("minecraft:damage_type", 1), Some("a:two"));
         assert_eq!(
             kept.tag("minecraft:damage_type", "minecraft:is_fire"),
             Some(&[1][..])
         );
-        let kept = Dynamic::default().reconfigured(&previous);
+        let kept = Arc::new(Dynamic::default()).reconfigured(&previous);
         assert_eq!(kept.len("minecraft:damage_type"), 2);
+    }
+
+    fn tags(registry: &str, tag: &str, ids: &[i32]) -> UpdateTags {
+        UpdateTags {
+            registries: vec![crate::packets::configuration::RegistryTags {
+                registry: registry.into(),
+                tags: vec![crate::packets::configuration::TagEntry {
+                    name: tag.into(),
+                    ids: ids.to_vec(),
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn an_empty_reconfiguration_keeps_the_tags_accepted_in_play() {
+        let mut live = Dynamic::default();
+        live.add(packet("minecraft:damage_type", &["a:one", "a:two"]));
+        live.add_tags(&tags("minecraft:item", "minecraft:configured", &[1]));
+        live.add_tags(&tags("minecraft:item", "minecraft:play_accepted", &[2]));
+        let kept = Arc::new(Dynamic::default()).reconfigured(&live);
+        assert_eq!(kept.len("minecraft:damage_type"), 2);
+        assert_eq!(
+            kept.tag("minecraft:item", "minecraft:configured"),
+            None,
+            "the live play tags replaced the configured ones and stay replaced"
+        );
+        assert_eq!(
+            kept.tag("minecraft:item", "minecraft:play_accepted"),
+            Some(&[2][..])
+        );
+    }
+
+    #[test]
+    fn a_reconfiguration_sending_tags_replaces_only_the_registries_it_names() {
+        let mut live = Dynamic::default();
+        live.add(packet("minecraft:damage_type", &["a:one"]));
+        live.add_tags(&tags("minecraft:item", "minecraft:play_accepted", &[2]));
+        live.add_tags(&tags("minecraft:block", "minecraft:play_block", &[3]));
+        let mut sent = Dynamic::default();
+        sent.add_tags(&tags("minecraft:item", "minecraft:resent", &[7]));
+        let kept = Arc::new(sent).reconfigured(&live);
+        assert_eq!(kept.tag("minecraft:item", "minecraft:play_accepted"), None);
+        assert_eq!(
+            kept.tag("minecraft:item", "minecraft:resent"),
+            Some(&[7][..])
+        );
+        assert_eq!(
+            kept.tag("minecraft:block", "minecraft:play_block"),
+            Some(&[3][..])
+        );
+        assert_eq!(kept.len("minecraft:damage_type"), 1);
     }
 
     #[test]
@@ -905,7 +958,7 @@ mod tests {
         previous.add(packet("minecraft:chat_type", &["c:old"]));
         let mut fresh = Dynamic::default();
         fresh.add(packet("minecraft:damage_type", &["b:only"]));
-        let replaced = fresh.reconfigured(&previous);
+        let replaced = Arc::new(fresh).reconfigured(&previous);
         assert_eq!(replaced.len("minecraft:damage_type"), 1);
         assert_eq!(replaced.name("minecraft:damage_type", 0), Some("b:only"));
         assert_eq!(replaced.len("minecraft:chat_type"), 0);

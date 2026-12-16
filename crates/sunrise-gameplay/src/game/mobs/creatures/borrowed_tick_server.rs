@@ -1494,7 +1494,54 @@ impl crate::game::ServerGame<'_> {
             (!base_bits_eq(&base, &before)).then_some(&base),
             Some(&synced),
         );
+        if let Some(reason) = synced.pending_removal() {
+            self.retire_marked_mob(lp, key, reason);
+        }
         Some(out)
+    }
+
+    /// Removes mob `key` for `reason` once a lent turn marked it removed (`MobSyncedWork::mark_removed`), as the mod API removes a mob: queued with an open transaction, now otherwise.
+    pub(in crate::game) fn retire_marked_mob(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        reason: RemovalReason,
+    ) {
+        let Some(id) = lp
+            .common
+            .lv
+            .store
+            .base(key)
+            .filter(|b| !b.is_removed())
+            .map(|b| b.id.get())
+        else {
+            return;
+        };
+        if !lp.common.lv.bodies.mobs.contains(key) {
+            return;
+        }
+        if sunrise_gameplay_common::game::resident_memory::is_preparing_vehicle_removal(
+            &lp.common.lv.store,
+            &lp.common.lv.persist,
+            &crate::game::commands::Target::Mob(id),
+        ) {
+            return;
+        }
+        let killed = reason == RemovalReason::Killed;
+        if self.common.journal_mob_removal(&mut lp.common, id, killed) {
+            return;
+        }
+        #[cfg(feature = "state-digest")]
+        if let Some(m) = lp.common.lv.bodies.mobs.get(key) {
+            let dead = mob_synced_ref(&lp.common.lv.store, key).is_some_and(|s| !s.alive());
+            crate::game::record_departure!(
+                lp.common.lv.dim(),
+                id,
+                sunrise_gameplay_common::game::native_hooks::mob_kind(m),
+                Some(if dead { "killed" } else { "discarded" })
+            );
+        }
+        self.remove_mob_now(lp, id, killed);
     }
 
     /// [`Self::with_mob_turn`] for a synced write alone (`ServerGame::with_mob_synced(lp, key, |w| w.set_no_ai(true))`).
@@ -1525,6 +1572,7 @@ impl crate::game::ServerGame<'_> {
                 }
             }
         }
+        let mut marked: SmallVec<[(EntityKey, RemovalReason); 2]> = SmallVec::new();
         for Held {
             key,
             base,
@@ -1537,6 +1585,11 @@ impl crate::game::ServerGame<'_> {
             }
             self.settle_mob_row(lp, key, Some(&base), Some(&synced));
             if ticking != Some(key)
+                && let Some(reason) = synced.pending_removal()
+            {
+                marked.push((key, reason));
+            }
+            if ticking != Some(key)
                 && !lp.lv.seen.is_empty()
                 && let Some(id) = lp.common.lv.store.base(key).map(|b| b.id.get())
             {
@@ -1545,6 +1598,9 @@ impl crate::game::ServerGame<'_> {
         }
         for key in spawned_keys {
             self.sync_and_drain_mob(lp, key);
+        }
+        for (key, reason) in marked {
+            self.retire_marked_mob(lp, key, reason);
         }
     }
 
@@ -3734,3 +3790,7 @@ mod base_bits_tests {
 #[cfg(test)]
 #[path = "stab_pause_tests.rs"]
 mod stab_pause_tests;
+
+#[cfg(test)]
+#[path = "turn_removal_tests.rs"]
+mod turn_removal_tests;

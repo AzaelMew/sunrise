@@ -17,7 +17,7 @@ use super::{
 };
 use crate::blocks::Fluid;
 use crate::health::DamageLevel;
-use crate::store::base::EntityBase;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::ops::ControlFlow;
 use sunrise_core::{
     geometry::{Axis, Vec3, trig},
@@ -123,7 +123,7 @@ fn update_speed(m: &mut Mob, base: &mut EntityBase) {
         if m.is_baby() {
             m.set_speed((m.ai.speed / 3.0).max(0.06));
         }
-    } else if m.ground.on_ground {
+    } else if base.flags.contains(BaseFlags::ON_GROUND) {
         m.set_speed((m.ai.speed / 2.0).max(0.06));
     }
 }
@@ -603,7 +603,7 @@ mod tests {
         k.speed = 0.25;
         k.step_height = 1.0;
         let mut m = crate::mobs::TestMob::new(1, kind, Vec3::ZERO, 0.0);
-        m.ground.on_ground = true;
+        m.base.flags.insert(BaseFlags::ON_GROUND);
         let node = PathNode {
             x: 0,
             y: 0,
@@ -700,7 +700,7 @@ mod tests {
         // 0.25, and it lifts the turtle 0.005 a tick. (Tests only the move
         // control's speed; Turtle.travelInWater is ported in travel().)
         let mut m = strolling_turtle();
-        m.ground.on_ground = false;
+        m.base.flags.remove(BaseFlags::ON_GROUND);
         m.fluids.in_water = true;
         let s = speeds(&mut m, 60);
         assert_eq!(s[0], 0.125 * 0.25);
@@ -708,14 +708,14 @@ mod tests {
         assert!((m.base.velocity.y - 60.0 * 0.005).abs() < 1.0e-9);
         // More than 16 blocks from home: max(speed / 2, 0.08) first.
         let mut m = strolling_turtle();
-        m.ground.on_ground = false;
+        m.base.flags.remove(BaseFlags::ON_GROUND);
         m.fluids.in_water = true;
         m.extra.home = Some([0, 0, 40]);
         let far = 0.08_f32 + 0.125 * (0.25 - 0.08_f32);
         assert_eq!(speeds(&mut m, 20), vec![far; 20]);
         // A baby: max(speed / 3, 0.06).
         let mut m = strolling_turtle();
-        m.ground.on_ground = false;
+        m.base.flags.remove(BaseFlags::ON_GROUND);
         m.fluids.in_water = true;
         m.extra.age = -24000;
         let young = 0.06_f32 + 0.125 * (0.25 - 0.06_f32);

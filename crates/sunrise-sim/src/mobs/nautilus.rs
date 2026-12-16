@@ -414,7 +414,7 @@ fn bubbles(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
 /// `AbstractNautilus.tick` on a client of a server: the bubbles of a nautilus
 /// in the water, from the motion the server sent.
 pub fn client_tick(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
-    if m.fluids.in_water {
+    if base.flags.contains(BaseFlags::IN_WATER) {
         bubbles(m, base, events);
     }
 }

@@ -383,6 +383,7 @@ fn a_driven_tick_reads_its_given_prior_position_and_pre_motion_pose() {
                         head_yaw: m.head_yaw,
                         body_yaw: m.body_yaw,
                     };
+                    let before = m.server_old();
                     let mut events = Vec::new();
                     assert!(m.drive_tick(
                         old_pos,
@@ -393,7 +394,7 @@ fn a_driven_tick_reads_its_given_prior_position_and_pre_motion_pose() {
                         &mut level.level(),
                         &mut events
                     ));
-                    (m, start, stabbed(&events))
+                    (m, before, stabbed(&events))
                 };
             // Last tick it ran 0.1 blocks toward the target: the stab's known speed.
             let (_, _, hits) = drive(Vec3::new(0.0, 80.0, -0.1), at.x, &mut level);
@@ -401,9 +402,9 @@ fn a_driven_tick_reads_its_given_prior_position_and_pre_motion_pose() {
             // A prior position already replaced by the current one leaves it standing still.
             let (_, _, hits) = drive(at, at.x, &mut level);
             assert_eq!(hits, 0);
-            // Its pre-motion pose half a block behind: the history is that pose and the legs swing as for a full stride.
-            let (m, start, _) = drive(Vec3::new(0.0, 80.0, -0.1), -0.5, &mut level);
-            assert_eq!(m.server_old(), start);
+            // Its pre-motion pose half a block behind: the server history stays untouched and the legs swing as for a full stride.
+            let (m, before, _) = drive(Vec3::new(0.0, 80.0, -0.1), -0.5, &mut level);
+            assert_eq!(m.server_old(), before);
             assert_eq!(m.limb_speed, 0.4);
         },
     ));

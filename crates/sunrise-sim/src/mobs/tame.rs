@@ -958,7 +958,13 @@ pub fn client_tick(
     events: &mut Vec<MobEvent>,
 ) {
     if synced.alive() {
-        shake_tick(m, base, m.fluids.in_water || rain, false, events);
+        shake_tick(
+            m,
+            base,
+            base.flags.contains(BaseFlags::IN_WATER) || rain,
+            false,
+            events,
+        );
     }
 }
 /// `Entity.isInRain`, for a client's wolves.
@@ -2434,11 +2440,11 @@ mod tests {
     fn a_wolf_of_a_server_darkens_in_water_and_shakes_dry_on_its_event() {
         let mut m = wolf();
         let mut events = Vec::new();
-        m.fluids.in_water = true;
+        m.base.flags.set(BaseFlags::IN_WATER, true);
         client_tick(&mut m.mob, &m.base, m.synced.read(), false, &mut events);
         // 0.75 of the colour: 191.
         assert_eq!(tint(&m, 1.0), 0xFFBF_BFBF, "wet in water");
-        m.fluids.in_water = false;
+        m.base.flags.set(BaseFlags::IN_WATER, false);
         client_tick(&mut m.mob, &m.base, m.synced.read(), false, &mut events);
         assert_eq!(tint(&m, 1.0), 0xFFBF_BFBF, "still wet before it shakes");
         assert_eq!(m.anim.v[SHAKE], 0.0);
@@ -2485,15 +2491,15 @@ mod tests {
     fn a_wolf_of_a_server_stops_shaking_on_its_cancel_event() {
         let mut m = wolf();
         let mut events = Vec::new();
-        m.fluids.in_water = true;
+        m.base.flags.set(BaseFlags::IN_WATER, true);
         client_tick(&mut m.mob, &m.base, m.synced.read(), false, &mut events);
-        m.fluids.in_water = false;
+        m.base.flags.set(BaseFlags::IN_WATER, false);
         crate::mobs::sync::entity_event(&mut m.mob, &m.base, 8);
         for _ in 0..10 {
             client_tick(&mut m.mob, &m.base, m.synced.read(), false, &mut events);
         }
         assert!(m.anim.v[SHAKE] > 0.4);
-        m.fluids.in_water = true;
+        m.base.flags.set(BaseFlags::IN_WATER, true);
         client_tick(&mut m.mob, &m.base, m.synced.read(), false, &mut events);
         assert!(m.extra.counter2 > 0, "only the server cancels");
         crate::mobs::sync::entity_event(&mut m.mob, &m.base, 56);
