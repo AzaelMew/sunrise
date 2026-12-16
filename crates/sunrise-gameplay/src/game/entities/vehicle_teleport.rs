@@ -539,7 +539,7 @@ impl ServerGame<'_> {
         };
         let (id, from) = (base.id.get(), base.position());
         let moved_mob = self.with_mob_turn(lp, key, |t| {
-            sunrise_sim::mobs::living::teleports::snap_to(
+            sunrise_sim::mobs::living::teleports::teleport_set_position(
                 t.mob,
                 t.base,
                 transition.position_for(from),

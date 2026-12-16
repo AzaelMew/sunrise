@@ -812,7 +812,8 @@ mod tests {
                         let mut mob = Mob::new(horse.clone(), 0.0);
                         let mut base = standalone_base(10, &mob, at);
                         let mut synced = MobSyncedWork::for_mob(&mob, None);
-                        mob.ground.on_ground = true;
+                        base.flags
+                            .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
                         base.velocity = Vec3::new(0.2, 0.0, 0.0);
                         calls.store(0, Ordering::SeqCst);
                         mob.travel(
@@ -834,7 +835,8 @@ mod tests {
                             "one answer per mob travel tick"
                         );
                         base = standalone_base(10, &mob, at);
-                        mob.ground.on_ground = true;
+                        base.flags
+                            .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
                         mob.extra.leash = Some(leash::Holder::Mob(99));
                         mob.extra.leash_spin = 2.0;
                         calls.store(0, Ordering::SeqCst);

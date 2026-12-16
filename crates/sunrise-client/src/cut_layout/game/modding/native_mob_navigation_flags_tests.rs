@@ -314,8 +314,11 @@ fn navigation_flags_closed_door_path_reaches_goal_only_when_passable() {
                     .unwrap();
                 let mob = game.mob(lp, game.entity(lp, id).unwrap()).unwrap(); // start block [3, 65, 3]
                 let key = entity_key(lp, id).unwrap();
+                let mut base = *lp.common.lv.store.base(key).unwrap();
+                base.flags
+                    .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
+                game.commit_base(lp, key, &base);
                 let body = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
-                body.ground.on_ground = true;
                 body.persistent = true;
                 body.ai.goals = GoalSelector::default();
                 body.ai.targets = GoalSelector::default();

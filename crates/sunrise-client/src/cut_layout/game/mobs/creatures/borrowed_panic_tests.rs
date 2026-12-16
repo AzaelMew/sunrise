@@ -488,12 +488,14 @@ pub(crate) fn prime_hook(
         Family::Landing => {
             synced.set_no_ai(false);
             base.fall_distance = 6.0;
-            mob.ground.on_ground = false;
+            base.flags
+                .remove(sunrise_sim::store::base::BaseFlags::ON_GROUND);
         }
         Family::Movement => {
             // NoAI skips aiStep's travel; let a moving, grounded mob read its speed.
             synced.set_no_ai(false);
-            mob.ground.on_ground = true;
+            base.flags
+                .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
             mob.ai.speed = 0.2;
         }
         Family::Goal | Family::MountedGoal => {}
@@ -525,6 +527,7 @@ pub(crate) fn fixture_mob(
     let mut synced = MobSyncedWork::for_mob(&mob, Some(game.res.variants()));
     let mut position = Vec3::new(f64::from(id - 70), 80.0, 0.5);
     let mut velocity = Vec3::ZERO;
+    let mut grounded = false;
     game.flush_unjoined_mob_parts(lp, id, &mut mob);
     synced.set_no_ai(true);
     if output == Output::Push && id == 70 {
@@ -532,7 +535,7 @@ pub(crate) fn fixture_mob(
     }
     if family == Family::MountedGoal {
         synced.set_no_ai(false);
-        mob.ground.on_ground = true;
+        grounded = true;
         // Collision on the vehicle's first tick must keep it grounded.
         velocity.y = -0.08;
         mob.ai.nav.speed_modifier = if id == 72 { 3.75 } else { 9.25 };
@@ -542,7 +545,7 @@ pub(crate) fn fixture_mob(
             mob.ai.last_hurt_by_player = 5;
             if matches!(output, Output::Egg | Output::Guest | Output::Push) {
                 synced.set_no_ai(false);
-                mob.ground.on_ground = true;
+                grounded = true;
             }
             match output {
                 Output::Egg => mob.extra.egg_time = 1,
@@ -575,6 +578,8 @@ pub(crate) fn fixture_mob(
         DEFAULT_MAX_AIR,
     );
     base.velocity = velocity;
+    base.flags
+        .set(sunrise_sim::store::base::BaseFlags::ON_GROUND, grounded);
     if id == 72 {
         prime_hook(&mut mob, &mut base, &mut synced, family);
     }

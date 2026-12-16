@@ -399,7 +399,6 @@ mod tests {
                 assert!(game.entity_ticking_area(lp)(1, 0));
                 let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
                 let mut mob = Mob::new(kind, 0.0);
-                mob.ground.on_ground = true;
                 for (slot, id) in [
                     (sunrise_items::equipment::FEET, "damage_test:tick_feet"),
                     (sunrise_items::equipment::HEAD, "damage_test:tick_feet"),
@@ -410,6 +409,8 @@ mod tests {
                     mob.extra.set_slot_stack(slot, Some(stack));
                 }
                 let key = admit(game, lp, 71, Vec3::new(1.0, 80.0, 0.5), mob);
+                game.edit_actor(lp, key, |actor| actor.set_on_ground(true))
+                    .unwrap();
                 game.with_mob_synced(lp, key, |synced| {
                     synced.set_no_ai(true);
                     synced.set_no_gravity(true);

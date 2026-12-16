@@ -369,7 +369,7 @@ impl crate::game::ServerGame<'_> {
             _ => {
                 let (key, family) = self.walked(lp, entity).ok_or(MoveWriteError::Unavailable)?;
                 let lv = &mut lp.common.lv;
-                let base = *lv.store.base(key).ok_or(MoveWriteError::Unavailable)?;
+                let mut base = *lv.store.base(key).ok_or(MoveWriteError::Unavailable)?;
                 let scan = match family {
                     Family::Mob => {
                         let synced = sunrise_sim::mobs::mob_synced_ref(&lv.store, key)
@@ -382,7 +382,7 @@ impl crate::game::ServerGame<'_> {
                         Some(
                             sunrise_sim::mobs::turn::MobEntityMut { mob, synced }
                                 .update_retained_ground(
-                                    &base,
+                                    &mut base,
                                     &lv.world,
                                     self.common.collision,
                                     &server_world_items!(self).entity_type_tags,
@@ -394,7 +394,7 @@ impl crate::game::ServerGame<'_> {
                     _ => sunrise_gameplay_common::level_body!(
                         walked, get_mut, &mut lv.bodies, family, key, mob = none,
                         e => e.update_retained_ground(
-                            &base,
+                            &mut base,
                             &lv.world,
                             self.common.collision,
                             &server_world_items!(self).entity_type_tags,
@@ -596,11 +596,20 @@ impl crate::game::ServerGame<'_> {
             _ => {}
         }
         let (key, family) = self.walked(lp, entity)?;
+        let base = *lp.common.lv.store.base(key)?;
         let ground = match family {
-            Family::Mob => Some(lp.common.lv.bodies.mobs.get(key)?.ground),
+            Family::Mob => Some(
+                lp.common
+                    .lv
+                    .bodies
+                    .mobs
+                    .get(key)?
+                    .ground
+                    .with_flags(base.flags),
+            ),
             _ => sunrise_gameplay_common::level_body!(
                 walked, get, &lp.common.lv.bodies, family, key, mob = none,
-                e => e.ground_state().copied()
+                e => e.ground_state(&base)
             )?,
         };
         if let Some(ground) = ground {
@@ -793,23 +802,24 @@ pub(in crate::game) mod tests {
     }
 
     fn mob_ground(
-        game: &crate::game::ServerGame<'_>,
+        game: &mut crate::game::ServerGame<'_>,
         lp: &mut crate::game::server_side::ServerTurn,
         key: EntityKey,
         on_ground: bool,
     ) {
         let lv = &mut lp.common.lv;
-        let base = *lv.store.base(key).unwrap();
+        let mut base = *lv.store.base(key).unwrap();
         let synced = sunrise_sim::mobs::mob_synced_ref(&lv.store, key).unwrap();
         let mob = lv.bodies.mobs.get_mut(key).unwrap();
         let _ = sunrise_sim::mobs::turn::MobEntityMut { mob, synced }.update_retained_ground(
-            &base,
+            &mut base,
             &lv.world,
             game.common.collision,
             &world_items!(game).entity_type_tags,
             on_ground,
             None,
         );
+        game.edit_actor(lp, key, |actor| actor.set_on_ground(on_ground));
     }
 
     /// Unit vectors worked out by hand from `Entity.calculateViewVector`

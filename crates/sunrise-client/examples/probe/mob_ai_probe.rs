@@ -37,7 +37,7 @@ use sunrise_core::{
     random::{LegacyRandom, LevelRandom, RandomSource},
 };
 use sunrise_sim::store::{
-    base::{DEFAULT_MAX_AIR, EntityBase, RemovalReason},
+    base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase, RemovalReason},
     key::EntityKey,
     synced::types::SlotComponent,
 };
@@ -994,7 +994,7 @@ fn print(out: &mut String, t: i32, i: usize, (m, base, synced): &Row, player_dow
     let _ = write!(
         out,
         "\tg {}{}\thp {}",
-        u8::from(m.ground.on_ground),
+        u8::from(base.flags.contains(BaseFlags::ON_GROUND)),
         u8::from(m.ground.horizontal_collision),
         f(synced.health())
     );

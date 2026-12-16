@@ -81,7 +81,7 @@ pub(crate) mod tests {
                                     );
                                     mob.ai.goals = Default::default();
                                     mob.ai.targets = Default::default();
-                                    mob.ground.on_ground = walking;
+                                    base.flags.set(sunrise_sim::store::base::BaseFlags::ON_GROUND, walking);
                                     base.velocity = velocity;
                                     let mut synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&mob, None);
                                     let mut trample = None;
@@ -103,7 +103,7 @@ pub(crate) mod tests {
                                         matches!(progress, ai::TickProgress::Complete(true)),
                                         "walking={walking}: {progress:?}"
                                     );
-                                    assert!(mob.ground.on_ground);
+                                    assert!(base.flags.contains(sunrise_sim::store::base::BaseFlags::ON_GROUND));
                                     assert_eq!(base.position().y, LANDING_Y);
                                     assert_eq!(base.fall_distance, 0.0);
                                     assert_eq!(base.position().x > 1.5, walking);

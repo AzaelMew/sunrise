@@ -21,17 +21,19 @@ fn scan_fluids(
     lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     key: EntityKey,
 ) {
+    let mut base = *lp.common.lv.store.base(key).unwrap();
     let fluids = {
         let at = sunrise_gameplay::game::server_side::ServerAtRef {
             g: &*game,
             lp: &*lp,
         };
         let w = at.mob_world_base(&[]);
-        let base = lp.common.lv.store.base(key).unwrap();
         let m = lp.common.lv.bodies.mobs.get(key).unwrap();
-        w.fluids(m.bounds(base), m.eye_y(base))
+        w.fluids(m.bounds(&base), m.eye_y(&base))
     };
-    lp.common.lv.bodies.mobs.get_mut(key).unwrap().fluids = fluids;
+    lp.common.lv.bodies.mobs.get_mut(key).unwrap().fluids =
+        sunrise_sim::mobs::MobFluids::store(fluids, &mut base.flags);
+    game.commit_base(lp, key, &base);
 }
 
 #[test]
@@ -75,7 +77,13 @@ fn a_strider_with_its_eyes_in_lava_refuses_a_rider() {
         }
         scan_fluids(game, lp, key);
         assert!(
-            lp.common.lv.bodies.mobs.get(key).unwrap().fluids.in_lava,
+            lp.common
+                .lv
+                .store
+                .base(key)
+                .unwrap()
+                .flags
+                .contains(sunrise_sim::store::base::BaseFlags::IN_LAVA),
             "the strider stands in lava"
         );
         assert!(
@@ -103,7 +111,15 @@ fn a_strider_with_its_eyes_in_lava_refuses_a_rider() {
         // the body in lava, is what closes the seat.
         lp.common.lv.world.set(0, 65, 0, air).unwrap();
         scan_fluids(game, lp, key);
-        assert!(lp.common.lv.bodies.mobs.get(key).unwrap().fluids.in_lava);
+        assert!(
+            lp.common
+                .lv
+                .store
+                .base(key)
+                .unwrap()
+                .flags
+                .contains(sunrise_sim::store::base::BaseFlags::IN_LAVA)
+        );
         assert!(
             !lp.common
                 .lv

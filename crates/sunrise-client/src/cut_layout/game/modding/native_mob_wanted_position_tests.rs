@@ -36,15 +36,16 @@ fn wanted_position_moves_and_navigation_replaces_the_wish() {
                 .get("minecraft:zombie")
                 .unwrap()
                 .clone();
-            let mut zombie = Mob::new(kind, 270.0);
-            zombie.ground.on_ground = true;
-            let base = EntityBase::new(
+            let zombie = Mob::new(kind, 270.0);
+            let mut base = EntityBase::new(
                 EntityId::new(12).unwrap(),
                 zombie.kind.type_key,
                 [0, 0, 0, 12],
                 Vec3::new(3.5, 65.0, 3.5),
                 DEFAULT_MAX_AIR,
             );
+            base.flags
+                .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
             let key = game.admit_new_mob(lp, base, ColdBase::new(), zombie);
             let mob = game.mob(lp, game.entity(lp, 12).unwrap()).unwrap();
             assert_eq!(

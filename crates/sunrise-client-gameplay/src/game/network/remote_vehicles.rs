@@ -938,6 +938,7 @@ impl crate::game::ClientGame<'_> {
             Some((pos, (yaw, pitch))),
             Some(vel),
             Some(on_ground),
+            None,
         );
         if pos != from {
             self.entity_section_step(lp, id, from.components(), pos.components());
@@ -1033,6 +1034,7 @@ impl crate::game::ClientGame<'_> {
         pose: Option<(Vec3, (f32, f32))>,
         velocity: Option<Vec3>,
         on_ground: Option<bool>,
+        fluids: Option<(bool, bool)>,
     ) {
         let mut edit = self.client.replica_store.edit();
         if let Some((at, _)) = pose {
@@ -1047,6 +1049,10 @@ impl crate::game::ClientGame<'_> {
             }
             if let Some(on_ground) = on_ground {
                 actor.set_on_ground(on_ground);
+            }
+            if let Some((water, lava)) = fluids {
+                actor.set_in_water(water);
+                actor.set_in_lava(lava);
             }
         }
         edit.commit();
@@ -1086,10 +1092,6 @@ impl crate::game::ClientGame<'_> {
             if let Some(on_ground) = on_ground {
                 b.ground.on_ground = on_ground;
             }
-        } else if let Some(m) = lp.common.lv.bodies.mobs.get_mut(vehicle)
-            && let Some(on_ground) = on_ground
-        {
-            m.ground.on_ground = on_ground;
         }
         if let Some(wire) = self.client.replicas.wire_of_key(vehicle).map(EntityId::get) {
             self.entity_section_moved_id(lp, wire);
@@ -1119,6 +1121,7 @@ impl crate::game::ClientGame<'_> {
             far.then_some((at, rotation)),
             Some(velocity),
             Some(on_ground),
+            None,
         );
         if far {
             self.snap_driven_vehicle(lp, vehicle, at, rotation, Some(on_ground));
@@ -1162,7 +1165,7 @@ impl crate::game::ClientGame<'_> {
         let at = Vec3::new(position[0], position[1], position[2]);
         // fallback: Entity.absSnapRotationTo clamps a pitch, it is not a wire id
         let rotation = (yaw % 360.0, pitch.clamp(-90.0, 90.0) % 360.0);
-        self.write_vehicle_state(root, Some((at, rotation)), None, None);
+        self.write_vehicle_state(root, Some((at, rotation)), None, None, None);
         Some(root)
     }
 
@@ -1393,7 +1396,7 @@ impl crate::game::ClientGame<'_> {
         if let Err(refusal) = lent.give_back(&mut lp.common.lv.world) {
             log::error!("Sunrise: driven mount could not settle the level random: {refusal:?}");
         }
-        let on_ground = mob.ground.on_ground;
+        let on_ground = base.flags.contains(BaseFlags::ON_GROUND);
         let head_yaw = mob.head_yaw;
         let mut slots = self.client.replica_store.edit();
         if let Some(mut stored) = slots.synced(ClientOccupant(key)) {
@@ -1415,6 +1418,10 @@ impl crate::game::ClientGame<'_> {
             Some((to, (base.yaw, base.pitch))),
             Some(base.velocity),
             Some(on_ground),
+            Some((
+                base.flags.contains(BaseFlags::IN_WATER),
+                base.flags.contains(BaseFlags::IN_LAVA),
+            )),
         );
         if to != from
             && let Some(wire) = self.client.replicas.wire_of_key(key)

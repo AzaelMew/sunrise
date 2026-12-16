@@ -396,13 +396,16 @@ impl Hub {
                 S::Punch(p) => events.push(HostEvent::Packet(conn, Box::new(S::Punch(p)))),
                 S::ClientTickEnd(_) => {
                     // handleClientTickEnd: no move this tick, no known movement.
-                    if !self.guests[i].position_this_tick {
+                    if !self.guests[i].movement_this_tick {
                         *players
                             .body_parts(self.guests[i].player)
                             .expect(NO_RECORD)
                             .known_movement = sunrise_core::geometry::Vec3::ZERO;
                     }
-                    self.guests.update(i, |g| g.position_this_tick = false);
+                    self.guests.update(i, |g| {
+                        g.position_this_tick = false;
+                        g.movement_this_tick = false;
+                    });
                 }
                 // ServerGamePacketListenerImpl.handleRecipeBookSeenRecipePacket:
                 // the display the player looked at stops being a new one, so

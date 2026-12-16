@@ -1,5 +1,7 @@
 //! Block-contact walking, honey sliding, in-wall suffocation, and powder-snow/fire temperature tracking.
 use super::*;
+use smallvec::SmallVec;
+use sunrise_world::entity_move::MovementRecord;
 
 /// `pushEntities` (cramming) and the water's hurt (#1760). `isInPowderSnow` was cleared by `Entity.baseTick`; the walk's FREEZE effect sets it for a powder snow cell on the tick's path, so a hurt that teleports the mob during the walk keeps it.
 #[cfg(test)]
@@ -26,7 +28,21 @@ pub(crate) fn effects_from_blocks(
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
 ) {
-    let mut walk = start_block_walk(m, base, synced, w, level, events);
+    effects_from_blocks_since(m, base, synced, w, level, events, None);
+}
+
+/// [`effects_from_blocks`] for a tick that began at `start` (`None`: the server mirror).
+#[cfg(test)]
+pub(super) fn effects_from_blocks_since(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+    start: Option<OldLiving>,
+) {
+    let mut walk = start_block_walk(m, base, synced, w, level, events, start);
     walk.run(m, base, synced, w, level, events, false);
     flush_mob_inside_hostless(m, base, synced, w, level, events, walk.effects);
     walk.temperature.finish(m, base, synced.read(), w, events);
@@ -62,9 +78,28 @@ pub(super) fn start_block_walk(
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
+    start: Option<OldLiving>,
 ) -> MobBlockWalk {
     // Entity.applyEffectsFromBlocks fixes the tick's movements before stepOn: a hurt below that teleports an enderman or a shulker leaves the scan on the path it had. A stepOn teleport (snapTo) has rewritten the mob's live fields by the time the walk below reads them, so the walk reads these.
-    let (tick_from, tick_to) = (m.previous, base.position());
+    let tick_to = base.position();
+    let mut movements: SmallVec<[MovementRecord; 4]> = m.moves.records().iter().copied().collect();
+    m.moves.clear();
+    // The recorded moves, closed to where the mob is; the pose the tick began at only when it recorded none.
+    match movements.last() {
+        None => movements.push(MovementRecord {
+            from: pose_since(m, start).pos,
+            to: tick_to,
+            original: None,
+        }),
+        Some(last) if last.to.distance_squared(tick_to) > f64::from(9.999_999_4e-11_f32) => {
+            movements.push(MovementRecord {
+                from: last.to,
+                to: tick_to,
+                original: None,
+            })
+        }
+        _ => {}
+    }
     // Block.stepOn for the block under a mob on the ground (`getOnPosLegacy`): MagmaBlock.stepOn's hot floor, 1 damage (a mob never sneaks).
     if base.flags.contains(BaseFlags::ON_GROUND) && synced.alive() {
         // 0.2 below the feet, or the supporting block when the centre is over its edge.
@@ -180,29 +215,27 @@ pub(super) fn start_block_walk(
     }
     // `Entity.checkInsideBlocks` itself, the shared walk: each axis of the move in vanilla's order, a 16-iteration budget, one visited set, the alive check. The mob's own per-block moments run mid-walk where vanilla runs them, and the part's contact fires there too, staged. (This is the parity change: the 0.2-block sampling over every box cell this replaced visited blocks in another order; the walk's own commit carries it.)
     MobBlockWalk {
-        movement: sunrise_world::entity_move::MovementRecord {
-            from: tick_from,
-            to: tick_to,
-            original: None,
-        },
+        movements,
         stationary: None,
         stationary_done: false,
         travel: Default::default(),
         visited: Default::default(),
         effects: Default::default(),
         temperature: InsideTemperature::read(m, base, synced.read()),
+        start,
     }
 }
 
 #[derive(Debug)]
 pub(super) struct MobBlockWalk {
-    pub(super) movement: sunrise_world::entity_move::MovementRecord,
+    pub(super) movements: SmallVec<[MovementRecord; 4]>,
     pub(super) stationary: Option<crate::block_contact::BoxCellSweep>,
     pub(super) stationary_done: bool,
     pub(super) travel: crate::block_contact::MovementSweep,
     pub(super) visited: crate::fast_hash::FxHashSet<i64>, // LOOKUP
     pub(super) effects: mod_api::InsideEffects,
     pub(super) temperature: InsideTemperature,
+    pub(super) start: Option<OldLiving>,
 }
 
 impl MobBlockWalk {
@@ -223,12 +256,13 @@ impl MobBlockWalk {
             w,
             level,
             events,
+            start: self.start,
         };
         let halt = |inside: &MobInside<'_, '_, '_>| pause_damage && inside.m.hurt_needs_owner();
         // Begin at the old box before sweeping the captured movement. The two passes share the visited set and the collector's first step.
         if !self.stationary_done {
             let walk = self.stationary.get_or_insert_with(|| {
-                let start = self.movement.from;
+                let start = self.movements[0].from;
                 let bounds = inside
                     .m
                     .bounds_at(start)
@@ -244,8 +278,9 @@ impl MobBlockWalk {
             self.stationary_done = true;
         }
         // Stationary mobs whose deflated box held no contacting block or fluid already checked every cell the zero-length move would re-sweep.
-        if self.movement.from == self.movement.to
-            && self.movement.original.is_none()
+        if let [only] = self.movements.as_slice()
+            && only.from == only.to
+            && only.original.is_none_or(|original| original == Vec3::ZERO)
             && self.visited.is_empty()
         {
             return true;
@@ -253,7 +288,7 @@ impl MobBlockWalk {
         !matches!(
             self.travel.run(
                 &mut inside,
-                std::slice::from_ref(&self.movement),
+                &self.movements,
                 &mut self.visited,
                 &mut self.effects,
                 halt
@@ -492,6 +527,7 @@ pub(super) struct MobInside<'a, 'w, 'l> {
     pub(super) w: &'a MobWorld<'w>,
     pub(super) level: &'a mut DamageLevel<'l>,
     pub(super) events: &'a mut Vec<MobEvent>,
+    pub(super) start: Option<OldLiving>,
 }
 
 impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
@@ -624,7 +660,12 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
                     self.m.stuck_multiplier =
                         Vec3::new(f64::from(0.8_f32), 0.75, f64::from(0.8_f32));
                 }
-                let moved = self.m.previous.subtract(self.base.position());
+                // SweetBerryBushBlock.entityInside: a client-authoritative mount's rider's known movement, else the move since the old pose.
+                let moved = self.w.controlling_player_movement.unwrap_or_else(|| {
+                    pose_since(self.m, self.start)
+                        .pos
+                        .subtract(self.base.position())
+                });
                 if self.w.prop(x, y, z, "age") != Some("0")
                     && moved.horizontal_distance_squared() > 0.0
                     && (moved.x.abs() >= f64::from(0.003_f32)

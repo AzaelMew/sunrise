@@ -868,7 +868,7 @@ pub trait CreaturesControlGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                     "profession": m.extra.profession.index(),
                     "targets": m.ai.targets.running_names(),
                     "path": m.ai.nav.path.as_ref().map(|p| p.nodes.len() - p.next.min(p.nodes.len())),
-                    "on_ground": m.ground.on_ground,
+                    "on_ground": base.flags.contains(sunrise_sim::store::base::BaseFlags::ON_GROUND),
                     "variant": m.extra.variant,
                     "color": m.extra.color,
                     "sheared": synced.species().and_then(|s| s.sheared()),

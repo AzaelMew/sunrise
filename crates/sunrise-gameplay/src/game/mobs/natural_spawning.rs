@@ -86,8 +86,62 @@ pub struct NewMob {
     pub synced: MobSyncedWork,
     /// finalizeSpawn's `startRiding`s that wait for this mob's admission; the admitting site seats them.
     pub rides: Vec<PendingRide>,
-    /// The bodies finalizeSpawn put in the store for this mob (a jockey's mount); its add point adds them with it.
+    /// The riders finalizeSpawn put in the store on this mob (a spider's skeleton); its add point adds them with it.
     pub created: Vec<EntityKey>,
+}
+
+/// A body finalizeSpawn made beside its primary, its role fixed when finalizeSpawn returned: a rider of the primary is added with it, any other body before it.
+pub struct MadeBody {
+    pub body: NewMob,
+    pub rides_primary: bool,
+}
+
+impl MadeBody {
+    /// The `addFreshEntity` order of one finalizeSpawn's bodies, each in creation order: what it added itself, then `primary` (marked true), then the primary's riders.
+    pub(in crate::game) fn add_order(
+        primary: NewMob,
+        mut made: Vec<Self>,
+    ) -> impl Iterator<Item = (bool, NewMob)> {
+        made.sort_by_key(|m| m.rides_primary);
+        let split = made.iter().take_while(|m| !m.rides_primary).count();
+        let mut primary = Some(primary);
+        let mut made = made.into_iter().map(|m| m.body);
+        let mut at = 0;
+        std::iter::from_fn(move || {
+            if at == split
+                && let Some(primary) = primary.take()
+            {
+                return Some((true, primary));
+            }
+            at += 1;
+            made.next().map(|body| (false, body))
+        })
+    }
+    /// The bodies one finalizeSpawn of `primary` made, in creation order, their roles read from its `rides` before any is seated.
+    pub(in crate::game) fn of(
+        primary: EntityId,
+        created: Vec<(EntityBase, ColdBase, Mob, MobSyncedWork)>,
+        rides: &[PendingRide],
+    ) -> Vec<Self> {
+        created
+            .into_iter()
+            .map(|(base, cold, mob, synced)| Self {
+                rides_primary: super::finalize_spawn::rides_primary(
+                    rides,
+                    primary.get(),
+                    base.id.get(),
+                ),
+                body: NewMob {
+                    base,
+                    cold,
+                    mob,
+                    synced,
+                    rides: Vec::new(),
+                    created: Vec::new(),
+                },
+            })
+            .collect()
+    }
 }
 
 /// finalizeSpawn's rides between the bodies one call made (`primary` and `created`); one onto a mob already in the level (a free chicken jockey) goes through [`GameLevel::rides`].
@@ -122,7 +176,12 @@ pub(in crate::game) fn relink_ride(
 
 impl NewMob {
     /// A living mob as `LivingEntity.<init>` makes it: its own random already drew its UUID.
-    fn living(id: EntityId, kind: Arc<MobType>, position: Vec3, yaw: f32) -> Option<Self> {
+    pub(in crate::game) fn living(
+        id: EntityId,
+        kind: Arc<MobType>,
+        position: Vec3,
+        yaw: f32,
+    ) -> Option<Self> {
         let (random, uuid) = sunrise_sim::mobs::living_random();
         Self::build(id, kind, position, yaw, random, uuid)
     }
@@ -603,7 +662,6 @@ impl<'x, 'a> crate::game::server_side::ServerAtRef<'x, 'a> {
             search,
             pending: Default::default(),
             pending_uuids: Default::default(),
-            spawned: Default::default(),
             rides: Default::default(),
             provisional: Default::default(),
             boxes: PooledMobBoxes::new(&self.g.server.mob_boxes),
@@ -629,10 +687,6 @@ pub struct GameLevel<'g, 'a> {
     pending: std::cell::RefCell<Vec<PendingMob>>,
     /// UUIDs reserved by configured spawner trees in this pass (both families).
     pending_uuids: std::cell::RefCell<FxHashSet<[i32; 4]>>, // LOOKUP
-    /// The mobs this pass's finalizeSpawn calls made (jockeys and mounts),
-    /// and the chicken-jockey links on mobs already in the game's list, both
-    /// applied by [`Game::add_spawned`].
-    pub spawned: std::cell::RefCell<Vec<NewMob>>,
     /// The (vehicle, rider) pairs finalizeSpawn seated, by provisional or real id.
     pub rides: std::cell::RefCell<Vec<(EntityId, EntityId)>>,
     /// How many provisional ids the pass has handed out (`u32::MAX - n`),
@@ -679,10 +733,10 @@ enum CheckedBody {
     Identified(NewMob),
     Configured(super::persist::SpawnTree),
 }
-struct NaturalSpawn {
-    primary: NewMob,
-    passengers: Vec<NewMob>,
-    veto_admission: bool,
+pub(in crate::game) struct NaturalSpawn {
+    pub(in crate::game) primary: NewMob,
+    pub(in crate::game) made: Vec<MadeBody>,
+    pub(in crate::game) veto_admission: bool,
 }
 pub const SCANNED_QUERIES: u32 = 8;
 struct PendingMob {
@@ -1020,7 +1074,7 @@ impl<'g> GameLevel<'g, '_> {
             None,
             &mut group,
         );
-        let mut passengers = Vec::new();
+        let mut made = Vec::new();
         if !outcome.skip_initialization {
             let mut level = PassLevel::new(self.lp, self);
             level.identified = true;
@@ -1042,22 +1096,11 @@ impl<'g> GameLevel<'g, '_> {
                 group,
             );
             mob.rides = rides_among_made(mob.base.id, &cx.created, std::mem::take(&mut cx.rides));
-            passengers.extend(
-                cx.created
-                    .into_iter()
-                    .map(|(base, cold, mob, synced)| NewMob {
-                        base,
-                        cold,
-                        mob,
-                        synced,
-                        rides: Vec::new(),
-                        created: Vec::new(),
-                    }),
-            );
+            made = MadeBody::of(mob.base.id, std::mem::take(&mut cx.created), &mob.rides);
         }
         Some(NaturalSpawn {
             primary: mob,
-            passengers,
+            made,
             veto_admission: outcome.veto_admission,
         })
     }
@@ -1900,7 +1943,7 @@ impl<'a> crate::game::ServerGame<'a> {
         }
     }
 
-    fn assign_spawn_ids<'m>(
+    pub(in crate::game::server_side) fn assign_spawn_ids<'m>(
         &mut self,
         bodies: impl Iterator<Item = &'m mut NewMob>,
         links: &mut FxHashMap<EntityId, EntityId>, // LOOKUP
@@ -2622,6 +2665,111 @@ impl<'a> crate::game::ServerGame<'a> {
         scope.resume()
     }
 
+    /// `NaturalSpawner`'s adds of one spawn in vanilla's order, each body its own `addFreshEntity` ([`Game::add_fresh`]): what finalizeSpawn added itself, then the primary and its riders (`addFreshEntityWithPassengers`), with ids in creation order; the primary's admission is left in `natural_admission`.
+    pub(in crate::game) fn admit_natural_bodies(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        spawn: NaturalSpawn,
+        rides: &[(EntityId, EntityId)],
+        ids: &mut FxHashMap<EntityId, EntityId>, // LOOKUP
+    ) -> EntityId {
+        let NaturalSpawn {
+            primary: mut mob,
+            mut made,
+            veto_admission,
+        } = spawn;
+        mob.mob.persistent = false;
+        ids.clear();
+        for base in std::iter::once(&mut mob.base).chain(made.iter_mut().map(|m| &mut m.body.base))
+        {
+            let id = EntityId::new(commit_next_entity_id(&mut self.server.next_entity))
+                .expect("entity ids start at 1");
+            ids.insert(base.id, id);
+            base.id = id;
+        }
+        let primary_id = mob.base.id;
+        let mut made_rides: Vec<PendingRide> = std::mem::take(&mut mob.rides)
+            .into_iter()
+            .map(|ride| relink_ride(&*ids, ride))
+            .collect();
+        let adds = MadeBody::add_order(mob, made);
+        for (
+            primary,
+            NewMob {
+                base,
+                cold,
+                mob,
+                mut synced,
+                ..
+            },
+        ) in adds
+        {
+            let body_id = base.id;
+            let unseat = |rides: &mut Vec<PendingRide>| {
+                rides.retain(|r| r.rider != body_id.get() && r.vehicle != body_id.get());
+            };
+            if primary && veto_admission {
+                unseat(&mut made_rides);
+                self.server.natural_admission =
+                    Some(NaturalAdmission::Detached(DetachedNaturalCandidate {
+                        base,
+                        cold,
+                        mob: Box::new(mob),
+                        synced,
+                        raw: None,
+                        level: lp.common.lv.dim(),
+                    }));
+                continue;
+            }
+            let spare = primary.then(|| (base, candidate_cold(&cold, false)));
+            let key = match self.spawn_natural_body(lp, base, cold, mob, &mut synced, None) {
+                Ok(key) => key,
+                Err((clash, refused)) => {
+                    // PersistentEntitySectionManager.addEntityUuid: a body whose UUID the server already holds is not added, and the pass goes on.
+                    if matches!(clash, ServerClash::Uuid(_)) {
+                        log::warn!("UUID of added entity already exists: {}", body_id.get());
+                    } else {
+                        log::error!("natural spawn of {} clashed: {clash:?}", body_id.get());
+                    }
+                    if let Some((base, cold)) = spare {
+                        self.server.natural_admission =
+                            Some(NaturalAdmission::Detached(DetachedNaturalCandidate {
+                                base,
+                                cold,
+                                mob: refused,
+                                synced,
+                                raw: None,
+                                level: lp.common.lv.dim(),
+                            }));
+                    }
+                    unseat(&mut made_rides);
+                    continue;
+                }
+            };
+            if primary {
+                self.server.natural_admission = Some(NaturalAdmission::Placed {
+                    level: lp.common.lv.dim(),
+                    id: body_id,
+                    key,
+                });
+            }
+            for &(chicken, rider) in rides {
+                if ids.get(&rider).copied().unwrap_or(rider) == body_id {
+                    Self::mark_jockey_chicken(lp, chicken);
+                    self.seat_spawn_rides(lp, &[(chicken, rider)], ids);
+                }
+            }
+            self.seat_admitted_rides(lp, &mut made_rides);
+            self.join_spawn_tags(lp, key);
+            if !self.add_fresh(lp, key, body_id.get()) {
+                unseat(&mut made_rides);
+            }
+            self.native_joins_flush(lp, false, 0);
+        }
+        self.seat_admitted_rides(lp, &mut made_rides);
+        primary_id
+    }
+
     /// `addFreshEntityWithPassengers`, the state callback, then the cluster limit for the real candidate.
     #[allow(clippy::too_many_arguments)]
     fn admit_natural_spawn(
@@ -2635,95 +2783,9 @@ impl<'a> crate::game::ServerGame<'a> {
         state: &mut SpawnState,
         costed: &[String],
     ) {
-        let NaturalSpawn {
-            primary: mut mob,
-            passengers,
-            veto_admission,
-        } = spawn;
-        mob.mob.persistent = false;
-        ids.clear();
-        let mut made_rides: Vec<PendingRide> = std::mem::take(&mut mob.rides);
         let saved = self.server.natural_admission.take();
         let admitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut primary_id = None;
-            let mut group_keys: smallvec::SmallVec<[EntityKey; 4]> = smallvec::SmallVec::new();
-            // addFreshEntityWithPassengers inserts one body at a time, each taking its id at its own turn so the join mark never passes a passenger not yet in the level.
-            for (
-                turn,
-                NewMob {
-                    mut base,
-                    cold,
-                    mob,
-                    mut synced,
-                    ..
-                },
-            ) in std::iter::once(mob).chain(passengers).enumerate()
-            {
-                let body_id = EntityId::new(commit_next_entity_id(&mut self.server.next_entity))
-                    .expect("entity ids start at 1");
-                ids.insert(base.id, body_id);
-                base.id = body_id;
-                for ride in &mut made_rides {
-                    *ride = relink_ride(&*ids, *ride);
-                }
-                if turn == 0 {
-                    primary_id = Some(body_id);
-                }
-                if turn == 0 && veto_admission {
-                    self.server.natural_admission =
-                        Some(NaturalAdmission::Detached(DetachedNaturalCandidate {
-                            base,
-                            cold,
-                            mob: Box::new(mob),
-                            synced,
-                            raw: None,
-                            level: lp.common.lv.dim(),
-                        }));
-                    continue;
-                }
-                let spare = (turn == 0).then(|| (base, candidate_cold(&cold, false)));
-                let key = match self.spawn_natural_body(lp, base, cold, mob, &mut synced, None) {
-                    Ok(key) => key,
-                    Err((clash, refused)) => {
-                        // PersistentEntitySectionManager.addEntityUuid: a body whose UUID the server already holds is not added, and the pass goes on.
-                        if matches!(clash, ServerClash::Uuid(_)) {
-                            log::warn!("UUID of added entity already exists: {}", body_id.get());
-                        } else {
-                            log::error!("natural spawn of {} clashed: {clash:?}", body_id.get());
-                        }
-                        if let Some((base, cold)) = spare {
-                            self.server.natural_admission =
-                                Some(NaturalAdmission::Detached(DetachedNaturalCandidate {
-                                    base,
-                                    cold,
-                                    mob: refused,
-                                    synced,
-                                    raw: None,
-                                    level: lp.common.lv.dim(),
-                                }));
-                        }
-                        continue;
-                    }
-                };
-                group_keys.push(key);
-                if turn == 0 {
-                    self.server.natural_admission = Some(NaturalAdmission::Placed {
-                        level: lp.common.lv.dim(),
-                        id: body_id,
-                        key,
-                    });
-                }
-                for &(chicken, rider) in rides {
-                    if ids.get(&rider).copied().unwrap_or(rider) == body_id {
-                        Self::mark_jockey_chicken(lp, chicken);
-                        self.seat_spawn_rides(lp, &[(chicken, rider)], ids);
-                    }
-                }
-                self.seat_admitted_rides(lp, &mut made_rides);
-                self.join_spawn_tags(lp, key);
-                self.native_joins_flush(lp, false, 0);
-            }
-            self.lan_add_joined_batch(lp, &group_keys);
+            let primary_id = self.admit_natural_bodies(lp, spawn, rides, ids);
             let outcome = self
                 .server
                 .natural_admission
@@ -2765,7 +2827,7 @@ impl<'a> crate::game::ServerGame<'a> {
             } else {
                 log::error!(
                     "natural spawn admission lost candidate {}",
-                    primary_id.map_or(0, EntityId::get)
+                    primary_id.get()
                 );
             }
         }));
@@ -5437,13 +5499,16 @@ mod tests {
                 if case == "unwind" {
                     let first = game.server.next_entity + 1;
                     let mut spawn = spawn;
-                    spawn.passengers = ["minecraft:cow", "minecraft:pig"]
+                    spawn.made = ["minecraft:cow", "minecraft:pig"]
                         .into_iter()
                         .enumerate()
                         .map(|(index, name)| {
                             let kind = game.res.mob_types().get(name).unwrap().clone();
                             let id = EntityId::new(u32::MAX - 1 - index as u32).unwrap();
-                            NewMob::living(id, kind, Vec3::ZERO, 0.0).unwrap()
+                            MadeBody {
+                                body: NewMob::living(id, kind, Vec3::ZERO, 0.0).unwrap(),
+                                rides_primary: true,
+                            }
                         })
                         .collect();
                     use crate::game::pending_births::escaping_fault::{self, At};

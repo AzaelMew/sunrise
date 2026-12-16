@@ -1,5 +1,11 @@
 # The daily tests of sunrise-sim: each is #[ignore = "daily"] in its source and runs once a day in the daily run,
 # where it must pass (README.md). Rows: PACKAGE TEST TARGET daily REASON, sorted; tools/ci/move_to_daily.py writes them.
 sunrise-sim lan::hub::tests::desired_pose_tests::update_player_pose_takes_the_desired_pose lib daily resources
+sunrise-sim mobs::ai::client_old_tests::a_bush_prick_is_decided_from_the_pose_the_walk_began_at lib daily resources
+sunrise-sim mobs::ai::client_old_tests::a_correction_across_a_cobweb_does_not_slow_a_move_that_starts_beyond_it lib daily resources
+sunrise-sim mobs::ai::client_old_tests::a_predicted_move_ignores_a_cobweb_only_the_server_mirror_was_in lib daily resources
+sunrise-sim mobs::ai::client_old_tests::a_predicted_move_through_a_cobweb_is_slowed lib daily resources
 sunrise-sim mobs::ai::client_old_tests::a_predicted_tick_reads_its_own_pose_and_leaves_the_server_mirror lib daily resources
+sunrise-sim mobs::ai::client_old_tests::the_first_walk_after_a_dimension_change_sweeps_no_queued_move lib daily resources
+sunrise-sim mobs::ai::client_old_tests::the_first_walk_after_a_teleport_sweeps_no_queued_move lib daily resources
 sunrise-sim mobs::warden::warden_target_tests::empty_teams_view_matches_a_fresh_empty_view lib daily resources

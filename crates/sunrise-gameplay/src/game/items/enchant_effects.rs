@@ -1956,7 +1956,9 @@ impl ServerGame<'_> {
                     movement: position.subtract(mob.server_old().pos),
                     width: mob.kind.width,
                     tick: base.tick_count.wrapping_add(1),
-                    grounded: mob.ground.on_ground,
+                    grounded: base
+                        .flags
+                        .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND),
                     support: mob.ground.supporting_block,
                     motion: (base.fall_distance, synced.fall_flying()),
                 }

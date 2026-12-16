@@ -989,12 +989,13 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn under_water_reads_previous_eye_sample_and_current_contact_on_both_sides() {
         fn check_under_water<'g, G: sunrise_gameplay_common::game::SideGame<'g>>(
-            g: &G,
+            g: &mut G,
             lp: &mut sunrise_gameplay_common::game::Turn<G::TurnSide>,
             client: bool,
             player: EntityRef,
             mob: EntityRef,
             mob_key: sunrise_sim::store::key::EntityKey,
+            set_contact: impl Fn(&mut G, &mut sunrise_gameplay_common::game::Turn<G::TurnSide>, bool),
         ) {
             for old_eye in [false, true] {
                 for contact in [false, true] {
@@ -1008,7 +1009,7 @@ pub(crate) mod tests {
                     let m = lp.common.lv.bodies.mobs.get_mut(mob_key).unwrap();
                     m.was_eye_in_water = old_eye;
                     m.fluids.eye_in_water = !old_eye;
-                    m.fluids.in_water = contact;
+                    set_contact(g, lp, contact);
                     assert_eq!(g.entity_is_under_water(lp, mob), Some(old_eye && contact));
                     assert_eq!(
                         g.entity_is_under_water(
@@ -1038,7 +1039,12 @@ pub(crate) mod tests {
                     admit_mob(g, lp, 15, kind, sunrise_core::geometry::Vec3::ZERO);
                     let mob = g.entity(lp, 15).unwrap();
                     let mob_key = entity_key(lp, 15).unwrap();
-                    check_under_water(g, lp, false, player, mob, mob_key);
+                    check_under_water(g, lp, false, player, mob, mob_key, |g, lp, contact| {
+                        let mut base = *lp.common.lv.store.base(mob_key).unwrap();
+                        base.flags
+                            .set(sunrise_sim::store::base::BaseFlags::IN_WATER, contact);
+                        g.commit_base(lp, mob_key, &base);
+                    });
                 });
             });
             super::super::native_entity_refs::tests::with_client_game(|g| {
@@ -1056,7 +1062,13 @@ pub(crate) mod tests {
                     .replicas
                     .key_by_wire(mod_api::EntityId::new(15).unwrap())
                     .unwrap();
-                check_under_water(g, lp, true, player, mob, mob_key);
+                check_under_water(g, lp, true, player, mob, mob_key, |g, _, contact| {
+                    let mut edit = g.client.replica_store.edit();
+                    if let Some((mut live, _)) = edit.turn_view(mob_key) {
+                        live.set_in_water(contact);
+                    }
+                    edit.commit();
+                });
             });
             });
         });
@@ -1219,10 +1231,14 @@ pub(crate) mod tests {
                     let fluids = &mut lp.common.lv.bodies.mobs.get_mut(zombie_key).unwrap().fluids;
                     fluids.water = water;
                     fluids.lava = lava;
-                    fluids.in_water = water > 0.0;
-                    fluids.in_lava = lava > 0.0;
                     fluids.eye_in_water = eye_water;
                     fluids.eye_in_lava = eye_lava;
+                    let mut edit = game.client.replica_store.edit();
+                    if let Some((mut live, _)) = edit.turn_view(zombie_key) {
+                        live.set_in_water(water > 0.0);
+                        live.set_in_lava(lava > 0.0);
+                    }
+                    edit.commit();
                     let host = &sunrise_client_gameplay::game::client_side::ClientAtRef {
                         g: &*game,
                         lp: &*lp,

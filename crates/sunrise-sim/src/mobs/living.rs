@@ -2,7 +2,7 @@
 //! `travel` in air, water and lava (friction-scaled acceleration, gravity,
 //! fluid slowdown and falling adjustment), fluid immersion heights, fall
 //! damage, fire and the walk animation.
-use super::{Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobWorld};
+use super::{Mob, MobEvent, MobFluids, MobGround, MobSyncedRef, MobSyncedWork, MobWorld};
 use crate::health::DamageLevel;
 use crate::items::BlockTagFlags;
 use crate::store::base::{BaseFlags, EntityBase};
@@ -944,6 +944,19 @@ impl Mob {
         }
         boxes
     }
+    /// `Entity.move`'s `addMovementThisTick` of a move from `from` that asked for `wanted` and went `moved`: false, recording nothing, for a move blocked outright.
+    pub fn record_move(&mut self, from: Vec3, wanted: Vec3, moved: Vec3) -> bool {
+        let (length, wanted_length) = (moved.length_squared(), wanted.length_squared());
+        let moves = length > 1.0e-7 || wanted_length - length < 1.0e-7;
+        if moves {
+            self.moves.add(sunrise_world::entity_move::MovementRecord {
+                from,
+                to: from.add_vector(moved),
+                original: Some(wanted),
+            });
+        }
+        moves
+    }
     pub fn do_move(
         &mut self,
         base: &mut EntityBase,
@@ -1026,8 +1039,7 @@ impl Mob {
         }
         .unwrap_or(Vec3::ZERO);
         let length = moved.x * moved.x + moved.y * moved.y + moved.z * moved.z;
-        let wanted_length = wanted.x * wanted.x + wanted.y * wanted.y + wanted.z * wanted.z;
-        if length > 1.0e-7 || wanted_length - length < 1.0e-7 {
+        if self.record_move(from, wanted, moved) {
             if base.fall_distance != 0.0
                 && length >= 1.0
                 && fall_reset_hit(w, base.position(), moved)
@@ -1367,9 +1379,7 @@ impl Mob {
             .boat
             .filter(|(id, _)| w.rides.vehicle(base.id.get()) == Some(*id));
         let fluids = self.fluid_interaction(base, w, boat.map(|(_, b)| b));
-        base.flags.set(BaseFlags::IN_WATER, fluids.in_water);
-        base.flags.set(BaseFlags::IN_LAVA, fluids.in_lava);
-        self.fluids = Fluids { boat, ..fluids };
+        self.fluids = MobFluids::store(Fluids { boat, ..fluids }, &mut base.flags);
         if (base.flags.contains(BaseFlags::IN_WATER) || base.flags.contains(BaseFlags::IN_LAVA))
             && self.pushed_by_fluid()
             && self.species() != super::Species::Shulker
@@ -1530,9 +1540,8 @@ impl Mob {
         false
     }
     /// `Entity.checkSupportingBlock` uses the post-move bounds and live collision context.
-    fn update_ground_support(&mut self, base: &EntityBase, w: &MobWorld, moved: Vec3) {
-        let mut ground = self.ground;
-        ground.on_ground = base.flags.contains(BaseFlags::ON_GROUND);
+    fn update_ground_support(&mut self, base: &mut EntityBase, w: &MobWorld, moved: Vec3) {
+        let mut ground = self.ground.with_flags(base.flags);
         let (context, subject) =
             self.support_collision(base, w.items.map(|items| items.entity_type_tags.as_ref()));
         let mut scene = w.collision_scene(Some(subject));
@@ -1543,7 +1552,7 @@ impl Mob {
             Some(moved),
             context,
         );
-        self.ground = ground;
+        self.ground = MobGround::store(ground, &mut base.flags);
     }
     /// `Entity.getBlockStateOnLegacy`'s position: 0.2 below the feet, or the
     /// supporting block.
@@ -5278,7 +5287,7 @@ mod tests {
                     m.update_fluids(&mut base, synced.read(), w, &mut events);
                     m.first_tick = false;
                     base.flags.insert(BaseFlags::ON_GROUND);
-                    m.update_ground_support(&base, w, Vec3::ZERO);
+                    m.update_ground_support(&mut base, w, Vec3::ZERO);
                     let effect = m.restitution_contact(&base, w);
                     base.fall_distance = 6.0;
                     let start = synced.health();

@@ -156,7 +156,9 @@ fn same_mob_guest_attack_survives_movement_panic() {
                 // Keep the zombie's grounded speed path active. Move the guest beyond
                 // melee range without unloading the chunk and clear the hurt cooldown,
                 // so unchanged health cannot be explained by invulnerability.
-                lp.common.lv.bodies.mobs.get_mut(zombie).unwrap().ground.on_ground = true;
+                let mut base = *lp.common.lv.store.base(zombie).unwrap();
+                base.flags.set(BaseFlags::ON_GROUND, true);
+                game.commit_base(lp, zombie, &base);
                 let key = game
                     .server
                     .lan

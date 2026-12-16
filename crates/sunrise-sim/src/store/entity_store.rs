@@ -6,6 +6,7 @@ use std::{
 };
 
 use mod_api::{__private::entity_types as vt, EntityId, EntityTypeKey};
+use smallvec::SmallVec;
 use sunrise_core::{
     LevelKey,
     geometry::{Aabb, Vec3},
@@ -79,7 +80,7 @@ use crate::{
         player_record::PlayerBody,
         track::{
             Audience, ConnIncarnation, DataEntry, LevelAtRest, SeenBy, TrackKey, TrackOrder,
-            TrackOutput, TrackedRow, TrackerMapUndo, TrackerUndo, TrackingView,
+            TrackOutput, TrackedRow, TrackerMapUndo, TrackerUndo, TrackingView, ViewerCaps,
         },
     },
     turn_changes::{
@@ -3933,9 +3934,72 @@ pub struct EntityStore<O: OccupantKey> {
     barrier: StoreBarrier,
     pending_removals: Vec<PendingRemoval>,
     tracker: TrackOrder<PlayerBody>,
-    tracker_stream: Vec<TrackOutput>,
     dragon_parts: Vec<DragonPartBox>,
     changes: StoreChangeLog,
+}
+
+/// `EntityStore::pairing_scopes`' backward membership of one row's current viewers: `present[i]` is whether viewer `i` is still paired at the walk's point, `gone` the viewers unpaired since the last scope boundary.
+struct PairingWalk {
+    index: SmallVec<[(ConnIncarnation, usize); 4]>,
+    present: SmallVec<[bool; 4]>,
+    gone: SmallVec<[usize; 4]>,
+    unassigned: usize,
+}
+
+impl PairingWalk {
+    fn new(viewers: &[(ConnIncarnation, ViewerCaps)]) -> Self {
+        let mut index: SmallVec<[(ConnIncarnation, usize); 4]> = viewers
+            .iter()
+            .enumerate()
+            .map(|(i, &(conn, _))| (conn, i))
+            .collect();
+        index.sort_unstable();
+        Self {
+            index,
+            present: smallvec::smallvec![true; viewers.len()],
+            gone: SmallVec::new(),
+            unassigned: viewers.len(),
+        }
+    }
+
+    fn slot(&self, conn: ConnIncarnation) -> Option<usize> {
+        let at = self.index.binary_search_by_key(&conn, |&(c, _)| c).ok()?;
+        Some(self.index[at].1)
+    }
+
+    fn set(&mut self, conn: ConnIncarnation, paired: bool) {
+        let Some(i) = self.slot(conn) else {
+            return;
+        };
+        if self.present[i] && !paired {
+            self.gone.push(i);
+        }
+        self.present[i] = paired;
+    }
+
+    fn reset(&mut self, to: Option<&SeenBy>) {
+        for (i, present) in self.present.iter_mut().enumerate() {
+            if *present {
+                *present = false;
+                self.gone.push(i);
+            }
+        }
+        for &(conn, _) in to.into_iter().flat_map(SeenBy::iter) {
+            if let Some(i) = self.slot(conn) {
+                self.present[i] = true;
+            }
+        }
+    }
+
+    fn close_scope(&mut self, owners: &mut [u32], depth: usize) {
+        let depth = u32::try_from(depth).expect("scope depth fits in u32");
+        for i in self.gone.drain(..) {
+            if !self.present[i] && owners[i] == 0 {
+                owners[i] = depth;
+                self.unassigned -= 1;
+            }
+        }
+    }
 }
 
 impl<O: OccupantKey> EntityStore<O> {
@@ -3960,7 +4024,6 @@ impl<O: OccupantKey> EntityStore<O> {
             barrier: StoreBarrier::new(),
             pending_removals: Vec::new(),
             tracker: TrackOrder::new(),
-            tracker_stream: Vec::new(),
             dragon_parts: Vec::new(),
             changes: StoreChangeLog::new(lifetime.instance),
         }
@@ -4309,13 +4372,13 @@ impl<O: OccupantKey> EntityStore<O> {
         Some(TrackingView::at_rest(
             &mut self.tracker,
             &rest,
-            &mut self.tracker_stream,
+            self.journal.track_stream_at_rest(),
         ))
     }
 
     #[inline]
     pub fn tracking_with_rest(&mut self, rest: &LevelAtRest) -> TrackingView<'_, PlayerBody> {
-        TrackingView::at_rest(&mut self.tracker, rest, &mut self.tracker_stream)
+        TrackingView::at_rest(&mut self.tracker, rest, self.journal.track_stream_at_rest())
     }
 
     #[inline]
@@ -4328,7 +4391,7 @@ impl<O: OccupantKey> EntityStore<O> {
         &mut self,
         _rest: &LevelAtRest,
     ) -> (&mut TrackOrder<PlayerBody>, &mut Vec<TrackOutput>) {
-        (&mut self.tracker, &mut self.tracker_stream)
+        (&mut self.tracker, self.journal.track_stream_at_rest())
     }
 
     pub fn remove_viewer_from_tracker_at_rest(
@@ -4353,11 +4416,11 @@ impl<O: OccupantKey> EntityStore<O> {
 
     #[inline]
     pub fn tracker_stream(&self) -> &[TrackOutput] {
-        &self.tracker_stream
+        self.journal.track_stream()
     }
 
     pub fn drain_tracker_stream(&mut self) -> std::vec::Drain<'_, TrackOutput> {
-        self.tracker_stream.drain(..)
+        self.journal.drain_track_stream()
     }
 
     pub fn begin_tick_walk(&mut self) -> TickWalk {
@@ -4413,15 +4476,13 @@ impl<O: OccupantKey> EntityStore<O> {
         self.observe_riding();
         self.changes.commit_frame();
         self.riding.commit_frame();
-        if let CommitOutcome::Root { mut track_outputs } = outcome {
+        if let CommitOutcome::Root = outcome {
             let pending: Vec<PendingRemoval> = std::mem::take(&mut self.pending_removals);
             for item in pending {
                 self.retire_entity_records(authority, item.key, item.directory, &item.part_ids);
             }
             self.departures.release_at_root_commit();
             self.notices.release_at_root_commit();
-            track_outputs.drain_into(&mut self.tracker_stream);
-            return Some((CommitOutcome::Root { track_outputs }, released_pin));
         }
         Some((outcome, released_pin))
     }
@@ -4700,7 +4761,7 @@ impl<O: OccupantKey> EntityStore<O> {
         if self.journal.is_open() {
             TrackingView::with_sink(&mut self.tracker, &mut self.journal)
         } else {
-            TrackingView::unscoped(&mut self.tracker, &mut self.tracker_stream)
+            TrackingView::unscoped(&mut self.tracker, self.journal.track_stream_at_rest())
         }
     }
 
@@ -5003,13 +5064,13 @@ impl EntityStore<ServerOccupant> {
             directory,
             riding,
             tracker,
-            tracker_stream,
+            journal,
             changes,
             ..
         } = self;
         (
             tracker,
-            tracker_stream,
+            journal.track_stream_at_rest(),
             StoreTrackIo {
                 bases,
                 runtime,
@@ -5035,7 +5096,6 @@ impl EntityStore<ServerOccupant> {
             directory,
             riding,
             tracker,
-            tracker_stream,
             changes,
             journal,
             ..
@@ -5044,7 +5104,7 @@ impl EntityStore<ServerOccupant> {
         let view = if scoped {
             TrackingView::with_sink(tracker, journal)
         } else {
-            TrackingView::unscoped(tracker, tracker_stream)
+            TrackingView::unscoped(tracker, journal.track_stream_at_rest())
         };
         (
             view,
@@ -5076,7 +5136,7 @@ impl EntityStore<ServerOccupant> {
         true
     }
 
-    /// `sendToTrackingPlayers` for an unjournaled write to live entity `key`: viewers paired before the open scope get `packet` on the level stream now (surviving an abort, as the write does), viewers paired inside it get it journaled behind their `Pair`; false when it has no row.
+    /// `sendToTrackingPlayers` for an unjournaled write to live entity `key`: each viewer gets `packet` at its emission position, rolled back only with the scope that owns that viewer's pairing (never for viewers paired at rest, as the write itself survives every abort); false when it has no row.
     pub fn broadcast_unjournaled_to_trackers(
         &mut self,
         key: EntityKey,
@@ -5086,47 +5146,58 @@ impl EntityStore<ServerOccupant> {
         let Some((id, row)) = self.admitted_row(key) else {
             return false;
         };
-        let current = row.seen_by().clone();
-        let at_rest = self.seen_by_at_rest(key, id, current.clone());
-        let mut scoped = Audience::new();
-        for &(conn, caps) in current.iter() {
-            if !at_rest.contains(conn) {
-                scoped.push(conn, caps);
+        let viewers = row.seen_by().iter().as_slice();
+        if viewers.is_empty() {
+            return true;
+        }
+        let owners = self.pairing_scopes(key, id, viewers);
+        let mut by_scope: SmallVec<[usize; 4]> = (0..viewers.len()).collect();
+        by_scope.sort_by_key(|&i| owners[i]);
+        let mut groups: SmallVec<[(u32, Audience); 2]> = SmallVec::new();
+        for i in by_scope {
+            let (conn, caps) = viewers[i];
+            match groups.last_mut() {
+                Some((scope, to)) if *scope == owners[i] => to.push(conn, caps),
+                _ => {
+                    let mut to = Audience::new();
+                    to.push(conn, caps);
+                    groups.push((owners[i], to));
+                }
             }
         }
-        let rest = at_rest.to_audience();
-        match (rest.is_empty(), scoped.is_empty()) {
-            (true, true) => {}
-            (false, true) => self.tracker_stream.push(TrackOutput::Broadcast {
+        for (scope, to) in groups {
+            let output = TrackOutput::Broadcast {
                 id,
-                to: rest,
-                packet,
-            }),
-            (true, false) => self.journal.push_track_output(TrackOutput::Broadcast {
-                id,
-                to: scoped,
-                packet,
-            }),
-            (false, false) => {
-                self.tracker_stream.push(TrackOutput::Broadcast {
-                    id,
-                    to: rest,
-                    packet: packet.clone(),
-                });
-                self.journal.push_track_output(TrackOutput::Broadcast {
-                    id,
-                    to: scoped,
-                    packet,
-                });
-            }
+                to,
+                packet: packet.clone(),
+            };
+            self.journal.emit_track_output_in(output, scope);
         }
         true
     }
 
-    /// The viewers of `key`'s row `id` when the outermost open scope began, rebuilt from `seen` (its viewers now) by walking its tracker undos back as an abort would.
-    fn seen_by_at_rest(&self, key: EntityKey, id: u32, mut seen: SeenBy) -> SeenBy {
-        let same_entity = |row: &TrackedRow<PlayerBody>| row.admitted_key() == Some(key);
-        for inverse in self.journal.inverse().iter().rev() {
+    /// For each of `viewers` (row `id` of `key`, in order), the depth of the open scope whose abort would unpair it, or 0 when it was paired at rest; one backward walk of the tracker undos as nested aborts would, with membership by binary search.
+    fn pairing_scopes(
+        &self,
+        key: EntityKey,
+        id: u32,
+        viewers: &[(ConnIncarnation, ViewerCaps)],
+    ) -> SmallVec<[u32; 4]> {
+        let mut owners: SmallVec<[u32; 4]> = smallvec::smallvec![0; viewers.len()];
+        let scopes = self.journal.scopes();
+        if scopes.is_empty() {
+            return owners;
+        }
+        let mut walk = PairingWalk::new(viewers);
+        let mut depth = scopes.len();
+        for (at, inverse) in self.journal.inverse().iter().enumerate().rev() {
+            while depth > 0 && at < scopes[depth - 1].inverse_start {
+                walk.close_scope(&mut owners, depth);
+                depth -= 1;
+            }
+            if walk.unassigned == 0 {
+                return owners;
+            }
             let Inverse::Tracker(undo) = inverse else {
                 continue;
             };
@@ -5134,7 +5205,7 @@ impl EntityStore<ServerOccupant> {
                 TrackerUndo::Map(
                     TrackerMapUndo::Inserted { key: row_id, .. }
                     | TrackerMapUndo::InsertedWithGrow { key: row_id, .. },
-                ) if *row_id == id => seen.clear(),
+                ) if *row_id == id => walk.reset(None),
                 TrackerUndo::Map(
                     TrackerMapUndo::Replaced {
                         key: row_id,
@@ -5152,31 +5223,24 @@ impl EntityStore<ServerOccupant> {
                         ..
                     },
                 ) if *row_id == id => {
-                    seen = if same_entity(was) {
-                        was.seen_by().clone()
-                    } else {
-                        SeenBy::new()
-                    };
+                    walk.reset((was.admitted_key() == Some(key)).then(|| was.seen_by()));
                 }
                 TrackerUndo::Row { id: row_id, was } if *row_id == id => {
-                    seen = was.seen_by().clone();
+                    walk.reset(Some(was.seen_by()));
                 }
                 TrackerUndo::SeenBy {
                     id: row_id,
                     conn,
                     was,
-                } if *row_id == id => match was {
-                    Some(caps) => {
-                        seen.insert(*conn, *caps);
-                    }
-                    None => {
-                        seen.remove(*conn);
-                    }
-                },
+                } if *row_id == id => walk.set(*conn, was.is_some()),
                 _ => {}
             }
         }
-        seen
+        while depth > 0 {
+            walk.close_scope(&mut owners, depth);
+            depth -= 1;
+        }
+        owners
     }
 
     fn admitted_row(&self, key: EntityKey) -> Option<(u32, &TrackedRow<PlayerBody>)> {
@@ -6934,11 +6998,7 @@ impl<'a, O: OccupantKey, A: MembershipAuthority<O>> EditCore<'a, O, A> {
     }
 
     fn emit_track_output(&mut self, output: TrackOutput) {
-        if self.store.journal.is_open() {
-            self.store.journal.push_track_output(output);
-        } else {
-            self.store.tracker_stream.push(output);
-        }
+        self.store.journal.emit_track_output(output);
     }
 
     fn push_notice(&mut self, notice: Notice<O>) {

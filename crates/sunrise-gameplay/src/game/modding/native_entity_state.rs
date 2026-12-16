@@ -242,9 +242,23 @@ impl crate::game::ServerGame<'_> {
         lp: &crate::game::server_side::ServerTurn,
         entity: EntityRef,
     ) -> Option<bool> {
-        match self.native_target_body(lp, self.native_entity_read_target(lp, entity)?)? {
+        let target = self.native_entity_read_target(lp, entity)?;
+        match self.native_target_body(lp, target)? {
             Body::Player(p) => Some(p.is_in_lava()),
-            Body::Mob(m, _) => Some(m.fluids.in_lava),
+            Body::Mob(..) => {
+                let Target::Mob(id) = target else {
+                    return None;
+                };
+                let key = self.native_target_key(lp, id)?;
+                Some(
+                    lp.common
+                        .lv
+                        .store
+                        .base(key)?
+                        .flags
+                        .contains(sunrise_sim::store::base::BaseFlags::IN_LAVA),
+                )
+            }
             Body::Other(Target::General(id)) => Some(
                 body_by_id(&lp.common.lv.store, &lp.common.lv.bodies.general, id)?
                     .fluids

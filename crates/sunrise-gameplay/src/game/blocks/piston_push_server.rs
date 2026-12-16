@@ -78,27 +78,30 @@ macro_rules! nonliving_body {
 /// `Entity.move`'s collision flags and support for a nonliving body placed at `base`; whether it ends on the ground.
 fn record_pushed_ground<T: Entity>(
     body: &mut T,
-    base: &EntityBase,
+    base: &mut EntityBase,
     motion: sunrise_sim::motion::BodyMotion<'_>,
     (wanted, moved): (Vec3, Vec3),
     authoritative: bool,
     (context, subject): (CollisionContext<'_>, Option<PowderSnowSubject<'_>>),
 ) -> bool {
     let bounds = body.bounds(base);
-    match body.ground_state_mut() {
-        Some(ground) => motion.record_move(
-            sunrise_sim::motion::BodyCollision {
-                footprint: (base.position(), bounds),
-                movement: (wanted, moved),
-                authoritative,
-                context,
-                subject,
-            },
-            ground,
-        ),
-        None => body.set_piston_on_ground(wanted.y < 0.0 && wanted.y != moved.y),
+    match body.ground_state(base) {
+        Some(mut ground) => {
+            motion.record_move(
+                sunrise_sim::motion::BodyCollision {
+                    footprint: (base.position(), bounds),
+                    movement: (wanted, moved),
+                    authoritative,
+                    context,
+                    subject,
+                },
+                &mut ground,
+            );
+            body.set_ground_state(base, ground);
+        }
+        None => body.set_piston_on_ground(base, wanted.y < 0.0 && wanted.y != moved.y),
     }
-    body.on_ground()
+    body.on_ground(base)
 }
 
 impl crate::game::ServerGame<'_> {
@@ -1581,7 +1584,7 @@ impl crate::game::ServerGame<'_> {
         authoritative: bool,
     ) {
         let lv = &mut lp.common.lv;
-        let Some(base) = lv.store.base(key).copied() else {
+        let Some(mut base) = lv.store.base(key).copied() else {
             return;
         };
         let (id, at) = (base.id.get(), base.position());
@@ -1614,7 +1617,7 @@ impl crate::game::ServerGame<'_> {
             side: None,
         };
         let Some(on_ground) = nonliving_body!(lv.bodies, family, key, get_mut, body => {
-            record_pushed_ground(body, &base, motion, movement, authoritative, collision)
+            record_pushed_ground(body, &mut base, motion, movement, authoritative, collision)
         }) else {
             return;
         };
@@ -1650,7 +1653,7 @@ impl crate::game::ServerGame<'_> {
             let side = server_game_side!(lp; self);
             let motion = self.common.body_motion(&lp.common, &side);
             nonliving_body!(lp.common.lv.bodies, family, key, get, body => {
-                body.ground_state().map(|ground| motion.legacy_contact(feet, ground))
+                body.ground_state(&base).map(|ground| motion.legacy_contact(feet, &ground))
             })
             .flatten()
         };
@@ -1882,12 +1885,13 @@ impl crate::game::ServerGame<'_> {
         else {
             return;
         };
+        let mut base = *base;
         stand.ground.horizontal_collision =
             different(wanted.x, moved.x) || different(wanted.z, moved.z);
         if server || wanted.y.abs() > 0.0 {
             let _ = Entity::update_retained_ground(
                 stand,
-                base,
+                &mut base,
                 &lv.world,
                 self.common.collision,
                 tags,

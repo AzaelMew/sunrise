@@ -173,7 +173,10 @@ impl<'a> Shared<'a> {
 }
 
 pub(super) trait SharedEntity {
-    fn shared_ground_state(&self) -> Option<&sunrise_world::ground_support::GroundState>;
+    fn shared_ground_state(
+        &self,
+        base: &StoreBase,
+    ) -> Option<sunrise_world::ground_support::GroundState>;
     fn shared_body_fall_distance(&self) -> f64;
     fn shared_size_answer(&self) -> Option<SizeAnswer>;
     fn shared_is_no_gravity(&self) -> bool;
@@ -181,8 +184,11 @@ pub(super) trait SharedEntity {
 }
 
 impl SharedEntity for MobRead<'_> {
-    fn shared_ground_state(&self) -> Option<&sunrise_world::ground_support::GroundState> {
-        Some(&self.mob.ground)
+    fn shared_ground_state(
+        &self,
+        base: &StoreBase,
+    ) -> Option<sunrise_world::ground_support::GroundState> {
+        Some(self.mob.ground.with_flags(base.flags))
     }
     fn shared_body_fall_distance(&self) -> f64 {
         self.base.fall_distance
@@ -208,8 +214,8 @@ pub(super) trait SharedParts: SharedEntity {
 macro_rules! shared_parts {
     ($ty:ty, $kind:ident $(, |$e:ident, $game:ident, $base:ident| $shared:expr)?) => {
         impl SharedEntity for $ty {
-            fn shared_ground_state(&self) -> Option<&sunrise_world::ground_support::GroundState> {
-                Entity::ground_state(self)
+            fn shared_ground_state(&self, base: &StoreBase) -> Option<sunrise_world::ground_support::GroundState> {
+                Entity::ground_state(self, base)
             }
             fn shared_body_fall_distance(&self) -> f64 {
                 Entity::body_fall_distance(self)
@@ -344,7 +350,7 @@ pub(super) fn typed_shared(
     let id = base.id.get();
     let mut live = e.shared(game, base);
     live.uuid = live.uuid.or(Some(base.uuid));
-    let ground = e.shared_ground_state();
+    let ground = e.shared_ground_state(base);
     live.ground = live.ground.or_else(|| ground.map(|g| g.on_ground));
     live.collisions[0] = live.collisions[0].or_else(|| ground.map(|g| g.horizontal_collision));
     live.fall_distance = live.fall_distance.or(Some(e.shared_body_fall_distance()));
@@ -354,7 +360,7 @@ pub(super) fn typed_shared(
             .map_or_else(|| e.shared_is_no_gravity(), |owned| owned.no_gravity),
     );
     live.no_physics = Some(base.flags.contains(BaseFlags::NO_PHYSICS) || e.shared_no_physics());
-    hash_support(&mut groups.shared, ground);
+    hash_support(&mut groups.shared, ground.as_ref());
     entity_shared(game, lp, groups, id, Some(e.target(base)), live);
 }
 

@@ -613,6 +613,138 @@ pub(crate) mod controller_tests {
         });
     }
 
+    /// `SweetBerryBushBlock.entityInside` on a horse its guest's client moves: an accepted move pricks it by the rider's known movement, not by the old pose that already sits at the packet's endpoint.
+    #[test]
+    #[ignore = "daily"]
+    fn a_guests_horse_is_pricked_by_a_bush_on_an_accepted_move() {
+        let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
+        let settings = Settings::default();
+        let loaded = load_resources(
+            sunrise_assets::resource_source::ResourceRoot::directory(root.clone()),
+            Vec::new(),
+            None,
+            &root,
+            &settings,
+            std::time::Instant::now(),
+            false,
+            sunrise_gameplay_common::game::execution_role::ExecutionRole::IntegratedServer,
+            &Progress::new(),
+            &mut |_, _| unreachable!(),
+        )
+        .unwrap();
+        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+        options.resources = root.clone();
+        options.game_dir = Some(
+            std::env::temp_dir().join(format!("sunrise-horse-bush-unit-{}", std::process::id())),
+        );
+        options.execution_role =
+            sunrise_gameplay_common::game::execution_role::ExecutionRole::IntegratedServer;
+        let mut game = sunrise_gameplay::game::ServerGame::new(
+            &loaded.resources,
+            loaded.pack,
+            options,
+            settings.sim_settings(),
+            None,
+            crate::game::profile_resolver,
+        )
+        .unwrap();
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            let world_dir =
+                std::env::temp_dir().join(format!("sunrise-horse-bush-{}", std::process::id()));
+            game.server.session.install_fixture_root(&world_dir);
+            let stack = game.reload_datapacks(lp, false, &[]).unwrap();
+            game.server.world_tables.0 = game
+                .stage_world_tables(lp, &stack, false, &game.options.resources.clone())
+                .unwrap()
+                .tables;
+            let (horse, _packets) = guest_horse_at_start_of_fall(game, lp);
+            let horse_key = entity_key(lp, horse).unwrap();
+            game.guest_vehicle_tick(lp, 2);
+            let bush = game
+                .pack
+                .assets
+                .registry
+                .resolve(&sunrise_world::chunk::BlockState {
+                    name: "minecraft:sweet_berry_bush".to_owned(),
+                    properties: [("age".to_owned(), "3".to_owned())].into_iter().collect(),
+                })
+                .unwrap();
+            let health = |lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, horse_key)
+                    .unwrap()
+                    .health()
+            };
+            let move_to = |x: f64, y: f64| play::MoveVehicleRequest {
+                position: [x, y, 4.5],
+                yaw: 0.0,
+                pitch: 0.0,
+                on_ground: false,
+            };
+            for y in [209.0, 207.0] {
+                game.guest_move_vehicle(lp, 2, &move_to(4.5, y));
+            }
+            let ingress = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                           lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                           packets: Vec<play::Serverbound>| {
+                game.server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(2, |guest| {
+                        guest.inbox.extend(
+                            packets
+                                .into_iter()
+                                .map(|p| sunrise_sim::lan::guest::InboxItem::Packet(p, None)),
+                        );
+                    });
+                game.server.level_pass = Default::default();
+                game.tick_lan_ingress(lp);
+            };
+            let tick_end = || play::Serverbound::ClientTickEnd(sunrise_protocol::packets::Empty);
+            let known = |game: &sunrise_gameplay::game::ServerGame<'_>| {
+                let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+                game.server
+                    .players
+                    .get(key)
+                    .unwrap()
+                    .body_view()
+                    .known_movement
+            };
+            // The setup moves' own client tick ends before the measured one begins.
+            ingress(game, lp, vec![tick_end()]);
+            lp.common.lv.world.set(5, 206, 4, bush).unwrap();
+            game.tick_mobs(lp).unwrap();
+            let before = health(lp);
+            // The move and its client tick's end arrive in one ingress pass, as a client sends them.
+            let moved = sunrise_core::geometry::Vec3::new(1.0, -0.5, 0.0);
+            ingress(
+                game,
+                lp,
+                vec![
+                    play::Serverbound::MoveVehicle(move_to(5.5, 206.5)),
+                    tick_end(),
+                ],
+            );
+            assert_eq!(
+                base_of(lp, horse_key).position().x,
+                5.5,
+                "the guest moves it"
+            );
+            assert_eq!(known(game), moved, "the delta survives its own tick end");
+            game.tick_mobs(lp).unwrap();
+            assert_eq!(health(lp), before - 1.0, "the bush pricks the moving horse");
+            // The next client tick brought no move: its end clears the known movement.
+            ingress(game, lp, vec![tick_end()]);
+            assert_eq!(
+                known(game),
+                sunrise_core::geometry::Vec3::ZERO,
+                "a tick without a move clears it"
+            );
+        });
+    }
+
     /// handleMoveVehicle for a horse its guest's client moves: `vehicle.move`
     /// leaves the fall alone (the server isn't the mount's authority), then
     /// `doCheckFallDamage` with the client's move and ground adds each drop and,

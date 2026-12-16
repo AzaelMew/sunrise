@@ -2252,11 +2252,9 @@ impl crate::game::ServerGame<'_> {
                         })
                     });
                     match guest_conn {
-                        Some(conn) => st
-                            .guest_slots
-                            .get(&conn)
-                            .and_then(|&slot| st.guests.get(slot))
-                            .map(|(_, p)| p.velocity),
+                        Some(_) => first_player
+                            .and_then(|body| self.server.players.get(body.key))
+                            .map(|slot| slot.body_view().known_movement),
                         None => host_player
                             .as_ref()
                             .filter(|p| p.riding_vehicle == Some(id))

@@ -2366,6 +2366,10 @@ use sunrise_gameplay_common::game::native_hooks::can_start_swimming::SprintGameE
 mod mob_fluid_flags_tests;
 
 #[cfg(all(test, feature = "client"))]
+#[path = "mob_block_contact_tests.rs"]
+mod mob_block_contact_tests;
+
+#[cfg(all(test, feature = "client"))]
 mod previous_tests {
     use crate::game::client_side::native_client_session::tests::logged_client;
     use crate::game::client_side::native_entity_refs::tests::with_client_game;

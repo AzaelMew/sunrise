@@ -22,7 +22,7 @@ use sunrise_sim::mobs::{
     self, Mob, MobRead, MobSyncedRef, MobWorld, Seen, TargetInfo, Who,
     part_goals::{BehaviorOp, GoalOp},
 };
-use sunrise_sim::store::base::EntityBase;
+use sunrise_sim::store::base::{BaseFlags, EntityBase};
 mod live_backend;
 mod live_entity;
 #[cfg(test)]
@@ -333,8 +333,8 @@ impl GoalCx<'_, '_> {
 
     fn r_entity_on_ground(&self, entity: EntityRef) -> Option<bool> {
         match self.resolve(entity)? {
-            Resolved::Own => Some(self.m.ground.on_ground),
-            Resolved::Live(read) => Some(read.mob.ground.on_ground),
+            Resolved::Own => Some(self.base.flags.contains(BaseFlags::ON_GROUND)),
+            Resolved::Live(read) => Some(read.base.flags.contains(BaseFlags::ON_GROUND)),
             // Not carried by the snapshot or a player's view.
             _ => None,
         }

@@ -572,24 +572,8 @@ impl ScopeSegment {
         self.outputs.is_empty()
     }
 
-    pub fn mark(&self) -> usize {
-        self.outputs.len()
-    }
-
     pub fn truncate(&mut self, mark: usize) {
         self.outputs.truncate(mark);
-    }
-
-    pub fn append(&mut self, other: &mut Self) {
-        self.outputs.append(&mut other.outputs);
-    }
-
-    pub fn drain_into(&mut self, dst: &mut Vec<TrackOutput>) {
-        dst.append(&mut self.outputs);
-    }
-
-    pub fn clear(&mut self) {
-        self.outputs.clear();
     }
 }
 

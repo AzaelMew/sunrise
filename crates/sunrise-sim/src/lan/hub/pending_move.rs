@@ -207,6 +207,7 @@ impl Hub {
             };
             g.moves.push(movement);
             *body.known_movement = Vec3::new(moved[0], moved[1], moved[2]);
+            g.movement_this_tick = true;
             *body.yaw = yaw;
             *body.pitch = pitch.clamp(-90.0, 90.0);
             body.presence.head_yaw = *body.yaw;

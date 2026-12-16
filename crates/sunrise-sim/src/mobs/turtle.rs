@@ -115,7 +115,7 @@ fn is_sand(w: &MobWorld, p: [i32; 3]) -> bool {
 /// `Turtle.TurtleMoveControl.updateSpeed`: slow in water away from home
 /// (slower still as a baby), and halved every tick on land, never under 0.06.
 fn update_speed(m: &mut Mob, base: &mut EntityBase) {
-    if m.fluids.in_water {
+    if base.flags.contains(BaseFlags::IN_WATER) {
         base.velocity.y += 0.005;
         if !close_to_home(m, base, 16.0) {
             m.set_speed((m.ai.speed / 2.0).max(0.08));
@@ -260,7 +260,7 @@ impl Goal for LayEgg {
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         self.0.tick(m, cx.base, cx.synced.read(), cx.w);
-        if m.fluids.in_water || !self.0.reached {
+        if cx.base.flags.contains(BaseFlags::IN_WATER) || !self.0.reached {
             return;
         }
         if m.extra.counter < 1 {
@@ -419,10 +419,10 @@ impl Goal for GoToWater {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let wanted = if m.is_baby() && !m.fluids.in_water {
+        let wanted = if m.is_baby() && !cx.base.flags.contains(BaseFlags::IN_WATER) {
             true
         } else {
-            !going_home(m) && !m.fluids.in_water && !has_egg(m)
+            !going_home(m) && !cx.base.flags.contains(BaseFlags::IN_WATER) && !has_egg(m)
         };
         if !wanted {
             return false;
@@ -436,8 +436,10 @@ impl Goal for GoToWater {
         self.0.find_nearest(m, cx.base, cx.w, Self::valid)
     }
     #[inline]
-    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        !m.fluids.in_water && self.0.try_ticks <= 1200 && Self::valid(cx.w, self.0.block)
+    fn can_continue(&mut self, _m: &mut Mob, cx: &mut Cx) -> bool {
+        !cx.base.flags.contains(BaseFlags::IN_WATER)
+            && self.0.try_ticks <= 1200
+            && Self::valid(cx.w, self.0.block)
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -488,8 +490,8 @@ impl Goal for Travel {
         "TurtleTravelGoal"
     }
     #[inline]
-    fn can_use(&mut self, m: &mut Mob, _cx: &mut Cx) -> bool {
-        !going_home(m) && !has_egg(m) && m.fluids.in_water
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        !going_home(m) && !has_egg(m) && cx.base.flags.contains(BaseFlags::IN_WATER)
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -567,7 +569,10 @@ impl Goal for RandomStroll {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        !m.fluids.in_water && !going_home(m) && !has_egg(m) && self.0.can_use(m, cx)
+        !cx.base.flags.contains(BaseFlags::IN_WATER)
+            && !going_home(m)
+            && !has_egg(m)
+            && self.0.can_use(m, cx)
     }
     #[inline]
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
@@ -701,7 +706,7 @@ mod tests {
         // control's speed; Turtle.travelInWater is ported in travel().)
         let mut m = strolling_turtle();
         m.base.flags.remove(BaseFlags::ON_GROUND);
-        m.fluids.in_water = true;
+        m.base.flags.insert(BaseFlags::IN_WATER);
         let s = speeds(&mut m, 60);
         assert_eq!(s[0], 0.125 * 0.25);
         assert!(s.windows(2).all(|w| w[1] > w[0]) && s[59] > 0.24 && s[59] < 0.25);
@@ -709,14 +714,14 @@ mod tests {
         // More than 16 blocks from home: max(speed / 2, 0.08) first.
         let mut m = strolling_turtle();
         m.base.flags.remove(BaseFlags::ON_GROUND);
-        m.fluids.in_water = true;
+        m.base.flags.insert(BaseFlags::IN_WATER);
         m.extra.home = Some([0, 0, 40]);
         let far = 0.08_f32 + 0.125 * (0.25 - 0.08_f32);
         assert_eq!(speeds(&mut m, 20), vec![far; 20]);
         // A baby: max(speed / 3, 0.06).
         let mut m = strolling_turtle();
         m.base.flags.remove(BaseFlags::ON_GROUND);
-        m.fluids.in_water = true;
+        m.base.flags.insert(BaseFlags::IN_WATER);
         m.extra.age = -24000;
         let young = 0.06_f32 + 0.125 * (0.25 - 0.06_f32);
         assert_eq!(speeds(&mut m, 20), vec![young; 20]);
@@ -733,12 +738,12 @@ mod tests {
         // updateSpeed runs before the early return: a stopped turtle in
         // water is still lifted 0.005, path done or not moving at all.
         let mut m = strolling_turtle();
-        m.fluids.in_water = true;
+        m.base.flags.insert(BaseFlags::IN_WATER);
         m.ai.nav.stop();
         assert_eq!(speeds(&mut m, 1), vec![0.0]);
         assert_eq!(m.base.velocity.y, 0.005);
         let mut m = strolling_turtle();
-        m.fluids.in_water = true;
+        m.base.flags.insert(BaseFlags::IN_WATER);
         m.ai.mov.operation = Operation::Wait;
         assert_eq!(speeds(&mut m, 1), vec![0.0]);
         assert_eq!(m.base.velocity.y, 0.005);

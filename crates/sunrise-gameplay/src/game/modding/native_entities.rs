@@ -105,6 +105,7 @@ impl crate::game::ServerGame<'_> {
             sunrise_gameplay_common::game::transactions::entities::Announcement::FreshJoin {
                 key,
                 id,
+                pair: false,
             },
         ) {
             let Some((kind, _)) = self.key_kind_and_position(lp, key) else {
@@ -114,6 +115,49 @@ impl crate::game::ServerGame<'_> {
             return true;
         }
         self.admit_fresh_join(lp, key, id)
+    }
+
+    /// `addFreshEntity` of `key`, already in the store: its join, then LAN pairing once the join keeps it, at once or when a held join is told; false once refused.
+    pub(in crate::game) fn add_fresh(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        id: u32,
+    ) -> bool {
+        if !self.announce_fresh_join(lp, key, id) || !self.join_held(lp, key, id) {
+            return false;
+        }
+        self.lan_add_joined(lp, key);
+        true
+    }
+
+    /// Leaves the add point of `key` to the tell of its join while a transaction or a telling commit holds joins: it marks the held fresh join, or holds one for an entity a flush batch was to tell; false when the add point runs now.
+    pub(in crate::game) fn defer_add_to_join(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        id: u32,
+    ) -> bool {
+        if !self.common.is_logical_server()
+            || mod_api::__private::mods().is_empty()
+            || self.join_was_announced(lp, id)
+        {
+            return false;
+        }
+        if self.common.pair_when_told(&lp.common, id) {
+            return true;
+        }
+        let joins = (lp.common.lv.store.base(key))
+            .is_some_and(|base| base.id.get() == id && store_family(base.kind).is_some());
+        joins
+            && self.common.hold_announcement(
+                &mut lp.common,
+                sunrise_gameplay_common::game::transactions::entities::Announcement::FreshJoin {
+                    key,
+                    id,
+                    pair: true,
+                },
+            )
     }
 
     /// Admits one fresh entity now, either synchronously or when its journal is told.
@@ -373,7 +417,11 @@ impl crate::game::ServerGame<'_> {
         best.filter(|&(_, id)| !self.common.native_lifecycle.held_joins.contains(&id))
     }
 
-    fn join_was_announced(&self, lp: &crate::game::server_side::ServerTurn, id: u32) -> bool {
+    pub(in crate::game) fn join_was_announced(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        id: u32,
+    ) -> bool {
         lp.common
             .lv
             .persist
@@ -413,7 +461,7 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// Whether `key` still holds the live entity `id`: a listener may have removed it.
-    fn join_held(
+    pub(in crate::game) fn join_held(
         &self,
         lp: &crate::game::server_side::ServerTurn,
         key: EntityKey,

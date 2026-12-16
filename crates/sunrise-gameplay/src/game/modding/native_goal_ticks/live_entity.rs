@@ -10,6 +10,7 @@ use super::{GoalCx, Resolved};
 use mod_api::{EntityReadError, EntityRef, EntityTags, MobCategory};
 use std::ops::ControlFlow;
 use sunrise_sim::mobs::MobRead;
+use sunrise_sim::store::base::BaseFlags;
 #[cfg(test)]
 use sunrise_sim::{mobs::Mob, store::base::EntityBase};
 
@@ -131,11 +132,21 @@ impl GoalCx<'_, '_> {
     }
 
     pub(super) fn r_entity_is_in_water(&self, entity: EntityRef) -> Option<bool> {
-        Some(self.entity_mob(entity)?.mob.fluids.in_water)
+        Some(
+            self.entity_mob(entity)?
+                .base
+                .flags
+                .contains(BaseFlags::IN_WATER),
+        )
     }
 
     pub(super) fn r_entity_is_in_lava(&self, entity: EntityRef) -> Option<bool> {
-        Some(self.entity_mob(entity)?.mob.fluids.in_lava)
+        Some(
+            self.entity_mob(entity)?
+                .base
+                .flags
+                .contains(BaseFlags::IN_LAVA),
+        )
     }
 
     pub(super) fn r_entity_fire_immune(&self, entity: EntityRef) -> Option<bool> {

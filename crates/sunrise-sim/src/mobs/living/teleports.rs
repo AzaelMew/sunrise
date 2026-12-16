@@ -27,6 +27,17 @@ pub fn snap_to_with(
     set_pos_with(m, base, at, observer)
 }
 
+/// `Entity.clearMovementThisTick`: what a teleport leaves a mob and a dimension change (a new entity) starts it with.
+pub fn forget_moves(m: &mut Mob) {
+    m.moves.clear();
+}
+
+/// A teleport's move: `snapTo`, then `clearMovementThisTick`.
+pub fn teleport_set_position(m: &mut Mob, base: &mut EntityBase, at: Vec3) -> SyncBits {
+    forget_moves(m);
+    snap_to(m, base, at)
+}
+
 /// `setPos`: the position moves, the old position (`xo`) stays.
 pub fn set_pos(m: &mut Mob, base: &mut EntityBase, at: Vec3) -> SyncBits {
     set_pos_with(m, base, at, None)

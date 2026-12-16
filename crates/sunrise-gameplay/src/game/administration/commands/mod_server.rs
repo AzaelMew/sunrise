@@ -2590,7 +2590,7 @@ impl crate::game::ServerGame<'_> {
                 velocity.y = 0.0;
                 actor.set_velocity(velocity);
             });
-            let Some(base) = lp.common.lv.store.base(key).copied() else {
+            let Some(mut base) = lp.common.lv.store.base(key).copied() else {
                 return;
             };
             let Some(family) = store_family(base.kind) else {
@@ -2615,10 +2615,11 @@ impl crate::game::ServerGame<'_> {
                 mob = mut(mob_synced_ref(&lv.store, key)
                     .zip(bodies.mobs.get_mut(key))
                     .map(|(synced, mob)| MobEntityMut { mob, synced })),
-                e => landing(Some(e), &base, world, binding, tags)
+                e => landing(Some(e), &mut base, world, binding, tags)
             )
             .unwrap_or(false);
-            if landed {
+            // A mob's ground flag lives only on its base, so its retained-ground write must land there too.
+            if landed || family == sunrise_sim::store::family::Family::Mob {
                 g.edit_actor(lp, key, |actor| actor.set_on_ground(true));
             }
         });
@@ -2788,7 +2789,7 @@ fn selectable_mobs(
 /// The landing check of `Entity.updateRetainedGround` on one body: true when no block holds it up in the air.
 fn landing<T: super::entity::Entity>(
     body: Option<&mut T>,
-    base: &EntityBase,
+    base: &mut EntityBase,
     world: &sunrise_level::world::World,
     binding: &sunrise_world::block_collision::BlockCollisionRegistry<'_>,
     tags: &sunrise_items::items::EntityTypeTags,

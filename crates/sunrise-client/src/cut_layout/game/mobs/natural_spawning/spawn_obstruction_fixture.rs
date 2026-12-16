@@ -207,17 +207,16 @@ fn spawner_batch(
             return Err((planned.len().to_string(), random.yaws.to_string()));
         }
         let preview = admission_queries(lp, level, z);
-        let created = level.spawned.take();
         let rides = level.rides.take();
-        Ok((preview, created, rides))
+        Ok((preview, rides))
     });
-    let (preview, created, rides) = match batch_or_rest {
+    let (preview, rides) = match batch_or_rest {
         Ok(rest) => rest,
         Err(early) => return early,
     };
     let mob_start = lp.common.lv.bodies.mobs.iter().len();
     let general_start = lp.common.lv.bodies.general.iter().len();
-    let roots = game.add_planned(lp, planned, created, rides);
+    let roots = game.add_planned(lp, planned, rides);
     let mut installed: Vec<_> = lp
         .common
         .lv

@@ -10,7 +10,7 @@ use sunrise_client::{
     mobs::{Mob, MobSyncedWork, MobTypes, aquatic},
 };
 use sunrise_core::geometry::Vec3;
-use sunrise_sim::store::base::EntityBase;
+use sunrise_sim::store::base::{BaseFlags, EntityBase};
 
 pub fn main() -> Result<()> {
     let args: Vec<_> = crate::args().collect();
@@ -33,7 +33,8 @@ pub fn main() -> Result<()> {
             Vec3::ZERO,
             sunrise_sim::store::base::DEFAULT_MAX_AIR,
         );
-        mob.fluids.in_water = row["water"].as_bool().unwrap();
+        base.flags
+            .set(BaseFlags::IN_WATER, row["water"].as_bool().unwrap());
         base.velocity = Vec3::new(
             row["x"].as_f64().unwrap(),
             row["y"].as_f64().unwrap(),

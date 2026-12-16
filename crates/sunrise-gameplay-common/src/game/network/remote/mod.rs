@@ -656,19 +656,18 @@ pub fn client_fluid_step(
     if let Some(name) = standing {
         m.standing_on = Some(name);
     }
-    let fluids = fluids?;
-    let was = base
-        .flags
-        .contains(sunrise_sim::store::base::BaseFlags::IN_WATER);
+    use sunrise_sim::store::base::BaseFlags as F;
+    let (fluids, mut flags) = (fluids?, base.flags);
     // Entity.baseTick saves the preceding eye sample before the new fluid update.
     m.was_eye_in_water = m.fluids.eye_in_water;
-    m.fluids = fluids;
+    m.fluids = sunrise_sim::mobs::MobFluids::store(fluids, &mut flags);
+    let entered = flags.contains(F::IN_WATER) && !base.flags.contains(F::IN_WATER);
     // Entity.doWaterSplashEffect on the client copy: particles only, the server broadcasts the sound.
-    if fluids.in_water && !was && !m.first_tick && Some(base.id.wire()) != own {
+    if entered && !m.first_tick && Some(base.id.wire()) != own {
         sunrise_sim::mobs::living::client_water_splash(m, base, synced, fx);
     }
     m.first_tick = false;
-    Some((fluids.in_water, fluids.in_lava))
+    Some((flags.contains(F::IN_WATER), flags.contains(F::IN_LAVA)))
 }
 
 #[cfg(any(test, feature = "test-support"))]

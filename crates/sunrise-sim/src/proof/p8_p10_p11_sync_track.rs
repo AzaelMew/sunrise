@@ -1290,7 +1290,6 @@ mod tests {
             ));
         }
         assert!(h.store.tracker_stream().is_empty());
-        assert!(h.store.journal().track_outputs().is_empty());
 
         {
             let mut edit = h.scoped();
@@ -1303,7 +1302,7 @@ mod tests {
                 },
                 |_entries| unreachable!("no entity data is dirty"),
             ));
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
         let out: Vec<TrackOutput> = h.store.drain_tracker_stream().collect();
         assert!(matches!(

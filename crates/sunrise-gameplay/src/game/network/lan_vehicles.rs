@@ -689,7 +689,21 @@ impl crate::game::ServerGame<'_> {
             g.vehicle_gravity = gravity;
         });
         self.snap_vehicle(lp, root, target, p, boat.then(|| target.subtract(old)));
+        // `handlePlayerKnownMovement` of the client's delta: a mount's rider's known movement, which this client tick's end keeps.
+        if let Some(slot) = self.server.players.get_mut(player) {
+            *slot.body_parts().known_movement = target.subtract(old);
+        }
+        if let Some(host) = self.server.lan.as_mut() {
+            host.hub.guests.update(gi, |g| g.movement_this_tick = true);
+        }
         if !boat {
+            // `vehicle.move` records the accepted move for the mount's next block walk, unless a listener cancelled it.
+            if !skipped
+                && let Some(key) = self.mob_key_by_id(lp, id)
+                && let Some(mount) = lp.common.lv.bodies.mobs.get_mut(key)
+            {
+                mount.record_move(old, wanted, resolved);
+            }
             self.client_moved_mount(lp, id, old, target, p);
             return;
         }
@@ -748,14 +762,14 @@ impl crate::game::ServerGame<'_> {
         };
         let mut events = Vec::new();
         let mut resume = None;
-        while let Some(live) = lp.common.lv.bodies.mobs.get(key) {
+        while let Some(live) = lp.common.lv.bodies.mobs.get_mut(key) {
             let Some(mut b) = lp.common.lv.store.base(key).copied() else {
                 break;
             };
             if b.is_removed() {
                 break;
             }
-            let mut m = live.clone();
+            let mut m = live.clone_without_moves();
             let Some(mut synced) = lend_mob_synced(&lp.common.lv.store, key) else {
                 break;
             };
@@ -824,6 +838,7 @@ impl crate::game::ServerGame<'_> {
             let Some(slot) = lp.common.lv.bodies.mobs.get_mut(key) else {
                 break;
             };
+            m.moves = std::mem::take(&mut slot.moves);
             *slot = m;
             self.settle_mob_row(lp, key, Some(&b), Some(&synced));
             self.server.paused_mob_hurt.0 = paused_hurt;

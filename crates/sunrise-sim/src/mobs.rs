@@ -58,11 +58,13 @@ pub mod living;
 pub use lend::{LendBody, LivingLend};
 pub mod llama;
 mod mob_slot;
+pub mod mob_state;
 pub mod mod_behaviors;
 pub mod monster_brain;
 pub mod nautilus;
 pub mod neutral_anger;
 pub use mob_slot::MobSlot;
+pub use mob_state::{MobFluids, MobGround};
 mod push;
 mod type_attributes;
 pub use neutral_anger::{
@@ -1046,13 +1048,15 @@ pub struct Mob {
     pub attachment_lifetime: sunrise_mod_runtime::attachments::AttachmentLifetime,
     pub kind: Arc<MobType>,
     pub(crate) previous: Vec3,
+    /// The collided moves since the last block walk, swept by the next one.
+    pub moves: sunrise_world::entity_move::MovementHistory,
     pub(crate) previous_yaw: f32,
     pub body_yaw: f32,
     pub(crate) previous_body_yaw: f32,
     pub head_yaw: f32,
     pub(crate) previous_head_yaw: f32,
     pub(crate) previous_head_pitch: f32,
-    pub ground: sunrise_world::ground_support::GroundState,
+    pub ground: MobGround,
     pub vertical_collision_below: bool,
     /// Footstep, splash and landing bookkeeping, retained across teleports.
     pub movement_emission: Option<MovementEmission>,
@@ -1090,7 +1094,7 @@ pub struct Mob {
     /// the owning server `Game` boundary.
     pub staged_parts: StagedMobParts,
     pub extra: Box<Extra>,
-    pub fluids: living::Fluids,
+    pub fluids: MobFluids,
     /// Entity.wasEyeInWater: the eyes were in water before this tick's fluid
     /// update (`isUnderWater` reads it).
     pub was_eye_in_water: bool,
@@ -3994,6 +3998,7 @@ impl Mob {
         let mut mob = Self {
             attachment_lifetime: Default::default(),
             previous: Vec3::ZERO,
+            moves: Default::default(),
             previous_yaw: yaw,
             body_yaw: yaw,
             previous_body_yaw: yaw,
@@ -4023,7 +4028,7 @@ impl Mob {
             ai: Box::default(),
             staged_parts: StagedMobParts::default(),
             extra: Box::new(Extra::default()),
-            fluids: living::Fluids::default(),
+            fluids: MobFluids::default(),
             was_eye_in_water: false,
             first_tick: true,
             standing_on: None,
@@ -5993,6 +5998,14 @@ impl Mob {
             head_yaw: self.previous_head_yaw,
             body_yaw: self.previous_body_yaw,
         }
+    }
+
+    /// A copy of the mob without its recorded moves, which stay on `self`: neither the queue nor its buffer is copied or lost.
+    pub fn clone_without_moves(&mut self) -> Self {
+        let moves = std::mem::take(&mut self.moves);
+        let copy = self.clone();
+        self.moves = moves;
+        copy
     }
 
     /// Replaces the server's previous-tick pose (a spawn, conversion, teleport or transfer that sets `xo`/`yRotO`/`yHeadRotO`/`yBodyRotO` explicitly).

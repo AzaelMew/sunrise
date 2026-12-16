@@ -1841,12 +1841,14 @@ impl crate::game::ServerGame<'_> {
                     }
                 })
                 .collect();
-            let steps = entities::Step::of(lifetimes.announcements, lifetimes.removals);
+            let mut steps = entities::Step::of(lifetimes.announcements, lifetimes.removals);
             if let Some(commit) = self.common.transactions.committing_in(journal.key) {
                 commit.removed.extend(removed);
                 commit.queue.extend(steps);
+                entities::mark_pairs(&mut commit.queue, &lifetimes.pairs);
                 continue;
             }
+            entities::mark_pairs(&mut steps, &lifetimes.pairs);
             mine.push(self.common.transactions.committing.len());
             self.common
                 .transactions
@@ -3385,19 +3387,24 @@ impl crate::game::ServerGame<'_> {
         self.flush_joins(lp, false, watch, &removed, Some(self.server.next_entity))
     }
 
+    /// Tells the commit's joins in order, then adds the kept fresh joins whose add points waited, in that order, so none pairs riding a body a later join refuses.
     fn tell_commit_joins(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         index: usize,
     ) -> usize {
         let mut next = 0;
+        let mut kept: smallvec::SmallVec<[EntityKey; 4]> = smallvec::SmallVec::new();
         while let Some((step, removed)) = self.commit_step(index, next, false) {
             next += 1;
             if let entities::Step::Tell(announcement) = step
                 && announcement.is_join()
             {
-                self.tell_announcement(lp, announcement, &removed);
+                kept.extend(self.tell_announcement(lp, announcement, &removed));
             }
+        }
+        for key in kept {
+            self.lan_add_told(lp, key);
         }
         next
     }
@@ -3410,7 +3417,9 @@ impl crate::game::ServerGame<'_> {
             match step {
                 entities::Step::Tell(announcement) if next < joined && announcement.is_join() => {}
                 entities::Step::Tell(announcement) => {
-                    self.tell_announcement(lp, announcement, &removed)
+                    if let Some(key) = self.tell_announcement(lp, announcement, &removed) {
+                        self.lan_add_told(lp, key);
+                    }
                 }
                 entities::Step::Remove(removals) if removals.is_empty() => {}
                 entities::Step::Remove(removals) => {
@@ -3426,12 +3435,13 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
+    /// Tells one held announcement; a kept fresh join whose add point waited (`pair`) comes back for its add.
     fn tell_announcement(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         announcement: entities::Announcement,
         removed: &[u32],
-    ) {
+    ) -> Option<EntityKey> {
         match announcement {
             entities::Announcement::Joins {
                 loaded_from_disk,
@@ -3439,9 +3449,9 @@ impl crate::game::ServerGame<'_> {
             } => {
                 self.flush_joins(lp, loaded_from_disk, 0, removed, Some(through));
             }
-            entities::Announcement::FreshJoin { key, id } => {
-                if !removed.contains(&id) {
-                    self.admit_fresh_join(lp, key, id);
+            entities::Announcement::FreshJoin { key, id, pair } => {
+                if !removed.contains(&id) && self.admit_fresh_join(lp, key, id) && pair {
+                    return Some(key);
                 }
             }
             entities::Announcement::Left(id) => self.entity_left_now(lp, id),
@@ -3450,6 +3460,7 @@ impl crate::game::ServerGame<'_> {
                 self.leaves_now(lp);
             }
         }
+        None
     }
 
     /// Marks `id` as the entity being removed by the commit at `index`; the mark it replaced.

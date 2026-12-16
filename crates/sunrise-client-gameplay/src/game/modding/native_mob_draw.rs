@@ -98,7 +98,7 @@ pub(in crate::game) fn mob_render<'a>(
         walk_speed: pose.speed,
         hurt_time: m.hurt_time,
         death_time: m.death_time,
-        on_ground: m.ground.on_ground,
+        on_ground: base.flags.contains(BaseFlags::ON_GROUND),
     }
 }
 

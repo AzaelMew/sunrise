@@ -28,11 +28,8 @@ fn wet() -> Fluids {
     }
 }
 
-fn in_water(game: &ClientGame<'_>, key: EntityKey) -> bool {
-    game.replica_base(key)
-        .unwrap()
-        .flags
-        .contains(BaseFlags::IN_WATER)
+fn has_flag(game: &ClientGame<'_>, key: EntityKey, flag: BaseFlags) -> bool {
+    game.replica_base(key).unwrap().flags.contains(flag)
 }
 
 fn set_velocity(game: &mut ClientGame<'_>, key: EntityKey, velocity: Vec3) {
@@ -63,23 +60,44 @@ fn a_displayed_mob_entering_water_sets_its_replica_flag_and_splashes_once() {
         let mut fx = Vec::new();
         game.client_mob_fluid_step(lp, first, Some(wet()), None, None, &mut fx);
         assert!(
-            in_water(game, first),
+            has_flag(game, first, BaseFlags::IN_WATER),
             "the flag is written on the first tick"
         );
         assert!(fx.is_empty(), "the first tick draws no splash");
         game.client_mob_fluid_step(lp, key, Some(Fluids::default()), None, None, &mut fx);
-        assert!(!in_water(game, key));
+        assert!(!has_flag(game, key, BaseFlags::IN_WATER));
         assert!(fx.is_empty());
         assert!(!lp.common.lv.bodies.mobs.get(key).unwrap().first_tick);
         game.client_mob_fluid_step(lp, key, Some(wet()), None, None, &mut fx);
-        assert!(in_water(game, key), "entering water sets the replica flag");
+        assert!(
+            has_flag(game, key, BaseFlags::IN_WATER),
+            "entering water sets the replica flag"
+        );
         assert!(is_splash(&fx), "entering water splashes: {fx:?}");
         fx.clear();
         game.client_mob_fluid_step(lp, key, Some(wet()), None, None, &mut fx);
-        assert!(in_water(game, key));
+        assert!(has_flag(game, key, BaseFlags::IN_WATER));
         assert!(fx.is_empty(), "staying in water does not splash again");
         game.client_mob_fluid_step(lp, key, Some(Fluids::default()), None, None, &mut fx);
-        assert!(!in_water(game, key), "leaving water clears the flag");
+        assert!(
+            !has_flag(game, key, BaseFlags::IN_WATER),
+            "leaving water clears the flag"
+        );
+        let lava = Fluids {
+            in_lava: true,
+            ..Fluids::default()
+        };
+        game.client_mob_fluid_step(lp, key, Some(lava), None, None, &mut fx);
+        assert!(
+            has_flag(game, key, BaseFlags::IN_LAVA),
+            "entering lava sets the replica flag"
+        );
+        assert!(!has_flag(game, key, BaseFlags::IN_WATER));
+        game.client_mob_fluid_step(lp, key, Some(Fluids::default()), None, None, &mut fx);
+        assert!(
+            !has_flag(game, key, BaseFlags::IN_LAVA),
+            "leaving lava clears the flag"
+        );
     });
 }
 
@@ -113,6 +131,59 @@ fn a_displayed_drowned_and_nautilus_read_the_replica_flag() {
                 .any(|event| matches!(event, MobEvent::ParticleAt { kind: "bubble", .. }));
             assert_eq!(bubbled, wet_now, "nautilus, wet {wet_now}: {fx:?}");
         }
+    });
+}
+
+/// A move packet's `on_ground` lands in a mob replica's `ON_GROUND` flag, for a stepped mob and for a snapping shulker, and a later packet clears it.
+#[test]
+#[ignore = "daily"]
+fn a_move_packet_sets_and_clears_a_mob_replicas_ground_flag() {
+    use sunrise_gameplay_common::game::remote::movement::MovePacket;
+    with_mobs(|game, lp| {
+        let stepped = add_entity(game, lp, 631, "minecraft:zombie");
+        let shulker = add_entity(game, lp, 632, "minecraft:shulker");
+        for (id, key) in [(631, stepped), (632, shulker)] {
+            for on_ground in [true, false] {
+                game.move_entity_with_old(lp, id, None, None, on_ground, MovePacket::Move, None);
+                assert_eq!(
+                    has_flag(game, key, BaseFlags::ON_GROUND),
+                    on_ground,
+                    "mob {id}: a packet with on_ground {on_ground}"
+                );
+            }
+            game.move_entity_with_old(lp, id, None, None, true, MovePacket::Move, None);
+            assert!(has_flag(game, key, BaseFlags::ON_GROUND), "mob {id}");
+        }
+    });
+}
+
+/// A driven strider's prediction publishes the lava it enters in the same replica edit as its pose, so `IN_LAVA` is set right after the writeback.
+#[test]
+#[ignore = "daily"]
+fn a_predicted_strider_entering_lava_publishes_its_replica_flag() {
+    with_mobs(|game, lp| {
+        game.client.remote.as_mut().unwrap().tag_generation = Some(std::sync::Arc::new(
+            sunrise_game_data::tags::TagGeneration::bind_with_rows(
+                std::iter::empty(),
+                &sunrise_game_data::tags::TagSources::default(),
+            ),
+        ));
+        let lava = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:lava")
+            .unwrap();
+        for y in [64, 65] {
+            lp.common.lv.world.set(2, y, 2, lava).unwrap();
+        }
+        let strider = add_entity(game, lp, 641, "minecraft:strider");
+        assert!(!has_flag(game, strider, BaseFlags::IN_LAVA));
+        game.drive_mount(lp, strider, sunrise_sim::sprint::Keys::default(), 0.0);
+        assert!(
+            has_flag(game, strider, BaseFlags::IN_LAVA),
+            "the driven mount's lava contact reaches the replica base"
+        );
     });
 }
 

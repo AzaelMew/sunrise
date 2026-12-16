@@ -626,7 +626,6 @@ fn a_foxs_later_custom_effect_keeps_the_original_user_and_stack_after_discard() 
 
                 let kind = game.res.mob_types().get("minecraft:fox").unwrap().clone();
                 let mut fox = Mob::new(kind, 0.0);
-                fox.ground.on_ground = true;
                 fox.extra.ints[1] = 601;
                 let mut stack = ItemStack::new("minecraft:chorus_fruit", 7);
                 stack
@@ -634,13 +633,15 @@ fn a_foxs_later_custom_effect_keeps_the_original_user_and_stack_after_discard() 
                     .set_loot_name("minecraft:custom_name", &serde_json::json!("Fox fruit"));
                 let expected_stack = stack.try_into_api().unwrap();
                 fox.extra.set_main_hand_stack(Some(stack));
-                let base = EntityBase::new(
+                let mut base = EntityBase::new(
                     EntityId::new(21).unwrap(),
                     fox.kind.type_key,
                     [0, 0, 0, 21],
                     Vec3::new(8.5, 64.0, 8.5),
                     DEFAULT_MAX_AIR,
                 );
+                base.flags
+                    .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
                 let fox_synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&fox, None);
                 let decision = sunrise_sim::mobs::fox::decide_consumption(
                     &fox,
@@ -654,7 +655,7 @@ fn a_foxs_later_custom_effect_keeps_the_original_user_and_stack_after_discard() 
                 )
                 .unwrap();
                 fixture_resident_column(&mut lp.common.lv.world, (0, 0));
-                admit_mob(game, lp, 21, fox, Vec3::new(8.5, 64.0, 8.5));
+                game.admit_new_mob(lp, base, ColdBase::new(), fox);
                 let user = game.entity(lp, 21).unwrap();
                 assert!(!game.apply_fox_consumption(lp, &decision));
                 assert!(game.entity(lp, 21).is_none());

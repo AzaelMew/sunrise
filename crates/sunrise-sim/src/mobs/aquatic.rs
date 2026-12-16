@@ -356,8 +356,10 @@ pub(super) fn abstract_fish_ai_step(
         base.velocity.y + f64::from(0.4_f32),
         base.velocity.z + f64::from((b * 2.0 - 1.0) * 0.05),
     );
-    base.flags.remove(BaseFlags::ON_GROUND);
-    m.ground.clear_support();
+    let mut ground = m.ground.with_flags(base.flags);
+    ground.on_ground = false;
+    ground.clear_support();
+    m.ground = super::MobGround::store(ground, &mut base.flags);
     synced.request_sync(SyncBits::NEEDS);
     m.voice(base, synced.read(), flop, events);
 }

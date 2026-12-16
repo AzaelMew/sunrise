@@ -580,12 +580,13 @@ pub(crate) mod tests {
                         .unwrap()
                         .clone();
                     let mut villager = Mob::new(kind, 0.0);
-                    villager.ground.on_ground = true;
                     // Baby villager about to grow up on the second tick, triggering
                     // `age_boundary_reached` -> `villager_brain::refresh` -> second
                     // `register_behaviors` dispatch through production `tick_mobs`.
                     villager.extra.age = -2;
                     let villager_key = admit(game, lp, 203, Vec3::new(3.5, 65.0, 3.5), villager);
+                    game.edit_actor(lp, villager_key, |actor| actor.set_on_ground(true))
+                        .unwrap();
                     game.level_data.game_time = 100;
                     game.set_day_time(&lp.common.lv, 3000);
 

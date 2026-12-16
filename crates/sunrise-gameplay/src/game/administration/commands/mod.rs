@@ -651,7 +651,7 @@ impl crate::game::ServerGame<'_> {
                     if !fall_flying {
                         base.flags.set(BaseFlags::ON_GROUND, true);
                     }
-                    sunrise_sim::mobs::living::teleports::snap_to(m, &mut base, v);
+                    sunrise_sim::mobs::living::teleports::teleport_set_position(m, &mut base, v);
                     if let Some([yaw, pitch]) = rotation {
                         if yaw.is_finite() {
                             base.yaw = yaw;

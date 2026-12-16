@@ -1924,7 +1924,7 @@ fn continue_ai_tail(
                 if !no_ai || super::equine::controlled(m) {
                     m.apply_effects_from_blocks(base, w, events);
                 }
-                let mut walk = start_block_walk(m, base, synced, w, level, events);
+                let mut walk = start_block_walk(m, base, synced, w, level, events, start);
                 if pause_damage && m.hurt_needs_owner()
                     || !walk.run(m, base, synced, w, level, events, pause_damage)
                 {
@@ -2334,7 +2334,9 @@ pub fn finish_tick(
     super::axolotl::tick_animation(m, base, old);
     m.anim.end_tick(m.ai.swinging);
     tick_swing(m);
-    flower_contact_effects(m, base, synced, w);
+    if start.is_none() {
+        flower_contact_effects(m, base, synced, w);
+    }
     // The species' own tick after the living tick, with or without AI.
     match m.species() {
         // CopperGolem.tick: updateWeathering.
@@ -3585,8 +3587,203 @@ mod client_old_tests {
             assert!((walked.limb_speed - 0.08).abs() < 1.0e-6);
             assert_eq!(walked.body_yaw, 90.0);
         });
-        if !ran {
-            eprintln!("Prepared mob data unavailable; predicted-tick pose coverage did not run");
+        assert!(ran, "vanilla data is missing");
+    }
+
+    const WEB_AT: Vec3 = Vec3::new(2.5, 64.0, 2.5);
+    const WEB_FREE: Vec3 = Vec3::new(1.5, 64.0, 2.5);
+    const WEB_CELL: Vec3 = Vec3::new(6.5, 64.0, 6.5);
+    const WEB_SLOW: Vec3 = Vec3::new(0.25, 0.05_f32 as f64, 0.25);
+
+    fn pose(pos: Vec3, base: &EntityBase) -> OldLiving {
+        OldLiving {
+            pos,
+            yaw: base.yaw,
+            pitch: base.pitch,
+            head_yaw: 0.0,
+            body_yaw: 0.0,
         }
+    }
+
+    /// A NoAI pig at `WEB_AT` in a world with `block` (and `properties`) at `cell`, its server mirror at `server_old_at`.
+    fn with_pig(
+        block: &'static str,
+        properties: &'static [(&'static str, &'static str)],
+        cell: [i32; 3],
+        server_old_at: Vec3,
+        run: impl FnOnce(&MobWorld, &mut Mob, &mut EntityBase, &mut MobSyncedWork),
+    ) {
+        let build = move |world: &mut crate::world::World,
+                          registry: &sunrise_world::registry::BlockRegistry| {
+            world
+                .chunks
+                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+            let state = registry
+                .resolve(&sunrise_world::chunk::BlockState {
+                    name: block.to_owned(),
+                    properties: properties
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect(),
+                })
+                .unwrap();
+            world.set(cell[0], cell[1], cell[2], state).unwrap();
+        };
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let kind = Arc::new(types.types["minecraft:pig"].clone());
+            let mut mob = Mob::new(kind, 0.0);
+            let mut base = crate::mobs::living::test_base(&mob, 1, WEB_AT);
+            let mut synced = MobSyncedWork::for_mob(&mob, None);
+            synced.set_no_ai(true);
+            synced.set_no_gravity(true);
+            mob.persistent = true;
+            mob.stuck_multiplier = Vec3::ZERO;
+            mob.set_server_old(pose(server_old_at, &base));
+            run(w, &mut mob, &mut base, &mut synced);
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// One predicted tick over a cobweb at `WEB_CELL`: the pig's stuck multiplier after it, given the moves it recorded and the pose the tick began at.
+    fn predicted_stuck(server_old_at: Vec3, start_at: Vec3, recorded: &[(Vec3, Vec3)]) -> Vec3 {
+        let mut stuck = None;
+        with_pig(
+            "minecraft:cobweb",
+            &[],
+            [6, 64, 6],
+            server_old_at,
+            |w, mob, base, synced| {
+                for &(from, to) in recorded {
+                    mob.moves.add(sunrise_world::entity_move::MovementRecord {
+                        from,
+                        to,
+                        original: None,
+                    });
+                }
+                let start = pose(start_at, base);
+                assert!(drive(
+                    &mut MobTurn { mob, base, synced },
+                    start.pos,
+                    start,
+                    w,
+                    &mut crate::health::TestLevel::new(0).level(),
+                    &mut Vec::new(),
+                ));
+                stuck = Some(mob.stuck_multiplier);
+            },
+        );
+        stuck.unwrap()
+    }
+
+    /// A stale server mirror inside a cobweb does not slow a prediction whose own move never crossed it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_predicted_move_ignores_a_cobweb_only_the_server_mirror_was_in() {
+        assert_eq!(predicted_stuck(WEB_CELL, WEB_FREE, &[]), Vec3::ZERO);
+    }
+
+    /// With no move recorded, the sweep runs from the pose the prediction began at.
+    #[test]
+    #[ignore = "daily"]
+    fn a_predicted_move_through_a_cobweb_is_slowed() {
+        assert_eq!(predicted_stuck(WEB_AT, WEB_CELL, &[]), WEB_SLOW);
+    }
+
+    /// `Entity.checkInsideBlocks` sweeps the recorded moves, not the old pose: a correction that carried the mount out of a cobweb leaves its move starting beyond it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_correction_across_a_cobweb_does_not_slow_a_move_that_starts_beyond_it() {
+        let moves = [(WEB_FREE, WEB_AT)];
+        assert_eq!(predicted_stuck(WEB_AT, WEB_CELL, &moves), Vec3::ZERO);
+        assert_eq!(
+            predicted_stuck(WEB_AT, WEB_CELL, &[(WEB_CELL, WEB_AT)]),
+            WEB_SLOW
+        );
+    }
+
+    /// The first walk of a mob that held a cobweb-crossing move at `WEB_CELL`, after `arrive` ran on it.
+    fn first_walk_stuck(arrive: impl FnOnce(&mut Mob, &mut EntityBase)) -> Vec3 {
+        let mut stuck = None;
+        with_pig(
+            "minecraft:cobweb",
+            &[],
+            [6, 64, 6],
+            WEB_AT,
+            |w, mob, base, synced| {
+                mob.moves.add(sunrise_world::entity_move::MovementRecord {
+                    from: WEB_CELL,
+                    to: WEB_AT,
+                    original: None,
+                });
+                arrive(mob, base);
+                block_walk::effects_from_blocks_since(
+                    mob,
+                    base,
+                    synced,
+                    w,
+                    &mut crate::health::TestLevel::new(0).level(),
+                    &mut Vec::new(),
+                    None,
+                );
+                stuck = Some(mob.stuck_multiplier);
+            },
+        );
+        stuck.unwrap()
+    }
+
+    /// A move queued before a dimension change is the old entity's: the new one starts with none.
+    #[test]
+    #[ignore = "daily"]
+    fn the_first_walk_after_a_dimension_change_sweeps_no_queued_move() {
+        assert_eq!(first_walk_stuck(|_, _| {}), WEB_SLOW);
+        assert_eq!(
+            first_walk_stuck(|mob, _| crate::mobs::living::teleports::forget_moves(mob)),
+            Vec3::ZERO
+        );
+    }
+
+    /// `Entity.teleportSetPosition` clears `movementThisTick`: a teleport leaves no queued move to sweep.
+    #[test]
+    #[ignore = "daily"]
+    fn the_first_walk_after_a_teleport_sweeps_no_queued_move() {
+        let teleported = first_walk_stuck(|mob, base| {
+            crate::mobs::living::teleports::teleport_set_position(mob, base, WEB_AT);
+        });
+        assert_eq!(teleported, Vec3::ZERO);
+    }
+
+    /// `SweetBerryBushBlock.entityInside` pricks a mob that moved this tick, judged from the pose the walk began at, not the server mirror.
+    #[test]
+    #[ignore = "daily"]
+    fn a_bush_prick_is_decided_from_the_pose_the_walk_began_at() {
+        let health_after = |server_old_at: Vec3, start_at: Vec3| {
+            let mut health = 0.0;
+            with_pig(
+                "minecraft:sweet_berry_bush",
+                &[("age", "3")],
+                [2, 64, 2],
+                server_old_at,
+                |w, mob, base, synced| {
+                    let start = Some(pose(start_at, base));
+                    block_walk::effects_from_blocks_since(
+                        mob,
+                        base,
+                        synced,
+                        w,
+                        &mut crate::health::TestLevel::new(0).level(),
+                        &mut Vec::new(),
+                        start,
+                    );
+                    health = synced.read().health();
+                },
+            );
+            health
+        };
+        assert_eq!(health_after(WEB_AT, WEB_FREE), 9.0, "it moved: pricked");
+        assert_eq!(
+            health_after(WEB_FREE, WEB_AT),
+            10.0,
+            "it stood: not pricked"
+        );
     }
 }

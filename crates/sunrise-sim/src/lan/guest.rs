@@ -306,6 +306,8 @@ pub struct Guest {
     /// A position move arrived since the client's last ClientTickEnd
     /// (receivedPositionThisTick): a second one is a protocol error.
     pub position_this_tick: bool,
+    /// A move set the known movement since the last ClientTickEnd, which then keeps it (receivedMovementThisTick).
+    pub movement_this_tick: bool,
     /// It accepted a move since the last entity range checks
     /// (ServerChunkCache.move), which then check all of its pairs again.
     pub moved: bool,
@@ -834,6 +836,7 @@ impl Guest {
             rests_on_ground: false,
             support_blocks_sent: 0,
             position_this_tick: false,
+            movement_this_tick: false,
             moved: false,
             tab_hidden: Default::default(),
             loaded: false,

@@ -212,7 +212,8 @@ pub fn push_facts<O: OccupantKey>(
     key: EntityKey,
 ) -> Option<PushFacts> {
     use crate::game::entity::Entity;
-    let family = body_family(bodies, key, view.base(key)?.kind)?;
+    let base = view.base(key)?;
+    let family = body_family(bodies, key, base.kind)?;
     crate::level_body!(
         walked, get, bodies, family, key,
         mob = with(bodies.mobs.get(key).map(|row| PushFacts {
@@ -223,7 +224,7 @@ pub fn push_facts<O: OccupantKey>(
         row => PushFacts {
             step_height: Entity::get_step_height(row),
             piston_reaction: Entity::get_piston_push_reaction(row),
-            supporting_block: Entity::ground_state(row).and_then(|ground| ground.supporting_block),
+            supporting_block: Entity::ground_state(row, base).and_then(|ground| ground.supporting_block),
         }
     )
 }

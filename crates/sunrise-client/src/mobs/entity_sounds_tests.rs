@@ -4,7 +4,7 @@ use mod_api::Side;
 use std::{path::PathBuf, sync::Arc};
 use sunrise_core::geometry::Vec3;
 use sunrise_mod_package::{Package, content::Content, enabled::EnabledMods};
-use sunrise_sim::store::base::EntityBase;
+use sunrise_sim::store::base::{BaseFlags, EntityBase};
 
 /// One slice for every test in the process: the frozen entity-type table accepts a single declaration.
 const TEST_ENTITY_TYPES: &[&str] = &["bird:vulture", "bird:quiet", "bird:plain"];
@@ -79,7 +79,6 @@ fn fixture(template: &str, sounds: serde_json::Value, run: impl FnOnce(&MobWorld
 }
 fn mob(types: &MobTypes, id: &str) -> Mob {
     let mut mob = Mob::new(Arc::new(types.types[id].clone()), 0.0);
-    mob.ground.on_ground = true;
     mob.ground.supporting_block = Some(sunrise_core::position::BlockPos::new(0, 0, 0));
     mob
 }
@@ -93,6 +92,11 @@ fn base_of(m: &Mob) -> EntityBase {
         Vec3::new(0.5, 1.0, 0.5),
         max_air,
     )
+}
+fn grounded_base_of(m: &Mob) -> EntityBase {
+    let mut base = base_of(m);
+    base.flags.insert(BaseFlags::ON_GROUND);
+    base
 }
 // Use the production audio capture consumed by server packet delivery, then replay
 // the captured ids through seeded client audio. Muted slots reach neither sink.
@@ -129,14 +133,14 @@ fn ids(events: &[MobEvent]) -> Vec<String> {
     ids
 }
 fn ambient(m: &mut Mob, w: &MobWorld) -> Vec<String> {
-    let base = base_of(m);
+    let base = grounded_base_of(m);
     let synced = MobSyncedWork::for_mob(m, None);
     let mut events = vec![];
     crate::mobs::ai::ambient_sound(m, &base, synced.read(), w, &mut events);
     ids(&events)
 }
 fn steps(m: &mut Mob, w: &MobWorld) -> Vec<String> {
-    let base = base_of(m);
+    let base = grounded_base_of(m);
     let synced = MobSyncedWork::for_mob(m, None);
     let mut events = vec![];
     m.movement_emission(
@@ -149,7 +153,7 @@ fn steps(m: &mut Mob, w: &MobWorld) -> Vec<String> {
     ids(&events)
 }
 fn hit(m: &mut Mob, amount: f32) -> Vec<String> {
-    let mut base = base_of(m);
+    let mut base = grounded_base_of(m);
     let mut synced = MobSyncedWork::for_mob(m, None);
     let mut fixture = crate::health::TestLevel::new(0);
     assert!(m.damage(

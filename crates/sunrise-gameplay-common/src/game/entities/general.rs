@@ -923,13 +923,13 @@ impl Entity for GeneralRow {
     fn reset_fall_distance(&mut self) {
         self.fall_distance = 0.0;
     }
-    fn on_ground(&self) -> bool {
+    fn on_ground(&self, _base: &StoreBase) -> bool {
         self.on_ground
     }
     fn set_on_ground(&mut self, on_ground: bool) {
         self.on_ground = on_ground;
     }
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
+    fn set_piston_on_ground(&mut self, _base: &mut StoreBase, on_ground: bool) {
         self.on_ground = on_ground;
     }
     fn no_physics(&self) -> bool {

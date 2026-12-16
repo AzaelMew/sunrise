@@ -663,9 +663,9 @@ pub(crate) mod h255_mob_piston_ground_tests {
             let vertical = mob_key(game, lp, 3);
             let id = lp.common.lv.store.base(main).unwrap().id.get();
             let age = lp.common.lv.store.base(main).unwrap().tick_count;
-            assert!(lp.common.lv.bodies.mobs.get(main).unwrap().ground.on_ground);
-            assert!(lp.common.lv.bodies.mobs.get(idle).unwrap().ground.on_ground);
-            assert!(!lp.common.lv.bodies.mobs.get(vertical).unwrap().ground.on_ground);
+            assert!(lp.common.lv.store.base(main).unwrap().flags.contains(sunrise_sim::store::base::BaseFlags::ON_GROUND));
+            assert!(lp.common.lv.store.base(idle).unwrap().flags.contains(sunrise_sim::store::base::BaseFlags::ON_GROUND));
+            assert!(!lp.common.lv.store.base(vertical).unwrap().flags.contains(sunrise_sim::store::base::BaseFlags::ON_GROUND));
             assert_eq!(
                 lp.common.lv.store.base(main).unwrap().position(),
                 Vec3::new(4.5, 202.0, 4.5)
@@ -715,7 +715,7 @@ pub(crate) mod h255_mob_piston_ground_tests {
                     10.0
                 );
                 assert_eq!(lp.common.lv.store.base(main).unwrap().velocity, Vec3::ZERO);
-                if lp.common.lv.bodies.mobs.get(main).unwrap().ground.on_ground {
+                if lp.common.lv.store.base(main).unwrap().flags.contains(sunrise_sim::store::base::BaseFlags::ON_GROUND) {
                     failures.push(format!("tick{tick}: actual Mob still grounded"));
                 }
                 if lp.common.lv.store.base(main).unwrap().position() != Vec3::new(5.0, 202.0, 4.5) {
@@ -732,12 +732,12 @@ pub(crate) mod h255_mob_piston_ground_tests {
                     lp.common.lv.store.base(idle).unwrap().position(),
                     Vec3::new(4.5, 202.0, 12.5)
                 );
-                assert!(lp.common.lv.bodies.mobs.get(idle).unwrap().ground.on_ground);
+                assert!(lp.common.lv.store.base(idle).unwrap().flags.contains(sunrise_sim::store::base::BaseFlags::ON_GROUND));
                 assert_eq!(
                     lp.common.lv.store.base(vertical).unwrap().position(),
                     Vec3::new(12.5, if tick == 1 { 202.51 } else { 203.01 }, 12.5)
                 );
-                assert!(!lp.common.lv.bodies.mobs.get(vertical).unwrap().ground.on_ground);
+                assert!(!lp.common.lv.store.base(vertical).unwrap().flags.contains(sunrise_sim::store::base::BaseFlags::ON_GROUND));
             }
             assert!(
                 failures.is_empty(),
@@ -767,7 +767,15 @@ pub(crate) mod h255_mob_piston_ground_tests {
                 .no_ai(),
             no_ai
         );
-        assert!(lp.common.lv.bodies.mobs.get(i).unwrap().ground.on_ground);
+        assert!(
+            lp.common
+                .lv
+                .store
+                .base(i)
+                .unwrap()
+                .flags
+                .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND)
+        );
         let id = lp.common.lv.store.base(i).unwrap().id.get();
         assert_eq!(game.uuid_for(lp, id), [255, 1, 0, n]);
         i
@@ -779,12 +787,14 @@ pub(crate) mod h255_mob_piston_ground_tests {
         i: EntityKey,
         movement: Vec3,
     ) {
-        let at = lp.common.lv.store.base(i).unwrap().position();
+        let base = *lp.common.lv.store.base(i).unwrap();
+        let at = base.position();
         let m = lp.common.lv.bodies.mobs.get(i).unwrap();
         let (bounds, step, ground) = (
             m.bounds_at(at),
             m.kind.step_height as f32,
-            m.ground.on_ground,
+            base.flags
+                .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND),
         );
         game.move_pushed(
             lp,
@@ -944,7 +954,15 @@ pub(crate) mod h255_mob_piston_ground_tests {
             game.with_turn(|game, lp| {
                 let i = added_mob(game, lp, 20, "horse", true, 8.5);
                 added_push(game, lp, i, Vec3::ZERO);
-                assert!(lp.common.lv.bodies.mobs.get(i).unwrap().ground.on_ground);
+                assert!(
+                    lp.common
+                        .lv
+                        .store
+                        .base(i)
+                        .unwrap()
+                        .flags
+                        .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND)
+                );
                 assert_eq!(
                     lp.common.lv.store.base(i).unwrap().position(),
                     Vec3::new(8.5, 202.0, 4.5)
@@ -964,7 +982,13 @@ pub(crate) mod h255_mob_piston_ground_tests {
                 assert_eq!(game.side_player_vehicle(lp), Some(id));
                 added_push(game, lp, i, Vec3::new(0.51, 0.0, 0.0));
                 assert!(
-                    lp.common.lv.bodies.mobs.get(i).unwrap().ground.on_ground,
+                    lp.common
+                        .lv
+                        .store
+                        .base(i)
+                        .unwrap()
+                        .flags
+                        .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND),
                     "occupied path remains excluded"
                 );
                 assert_eq!(
@@ -996,7 +1020,13 @@ pub(crate) mod h255_mob_piston_ground_tests {
                 );
                 assert_eq!(lp.common.lv.store.base(i).unwrap().position().y, 202.0);
                 assert!(
-                    lp.common.lv.bodies.mobs.get(i).unwrap().ground.on_ground,
+                    lp.common
+                        .lv
+                        .store
+                        .base(i)
+                        .unwrap()
+                        .flags
+                        .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND),
                     "even the observer records vertical collision"
                 );
                 assert!(!lp.common.lv.store.sync(i).is_some_and(|bits| {
@@ -1030,7 +1060,13 @@ pub(crate) mod h255_mob_piston_ground_tests {
                     "real same-tick piston budget is exhausted"
                 );
                 assert!(
-                    lp.common.lv.bodies.mobs.get(i).unwrap().ground.on_ground,
+                    lp.common
+                        .lv
+                        .store
+                        .base(i)
+                        .unwrap()
+                        .flags
+                        .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND),
                     "limitedZERO precedes the ground update"
                 );
             });
@@ -1067,7 +1103,13 @@ pub(crate) mod h255_mob_piston_ground_tests {
                     "actual loaded wall blocks the nonzero request"
                 );
                 assert!(
-                    !lp.common.lv.bodies.mobs.get(i).unwrap().ground.on_ground,
+                    !lp.common
+                        .lv
+                        .store
+                        .base(i)
+                        .unwrap()
+                        .flags
+                        .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND),
                     "Entity.move ground ordering, source/unit-only coverage"
                 );
             });
@@ -1102,7 +1144,13 @@ pub(crate) mod h255_mob_piston_ground_tests {
                         before.add_vector(movement)
                     );
                     assert_eq!(
-                        lp.common.lv.bodies.mobs.get(i).unwrap().ground.on_ground,
+                        lp.common
+                            .lv
+                            .store
+                            .base(i)
+                            .unwrap()
+                            .flags
+                            .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND),
                         on_ground,
                         "{role:?}, NoAI={no_ai}"
                     );
@@ -1243,10 +1291,11 @@ pub(crate) mod lid_push_tests {
                             let moved =
                                 game.move_listed_entity(lp, key, cause, Vec3::new(0.0, -0.5, 0.0));
                             assert_eq!(moved.y, -0.25, "{cause:?}");
+                            let flags = lp.common.lv.store.base(key).unwrap().flags;
                             let ground = if is_stand {
-                                &lp.common.lv.bodies.armor_stands.get(key).unwrap().ground
+                                lp.common.lv.bodies.armor_stands.get(key).unwrap().ground
                             } else {
-                                &lp.common.lv.bodies.mobs.get(key).unwrap().ground
+                                lp.common.lv.bodies.mobs.get(key).unwrap().ground.with_flags(flags)
                             };
                             assert!(ground.on_ground);
                             assert_eq!(ground.supporting_block, Some(BlockPos::new(x, 200, 8)));

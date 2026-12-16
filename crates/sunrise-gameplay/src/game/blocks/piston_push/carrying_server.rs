@@ -284,14 +284,10 @@ impl crate::game::ServerGame<'_> {
         key: EntityKey,
         grounded: bool,
     ) {
-        let Some(family) = lp
-            .common
-            .lv
-            .store
-            .base(key)
-            .and_then(|base| kind_spec(base.kind))
-            .map(|spec| spec.family)
-        else {
+        let Some(mut base) = lp.common.lv.store.base(key).copied() else {
+            return;
+        };
+        let Some(family) = kind_spec(base.kind).map(|spec| spec.family) else {
             return;
         };
         sunrise_gameplay_common::level_body!(
@@ -300,7 +296,7 @@ impl crate::game::ServerGame<'_> {
                 let synced = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)?;
                 Some(sunrise_sim::mobs::MobEntityMut { mob, synced })
             })),
-            body => body.set_piston_on_ground(grounded)
+            body => body.set_piston_on_ground(&mut base, grounded)
         );
         if let Some((mut actor, _)) = self.edit_server(lp).turn_view(key) {
             actor.set_on_ground(grounded);

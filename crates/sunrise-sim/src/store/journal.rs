@@ -24,7 +24,7 @@ use crate::{
     fast_hash::FxHashSet,
     lan::{
         player_record::PlayerBody,
-        track::{LevelAtRest, ScopeSegment, TrackOutput, TrackerUndo, lifecycle::TrackerScopeSink},
+        track::{LevelAtRest, TrackOutput, TrackerUndo, lifecycle::TrackerScopeSink},
     },
 };
 
@@ -229,7 +229,7 @@ pub struct ScopeFrame {
     pub notices_start: usize,
     pub departures_mark: DepartureMark,
     pub removals_start: usize,
-    pub track_output_start: usize,
+    pub stream_start: usize,
     pub capture_count: usize,
     pub using_set: bool,
 }
@@ -237,7 +237,68 @@ pub struct ScopeFrame {
 #[derive(Debug)]
 pub enum CommitOutcome {
     Nested,
-    Root { track_outputs: ScopeSegment },
+    Root,
+}
+
+/// The level's tracker stream in emission order; while a scope is open, entry `base + i` carries rollback scope `rollback_scopes[i]` (0 survives every abort, d > 0 belongs to open scope depth d).
+#[derive(Debug, Default)]
+struct TrackStream {
+    outputs: Vec<TrackOutput>,
+    base: usize,
+    rollback_scopes: Vec<u32>,
+}
+
+impl TrackStream {
+    #[inline]
+    fn outputs(&self) -> &[TrackOutput] {
+        &self.outputs
+    }
+
+    fn open_root(&mut self) {
+        debug_assert!(self.rollback_scopes.is_empty());
+        self.base = self.outputs.len();
+    }
+
+    fn push(&mut self, output: TrackOutput, open: bool, rollback_scope: u32) {
+        if open {
+            self.rollback_scopes.push(rollback_scope);
+        }
+        self.outputs.push(output);
+    }
+
+    fn commit(&mut self, depth: u32, from: usize) {
+        if depth == 1 {
+            self.rollback_scopes.clear();
+            return;
+        }
+        for scope in &mut self.rollback_scopes[from - self.base..] {
+            if *scope == depth {
+                *scope = depth - 1;
+            }
+        }
+    }
+
+    fn abort(&mut self, depth: u32, from: usize) {
+        let mut kept = from;
+        for read in from..self.outputs.len() {
+            if self.rollback_scopes[read - self.base] < depth {
+                self.outputs.swap(kept, read);
+                self.rollback_scopes
+                    .swap(kept - self.base, read - self.base);
+                kept += 1;
+            }
+        }
+        self.outputs.truncate(kept);
+        self.rollback_scopes.truncate(kept - self.base);
+        if depth == 1 {
+            self.rollback_scopes.clear();
+        }
+    }
+
+    fn at_rest(&mut self) -> &mut Vec<TrackOutput> {
+        debug_assert!(self.rollback_scopes.is_empty());
+        &mut self.outputs
+    }
 }
 
 #[derive(Debug)]
@@ -270,7 +331,7 @@ pub struct LevelJournal<O: Occupant> {
     scopes: Vec<ScopeFrame>,
     active_sets: Vec<Option<FxHashSet<CaptureKey<O>>>>,
     free_sets: Vec<FxHashSet<CaptureKey<O>>>,
-    track_outputs: ScopeSegment,
+    stream: TrackStream,
     tag_scratch: TagCaptureScratch<O>,
 }
 
@@ -283,7 +344,7 @@ impl<O: Occupant> LevelJournal<O> {
             scopes: Vec::new(),
             active_sets: Vec::new(),
             free_sets: Vec::new(),
-            track_outputs: ScopeSegment::new(),
+            stream: TrackStream::default(),
             tag_scratch: TagCaptureScratch::new(),
         }
     }
@@ -348,9 +409,42 @@ impl<O: Occupant> LevelJournal<O> {
         self.scopes.last()
     }
 
+    /// Every tracker output not yet delivered, in emission order, including those an abort would still drop.
     #[inline]
-    pub fn track_outputs(&self) -> &ScopeSegment {
-        &self.track_outputs
+    pub fn track_stream(&self) -> &[TrackOutput] {
+        self.stream.outputs()
+    }
+
+    /// The stream as a plain buffer for at-rest emitters; every entry in it already survives any abort.
+    pub fn track_stream_at_rest(&mut self) -> &mut Vec<TrackOutput> {
+        debug_assert!(!self.is_open(), "the tracker stream is lent only at rest");
+        self.stream.at_rest()
+    }
+
+    /// Hands every output to delivery; only at rest, so no drained entry can still be rolled back.
+    pub fn drain_track_stream(&mut self) -> std::vec::Drain<'_, TrackOutput> {
+        debug_assert!(!self.is_open(), "the tracker stream drains only at rest");
+        self.stream.at_rest().drain(..)
+    }
+
+    /// Appends a journaled output: an abort of the current scope drops it, a commit hands it to the parent scope.
+    pub fn emit_track_output(&mut self, output: TrackOutput) {
+        let depth = self.scope_depth();
+        self.emit_track_output_in(output, depth);
+    }
+
+    /// Appends an output that an abort of open scope `scope` (or any shallower one) drops and deeper aborts keep; 0 survives every abort.
+    pub fn emit_track_output_in(&mut self, output: TrackOutput, scope: u32) {
+        let depth = self.scope_depth();
+        assert!(
+            scope <= depth,
+            "rollback scope {scope} is not open (depth {depth})"
+        );
+        self.stream.push(output, depth > 0, scope);
+    }
+
+    fn scope_depth(&self) -> u32 {
+        u32::try_from(self.scopes.len()).expect("scope depth fits in u32")
     }
 
     #[inline]
@@ -400,12 +494,15 @@ impl<O: Occupant> LevelJournal<O> {
                 self.pin = Some(pin);
             }
         }
+        if self.scopes.is_empty() {
+            self.stream.open_root();
+        }
         let frame = ScopeFrame {
             inverse_start: self.inverse.len(),
             notices_start,
             departures_mark,
             removals_start,
-            track_output_start: self.track_outputs.mark(),
+            stream_start: self.stream.outputs().len(),
             capture_count: 0,
             using_set: false,
         };
@@ -621,10 +718,6 @@ impl<O: Occupant> LevelJournal<O> {
         true
     }
 
-    pub fn push_track_output(&mut self, output: TrackOutput) {
-        self.track_outputs.push(output);
-    }
-
     pub fn has_synced_capture(&mut self, at: O) -> bool {
         self.flush_pending_tag_undo();
         self.inverse
@@ -639,16 +732,17 @@ impl<O: Occupant> LevelJournal<O> {
 
     pub(super) fn commit_scope_keep_pin(&mut self) -> Option<(CommitOutcome, Option<LevelPin>)> {
         self.flush_pending_tag_undo();
+        let depth = self.scope_depth();
         let child = self.scopes.pop()?;
+        self.stream.commit(depth, child.stream_start);
         if let Some(mut set) = self.active_sets.pop().flatten() {
             set.clear();
             self.free_sets.push(set);
         }
         if self.scopes.is_empty() {
             self.inverse.clear();
-            let track_outputs = std::mem::take(&mut self.track_outputs);
             let released_pin = self.pin.take();
-            return Some((CommitOutcome::Root { track_outputs }, released_pin));
+            return Some((CommitOutcome::Root, released_pin));
         }
         if child.capture_count == 0 {
             return Some((CommitOutcome::Nested, None));
@@ -672,12 +766,13 @@ impl<O: Occupant> LevelJournal<O> {
 
     pub fn abort_scope(&mut self) -> Option<AbortedScope<O>> {
         self.flush_pending_tag_undo();
+        let depth = self.scope_depth();
         let frame = self.scopes.pop()?;
         if let Some(mut set) = self.active_sets.pop().flatten() {
             set.clear();
             self.free_sets.push(set);
         }
-        self.track_outputs.truncate(frame.track_output_start);
+        self.stream.abort(depth, frame.stream_start);
         let reversed: Vec<Inverse<O>> = self.inverse.drain(frame.inverse_start..).rev().collect();
         let released_pin = self.scopes.is_empty().then(|| self.pin.take()).flatten();
         Some(AbortedScope {
@@ -765,7 +860,7 @@ impl<O: Occupant> TrackerScopeSink<PlayerBody> for LevelJournal<O> {
     }
 
     fn push_track_output(&mut self, output: TrackOutput) {
-        LevelJournal::push_track_output(self, output);
+        self.emit_track_output(output);
     }
 }
 
@@ -776,7 +871,7 @@ impl<O: Occupant> fmt::Debug for LevelJournal<O> {
             .field("pinned", &self.pin.is_some())
             .field("depth", &self.scopes.len())
             .field("inverse_len", &self.inverse.len())
-            .field("track_outputs_len", &self.track_outputs.len())
+            .field("track_stream_len", &self.stream.outputs().len())
             .finish()
     }
 }

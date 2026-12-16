@@ -23,13 +23,18 @@ pub struct EntityJournal {
     pub announcements: Vec<Announcement>,
     /// Each raw record a spawn wrote over in `persist.anon`, as it was before the first such spawn.
     pub anon: Vec<KeptAnon>,
+    /// The ids whose add point this frame left to the tell of their held fresh join: set on that join at the root commit, gone with an abort.
+    pub pairs: Vec<u32>,
 }
 
 impl EntityJournal {
     /// Whether this journal recorded no entity removals, announcements, or anon writes.
     #[inline]
     pub fn is_empty_for_commit(&self) -> bool {
-        self.removals.is_empty() && self.announcements.is_empty() && self.anon.is_empty()
+        self.removals.is_empty()
+            && self.announcements.is_empty()
+            && self.anon.is_empty()
+            && self.pairs.is_empty()
     }
 }
 
@@ -54,8 +59,8 @@ pub enum Announcement {
         loaded_from_disk: bool,
         through: u32,
     },
-    /// `addFreshEntity` for one row, independent of unrelated joins held by `item_toss`.
-    FreshJoin { key: EntityKey, id: u32 },
+    /// `addFreshEntity` for one row, independent of unrelated joins held by `item_toss`; with `pair`, its add point waits for this tell and the row is tracked only if the join keeps it.
+    FreshJoin { key: EntityKey, id: u32, pair: bool },
     /// `native_entity_left`.
     Left(u32),
     /// `native_leaves_flush`.
@@ -83,6 +88,17 @@ impl Step {
         let steps = joins.into_iter().map(Step::Tell);
         let steps = steps.chain([Step::Remove(removals)]);
         steps.chain(rest.into_iter().map(Step::Tell)).collect()
+    }
+}
+
+/// Sets `pair` on the held fresh joins of `ids` in `queue`, the add points a committed frame left to their tells.
+pub fn mark_pairs(queue: &mut [Step], ids: &[u32]) {
+    for step in queue {
+        if let Step::Tell(Announcement::FreshJoin { id, pair, .. }) = step
+            && ids.contains(id)
+        {
+            *pair = true;
+        }
     }
 }
 
@@ -123,6 +139,7 @@ impl EntityJournal {
     /// Merges a committed child frame's deferred lifecycle records into the enclosing frame.
     pub fn merge(&mut self, child: Self) {
         self.removals.extend(child.removals);
+        self.pairs.extend(child.pairs);
         for kept in child.anon {
             self.keep_anon(kept);
         }
@@ -193,6 +210,36 @@ impl crate::game::CommonGame<'_> {
                 Step::Remove(_) => None,
             });
         open.chain(told).max().unwrap_or_default()
+    }
+    /// Defers the add point of `id` to the tell of its still-held fresh join: the request stays in the innermost open frame until the root commit sets `pair` ([`mark_pairs`]), or, with only a commit being told, sets it now; false when no fresh join of `id` is held in this level.
+    pub fn pair_when_told(&mut self, lp: &crate::game::CommonTurn, id: u32) -> bool {
+        if !self.fresh_join_held(lp, id) {
+            return false;
+        }
+        let key = LevelKey::of(&lp.lv);
+        match self.transactions.level_mut(key) {
+            Some(journal) => journal.lifetimes.pairs.push(id),
+            None => {
+                for commit in (self.transactions.committing.iter_mut())
+                    .filter(|commit| commit.level == key && commit.state != TellState::Sealed)
+                {
+                    mark_pairs(&mut commit.queue, &[id]);
+                }
+            }
+        }
+        true
+    }
+    /// Whether a fresh join of `id` is held in this level, to be told later.
+    pub fn fresh_join_held(&self, lp: &crate::game::CommonTurn, id: u32) -> bool {
+        let key = LevelKey::of(&lp.lv);
+        let names = |announcement: &Announcement| matches!(announcement, Announcement::FreshJoin { id: held, .. } if *held == id);
+        let open = (self.transactions.iter())
+            .filter_map(|frame| frame.levels.get(key))
+            .any(|journal| journal.lifetimes.announcements.iter().any(names));
+        open || (self.transactions.committing.iter())
+            .filter(|commit| commit.level == key && commit.state != TellState::Sealed)
+            .flat_map(|commit| commit.queue.iter())
+            .any(|step| matches!(step, Step::Tell(announcement) if names(announcement)))
     }
     /// A spawn wrote over `was` in `persist.anon` under `key`: an abort puts it back.
     pub fn journal_anon(&mut self, lp: &mut crate::game::CommonTurn, kept: KeptAnon) {

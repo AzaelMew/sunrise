@@ -230,14 +230,15 @@ pub(crate) fn mob(
     let kind = game.res.mob_types().get(name).unwrap().clone();
     let mut mob = Mob::new(kind, 0.0);
     mob.persistent = true;
-    mob.ground.on_ground = true;
-    let base = EntityBase::new(
+    let mut base = EntityBase::new(
         EntityId::new(id).unwrap(),
         mob.kind.type_key,
         [0, 0, 0, id as i32],
         position,
         DEFAULT_MAX_AIR,
     );
+    base.flags
+        .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
     let mut synced = MobSyncedWork::for_mob(&mob, None);
     synced.set_no_ai(true);
     game.admit_new_mob_with_synced(lp, base, ColdBase::new(), mob, &synced);

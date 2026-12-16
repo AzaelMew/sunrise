@@ -2,7 +2,7 @@
 //! `clientTick` for every spawner (`mobs::spawner`), the mobs they add, a
 //! spawn egg used on one (`SpawnEggItem.useOn`), their events and the mob
 //! spinning inside (`SpawnerRenderer`).
-use super::natural_spawning::NewMob;
+use super::natural_spawning::{MadeBody, NewMob};
 use super::persist::SpawnTree;
 use crate::game::server_side::level_loan::{LevelLoanScope, LoanFault};
 use crate::game::server_side::levels::LevelId;
@@ -35,8 +35,8 @@ pub(in crate::game) type Pos = (i32, i32, i32);
 
 /// What a spawner tick decided to add, created once the level is free.
 pub enum Planned {
-    /// A fresh mob with a provisional ID and any spawner equipment already rolled.
-    Finalized(Box<NewMob>),
+    /// A fresh mob with a provisional ID and any spawner equipment already rolled, and the bodies its finalizeSpawn made.
+    Finalized(Box<NewMob>, Vec<MadeBody>),
     /// A configured tree with its root's provisional ID.
     Loaded(SpawnTree, EntityId),
 }
@@ -294,23 +294,20 @@ impl crate::game::ServerGame<'_> {
                             .plan_spawner_mob(lp, l, r, source, &mut planned, rng, &mut sequences)
                     };
                     spawner.server_attempts(level, random, pos, &data, &mut spawn, &mut events);
-                    Some((
-                        std::mem::take(&mut *level.spawned.borrow_mut()),
-                        std::mem::take(&mut *level.rides.borrow_mut()),
-                    ))
+                    Some(std::mem::take(&mut *level.rides.borrow_mut()))
                 })
             };
-            let (created, rides) = if let Some(cart) = cart {
+            let rides = if let Some(cart) = cart {
                 game.with_held_entity_read(cart, plan)
             } else {
                 plan(game)
             }
             .unwrap_or_default();
             game.server.rand_sequences = sequences;
-            (planned, created, rides, entity_data, events)
+            (planned, rides, entity_data, events)
         });
-        let (planned, created, rides, entity_data, events) = settle_level_random(scope, ran)?;
-        let ids = self.add_planned(lp, planned, created, rides);
+        let (planned, rides, entity_data, events) = settle_level_random(scope, ran)?;
+        let ids = self.add_planned(lp, planned, rides);
         match entity_data {
             Some(data) => self.spawner_entity_attempts(
                 lp,
@@ -355,46 +352,78 @@ impl crate::game::ServerGame<'_> {
         );
         settle_level_random(scope, ran)?
     }
-    /// Resolve the provisional ids of the mobs a spawner tick planned.
+    /// Adds the mobs a spawner tick planned attempt by attempt, as `BaseSpawner.serverTick` does: a finalized mob's own mounts, then it and its riders, each its own `addFreshEntity` ([`Game::add_fresh`]); a configured tree as it loads. The provisional ids map to the real ones in creation order.
     pub fn add_planned(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         planned: Vec<Planned>,
-        mut created: Vec<NewMob>,
         rides: Vec<(EntityId, EntityId)>,
     ) -> FxHashMap<EntityId, EntityId> {
         // LOOKUP
-        let mut finalized: Vec<NewMob> = Vec::new();
-        let mut loads = Vec::new();
+        let mut ids = self.resolve_spawn_ids(lp, [&mut [], &mut []], &rides);
+        let mut waiting = rides;
         for plan in planned {
             match plan {
-                Planned::Finalized(new) => finalized.push(*new),
-                Planned::Loaded(tree, key) => loads.push((tree, key)),
+                Planned::Finalized(mut primary, mut made) => {
+                    self.assign_spawn_ids(
+                        std::iter::once(&mut *primary).chain(made.iter_mut().map(|m| &mut m.body)),
+                        &mut ids,
+                    );
+                    for (
+                        _,
+                        NewMob {
+                            base,
+                            cold,
+                            mob,
+                            synced,
+                            ..
+                        },
+                    ) in MadeBody::add_order(*primary, made)
+                    {
+                        let id = base.id.get();
+                        let key = self.admit_new_mob_with_synced(lp, base, cold, mob, &synced);
+                        self.seat_ready_spawn_rides(lp, &mut waiting, &ids);
+                        if !self.add_fresh(lp, key, id) {
+                            let real = |p: EntityId| ids.get(&p).copied().unwrap_or(p).get();
+                            waiting.retain(|&(vehicle, rider)| {
+                                real(vehicle) != id && real(rider) != id
+                            });
+                        }
+                    }
+                    self.seat_ready_spawn_rides(lp, &mut waiting, &ids);
+                }
+                Planned::Loaded(tree, key) => {
+                    let before = self.server.next_entity;
+                    ids.insert(
+                        key,
+                        EntityId::new(tree.install(lp, self))
+                            .expect("an installed spawn tree has a nonzero entity id"),
+                    );
+                    self.lan_add_joined_since(lp, before);
+                }
             }
         }
-        let before_spawn = self.server.next_entity;
-        // Real ids in spawn order with riding links rewritten: the map the events resolve with.
-        let mut ids = self.resolve_spawn_ids(lp, [&mut finalized, &mut created], &rides);
-        for NewMob {
-            base,
-            cold,
-            mob,
-            synced,
-            ..
-        } in finalized.into_iter().chain(created)
-        {
-            self.admit_new_mob_with_synced(lp, base, cold, mob, &synced);
-        }
-        self.seat_spawn_rides(lp, &rides, &ids);
-        for (tree, key) in loads {
-            ids.insert(
-                key,
-                EntityId::new(tree.install(lp, self))
-                    .expect("an installed spawn tree has a nonzero entity id"),
-            );
-        }
-        self.lan_add_joined_since(lp, before_spawn);
         ids
+    }
+    /// Seats the spawn rides (vehicle, rider) whose bodies are both in the level now, in seat order ([`seat_in_order`](super::finalize_spawn::seat_in_order)), ids mapped through `ids`; the others stay in `waiting`.
+    fn seat_ready_spawn_rides(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        waiting: &mut Vec<(EntityId, EntityId)>,
+        ids: &FxHashMap<EntityId, EntityId>, // LOOKUP
+    ) {
+        let placed = |lp: &crate::game::server_side::ServerTurn, p: EntityId| {
+            (lp.common.lv.store)
+                .by_id(ids.get(&p).copied().unwrap_or(p))
+                .is_some()
+        };
+        super::finalize_spawn::seat_in_order(
+            &mut (&mut *self, &mut *lp),
+            waiting,
+            |&(vehicle, _)| vehicle,
+            |(_, lp), &(vehicle, rider)| placed(lp, vehicle) && placed(lp, rider),
+            |(game, lp), ride| game.seat_spawn_rides(lp, std::slice::from_ref(&ride), ids),
+        );
     }
     /// Decode the configured tree and assign its root a provisional ID.
     pub(super) fn load_configured_entity(
@@ -442,7 +471,7 @@ impl crate::game::ServerGame<'_> {
                     fresh_new_mob(l, kind, Vec3::new(x, y, z), r.yaw, self.world_variants())
                 }
             };
-            Planned::Finalized(Box::new(new))
+            Planned::Finalized(Box::new(new), Vec::new())
         } else {
             // Trial spawners skip the position check, so their tree loads here.
             let (tree, key) = match l.take_checked_tree() {
@@ -451,8 +480,9 @@ impl crate::game::ServerGame<'_> {
             };
             Planned::Loaded(tree, key)
         };
+        let mut made = Vec::new();
         let (base, cold, mob, synced, tag) = match &mut plan {
-            Planned::Finalized(new) => {
+            Planned::Finalized(new, _) => {
                 let NewMob {
                     base,
                     cold,
@@ -516,17 +546,9 @@ impl crate::game::ServerGame<'_> {
                     }
                 }
                 drop(pending);
-                for (base, cold, mob, synced) in cx.created {
-                    let new = NewMob {
-                        base,
-                        cold,
-                        mob,
-                        synced,
-                        rides: Vec::new(),
-                        created: Vec::new(),
-                    };
-                    l.record_pending(&new);
-                    l.spawned.borrow_mut().push(new);
+                made = MadeBody::of(base.id, std::mem::take(&mut cx.created), &cx.rides);
+                for m in &made {
+                    l.record_pending(&m.body);
                 }
             }
             // TrialSpawner.spawnMob sets persistence after finalization.
@@ -587,7 +609,10 @@ impl crate::game::ServerGame<'_> {
         }
         // Preview and insertion use the same tree and the same admission result.
         match &mut plan {
-            Planned::Finalized(new) => l.record_pending(new),
+            Planned::Finalized(new, slot) => {
+                l.record_pending(new);
+                *slot = made;
+            }
             Planned::Loaded(tree, _) => {
                 if !l.admit_pending_tree(lp, tree) {
                     return None;

@@ -12,7 +12,12 @@ use {
         entity_solids::{Mover as SolidRule, Solids},
         lan::track::settings::settings_for_kind,
         mobs::MobEntityMut,
-        store::{base::EntityBase, family::Family, key::EntityKey, occupant::ClientOccupant},
+        store::{
+            base::{BaseFlags, EntityBase},
+            family::Family,
+            key::EntityKey,
+            occupant::ClientOccupant,
+        },
     },
     sunrise_world::linear_interpolation::LinearInterpolation,
 };
@@ -85,6 +90,43 @@ impl crate::game::ClientGame<'_> {
             .as_deref()
             .unwrap_or_else(|| self.common.res.items())
             .entity_type_tags
+    }
+    /// `Entity.setOnGround` on a mob replica: its row keeps the support, the flag lands on the replica base.
+    fn update_mob_replica_ground(
+        &mut self,
+        m: &mut sunrise_sim::mobs::Mob,
+        world: &sunrise_level::world::World,
+        (key, mut at): (EntityKey, EntityBase),
+        on_ground: bool,
+    ) {
+        let Some(synced) = sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key)
+        else {
+            return;
+        };
+        let _ = MobEntityMut { mob: m, synced }.update_retained_ground(
+            &mut at,
+            world,
+            self.common.collision,
+            self.ground_tags(),
+            on_ground,
+            None,
+        );
+        let held = self
+            .client
+            .replica_store
+            .view()
+            .base(key)
+            .is_some_and(|base| base.flags.contains(BaseFlags::ON_GROUND));
+        if held == on_ground {
+            return;
+        }
+        self.write_replica_motion(
+            key,
+            Motion {
+                on_ground: Some(on_ground),
+                ..Motion::default()
+            },
+        );
     }
     /// Sets the replica's previous pose, which a snap makes the frame's start.
     fn set_replica_old_pose(&mut self, key: EntityKey, old: PosRot) {
@@ -928,22 +970,7 @@ impl crate::game::ClientGame<'_> {
                 });
                 self.set_replica_old_pose(key, old);
             }
-            let Some(synced) = sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key)
-            else {
-                return true;
-            };
-            let _ = MobEntityMut {
-                mob: &mut *m,
-                synced,
-            }
-            .update_retained_ground(
-                &moved,
-                &lp.common.lv.world,
-                self.common.collision,
-                self.ground_tags(),
-                on_ground,
-                None,
-            );
+            self.update_mob_replica_ground(m, &lp.common.lv.world, (key, moved), on_ground);
             return true;
         }
         // LivingEntity SteppedInterpolationHandler over its type's update interval.
@@ -958,22 +985,7 @@ impl crate::game::ClientGame<'_> {
         }
         // ClientPacketListener sets onGround after moving or queuing interpolation.
         if let Some(now) = self.client.replica_store.view().base(key).copied() {
-            let Some(synced) = sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key)
-            else {
-                return true;
-            };
-            let _ = MobEntityMut {
-                mob: &mut *m,
-                synced,
-            }
-            .update_retained_ground(
-                &now,
-                &lp.common.lv.world,
-                self.common.collision,
-                self.ground_tags(),
-                on_ground,
-                None,
-            );
+            self.update_mob_replica_ground(m, &lp.common.lv.world, (key, now), on_ground);
         }
         true
     }
@@ -1017,9 +1029,9 @@ impl crate::game::ClientGame<'_> {
             }
             self.set_replica_old_pose(key, old);
         }
-        if let Some(now) = self.client.replica_store.view().base(key).copied() {
+        if let Some(mut now) = self.client.replica_store.view().base(key).copied() {
             let _ = a.update_retained_ground(
-                &now,
+                &mut now,
                 &lp.common.lv.world,
                 self.common.collision,
                 self.ground_tags(),

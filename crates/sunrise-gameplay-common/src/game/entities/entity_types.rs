@@ -78,18 +78,18 @@ pub trait Entity: EntityRules {
     fn selector_target(&self, base: &EntityBase) -> Option<Target>;
     /// The entity type id a native mod's join hook names (`minecraft:oak_boat`).
     fn native_type(&self) -> Cow<'_, str>;
-    fn on_ground(&self) -> bool {
-        self.ground_state().is_some_and(|g| g.on_ground)
+    fn on_ground(&self, base: &EntityBase) -> bool {
+        self.ground_state(base).is_some_and(|g| g.on_ground)
     }
     fn body_fall_distance(&self) -> f64 {
         0.0
     }
-    fn ground_state(&self) -> Option<&GroundState> {
+    /// Its retained ground and support, read where the kind keeps each part (a mob's flag is on `base`).
+    fn ground_state(&self, _base: &EntityBase) -> Option<GroundState> {
         None
     }
-    fn ground_state_mut(&mut self) -> Option<&mut GroundState> {
-        None
-    }
+    /// Keep `ground` where [`Self::ground_state`] reads it; kinds that keep none ignore it.
+    fn set_ground_state(&mut self, _base: &mut EntityBase, _ground: GroundState) {}
     fn support_collision(
         &self,
         base: &EntityBase,
@@ -107,14 +107,14 @@ pub trait Entity: EntityRules {
     #[allow(clippy::too_many_arguments)]
     fn update_retained_ground(
         &mut self,
-        base: &EntityBase,
+        base: &mut EntityBase,
         world: &sunrise_level::world::World,
         binding: &sunrise_world::block_collision::BlockCollisionRegistry<'_>,
         tags: &sunrise_items::items::EntityTypeTags,
         on_ground: bool,
         movement: Option<Vec3>,
     ) -> Result<bool, CollisionScanError<std::io::Error>> {
-        let Some(mut ground) = self.ground_state().copied() else {
+        let Some(mut ground) = self.ground_state(base) else {
             return Ok(false);
         };
         ground.on_ground = on_ground;
@@ -131,12 +131,9 @@ pub trait Entity: EntityRules {
             movement,
             context,
         );
-        if let Some(owner) = self.ground_state_mut() {
-            // Entity.setOnGround writes the flag before checking support.
-            *owner = ground;
-            return scan.map(|()| true);
-        }
-        Ok(false)
+        // Entity.setOnGround writes the flag before checking support.
+        self.set_ground_state(base, ground);
+        scan.map(|()| true)
     }
     /// `Entity.maxUpStep`.
     fn get_step_height(&self) -> f32 {
@@ -225,8 +222,8 @@ pub trait Entity: EntityRules {
         *velocity = velocity.add_vector(push);
     }
     /// `Entity.isSupportedBy`.
-    fn is_supported_by(&self, pos: BlockPos) -> bool {
-        self.ground_state()
+    fn is_supported_by(&self, base: &EntityBase, pos: BlockPos) -> bool {
+        self.ground_state(base)
             .is_some_and(|g| g.supporting_block == Some(pos))
     }
     /// `Entity.getEyeY`, where `updateFluidHeightAndDoFluidPushing` reads the
@@ -309,9 +306,10 @@ pub trait Entity: EntityRules {
     /// Set the ground flag for a push, or for the carry pass's collider contact.
     /// Terrain support still comes from `Entity.checkSupportingBlock`; a collider
     /// is not `mainSupportingBlockPos`.
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
-        if let Some(ground) = self.ground_state_mut() {
+    fn set_piston_on_ground(&mut self, base: &mut EntityBase, on_ground: bool) {
+        if let Some(mut ground) = self.ground_state(base) {
             ground.on_ground = on_ground;
+            self.set_ground_state(base, ground);
         }
     }
     /// `Entity.setOnGround` from outside the entity's own move (`/tp`'s
@@ -347,22 +345,36 @@ macro_rules! stored_ground {
         stored_ground!(fall_distance);
     };
     (none) => {
-        fn ground_state(&self) -> Option<&sunrise_world::ground_support::GroundState> {
-            Some(&self.ground)
+        fn ground_state(
+            &self,
+            _base: &sunrise_sim::store::base::EntityBase,
+        ) -> Option<sunrise_world::ground_support::GroundState> {
+            Some(self.ground)
         }
-        fn ground_state_mut(&mut self) -> Option<&mut sunrise_world::ground_support::GroundState> {
-            Some(&mut self.ground)
+        fn set_ground_state(
+            &mut self,
+            _base: &mut sunrise_sim::store::base::EntityBase,
+            ground: sunrise_world::ground_support::GroundState,
+        ) {
+            self.ground = ground;
         }
     };
     ($fall_distance:ident) => {
         fn body_fall_distance(&self) -> f64 {
             self.$fall_distance
         }
-        fn ground_state(&self) -> Option<&sunrise_world::ground_support::GroundState> {
-            Some(&self.ground)
+        fn ground_state(
+            &self,
+            _base: &sunrise_sim::store::base::EntityBase,
+        ) -> Option<sunrise_world::ground_support::GroundState> {
+            Some(self.ground)
         }
-        fn ground_state_mut(&mut self) -> Option<&mut sunrise_world::ground_support::GroundState> {
-            Some(&mut self.ground)
+        fn set_ground_state(
+            &mut self,
+            _base: &mut sunrise_sim::store::base::EntityBase,
+            ground: sunrise_world::ground_support::GroundState,
+        ) {
+            self.ground = ground;
         }
     };
 }
@@ -426,11 +438,11 @@ impl Entity for MobEntityMut<'_> {
     fn body_fall_distance(&self) -> f64 {
         0.0
     }
-    fn ground_state(&self) -> Option<&GroundState> {
-        Some(&self.mob.ground)
+    fn ground_state(&self, base: &EntityBase) -> Option<GroundState> {
+        Some(self.mob.ground.with_flags(base.flags))
     }
-    fn ground_state_mut(&mut self) -> Option<&mut GroundState> {
-        Some(&mut self.mob.ground)
+    fn set_ground_state(&mut self, base: &mut EntityBase, ground: GroundState) {
+        self.mob.ground = sunrise_sim::mobs::MobGround::store(ground, &mut base.flags);
     }
 
     fn previous_position(&self) -> Vec3 {
@@ -921,7 +933,7 @@ impl Entity for Projectile {
         }
     }
     /// `Entity.move(MoverType.PISTON)` ends in `setOnGroundWithMovement`.
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
+    fn set_piston_on_ground(&mut self, _base: &mut EntityBase, on_ground: bool) {
         self.ground.on_ground = on_ground;
     }
     fn set_on_ground(&mut self, on_ground: bool) {

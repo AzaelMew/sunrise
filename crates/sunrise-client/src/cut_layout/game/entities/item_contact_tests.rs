@@ -1373,18 +1373,20 @@ fn step_on_can_hurt_only_living_bodies_on_the_same_block() {
                         lp.lv.chunk_ticking.tickets.update(None);
 
                         let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-                        let mut pig = sunrise_sim::mobs::Mob::new(kind, 0.0);
-                        pig.ground.on_ground = true;
+                        let pig = sunrise_sim::mobs::Mob::new(kind, 0.0);
                         let mut pig_synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&pig, None);
                         pig_synced.set_no_ai(true);
                         let pig_health = pig_synced.health();
-                        let pig_base = EntityBase::new(
+                        let mut pig_base = EntityBase::new(
                             mod_api::EntityId::new(77).unwrap(),
                             pig.kind.type_key,
                             [0, 0, 0, 77],
                             Vec3::new(4.5, 64.0, 4.5),
                             DEFAULT_MAX_AIR,
                         );
+                        pig_base
+                            .flags
+                            .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
                         let pig_key = game.admit_new_mob_with_synced(
                             lp,
                             pig_base,
@@ -1642,7 +1644,6 @@ fn contact_hurt_uses_the_world_damage_type_tags_and_death_message() {
                             game.res.mob_types().get(kind).unwrap().clone(),
                             0.0,
                         );
-                        mob.ground.on_ground = true;
                         let mut synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&mob, None);
                         synced.set_no_ai(true);
                         let mut base = EntityBase::new(
@@ -1653,6 +1654,8 @@ fn contact_hurt_uses_the_world_damage_type_tags_and_death_message() {
                             DEFAULT_MAX_AIR,
                         );
                         base.velocity.y = -0.08;
+                        base.flags
+                            .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
                         if id == 74 {
                             let mut boots = ItemStack::new("minecraft:leather_boots", 1);
                             boots.enchant("minecraft:frost_walker", 1);

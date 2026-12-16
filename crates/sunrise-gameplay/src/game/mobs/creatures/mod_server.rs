@@ -7784,7 +7784,7 @@ impl crate::game::ServerGame<'_> {
         self.insert_spawned_mob(lp, mob)
     }
 
-    /// A mob the server built into the store, its join told; the caller adds the returned tree (`lan_add_joined_batch`) at its `addFreshEntity`. None once a listener removed it.
+    /// A mob the server built into the store with the riders finalizeSpawn made, each join told in `addFreshEntityWithPassengers` order; the caller adds the returned tree (`lan_add_joined_batch`) at its `addFreshEntity`. None once a listener removed the mob, its kept riders then added at once.
     pub(in crate::game) fn insert_spawned_mob(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -7797,19 +7797,28 @@ impl crate::game::ServerGame<'_> {
             mob,
             synced,
             rides,
-            mut created,
+            created,
         } = new_mob;
         let key = self.admit_new_mob_with_synced(lp, base, cold, mob, &synced);
         self.seat_pending_rides(lp, &rides);
-        if !self.announce_fresh_join(lp, key, id) {
-            return None;
+        let kept = self.announce_fresh_join(lp, key, id) && self.join_held(lp, key, id);
+        let mut keys = Vec::with_capacity(created.len() + 1);
+        if kept {
+            keys.push(key);
         }
-        let base = lp.common.lv.store.base(key);
-        if !base.is_some_and(|b| !b.is_removed()) {
-            return None;
+        for rider in created {
+            let Some(rider_id) = lp.common.lv.store.base(rider).map(|b| b.id.get()) else {
+                continue;
+            };
+            if !kept {
+                self.add_fresh(lp, rider, rider_id);
+            } else if self.announce_fresh_join(lp, rider, rider_id)
+                && self.join_held(lp, rider, rider_id)
+            {
+                keys.push(rider);
+            }
         }
-        created.insert(0, key);
-        Some(JoinedMob { id, keys: created })
+        kept.then_some(JoinedMob { id, keys })
     }
     /// The [`JoinedMob`] of a dragon `spawn_dragon_facing` placed: that spawn adds it itself, so nothing is left to add.
     fn joined_dragon(id: u32) -> JoinedMob {

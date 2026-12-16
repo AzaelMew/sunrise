@@ -72,28 +72,30 @@ pub(crate) fn game<'a>(
         let mut synced = MobSyncedWork::for_mob(&wolf, None);
         sunrise_sim::mobs::tame::set_tame(&mut wolf, &mut synced, true);
         wolf.extra.owner = Some(game.acting_player_uuid(lp));
-        wolf.ground.on_ground = true;
-        let base = EntityBase::new(
+        let mut base = EntityBase::new(
             EntityId::new(WOLF).unwrap(),
             wolf.kind.type_key,
             [0, 0, 0, WOLF as i32],
             Vec3::new(0.5, 64.0, 2.0),
             DEFAULT_MAX_AIR,
         );
+        base.flags
+            .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
         game.admit_new_mob_with_synced(lp, base, ColdBase::new(), wolf, &synced);
         let kind = game.res.mob_types().get("minecraft:cat").unwrap().clone();
         let mut cat = Mob::new(kind, 0.0);
         let mut synced = MobSyncedWork::for_mob(&cat, None);
         sunrise_sim::mobs::tame::set_tame(&mut cat, &mut synced, true);
         cat.extra.owner = Some(game.acting_player_uuid(lp));
-        cat.ground.on_ground = true;
-        let base = EntityBase::new(
+        let mut base = EntityBase::new(
             EntityId::new(CAT).unwrap(),
             cat.kind.type_key,
             [0, 0, 0, CAT as i32],
             Vec3::new(2.0, 64.0, 2.0),
             DEFAULT_MAX_AIR,
         );
+        base.flags
+            .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
         game.admit_new_mob_with_synced(lp, base, ColdBase::new(), cat, &synced);
     });
     game

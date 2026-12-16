@@ -21,6 +21,18 @@ use sunrise_sim::store::move_gate::MoveGate;
 use sunrise_sim::store::occupant::ClientOccupant;
 use sunrise_world::entity_move::MoverType;
 
+/// Runs `record` on `e`'s retained ground and keeps the result where the kind owns it.
+fn record_owned_ground<E: sunrise_gameplay_common::game::entity::Entity>(
+    e: &mut E,
+    base: &mut sunrise_sim::store::base::EntityBase,
+    record: impl FnOnce(&mut sunrise_world::ground_support::GroundState) -> bool,
+) -> Option<bool> {
+    let mut ground = e.ground_state(base)?;
+    let on_ground = record(&mut ground);
+    e.set_ground_state(base, ground);
+    Some(on_ground)
+}
+
 impl crate::game::ClientGame<'_> {
     pub(in crate::game::client_side) fn client_walk_entity(&self, id: u32) -> Option<EntityKey> {
         self.client.replicas.key_by_wire(EntityId::new(id)?)
@@ -329,7 +341,7 @@ impl crate::game::ClientGame<'_> {
             }
             self.client_mirror_moved_position(uid, new_pos);
         }
-        let base = self
+        let mut base = *self
             .client
             .replica_store
             .base(key)
@@ -365,77 +377,68 @@ impl crate::game::ClientGame<'_> {
             ground.on_ground
         };
         let on_ground = match family {
-            Some(Family::Mob) => lp
-                .common
-                .lv
-                .bodies
-                .mobs
-                .get_mut(key)
-                .map(|mob| record(&mut mob.ground)),
+            Some(Family::Mob) => lp.common.lv.bodies.mobs.get_mut(key).map(|mob| {
+                let mut ground = mob.ground.with_flags(base.flags);
+                let on_ground = record(&mut ground);
+                mob.ground = sunrise_sim::mobs::MobGround::store(ground, &mut base.flags);
+                on_ground
+            }),
             Some(Family::Item) => lp
                 .common
                 .lv
                 .bodies
                 .items
                 .get_mut(key)
-                .and_then(|e| e.ground_state_mut())
-                .map(record),
+                .and_then(|e| record_owned_ground(e, &mut base, record)),
             Some(Family::Orb) => lp
                 .common
                 .lv
                 .bodies
                 .orbs
                 .get_mut(key)
-                .and_then(|e| e.ground_state_mut())
-                .map(record),
+                .and_then(|e| record_owned_ground(e, &mut base, record)),
             Some(Family::Projectile) => lp
                 .common
                 .lv
                 .bodies
                 .projectiles
                 .get_mut(key)
-                .and_then(|e| e.ground_state_mut())
-                .map(record),
+                .and_then(|e| record_owned_ground(e, &mut base, record)),
             Some(Family::Tnt) => lp
                 .common
                 .lv
                 .bodies
                 .tnts
                 .get_mut(key)
-                .and_then(|e| e.ground_state_mut())
-                .map(record),
+                .and_then(|e| record_owned_ground(e, &mut base, record)),
             Some(Family::Falling) => lp
                 .common
                 .lv
                 .bodies
                 .falling
                 .get_mut(key)
-                .and_then(|e| e.ground_state_mut())
-                .map(record),
+                .and_then(|e| record_owned_ground(e, &mut base, record)),
             Some(Family::Boat) => lp
                 .common
                 .lv
                 .bodies
                 .boats
                 .get_mut(key)
-                .and_then(|e| e.ground_state_mut())
-                .map(record),
+                .and_then(|e| record_owned_ground(e, &mut base, record)),
             Some(Family::Cart) => lp
                 .common
                 .lv
                 .bodies
                 .carts
                 .get_mut(key)
-                .and_then(|e| e.ground_state_mut())
-                .map(record),
+                .and_then(|e| record_owned_ground(e, &mut base, record)),
             Some(Family::ArmorStand) => lp
                 .common
                 .lv
                 .bodies
                 .armor_stands
                 .get_mut(key)
-                .and_then(|e| e.ground_state_mut())
-                .map(record),
+                .and_then(|e| record_owned_ground(e, &mut base, record)),
             _ => None,
         };
         if let Some(on_ground) = on_ground {
@@ -628,7 +631,7 @@ impl crate::game::ClientGame<'_> {
                 .entity_type_tags;
             let world = &lp.common.lv.world;
             let binding = self.common.collision;
-            let base = self
+            let mut base = *self
                 .client
                 .replica_store
                 .base(key)
@@ -646,7 +649,7 @@ impl crate::game::ClientGame<'_> {
                     ))
                     .map(|(mob, synced)| {
                         sunrise_sim::mobs::MobEntityMut { mob, synced }.update_retained_ground(
-                            base,
+                            &mut base,
                             world,
                             binding,
                             entity_type_tags,
@@ -656,7 +659,7 @@ impl crate::game::ClientGame<'_> {
                     }),
                 Family::Item => lp.common.lv.bodies.items.get_mut(key).map(|e| {
                     e.update_retained_ground(
-                        base,
+                        &mut base,
                         world,
                         binding,
                         entity_type_tags,
@@ -666,7 +669,7 @@ impl crate::game::ClientGame<'_> {
                 }),
                 Family::Orb => lp.common.lv.bodies.orbs.get_mut(key).map(|e| {
                     e.update_retained_ground(
-                        base,
+                        &mut base,
                         world,
                         binding,
                         entity_type_tags,
@@ -676,7 +679,7 @@ impl crate::game::ClientGame<'_> {
                 }),
                 Family::Projectile => lp.common.lv.bodies.projectiles.get_mut(key).map(|e| {
                     e.update_retained_ground(
-                        base,
+                        &mut base,
                         world,
                         binding,
                         entity_type_tags,
@@ -686,7 +689,7 @@ impl crate::game::ClientGame<'_> {
                 }),
                 Family::Tnt => lp.common.lv.bodies.tnts.get_mut(key).map(|e| {
                     e.update_retained_ground(
-                        base,
+                        &mut base,
                         world,
                         binding,
                         entity_type_tags,
@@ -696,7 +699,7 @@ impl crate::game::ClientGame<'_> {
                 }),
                 Family::Falling => lp.common.lv.bodies.falling.get_mut(key).map(|e| {
                     e.update_retained_ground(
-                        base,
+                        &mut base,
                         world,
                         binding,
                         entity_type_tags,
@@ -706,7 +709,7 @@ impl crate::game::ClientGame<'_> {
                 }),
                 Family::Boat => lp.common.lv.bodies.boats.get_mut(key).map(|e| {
                     e.update_retained_ground(
-                        base,
+                        &mut base,
                         world,
                         binding,
                         entity_type_tags,
@@ -716,7 +719,7 @@ impl crate::game::ClientGame<'_> {
                 }),
                 Family::Cart => lp.common.lv.bodies.carts.get_mut(key).map(|e| {
                     e.update_retained_ground(
-                        base,
+                        &mut base,
                         world,
                         binding,
                         entity_type_tags,
@@ -726,7 +729,7 @@ impl crate::game::ClientGame<'_> {
                 }),
                 Family::ArmorStand => lp.common.lv.bodies.armor_stands.get_mut(key).map(|e| {
                     e.update_retained_ground(
-                        base,
+                        &mut base,
                         world,
                         binding,
                         entity_type_tags,
@@ -736,12 +739,19 @@ impl crate::game::ClientGame<'_> {
                 }),
                 _ => None,
             };
+            let persists = match retained {
+                Some(Ok(true)) => true,
+                Some(Err(_)) => matches!(family, Family::Mob),
+                _ => false,
+            };
+            if persists {
+                let mut edit = self.client.replica_store.edit();
+                if let Some((mut live, _)) = edit.turn_view(key) {
+                    live.set_on_ground(on_ground);
+                }
+            }
             if !matches!(retained, Some(Ok(true))) {
                 return Err(MoveWriteError::Unavailable);
-            }
-            let mut edit = self.client.replica_store.edit();
-            if let Some((mut live, _)) = edit.turn_view(key) {
-                live.set_on_ground(on_ground);
             }
             return Ok(());
         }

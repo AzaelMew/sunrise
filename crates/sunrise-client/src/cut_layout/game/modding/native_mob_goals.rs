@@ -26,15 +26,16 @@ mod tests {
         id: u32,
     ) -> MobRef {
         let t = game.res.mob_types().get(kind).unwrap().clone();
-        let mut m = Mob::new(t, 0.0);
-        m.ground.on_ground = true;
-        let base = EntityBase::new(
+        let m = Mob::new(t, 0.0);
+        let mut base = EntityBase::new(
             EntityId::new(id).unwrap(),
             m.kind.type_key,
             [0, 0, 0, id as i32],
             Vec3::new(3.5, 65.0, 3.5),
             DEFAULT_MAX_AIR,
         );
+        base.flags
+            .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
         game.admit_new_mob(lp, base, ColdBase::new(), m);
         let entity = game.entity(lp, id).unwrap();
         game.mob(lp, entity).unwrap()

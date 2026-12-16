@@ -1960,14 +1960,11 @@ pub(crate) mod tests {
                     mobs::cube::set_size(t.mob, t.synced, 2)
                 })
                 .unwrap();
-                lp.common
-                    .lv
-                    .bodies
-                    .mobs
-                    .get_mut(entity_key(lp, 12).unwrap())
-                    .unwrap()
-                    .ground
-                    .on_ground = true;
+                let slime_key = entity_key(lp, 12).unwrap();
+                let mut base = *lp.common.lv.store.base(slime_key).unwrap();
+                base.flags
+                    .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
+                game.commit_base(lp, slime_key, &base);
                 lp.common
                     .lv
                     .bodies

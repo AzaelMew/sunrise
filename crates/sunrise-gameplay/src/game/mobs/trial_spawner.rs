@@ -330,7 +330,7 @@ impl crate::game::ServerGame<'_> {
             // The entities outside the mob table it spawned, added after the tick as the mobs are.
             let mut entities: Vec<(Uuid, crate::game::persist::StagedEntityTree)> = Vec::new();
             let mut ejected: Vec<(ItemStack, [f64; 3])> = Vec::new();
-            let (next, (created, rides)) = {
+            let (next, rides) = {
                 let game = &*game;
                 let view = crate::game::server_side::ServerAtRef { g: game, lp };
                 view.with_natural_level(|level| {
@@ -352,7 +352,7 @@ impl crate::game::ServerGame<'_> {
                         )?;
                         let uuid = match planned.last()? {
                             Planned::Loaded(tree, _) => tree.root_uuid(),
-                            Planned::Finalized(new) => new.base.uuid,
+                            Planned::Finalized(new, _) => new.base.uuid,
                         };
                         uuids.push((added.id, uuid));
                         Some(uuid)
@@ -385,21 +385,15 @@ impl crate::game::ServerGame<'_> {
                         &mut eject,
                         &mut events,
                     );
-                    let extras = (
-                        std::mem::take(&mut *level.spawned.borrow_mut()),
-                        std::mem::take(&mut *level.rides.borrow_mut()),
-                    );
-                    (state, extras)
+                    (state, std::mem::take(&mut *level.rides.borrow_mut()))
                 })
             };
             game.server.rand_sequences = sequences.into_inner();
-            (
-                next, created, rides, planned, uuids, entities, ejected, events,
-            )
+            (next, rides, planned, uuids, entities, ejected, events)
         });
-        let (next, created, rides, planned, uuids, entities, ejected, events) =
+        let (next, rides, planned, uuids, entities, ejected, events) =
             settle_level_random(scope, ran)?;
-        let ids = self.add_planned(lp, planned, created, rides);
+        let ids = self.add_planned(lp, planned, rides);
         let mut by_uuid = FxHashMap::default(); // LOOKUP
         for (provisional, uuid) in uuids {
             if let Some(id) = EntityId::new(provisional).and_then(|key| ids.get(&key)) {

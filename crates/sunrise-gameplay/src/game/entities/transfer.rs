@@ -710,6 +710,7 @@ fn depart_mob(
     entity_uuid: impl FnOnce(u32) -> Option<[i32; 4]>,
 ) -> Option<Holder> {
     m.rider = None;
+    sunrise_sim::mobs::living::teleports::forget_moves(m);
     let player = m.extra.leash_player.or(host_player);
     let holder = sunrise_sim::mobs::leash::remove(m);
     if let Some(holder) = holder {
@@ -3379,6 +3380,18 @@ mod tests {
             assert!(m.rider.is_none(), "{holder:?}");
             assert_eq!(tick_count, if pending.is_some() { 0 } else { 250 });
         }
+    }
+
+    #[test]
+    fn a_departing_mob_leaves_its_recorded_moves_in_the_old_level() {
+        let (mut m, mut tick_count) = led_mob(Holder::Player);
+        m.moves.add(sunrise_world::entity_move::MovementRecord {
+            from: Vec3::ZERO,
+            to: Vec3::new(1.0, 0.0, 0.0),
+            original: None,
+        });
+        depart_mob(&mut m, &mut tick_count, Some(HOST), uuid_of);
+        assert!(m.moves.records().is_empty());
     }
 
     #[test]

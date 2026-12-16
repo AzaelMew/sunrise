@@ -416,7 +416,8 @@ fn assert_engineer_acquisition(
     let (mut base, mut mob, mut synced) =
         sunrise_sim::entity_nbt::mob_from_nbt(&raw, game.res.mob_types(), 901, Some(registry))
             .unwrap();
-    mob.ground.on_ground = true;
+    base.flags
+        .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
     let at = sunrise_gameplay::game::server_side::ServerAtRef {
         g: &*game,
         lp: &*lp,

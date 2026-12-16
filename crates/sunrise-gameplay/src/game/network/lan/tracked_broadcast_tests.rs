@@ -27,6 +27,9 @@ const AT: [f64; 3] = [1.5, 70.0, 1.5];
 /// `LivingEntity.breakItem`'s main-hand break event.
 const MAIN_HAND_BREAK: i8 = 47;
 
+/// `LivingEntity.handleDamageEvent`'s hurt flash, emitted through the journaled `broadcastEntityEvent`.
+const HURT: i8 = 2;
+
 const SWORD: &str = "minecraft:iron_sword";
 
 fn key_of(lp: &ServerTurn, id: u32) -> EntityKey {
@@ -105,16 +108,102 @@ fn an_equipment_break_on_a_committed_pending_pair_lands_between_pair_and_unpair(
                 });
                 discard(game, lp, pig);
                 let seen = deliver(game, lp, &rx);
-                let mut expected = vec![add(pig), event(pig, MAIN_HAND_BREAK)];
-                if commit {
-                    expected.extend([add(cow), event(cow, MAIN_HAND_BREAK)]);
-                }
-                expected.push(remove(pig));
+                let expected = if commit {
+                    vec![
+                        add(pig),
+                        add(cow),
+                        event(pig, MAIN_HAND_BREAK),
+                        event(cow, MAIN_HAND_BREAK),
+                        remove(pig),
+                    ]
+                } else {
+                    vec![add(pig), event(pig, MAIN_HAND_BREAK), remove(pig)]
+                };
                 assert_eq!(order(&seen, &[pig, cow]), expected, "commit: {commit}");
                 assert!(!tracked(lp, pig));
             });
         });
     }
+}
+
+/// Emits a journaled hurt event, then an unjournaled equipment break, on the already-paired `pig` inside one transaction.
+fn hurt_then_break_in_a_scope(
+    game: &mut ServerGame<'_>,
+    lp: &mut ServerTurn,
+    pig: u32,
+    commit: bool,
+) {
+    game.storage_scope(lp, |game, lp, _| {
+        let entity = game.entity(lp, pig).unwrap();
+        assert!(game.entity_broadcast_event(lp, entity, HURT as u8));
+        assert!(game.broadcast_entity_event_immediate(lp, entity, MAIN_HAND_BREAK as u8));
+        ((), commit)
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_journaled_event_before_an_unjournaled_break_keeps_its_place_on_commit() {
+    with_resident_game(|game| {
+        game.with_turn(|game, lp| {
+            let rx = rig(game, lp);
+            let pig = spawn(game, lp, "minecraft:pig", AT);
+            deliver(game, lp, &rx);
+            hurt_then_break_in_a_scope(game, lp, pig, true);
+            let seen = deliver(game, lp, &rx);
+            assert_eq!(
+                order(&seen, &[pig]),
+                [event(pig, HURT), event(pig, MAIN_HAND_BREAK)]
+            );
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn an_abort_drops_the_journaled_event_and_keeps_the_unjournaled_break() {
+    with_resident_game(|game| {
+        game.with_turn(|game, lp| {
+            let rx = rig(game, lp);
+            let pig = spawn(game, lp, "minecraft:pig", AT);
+            deliver(game, lp, &rx);
+            hurt_then_break_in_a_scope(game, lp, pig, false);
+            let seen = deliver(game, lp, &rx);
+            assert_eq!(order(&seen, &[pig]), [event(pig, MAIN_HAND_BREAK)]);
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn an_inner_abort_keeps_a_break_to_a_viewer_the_outer_scope_paired() {
+    with_resident_game(|game| {
+        game.with_turn(|game, lp| {
+            let rx = rig(game, lp);
+            let cow = game.storage_scope(lp, |game, lp, _| {
+                let cow = spawn(game, lp, "minecraft:cow", AT);
+                game.storage_scope(lp, |game, lp, _| {
+                    let entity = game.entity(lp, cow).unwrap();
+                    assert!(game.entity_broadcast_event(lp, entity, HURT as u8));
+                    assert_eq!(lp.common.lv.store.journal().depth(), 2);
+                    assert!(game.broadcast_entity_event_immediate(
+                        lp,
+                        entity,
+                        MAIN_HAND_BREAK as u8
+                    ));
+                    ((), false)
+                });
+                let entity = game.entity(lp, cow).unwrap();
+                assert!(game.entity_broadcast_event(lp, entity, HURT as u8));
+                (cow, true)
+            });
+            let seen = deliver(game, lp, &rx);
+            assert_eq!(
+                order(&seen, &[cow]),
+                [add(cow), event(cow, MAIN_HAND_BREAK), event(cow, HURT)]
+            );
+        });
+    });
 }
 
 #[test]

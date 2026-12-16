@@ -115,9 +115,12 @@ mod tests {
                     .get("minecraft:zombie")
                     .unwrap()
                     .clone();
-                let mut zombie = Mob::new(kind, 0.0);
-                zombie.ground.on_ground = true;
-                admit_mob(game, lp, 99, zombie, Vec3::new(3.5, 65.0, 3.5));
+                let zombie = Mob::new(kind, 0.0);
+                let key = admit_mob(game, lp, 99, zombie, Vec3::new(3.5, 65.0, 3.5));
+                let mut base = *lp.common.lv.store.base(key).unwrap();
+                base.flags
+                    .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
+                game.commit_base(lp, key, &base);
                 let entity = game.entity(lp, 99).unwrap();
                 let mob = game.mob(lp, entity).unwrap();
                 assert_eq!(mob.is_done(&ServerAtRef { g: game, lp: &*lp }), Some(true));

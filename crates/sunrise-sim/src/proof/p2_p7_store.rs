@@ -365,7 +365,6 @@ mod tests {
         assert!(store.level_at_rest().is_some());
         assert!(store.journal().is_empty());
         assert!(!store.journal().is_pinned());
-        assert!(store.journal().track_outputs().is_empty());
         assert!(store.notices().staged().is_empty());
         assert!(store.departures().staged().is_empty());
         assert!(store.tracker_stream().is_empty());
@@ -684,7 +683,7 @@ mod tests {
                     journals: 1
                 }
             );
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
         assert!(h.store.compact().is_ok());
     }
@@ -898,7 +897,7 @@ mod tests {
             edit.tags(o)
                 .expect("live body")
                 .reload_in_place([low.clone(), high.clone()]);
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
         let mut control = pre.cleared();
         control.extend([low, high]);
@@ -1002,7 +1001,7 @@ mod tests {
             assert_eq!(mid.dirty, 1 << BASE_SLOT_AIR_SUPPLY);
             assert_eq!(edit.store().journal().inverse().len(), 1);
             assert!(edit.store().level_at_rest().is_none());
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
         assert!(h.store.level_at_rest().is_some());
         assert!(h.store.journal().is_empty());
@@ -1039,7 +1038,7 @@ mod tests {
                 BASE_SLOT_AIR_SUPPLY,
                 DEFAULT_MAX_AIR
             ));
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
 
         let base = synced_of(&h.store, key);
@@ -1331,7 +1330,7 @@ mod tests {
                 let mut d = synced.view::<EnderDragonC>().expect("dragon");
                 assert_eq!(d.set(EnderDragonC::DATA_PHASE, 5), Changed::Changed);
             }
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
         let mob = h.store.body(zombie).expect("body");
         assert_eq!(
@@ -1535,7 +1534,7 @@ mod tests {
             let mut edit = h.scoped();
             assert!(edit.store().level_at_rest().is_none());
             assert_eq!(set_air_of(&mut edit, p1, 60), Changed::Changed);
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
         assert!(h.store.level_at_rest().is_some());
         assert!(h.store.journal().is_empty());
@@ -1572,7 +1571,7 @@ mod tests {
         edit.remove(item, RemovalReason::Killed).expect("removed");
         assert!(edit.commit_scope().is_none());
         assert_eq!(lives.close(instance), Err(CloseRefused::Busy { pins: 1 }));
-        assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+        assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         assert_unwound(&lives, &store);
         assert!(store.base(item).is_none());
         assert_eq!(lives.close(instance).map(|l| l.instance), Ok(instance));
@@ -1796,7 +1795,7 @@ mod tests {
         let mut edit = store.edit_server(&mut dir, pin);
         edit.tracking()
             .admit(track_row(2), audience.clone(), pair_inputs(2));
-        assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+        assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         assert_eq!(lives.pins(store.instance()), Some(0));
         let out = store.drain_tracker_stream().collect::<Vec<_>>();
         assert_eq!(out.len(), 1);
@@ -2049,7 +2048,7 @@ mod tests {
                 ),
                 Ok(())
             );
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
 
         {
@@ -2202,7 +2201,7 @@ mod tests {
                     true,
                 )
                 .expect("dragon");
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
             key
         };
         assert_eq!(dir.len(), 9);
@@ -2231,7 +2230,7 @@ mod tests {
                 assert!(matches!(child.commit(), Some(CommitOutcome::Nested)));
             }
             assert_eq!(root.directory().len(), 9);
-            assert!(matches!(root.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(root.commit(), Some(CommitOutcome::Root)));
         }
         assert_unwound(&lives, &store);
         assert!(store.is_empty());
@@ -2279,7 +2278,7 @@ mod tests {
             assert_eq!(edit.journal_depth(), 1);
             assert!(!edit.abort_scope());
             assert_eq!(lives.close(instance), Err(CloseRefused::Busy { pins: 1 }));
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
         assert_eq!(lives.pins(instance), Some(0));
         assert_eq!(store.len(), 1);
@@ -2295,10 +2294,7 @@ mod tests {
             assert_eq!(edit.begin_scope(), 1);
             edit.spawn(body(2, 2, pos), ColdBase::new(), bounds_at(pos), false)
                 .expect("direct scoped spawn");
-            assert!(matches!(
-                edit.commit_scope(),
-                Some(CommitOutcome::Root { .. })
-            ));
+            assert!(matches!(edit.commit_scope(), Some(CommitOutcome::Root)));
             assert_eq!(edit.journal_depth(), 0);
             assert_eq!(lives.close(instance), Err(CloseRefused::Busy { pins: 1 }));
 
@@ -2344,7 +2340,7 @@ mod tests {
             let k = edit
                 .spawn(body(10, 10, pos), ColdBase::new(), bounds_at(pos), false)
                 .expect("spawn in a");
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
             k
         };
         assert_eq!(dir.route(eid(10)), Some(inst_a));
@@ -2353,7 +2349,7 @@ mod tests {
             let pin = lives.pin(store_a.lifetime()).expect("open a");
             let mut edit = store_a.edit_server(&mut dir, pin);
             assert!(edit.remove(key_a, RemovalReason::Discarded).is_some());
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
         assert_eq!(dir.route(eid(10)), None);
 
@@ -2362,7 +2358,7 @@ mod tests {
             let mut edit = store_b.edit_server(&mut dir, pin);
             edit.spawn(body(10, 110, pos), ColdBase::new(), bounds_at(pos), false)
                 .expect("successor spawn in b");
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
         assert_eq!(dir.route(eid(10)), Some(inst_b));
 
@@ -2412,7 +2408,7 @@ mod tests {
             let kept = edit
                 .spawn(body(31, 31, pos), ColdBase::new(), bounds_at(pos), false)
                 .expect("spawn in a");
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
             let pin2 = lives.pin(store_a.lifetime()).expect("open a");
             let mut edit2 = store_a.edit_server(&mut dir, pin2);
             assert!(edit2.remove(kept, RemovalReason::Killed).is_some());
@@ -2472,7 +2468,7 @@ mod tests {
                 assert!(edit.set_dragon_part_bounds(d, 0, part_box((i * 2) as f64)));
                 assert!(edit.set_dragon_part_bounds(d, 1, part_box((i * 2 + 1) as f64)));
             }
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
             (d1, d2, d3)
         };
 
@@ -2530,7 +2526,7 @@ mod tests {
         {
             let mut edit = h.scoped();
             assert!(edit.remove(d2, RemovalReason::Killed).is_some());
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
         assert_eq!(
             collect_part_ids(&h.store),
@@ -2591,7 +2587,7 @@ mod tests {
             let mut edit = store_b.edit_server(&mut dir, pin);
             edit.spawn(body(50, 50, pos), ColdBase::new(), bounds_at(pos), false)
                 .expect("spawn in b");
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
 
         {
@@ -2652,7 +2648,7 @@ mod tests {
                 ),
                 Err(ServerClash::TooManyParts)
             );
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
 
         assert!(store_a.is_empty());
@@ -2683,7 +2679,7 @@ mod tests {
                 edit.life(key),
                 Some(RuntimeBits::TRANSIENT | RuntimeBits::LIVE_SEEN)
             );
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
 
         {
@@ -2716,7 +2712,7 @@ mod tests {
         {
             let mut edit = h.scoped();
             assert!(edit.request_sync(key, SyncBits::VELOCITY));
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
         {
             let rest = h.store.level_at_rest().expect("at rest");
@@ -2750,7 +2746,7 @@ mod tests {
             let k = edit
                 .spawn(body(1, 1, pos), cold, bounds_at(pos), false)
                 .expect("spawn");
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
             k
         };
 
@@ -2763,7 +2759,7 @@ mod tests {
         {
             let mut edit = h.scoped();
             assert_eq!(edit.replace_raw(key, None), None);
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
         assert_eq!(h.store.raw(key), None);
         assert_eq!(
@@ -2790,7 +2786,7 @@ mod tests {
         {
             let mut edit = h.scoped();
             assert_eq!(edit.replace_raw(key, Some(Tag::Int(7))), None);
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
         assert_eq!(h.store.raw(key), Some(&Tag::Int(7)));
         assert_ne!(
@@ -2810,7 +2806,7 @@ mod tests {
         {
             let mut edit = h.scoped();
             assert_eq!(edit.replace_raw(key, None), Some(Tag::Int(7)));
-            assert!(matches!(edit.commit(), Some(CommitOutcome::Root { .. })));
+            assert!(matches!(edit.commit(), Some(CommitOutcome::Root)));
         }
         assert_eq!(h.store.raw(key), None);
         assert_eq!(

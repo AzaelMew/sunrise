@@ -14,10 +14,58 @@ use crate::game::ServerGame;
 use crate::game::server_side::creatures_server::borrowed_tick::mob_read;
 use crate::game::server_side::lan_entities::commit_next_entity_id;
 use mod_api::EntityId;
+use smallvec::SmallVec;
 use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_sim::mobs::{Mob, MobSyncedWork, Species, finalize, spawn_rules::Reason, spawning};
 use sunrise_sim::store::{base::EntityBase, cold::ColdBase, occupant::ServerOccupant};
 use sunrise_world::food::Difficulty;
+
+/// Whether finalizeSpawn left body `id` riding `primary`, directly or on another of its riders: `addFreshEntityWithPassengers` adds it with the primary, where finalizeSpawn added any other body it made (a mount) itself, before.
+pub(in crate::game) fn rides_primary(
+    rides: &[finalize::PendingRide],
+    primary: u32,
+    id: u32,
+) -> bool {
+    let mut at = id;
+    for _ in 0..rides.len() {
+        let Some(ride) = rides.iter().find(|r| r.rider == at) else {
+            return false;
+        };
+        if ride.vehicle == primary {
+            return true;
+        }
+        at = ride.vehicle;
+    }
+    false
+}
+
+/// Seats, in place, the `rides` (in finalizeSpawn's `startRiding` order) ready now through `seat`, keeping the rest: a ride waits until both its bodies are `placed` and every earlier ride onto its vehicle is seated, so a vehicle's passengers keep finalizeSpawn's order (`Camel.positionRider` places them by it).
+pub(in crate::game) fn seat_in_order<C, T: Copy, V: PartialEq>(
+    cx: &mut C,
+    rides: &mut Vec<T>,
+    vehicle: impl Fn(&T) -> V,
+    placed: impl Fn(&C, &T) -> bool,
+    mut seat: impl FnMut(&mut C, T),
+) {
+    let mut blocked: SmallVec<[V; 2]> = SmallVec::new();
+    let mut ready: SmallVec<[bool; 4]> = SmallVec::with_capacity(rides.len());
+    for ride in rides.iter() {
+        let v = vehicle(ride);
+        let now = !blocked.contains(&v) && placed(cx, ride);
+        if !now {
+            blocked.push(v);
+        }
+        ready.push(now);
+    }
+    for (&ride, _) in rides.iter().zip(&ready).filter(|(_, now)| **now) {
+        seat(cx, ride);
+    }
+    let mut at = 0;
+    rides.retain(|_| {
+        at += 1;
+        !ready[at - 1]
+    });
+}
 
 /// `Game` seen by a finalizeSpawn `Ctx`.
 pub(in crate::game) struct FinalizeGame<'a, 'g> {
@@ -233,7 +281,7 @@ impl ServerGame<'_> {
         self.finalize_spawn_event(lp, base, &mut cold, mob, synced, reason, None, &mut None)
             .0
     }
-    /// The game's own finalizeSpawn, with no event, over the live level and its random; the mobs it made join the store (their keys in `new_mob.created`, for its add point) and the rides waiting for `new_mob` stay in its `rides`.
+    /// The game's own finalizeSpawn, with no event, over the live level and its random; the mobs it made join the store, each it adds itself (`addFreshEntity` of a mount) through [`Game::add_fresh`] in creation order, the riders of `new_mob` (keys in `new_mob.created`) at its add point, and the rides waiting for `new_mob` stay in its `rides`.
     pub fn finalize_plain(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -278,29 +326,42 @@ impl ServerGame<'_> {
         let created = std::mem::take(&mut cx.created);
         let mut rides = std::mem::take(&mut cx.rides);
         *lp.common.lv.world.random.get_mut() = random;
-        for (base, cold, mob, synced) in created {
+        let primary = new_mob.base.id.get();
+        let riders: SmallVec<[bool; 2]> = created
+            .iter()
+            .map(|(base, ..)| rides_primary(&rides, primary, base.id.get()))
+            .collect();
+        for ((base, cold, mob, synced), rider) in created.into_iter().zip(riders) {
+            let id = base.id.get();
             let key = self.admit_new_mob_with_synced(lp, base, cold, mob, &synced);
             self.sync_and_drain_mob(lp, key);
-            new_mob.created.push(key);
+            if rider {
+                new_mob.created.push(key);
+                continue;
+            }
+            self.seat_admitted_rides(lp, &mut rides);
+            if !self.add_fresh(lp, key, id) {
+                rides.retain(|r| r.rider != id && r.vehicle != id);
+            }
         }
-        self.seat_admitted_rides(lp, &mut rides);
         new_mob.rides.extend(rides);
     }
-    /// Seats, in order, the finalizeSpawn rides whose rider and vehicle are both in the level now; the others stay in `rides`.
+    /// Seats, in order, the finalizeSpawn rides whose rider and vehicle are both in the level now, each after every earlier ride onto its vehicle ([`seat_in_order`]); the others stay in `rides`.
     pub(in crate::game) fn seat_admitted_rides(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         rides: &mut Vec<finalize::PendingRide>,
     ) {
-        let store = &lp.common.lv.store;
-        let admitted = |id: u32| EntityId::new(id).is_some_and(|id| store.by_id(id).is_some());
-        let (ready, waiting): (Vec<_>, Vec<_>) = rides
-            .drain(..)
-            .partition(|ride| admitted(ride.rider) && admitted(ride.vehicle));
-        *rides = waiting;
-        if !ready.is_empty() {
-            self.seat_pending_rides(lp, &ready);
-        }
+        let admitted = |lp: &crate::game::server_side::ServerTurn, id: u32| {
+            EntityId::new(id).is_some_and(|id| lp.common.lv.store.by_id(id).is_some())
+        };
+        seat_in_order(
+            &mut (&mut *self, &mut *lp),
+            rides,
+            |ride| ride.vehicle,
+            |(_, lp), ride| admitted(lp, ride.rider) && admitted(lp, ride.vehicle),
+            |(game, lp), ride| game.seat_pending_rides(lp, std::slice::from_ref(&ride)),
+        );
     }
 }
 

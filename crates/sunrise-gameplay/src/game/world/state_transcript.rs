@@ -861,7 +861,7 @@ fn collect_members(
         Member {
             motion: Some(base.velocity),
             rot: Some([base.yaw, base.pitch]),
-            ground: Some(e.ground.on_ground),
+            ground: Some(base.flags.contains(BaseFlags::ON_GROUND)),
             tick_count: Some(base.tick_count as i32),
             fall_distance: Some(base.fall_distance),
             fire: Some(base.fire_ticks),

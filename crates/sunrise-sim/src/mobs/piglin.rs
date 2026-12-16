@@ -3399,7 +3399,9 @@ mod brute_home_tests {
         Arc::make_mut(&mut kind).species = Species::PiglinBrute;
         let mut m = crate::mobs::TestMob::new(1, kind, at, 0.0);
         m.extra.home = home;
-        m.ground.on_ground = true;
+        m.base
+            .flags
+            .insert(crate::store::base::BaseFlags::ON_GROUND);
         m
     }
     /// A stone floor under the brute, and the chunks the pathfinder reads.

@@ -1664,7 +1664,6 @@ impl crate::game::ServerGame<'_> {
         if flag("loot") {
             mob.extra.pick_up_loot = true;
         }
-        mob.ground.on_ground = flag("ground");
         if let Some(health) = e["health"].as_f64() {
             mob.attrs.max_health = health as f32;
             synced.set_health(health as f32);
@@ -1702,7 +1701,11 @@ impl crate::game::ServerGame<'_> {
                 &mut mob,
             );
         }
-        let base = target_base(id, mob.kind.type_key, at, yaw);
+        let mut base = target_base(id, mob.kind.type_key, at, yaw);
+        base.flags.set(
+            sunrise_sim::store::base::BaseFlags::ON_GROUND,
+            flag("ground"),
+        );
         self.admit_new_mob_with_synced(lp, base, ColdBase::new(), mob, &synced);
         Ok(Target::Mob(id))
     }

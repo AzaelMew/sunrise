@@ -800,14 +800,10 @@ fn callable_knockback_respects_the_hook_and_resistance_without_dealing_damage() 
                     [2.0, 0.25, 2.0],
                 )
                 .unwrap();
-            lp.common
-                .lv
-                .bodies
-                .mobs
-                .get_mut(zombie)
-                .unwrap()
-                .ground
-                .on_ground = true;
+            let mut base = *lp.common.lv.store.base(zombie).unwrap();
+            base.flags
+                .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
+            game.commit_base(lp, zombie, &base);
             let health = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, zombie)
                 .unwrap()
                 .health();
@@ -891,8 +887,11 @@ fn callable_knockback_reads_resistance_written_this_tick() {
                 .chunks
                 .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
             let zombie = zombie_at(game, lp, 42, Vec3::ZERO);
+            let mut base = *lp.common.lv.store.base(zombie).unwrap();
+            base.flags
+                .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
+            game.commit_base(lp, zombie, &base);
             let body = lp.common.lv.bodies.mobs.get_mut(zombie).unwrap();
-            body.ground.on_ground = true;
             body.set_equipment_stack(
                 CHEST,
                 Some(ItemStack::new("minecraft:netherite_chestplate", 1)),

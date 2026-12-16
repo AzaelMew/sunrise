@@ -592,7 +592,6 @@ impl TrackSource for LiveWorld<'_> {
             Family::Mob => {
                 if let Some(m) = bodies.mobs.get(key) {
                     f.head_yaw = m.head_yaw;
-                    f.on_ground = m.ground.on_ground;
                     f.fall_flying = self.mob_synced(key).is_some_and(|s| s.fall_flying());
                     f.stepped = true;
                     // HappyGhast.aiStep: precise while on a still timeout; its 0 -> >0 edge goes out at event time (`publish_happy_ghast_still_edge`).
@@ -1015,6 +1014,9 @@ impl ServerGame<'_> {
         keys: &[EntityKey],
         order: JoinOrder,
     ) {
+        if let Some(now) = self.lan_defer_held_joins(lp, keys) {
+            return self.lan_add_joined_keys(lp, &now, order);
+        }
         let (rows, watched) = {
             let Some(host) = self.server.lan.as_mut() else {
                 return;
@@ -1064,6 +1066,69 @@ impl ServerGame<'_> {
             }
         }
         self.lan_keep_join_scratch(Some(speeds), Some(scratch), rows);
+    }
+
+    /// An add point's `keys` less those whose join a transaction or a telling commit has yet to tell, each left to the tell of its fresh join (held now if a flush batch was to tell it), and the riders above them in the batch; None when none waits.
+    fn lan_defer_held_joins(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        keys: &[EntityKey],
+    ) -> Option<smallvec::SmallVec<[EntityKey; 4]>> {
+        if self.server.lan.is_none() || mod_api::__private::mods().is_empty() {
+            return None;
+        }
+        let mut waiting: smallvec::SmallVec<[EntityKey; 4]> = smallvec::SmallVec::new();
+        for &key in keys {
+            let Some(id) = lp.common.lv.store.base(key).map(|base| base.id.get()) else {
+                continue;
+            };
+            if self.defer_add_to_join(lp, key, id) {
+                log::debug!(
+                    "entity {id} pairs when its held join is told; its events before then are not sent"
+                );
+                waiting.push(key);
+            }
+        }
+        if waiting.is_empty() {
+            return None;
+        }
+        let riding = lp.common.lv.store.riding();
+        let waits = |key: EntityKey| {
+            let mut at = Some(ServerOccupant::Entity(key));
+            while let Some(o) = at {
+                if matches!(o, ServerOccupant::Entity(k) if waiting.contains(&k)) {
+                    return true;
+                }
+                at = riding.vehicle_of(o);
+            }
+            false
+        };
+        Some(keys.iter().copied().filter(|&key| !waits(key)).collect())
+    }
+
+    /// The add point a held fresh join left to its tell (`pair_when_told`), now the tell kept `key`: `key` and the riders that waited with it, root first; a rider with a fresh join of its own in the commit is added at its own place in tell order.
+    pub(in crate::game) fn lan_add_told(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) {
+        let mut tree: smallvec::SmallVec<[EntityKey; 4]> = smallvec::smallvec![key];
+        let mut next = 0;
+        while let Some(&vehicle) = tree.get(next) {
+            next += 1;
+            let riding = lp.common.lv.store.riding();
+            for &rider in riding.passengers_of(ServerOccupant::Entity(vehicle)) {
+                let ServerOccupant::Entity(rider) = rider else {
+                    continue;
+                };
+                let own = (lp.common.lv.store.base(rider))
+                    .is_some_and(|base| self.common.fresh_join_held(&lp.common, base.id.get()));
+                if !own {
+                    tree.push(rider);
+                }
+            }
+        }
+        self.lan_add_joined_batch(lp, &tree);
     }
 
     /// `Entity.updateDataBeforeSync` in `sendPairingData` after pairing a cached snapshot: a mob's dirty effects projected through a journaled edit; inside a scope `effects_dirty` stays set, so a later sync re-projects identically after a rollback.
@@ -1367,6 +1432,40 @@ mod tests {
     ) -> R {
         game.with_lan_live(lp, |live, _| f(live))
             .expect("a hub at rest")
+    }
+
+    /// A mob's tracked `on_ground` is its base `ON_GROUND` flag, whatever its body last recorded.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mobs_tracked_on_ground_follows_its_base_flag() {
+        crate::game::native_guest_turn_tests::with_resident_guests(|game| {
+            game.with_turn(|game, lp| {
+                game.summon_with_nbt(lp, "minecraft:pig", [3.0, 64.0, 5.0], "{NoAI:1b}")
+                    .unwrap();
+                let key = lp
+                    .common
+                    .lv
+                    .bodies
+                    .mobs
+                    .iter()
+                    .map(|(key, _)| key)
+                    .last()
+                    .unwrap();
+                for on_ground in [true, false, true] {
+                    game.edit_actor(lp, key, |actor| actor.set_on_ground(on_ground))
+                        .unwrap();
+                    let tracked = game
+                        .with_lan_live(lp, |live, rows| {
+                            let row = rows
+                                .iter()
+                                .find(|&&row| live.admitted_key(row) == Some(key));
+                            row.map(|&row| live.facts(row).on_ground)
+                        })
+                        .expect("a hub at rest");
+                    assert_eq!(tracked, Some(on_ground));
+                }
+            });
+        });
     }
 
     /// #6916: non-default throwable items sync on entry 8 and reset to default when cleared.

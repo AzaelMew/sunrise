@@ -111,11 +111,11 @@ pub(crate) mod tests {
         };
         let key = breeze_key(lp);
         let lv = &mut lp.common.lv;
-        let base = *lv.store.base(key).unwrap();
+        let mut base = *lv.store.base(key).unwrap();
         let synced = sunrise_sim::mobs::mob_synced_ref(&lv.store, key).unwrap();
         let mob = lv.bodies.mobs.get_mut(key).unwrap();
         let _ = sunrise_sim::mobs::turn::MobEntityMut { mob, synced }.update_retained_ground(
-            &base,
+            &mut base,
             &lv.world,
             common.collision,
             &items.entity_type_tags,

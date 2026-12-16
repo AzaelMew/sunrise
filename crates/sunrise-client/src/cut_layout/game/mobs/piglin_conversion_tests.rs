@@ -57,7 +57,10 @@ fn a_piglin_converting_as_its_admiring_ends_drops_its_stash_and_is_replaced_befo
                 m.extra.using_item = 1;
                 // One tick from converting, and walking.
                 m.extra.counter2 = 300;
-                m.ground.on_ground = true;
+                let mut base = *lp.common.lv.store.base(key).unwrap();
+                base.flags
+                    .insert(sunrise_sim::store::base::BaseFlags::ON_GROUND);
+                game.commit_base(lp, key, &base);
                 game.entity(lp, id.get())
                     .unwrap()
                     .set_delta_movement(&mut ServerAt { g: game, lp }, [0.3, -0.08, 0.0])

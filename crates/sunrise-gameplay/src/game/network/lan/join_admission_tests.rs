@@ -1108,3 +1108,550 @@ fn a_teleported_vehicle_tree_pairs_passengers_first() {
         });
     });
 }
+
+/// A baby zombie finalized with the rolls of a chicken jockey and not yet added, with its chicken's wire id: finalizeSpawn has already added the chicken.
+fn finalized_chicken_jockey(
+    game: &mut ServerGame<'_>,
+    lp: &mut ServerTurn,
+) -> (crate::game::server_side::natural_spawning::NewMob, u32) {
+    use sunrise_core::random::{LegacyRandom, LevelRandom};
+    use sunrise_sim::mobs::{finalize::Group, spawn_rules::Reason};
+    for seed in 0..10_000 {
+        *lp.common.lv.world.random.get_mut() = LevelRandom::for_level(LegacyRandom::new(seed));
+        let mut zombie = game
+            .create_mob_reason(lp, "minecraft:zombie", AT, false, SpawnSite::Raw, None)
+            .expect("a zombie is created");
+        let minted = game.server.next_entity;
+        let difficulty = game.common.local_difficulty(&lp.common, AT);
+        let group = Group::Zombie {
+            baby: true,
+            jockey: true,
+            husk: None,
+        };
+        game.finalize_grouped(
+            lp,
+            &mut zombie,
+            &difficulty,
+            Reason::MobSummoned,
+            Some(group),
+        );
+        if game.server.next_entity > minted {
+            assert_eq!(game.server.next_entity, minted + 1, "only the chicken");
+            return (zombie, game.server.next_entity);
+        }
+        game.discard_unjoined_mob::<()>(lp, zombie.base.id.get());
+    }
+    panic!("no seed rolled a chicken jockey");
+}
+
+/// The wire ids of `ids` that guest packets named as a subject, a vehicle or a passenger.
+fn named(seen: &[Seen], id: u32) -> bool {
+    seen.iter().any(|s| {
+        s.id() == id as i32
+            || matches!(s, Seen::Passengers { passengers, .. } if passengers.contains(&(id as i32)))
+    })
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_finalized_chicken_jockey_pairs_its_chicken_before_the_zombie_once() {
+    with_resident_game(|game| {
+        game.with_turn(|game, lp| {
+            let rx = rig(game, lp);
+            game.set_difficulty_forced(lp, 2);
+            let (zombie, chicken) = finalized_chicken_jockey(game, lp);
+            assert_eq!(all_of(lp, vt::CHICKEN), [chicken]);
+            assert!(tracked(lp, chicken), "finalizeSpawn adds the chicken");
+            let joined = game
+                .insert_spawned_mob(lp, zombie)
+                .expect("the zombie joins");
+            game.lan_add_joined_batch(lp, &joined.keys);
+            let zombie = joined.id;
+            assert!(tracked(lp, zombie));
+            let seen = deliver(game, lp, &rx);
+            let adds: Vec<Seen> = order(&seen, &[chicken, zombie])
+                .into_iter()
+                .filter(|s| matches!(s, Seen::Add { .. }))
+                .collect();
+            assert_eq!(adds, [add(chicken), add(zombie)], "{seen:?}");
+            let rides = Seen::Passengers {
+                vehicle: chicken as i32,
+                passengers: vec![zombie as i32],
+            };
+            assert!(seen.contains(&rides), "{seen:?}");
+        });
+    });
+}
+
+/// Cancels the join of every entity of `kind`.
+struct Veto(&'static str);
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for Veto {
+    fn entity_join_level(
+        &self,
+        _: &mut dyn mod_api::ServerHost,
+        event: &mut mod_api::EntityJoinLevelEvent<'_>,
+    ) -> mod_api::Flow {
+        if event.kind == self.0 {
+            mod_api::Flow::Cancel
+        } else {
+            mod_api::Flow::Continue
+        }
+    }
+}
+
+/// Runs `test` in a fresh process with a mod cancelling the joins of `kind`, on a rigged level whose earlier joins are already announced.
+fn with_veto(
+    name: &str,
+    kind: &'static str,
+    test: impl FnOnce(&mut ServerGame<'_>, &mut ServerTurn, &mpsc::Receiver<Out>),
+) {
+    use crate::game::native_entity_refs::tests::run_fresh_cases;
+    if run_fresh_cases(name, "SUNRISE_JOIN_ADMISSION_CHILD", &["veto"]) {
+        return;
+    }
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new("veto", Box::new(Veto(kind)))].into();
+    mod_platform::testing::with_mods(mods, || {
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let rx = rig(game, lp);
+                game.native_joins_skip(lp);
+                game.set_difficulty_forced(lp, 2);
+                test(game, lp, &rx);
+            });
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_vetoed_zombie_leaves_its_finalizespawn_chicken_live_and_tracked() {
+    const NAME: &str = "game::server_side::lan::join_admission_tests::a_vetoed_zombie_leaves_its_finalizespawn_chicken_live_and_tracked";
+    with_veto(NAME, "minecraft:zombie", |game, lp, rx| {
+        let (zombie, chicken) = finalized_chicken_jockey(game, lp);
+        let zombie_id = zombie.base.id.get();
+        assert!(game.insert_spawned_mob(lp, zombie).is_none(), "vetoed");
+        assert_eq!(all_of(lp, vt::CHICKEN), [chicken], "the chicken stays live");
+        assert!(all_of(lp, vt::ZOMBIE).is_empty());
+        assert!(tracked(lp, chicken), "the chicken has a tracker row");
+        assert!(!tracked(lp, zombie_id));
+        let seen = deliver(game, lp, rx);
+        let adds: Vec<Seen> = order(&seen, &[chicken, zombie_id])
+            .into_iter()
+            .filter(|s| matches!(s, Seen::Add { .. }))
+            .collect();
+        assert_eq!(adds, [add(chicken)], "{seen:?}");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_vetoed_chicken_leaves_its_zombie_tracked_with_no_chicken_packet() {
+    use sunrise_sim::store::occupant::ServerOccupant;
+    const NAME: &str = "game::server_side::lan::join_admission_tests::a_vetoed_chicken_leaves_its_zombie_tracked_with_no_chicken_packet";
+    with_veto(NAME, "minecraft:chicken", |game, lp, rx| {
+        let (zombie, chicken) = finalized_chicken_jockey(game, lp);
+        assert!(all_of(lp, vt::CHICKEN).is_empty(), "the hook refused it");
+        assert!(!tracked(lp, chicken));
+        let joined = game
+            .insert_spawned_mob(lp, zombie)
+            .expect("the zombie joins");
+        game.lan_add_joined_batch(lp, &joined.keys);
+        let zombie = joined.id;
+        assert!(tracked(lp, zombie));
+        let key = game.mob_key_by_id(lp, zombie).unwrap();
+        let riding = lp.common.lv.store.riding();
+        assert!(!riding.is_passenger(ServerOccupant::Entity(key)));
+        assert!(!riding.has_passengers(ServerOccupant::Entity(key)));
+        let seen = deliver(game, lp, rx);
+        assert!(!named(&seen, chicken), "{seen:?}");
+        let adds: Vec<Seen> = order(&seen, &[zombie])
+            .into_iter()
+            .filter(|s| matches!(s, Seen::Add { .. }))
+            .collect();
+        assert_eq!(adds, [add(zombie)], "{seen:?}");
+    });
+}
+
+/// A mob of `kind` a spawn pass built and has not added, with provisional id `u32::MAX - n` (`EntityType.create`).
+fn unadded(
+    game: &ServerGame<'_>,
+    kind: &str,
+    n: u32,
+) -> crate::game::server_side::natural_spawning::NewMob {
+    let t = game.res.mob_types().get(kind).unwrap().clone();
+    let id = mod_api::EntityId::new(u32::MAX - n).unwrap();
+    let at = Vec3::new(AT[0], AT[1], AT[2]);
+    crate::game::server_side::natural_spawning::NewMob::living(id, t, at, 0.0).unwrap()
+}
+
+/// The bodies a finalizeSpawn of `primary` made, with its `rides`, as finalizeSpawn hands them over.
+fn made_by(
+    primary: &crate::game::server_side::natural_spawning::NewMob,
+    bodies: Vec<crate::game::server_side::natural_spawning::NewMob>,
+    rides: &[sunrise_sim::mobs::finalize::PendingRide],
+) -> Vec<crate::game::server_side::natural_spawning::MadeBody> {
+    let created = bodies
+        .into_iter()
+        .map(|m| (m.base, m.cold, m.mob, m.synced))
+        .collect();
+    crate::game::server_side::natural_spawning::MadeBody::of(primary.base.id, created, rides)
+}
+
+/// `NaturalSpawner`'s adds of `primary` with what its finalizeSpawn made, through the natural admission: the primary's id.
+fn admit_natural(
+    game: &mut ServerGame<'_>,
+    lp: &mut ServerTurn,
+    mut primary: crate::game::server_side::natural_spawning::NewMob,
+    bodies: Vec<crate::game::server_side::natural_spawning::NewMob>,
+    rides: Vec<sunrise_sim::mobs::finalize::PendingRide>,
+) -> (u32, Vec<u32>) {
+    let made = made_by(&primary, bodies, &rides);
+    primary.rides = rides;
+    let spawn = crate::game::server_side::natural_spawning::NaturalSpawn {
+        primary,
+        made,
+        veto_admission: false,
+    };
+    let first = game.server.next_entity + 1;
+    let primary = game.admit_natural_bodies(lp, spawn, &[], &mut Default::default());
+    let placed = game.server.natural_admission.take();
+    assert!(placed.is_some(), "the primary was offered");
+    let made = (first + 1..=game.server.next_entity).collect();
+    (primary.get(), made)
+}
+
+/// The ids of `vehicle`'s passengers in the riding graph, in seat order.
+fn passenger_ids(game: &ServerGame<'_>, lp: &ServerTurn, vehicle: u32) -> Vec<u32> {
+    use sunrise_sim::store::occupant::ServerOccupant;
+    let key = game.mob_key_by_id(lp, vehicle).unwrap();
+    let store = &lp.common.lv.store;
+    (store
+        .riding()
+        .passengers_of(ServerOccupant::Entity(key))
+        .iter())
+    .filter_map(|o| o.entity_key())
+    .filter_map(|key| store.base(key).map(|base| base.id.get()))
+    .collect()
+}
+
+/// The `AddEntity`s of `ids` the guest received, in order.
+fn adds_of(seen: &[Seen], ids: &[u32]) -> Vec<Seen> {
+    order(seen, ids)
+        .into_iter()
+        .filter(|s| matches!(s, Seen::Add { .. }))
+        .collect()
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_natural_husk_adds_its_camel_and_parched_before_itself() {
+    use sunrise_sim::mobs::finalize::PendingRide;
+    with_resident_game(|game| {
+        game.with_turn(|game, lp| {
+            let rx = rig(game, lp);
+            let husk = unadded(game, "minecraft:husk", 0);
+            let camel = unadded(game, "minecraft:camel_husk", 1);
+            let parched = unadded(game, "minecraft:parched", 2);
+            let rides = vec![
+                PendingRide {
+                    rider: husk.base.id.get(),
+                    vehicle: camel.base.id.get(),
+                },
+                PendingRide {
+                    rider: parched.base.id.get(),
+                    vehicle: camel.base.id.get(),
+                },
+            ];
+            let (husk, made) = admit_natural(game, lp, husk, vec![camel, parched], rides);
+            let [camel, parched] = made[..] else {
+                panic!("two made bodies: {made:?}")
+            };
+            assert!(husk < camel && camel < parched, "ids in creation order");
+            assert_eq!(
+                passenger_ids(game, lp, camel),
+                [husk, parched],
+                "Husk.finalizeSpawn seats the husk first"
+            );
+            let seen = deliver(game, lp, &rx);
+            assert_eq!(
+                adds_of(&seen, &[husk, camel, parched]),
+                [add(camel), add(parched), add(husk)],
+                "{seen:?}"
+            );
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_natural_spider_jockey_pairs_the_spider_before_its_skeleton_once() {
+    use sunrise_sim::mobs::finalize::PendingRide;
+    with_resident_game(|game| {
+        game.with_turn(|game, lp| {
+            let rx = rig(game, lp);
+            let spider = unadded(game, "minecraft:spider", 0);
+            let skeleton = unadded(game, "minecraft:skeleton", 1);
+            let rides = vec![PendingRide {
+                rider: skeleton.base.id.get(),
+                vehicle: spider.base.id.get(),
+            }];
+            let (spider, made) = admit_natural(game, lp, spider, vec![skeleton], rides);
+            let [skeleton] = made[..] else {
+                panic!("one made body: {made:?}")
+            };
+            assert!(tracked(lp, spider) && tracked(lp, skeleton));
+            let seen = deliver(game, lp, &rx);
+            assert_eq!(
+                adds_of(&seen, &[spider, skeleton]),
+                [add(spider), add(skeleton)],
+                "{seen:?}"
+            );
+            let rides = Seen::Passengers {
+                vehicle: spider as i32,
+                passengers: vec![skeleton as i32],
+            };
+            assert!(seen.contains(&rides), "{seen:?}");
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_spawner_adds_attempt_by_attempt_with_each_mount_before_its_rider() {
+    use crate::game::server_side::spawner::Planned;
+    use sunrise_sim::mobs::finalize::PendingRide;
+    with_resident_game(|game| {
+        game.with_turn(|game, lp| {
+            let rx = rig(game, lp);
+            let first = unadded(game, "minecraft:zombie", 0);
+            let second = unadded(game, "minecraft:zombie", 1);
+            let chicken = unadded(game, "minecraft:chicken", 2);
+            let (vehicle, rider) = (chicken.base.id, second.base.id);
+            let made = made_by(
+                &second,
+                vec![chicken],
+                &[PendingRide {
+                    rider: rider.get(),
+                    vehicle: vehicle.get(),
+                }],
+            );
+            let planned = vec![
+                Planned::Finalized(Box::new(first), Vec::new()),
+                Planned::Finalized(Box::new(second), made),
+            ];
+            let start = game.server.next_entity;
+            let ids = game.add_planned(lp, planned, vec![(vehicle, rider)]);
+            let [first, second, chicken] = [start + 1, start + 2, start + 3];
+            assert_eq!(ids[&rider].get(), second);
+            assert_eq!(ids[&vehicle].get(), chicken);
+            let seen = deliver(game, lp, &rx);
+            assert_eq!(
+                adds_of(&seen, &[first, second, chicken]),
+                [add(first), add(chicken), add(second)],
+                "{seen:?}"
+            );
+            let rides = Seen::Passengers {
+                vehicle: chicken as i32,
+                passengers: vec![second as i32],
+            };
+            assert!(seen.contains(&rides), "{seen:?}");
+        });
+    });
+}
+
+/// Runs `test` inside a host transaction it commits.
+fn committed<R>(
+    game: &mut ServerGame<'_>,
+    lp: &mut ServerTurn,
+    test: impl FnOnce(&mut ServerGame<'_>, &mut ServerTurn) -> R,
+) -> R {
+    game.storage_scope(lp, |game, lp, _| (test(game, lp), true))
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_chicken_vetoed_at_a_committed_transaction_never_reaches_the_guest() {
+    const NAME: &str = "game::server_side::lan::join_admission_tests::a_chicken_vetoed_at_a_committed_transaction_never_reaches_the_guest";
+    with_veto(NAME, "minecraft:chicken", |game, lp, rx| {
+        let (zombie, chicken) = committed(game, lp, |game, lp| {
+            let (zombie, chicken) = finalized_chicken_jockey(game, lp);
+            let joined = game
+                .insert_spawned_mob(lp, zombie)
+                .expect("held, not refused yet");
+            game.lan_add_joined_batch(lp, &joined.keys);
+            (joined.id, chicken)
+        });
+        assert!(
+            all_of(lp, vt::CHICKEN).is_empty(),
+            "the commit's tell refused it"
+        );
+        assert!(!tracked(lp, chicken));
+        assert!(tracked(lp, zombie));
+        let seen = deliver(game, lp, rx);
+        assert!(!named(&seen, chicken), "{seen:?}");
+        assert_eq!(adds_of(&seen, &[zombie]), [add(zombie)], "{seen:?}");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_zombie_vetoed_at_a_committed_transaction_never_reaches_the_guest() {
+    const NAME: &str = "game::server_side::lan::join_admission_tests::a_zombie_vetoed_at_a_committed_transaction_never_reaches_the_guest";
+    with_veto(NAME, "minecraft:zombie", |game, lp, rx| {
+        let (zombie, chicken) = committed(game, lp, |game, lp| {
+            let (zombie, chicken) = finalized_chicken_jockey(game, lp);
+            let joined = game
+                .insert_spawned_mob(lp, zombie)
+                .expect("held, not refused yet");
+            game.lan_add_joined_batch(lp, &joined.keys);
+            (joined.id, chicken)
+        });
+        assert!(
+            all_of(lp, vt::ZOMBIE).is_empty(),
+            "the commit's tell refused it"
+        );
+        assert!(!tracked(lp, zombie));
+        assert_eq!(all_of(lp, vt::CHICKEN), [chicken], "the chicken stays live");
+        assert!(tracked(lp, chicken));
+        let seen = deliver(game, lp, rx);
+        assert!(!named(&seen, zombie), "{seen:?}");
+        assert_eq!(adds_of(&seen, &[chicken]), [add(chicken)], "{seen:?}");
+    });
+}
+
+/// A spider added (`insert_spawned_mob`, then its add point) with a skeleton finalizeSpawn put on it: their ids.
+fn spider_jockey(game: &mut ServerGame<'_>, lp: &mut ServerTurn) -> (u32, u32) {
+    use sunrise_sim::mobs::finalize::PendingRide;
+    let mut spider = game
+        .create_mob_reason(lp, "minecraft:spider", AT, false, SpawnSite::Raw, None)
+        .unwrap();
+    let skeleton = game
+        .create_mob_reason(lp, "minecraft:skeleton", AT, false, SpawnSite::Raw, None)
+        .unwrap();
+    let rider = skeleton.base.id.get();
+    let key = game.admit_new_mob_with_synced(
+        lp,
+        skeleton.base,
+        skeleton.cold,
+        skeleton.mob,
+        &skeleton.synced,
+    );
+    spider.created.push(key);
+    spider.rides.push(PendingRide {
+        rider,
+        vehicle: spider.base.id.get(),
+    });
+    let joined = game
+        .insert_spawned_mob(lp, spider)
+        .expect("the spider joins");
+    game.lan_add_joined_batch(lp, &joined.keys);
+    (joined.id, rider)
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_rider_vetoed_at_a_committed_transaction_never_reaches_the_guest() {
+    const NAME: &str = "game::server_side::lan::join_admission_tests::a_rider_vetoed_at_a_committed_transaction_never_reaches_the_guest";
+    with_veto(NAME, "minecraft:skeleton", |game, lp, rx| {
+        let (spider, skeleton) = committed(game, lp, spider_jockey);
+        assert!(
+            all_of(lp, vt::SKELETON).is_empty(),
+            "the commit's tell refused it"
+        );
+        assert!(!tracked(lp, skeleton));
+        assert!(tracked(lp, spider));
+        let seen = deliver(game, lp, rx);
+        assert!(!named(&seen, skeleton), "{seen:?}");
+        assert_eq!(adds_of(&seen, &[spider]), [add(spider)], "{seen:?}");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_rider_vetoed_outside_a_transaction_never_reaches_the_guest() {
+    use sunrise_sim::store::occupant::ServerOccupant;
+    const NAME: &str = "game::server_side::lan::join_admission_tests::a_rider_vetoed_outside_a_transaction_never_reaches_the_guest";
+    with_veto(NAME, "minecraft:skeleton", |game, lp, rx| {
+        let (spider, skeleton) = spider_jockey(game, lp);
+        assert!(all_of(lp, vt::SKELETON).is_empty(), "its join refused it");
+        assert!(tracked(lp, spider));
+        let key = game.mob_key_by_id(lp, spider).unwrap();
+        let riding = lp.common.lv.store.riding();
+        assert!(!riding.has_passengers(ServerOccupant::Entity(key)));
+        let seen = deliver(game, lp, rx);
+        assert!(!named(&seen, skeleton), "{seen:?}");
+        assert_eq!(adds_of(&seen, &[spider]), [add(spider)], "{seen:?}");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_flush_told_entity_vetoed_at_a_committed_transaction_never_reaches_the_guest() {
+    const NAME: &str = "game::server_side::lan::join_admission_tests::a_flush_told_entity_vetoed_at_a_committed_transaction_never_reaches_the_guest";
+    with_veto(NAME, "minecraft:pig", |game, lp, rx| {
+        let id = game.server.next_entity + 50;
+        committed(game, lp, |game, lp| {
+            let pig = put_pig(game, lp, id, AT);
+            game.lan_add_joined(lp, pig);
+        });
+        assert!(
+            all_of(lp, vt::PIG).is_empty(),
+            "the commit's tell refused it"
+        );
+        let seen = deliver(game, lp, rx);
+        assert!(!named(&seen, id), "{seen:?}");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn an_add_point_in_an_aborted_inner_transaction_leaves_the_join_unpaired() {
+    const NAME: &str = "game::server_side::lan::join_admission_tests::an_add_point_in_an_aborted_inner_transaction_leaves_the_join_unpaired";
+    with_veto(NAME, "minecraft:bat", |game, lp, rx| {
+        let joined = committed(game, lp, |game, lp| {
+            let joined = game
+                .spawn_mob_spawned_joined(lp, "minecraft:pig", AT, SpawnSite::Raw)
+                .expect("the pig is held");
+            game.storage_scope(lp, |game, lp, _| {
+                game.lan_add_joined_batch(lp, &joined.keys);
+                ((), false)
+            });
+            joined
+        });
+        assert_eq!(all_of(lp, vt::PIG), [joined.id], "the commit kept it");
+        assert!(
+            !tracked(lp, joined.id),
+            "the aborted add point asked for nothing"
+        );
+        game.lan_add_joined_batch(lp, &joined.keys);
+        let seen = deliver(game, lp, rx);
+        assert_eq!(adds_of(&seen, &[joined.id]), [add(joined.id)], "{seen:?}");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_held_rider_pairs_at_its_own_tell_after_an_earlier_independent_join() {
+    use crate::game::server_side::{actors::ActorRef, ride_transitions::RideCause};
+    const NAME: &str = "game::server_side::lan::join_admission_tests::a_held_rider_pairs_at_its_own_tell_after_an_earlier_independent_join";
+    with_veto(NAME, "minecraft:bat", |game, lp, rx| {
+        let (vehicle, mob, rider) = committed(game, lp, |game, lp| {
+            let vehicle = spawn(game, lp, "minecraft:pig", AT);
+            let mob = spawn(game, lp, "minecraft:cow", AT);
+            let rider = spawn(game, lp, "minecraft:sheep", AT);
+            let actor = |id: u32| ActorRef::Entity(mod_api::EntityId::new(id).unwrap());
+            let seated =
+                game.start_riding_actor(lp, actor(rider), actor(vehicle), true, RideCause::Load);
+            assert!(seated.is_ok());
+            (vehicle, mob, rider)
+        });
+        assert_eq!(passenger_ids(game, lp, vehicle), [rider]);
+        let seen = deliver(game, lp, rx);
+        assert_eq!(
+            adds_of(&seen, &[vehicle, mob, rider]),
+            [add(vehicle), add(mob), add(rider)],
+            "{seen:?}"
+        );
+    });
+}
