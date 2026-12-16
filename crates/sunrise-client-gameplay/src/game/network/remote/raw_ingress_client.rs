@@ -459,6 +459,7 @@ impl crate::game::ClientGame<'_> {
                     remote.cauldron_entries = None;
                     remote.pending_cauldrons.get_mut().clear();
                 }
+                self.reset_game_mode_state();
                 self.remove_local_player_body(lp);
                 // The cleared level's camera goes with it: frames without a level extract none.
                 self.client.native_camera_frame = None;
@@ -471,7 +472,9 @@ impl crate::game::ClientGame<'_> {
                     r.was_sprinting = false;
                 }
                 self.clear_spectated_entity_post_effect();
+                self.clear_narrator();
                 self.set_screen(lp, Screen::Playing);
+                self.hud_disconnected();
                 self.capture(lp, false);
                 self.forget_all_remote_columns(lp);
                 self.common.native_lifecycle.begin_close();
@@ -482,7 +485,10 @@ impl crate::game::ClientGame<'_> {
                     r.reconfiguring = Some(ticks);
                     r.server_chat_tree = None;
                     r.logged_in = false;
+                    r.loaded_sent = false;
                 }
+                // setScreen(ServerReconfigScreen) runs KeyMapping.releaseAll before any redraw.
+                self.release_mappings_on_screen_open();
                 resume.acknowledge();
             }
             Event::Reconfigured {
@@ -508,8 +514,6 @@ impl crate::game::ClientGame<'_> {
                         }
                     }
                 }
-                self.clear_narrator();
-                self.hud_disconnected();
                 self.common.score.replace_board(Default::default());
                 self.clear_waypoints();
                 if let Some(r) = self.client.remote.as_mut() {
@@ -526,6 +530,10 @@ impl crate::game::ClientGame<'_> {
                     r.has_logical_player = false;
                     r.listed.clear();
                     r.signatures = Default::default();
+                    r.chat_sessions.clear();
+                    r.chat_validators.clear();
+                    r.skin_textures.clear();
+                    r.debug_query = Default::default();
                     r.custom_completions.clear();
                 }
                 self.common.ui.registries.custom_completions.clear();
@@ -547,6 +555,7 @@ impl crate::game::ClientGame<'_> {
                 self.show_dialog_in_phase(lp, &dialog, Some(registries));
             }
             Event::ClearDialog => self.clear_dialog(lp),
+            Event::ResetChat => self.client.chat_ui.chat.clear_messages(),
             Event::CodeOfConduct(text) => self.handle_code_of_conduct(lp, text),
             Event::DecodeError(e) => {
                 if let Some(r) = self.client.remote.as_mut() {

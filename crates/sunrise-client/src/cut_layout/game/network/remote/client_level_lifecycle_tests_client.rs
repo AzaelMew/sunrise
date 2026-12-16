@@ -710,3 +710,238 @@ fn client_level_transitions_stop_streams_opened_during_unload() {
         });
     });
 }
+
+/// A reconfigured client's `handleLogin` starts a fresh chat index: the new server's first chat packet is 0.
+#[test]
+#[ignore = "daily"]
+fn a_reconfigured_client_counts_chat_from_zero_after_login() {
+    use crate::game::remote::chat_audit_tests::{ALICE, add_sender, player_chat};
+    use crate::game::remote::tests::{connect_play_test, spawn_menu_test};
+    use crate::game::server_side::native_entity_refs::tests::with_client_game;
+    use sunrise_client::net::{Event, PhaseChange};
+    use sunrise_protocol::packets::play::{Clientbound as C, Login};
+
+    with_client_game(|game| {
+        game.with_here(|game, lp| {
+            let (_reader, _writer) = connect_play_test(game, lp, |_, _| {});
+            let spawn = spawn_menu_test(game, lp);
+            add_sender(game, ALICE);
+            for index in 0..3 {
+                game.handle_packet(lp, C::PlayerChat(player_chat(ALICE, index, "before")))
+                    .unwrap();
+            }
+            game.dispatch_test_remote_event(
+                lp,
+                Event::Reconfiguring(Box::new(PhaseChange::dummy_for_test())),
+            )
+            .unwrap();
+            let registries = game.client.remote.as_ref().unwrap().registries.clone();
+            game.dispatch_test_remote_event(
+                lp,
+                Event::Reconfigured {
+                    registries,
+                    datapacks: Default::default(),
+                    custom_registries: Default::default(),
+                },
+            )
+            .unwrap();
+            game.apply_packet(
+                lp,
+                C::Login(Login {
+                    player_id: 8,
+                    hardcore: false,
+                    levels: vec![spawn.dimension.clone()],
+                    max_players: 1,
+                    chunk_radius: 2,
+                    simulation_distance: 2,
+                    reduced_debug_info: false,
+                    show_death_screen: true,
+                    limited_crafting: false,
+                    spawn,
+                    online_mode: false,
+                    enforces_secure_chat: false,
+                }),
+            )
+            .unwrap();
+            add_sender(game, ALICE);
+            game.handle_packet(lp, C::PlayerChat(player_chat(ALICE, 0, "after")))
+                .unwrap();
+            assert!(
+                game.client.remote.is_some(),
+                "the new server's first chat packet carries index 0: no bad_chat_index disconnect"
+            );
+        });
+    });
+}
+
+/// The server's side of a reconfiguration over the wire: StartConfiguration, configuration (with ResetChat when asked), Finish.
+fn reconfigure_over_the_wire(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    reader: &mut sunrise_protocol::connection::ConnReader,
+    writer: &mut sunrise_protocol::connection::ConnWriter,
+    reset_chat: bool,
+) {
+    use sunrise_client::net::Event;
+    use sunrise_protocol::packets::{
+        Empty, configuration as cfg,
+        play::{Clientbound as C, Serverbound as S},
+    };
+    reader
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    writer.send(&C::StartConfiguration(Empty).encode()).unwrap();
+    game.wait_for_test_remote_event(|event| matches!(event, Event::Reconfiguring(_)));
+    game.poll_remote_events(lp, true).unwrap();
+    loop {
+        let (id, body) = reader.recv().unwrap();
+        match S::decode(id, &body).unwrap() {
+            S::ChatAck(_) => {}
+            S::ConfigurationAcknowledged(_) => break,
+            other => panic!("unexpected packet before the acknowledgement: {other:?}"),
+        }
+    }
+    if reset_chat {
+        writer
+            .send(&cfg::Clientbound::ResetChat(Empty).encode())
+            .unwrap();
+    }
+    writer
+        .send(
+            &cfg::Clientbound::RegistryData(
+                sunrise_client_gameplay::game::client_side::remote_tags::built_in_damage_types(),
+            )
+            .encode(),
+        )
+        .unwrap();
+    writer
+        .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
+        .unwrap();
+    game.acknowledge_test_configuration(lp);
+    loop {
+        let (id, body) = reader.recv().unwrap();
+        if matches!(
+            cfg::Serverbound::decode(id, &body).unwrap(),
+            cfg::Serverbound::FinishConfiguration(_)
+        ) {
+            break;
+        }
+    }
+    // A Ping queues behind Reconfigured, so its Pong proves main handled both.
+    writer
+        .send(&C::Ping(cfg::Ping { id: 4242 }).encode())
+        .unwrap();
+    game.wait_for_test_remote_event(|event| matches!(event, Event::Packet(_)));
+    game.poll_remote_events(lp, true).unwrap();
+    let (id, body) = reader.recv().unwrap();
+    assert!(matches!(S::decode(id, &body).unwrap(), S::Pong(pong) if pong.id == 4242));
+}
+
+/// A reconfiguration keeps the chat (storeState/restoreState); ClientboundResetChatPacket in configuration is what empties it.
+#[test]
+#[ignore = "daily"]
+fn reset_chat_in_configuration_clears_the_chat_history() {
+    use crate::game::client_side::remote_client::abilities::gamemode_split_tests::{
+        log_in_again, setup_client,
+    };
+    use crate::game::server_side::native_entity_refs::tests::with_client_game;
+    use sunrise_core::nbt::Tag;
+    use sunrise_protocol::packets::play::{Clientbound as C, SystemChat};
+
+    with_client_game(|game| {
+        game.with_here(|game, lp| {
+            let (mut reader, mut writer) = setup_client(game, lp, 0, None, [0.5, 64.0, 0.5]);
+            let _ = crate::game::remote::passage_cross_tests::sent(&mut reader);
+            game.handle_packet(
+                lp,
+                C::SystemChat(SystemChat {
+                    content: Tag::String("kept across the reconfiguration".into()),
+                    overlay: false,
+                }),
+            )
+            .unwrap();
+            game.client.chat_ui.chat.add_recent("/help");
+            game.client.chat_ui.chat.add_recent("hello");
+            reconfigure_over_the_wire(game, lp, &mut reader, &mut writer, false);
+            assert_eq!(
+                game.client.chat_ui.chat.recent_lines(5),
+                ["kept across the reconfiguration"]
+            );
+            assert_eq!(game.client.chat_ui.chat.recent, ["/help", "hello"]);
+            log_in_again(game, lp);
+            let _ = crate::game::remote::passage_cross_tests::sent(&mut reader);
+            reconfigure_over_the_wire(game, lp, &mut reader, &mut writer, true);
+            assert!(game.client.chat_ui.chat.recent_lines(5).is_empty());
+            assert_eq!(game.client.chat_ui.chat.recent, ["/help"]);
+        });
+    });
+}
+
+/// No keybind runs under the reconfiguration screen and the new listener has sent no PlayerLoaded: between Reconfigured and Login a running dig and pressed keys send nothing.
+#[test]
+#[ignore = "daily"]
+fn a_reconfigured_client_sends_no_play_input_before_login() {
+    use crate::game::client_side::remote_client::abilities::gamemode_split_tests::setup_client;
+    use crate::game::remote::interaction_event_tests::mapping_press_tests::stone_under_the_crosshair;
+    use crate::game::remote::passage_cross_tests::sent;
+    use crate::game::server_side::native_entity_refs::tests::with_client_game;
+    use sunrise_protocol::packets::{
+        configuration as cfg,
+        play::{Clientbound as C, Serverbound as S},
+    };
+
+    struct NoopLoop;
+    impl sunrise_client_gameplay::game::event_loop::EventLoopCtl for NoopLoop {
+        fn exit(&self) {}
+        fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
+    }
+
+    with_client_game(|game| {
+        game.with_here(|game, lp| {
+            let (mut reader, mut writer) = setup_client(game, lp, 0, None, [0.5, 64.0, 0.5]);
+            let (reply, _heard) = std::sync::mpsc::channel();
+            stone_under_the_crosshair(game, lp);
+            let _ = sent(&mut reader);
+
+            // With a level, a held attack starts the break: the first packet out.
+            let attack = game.vanilla_key_mapping("key.attack").unwrap();
+            attack
+                .set_down(
+                    &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                    true,
+                )
+                .unwrap();
+            game.remote_handle_input(lp);
+            let packets = sent(&mut reader);
+            assert!(
+                matches!(packets.first(), Some(S::PlayerAction(a)) if a.action == 0),
+                "the dig starts: {packets:?}"
+            );
+            assert!(game.client.remote.as_ref().unwrap().is_destroying);
+
+            reconfigure_over_the_wire(game, lp, &mut reader, &mut writer, false);
+            let remote = game.client.remote.as_ref().unwrap();
+            assert!(!remote.loaded_sent && !remote.is_destroying);
+
+            game.control_command(lp, "key f tap", &reply, &NoopLoop)
+                .unwrap();
+            game.control_command(lp, "key 3 tap", &reply, &NoopLoop)
+                .unwrap();
+            game.tick_remote_level(lp).unwrap();
+            game.tick_remote_level(lp).unwrap();
+            // The Pong to this Ping is the next packet out if nothing went before it.
+            writer
+                .send(&C::Ping(cfg::Ping { id: 77 }).encode())
+                .unwrap();
+            game.wait_for_test_remote_event(|event| {
+                matches!(event, sunrise_client::net::Event::Packet(_))
+            });
+            game.poll_remote_events(lp, true).unwrap();
+            let (id, body) = reader.recv().unwrap();
+            assert!(
+                matches!(S::decode(id, &body).unwrap(), S::Pong(pong) if pong.id == 77),
+                "nothing is sent between Reconfigured and Login"
+            );
+        });
+    });
+}

@@ -177,14 +177,8 @@ impl crate::game::ClientGame<'_> {
                     self.mapped_key_dispatch(lp, k, pressed, repeat, key, source, true)?;
                 }
                 Err(button) => {
-                    if let Some(pressed) = keyboard_button(
-                        gameplay_has_keyboard(
-                            self.client.screen,
-                            self.client.title.0.is_some(),
-                            self.screen_over_playing(),
-                        ),
-                        action,
-                    ) && button != MouseButton::Middle
+                    if let Some(pressed) = keyboard_button(!self.mod_mappings_screen_open(), action)
+                        && button != MouseButton::Middle
                     {
                         self.mouse_mapping(lp, button, pressed, source)?;
                     }
@@ -284,11 +278,7 @@ impl crate::game::ClientGame<'_> {
             if !pressed && self.toggle_held_elsewhere(slot, key, source) {
                 return Ok(());
             }
-            let screen_open = !gameplay_has_keyboard(
-                self.client.screen,
-                self.client.title.0.is_some(),
-                self.screen_over_playing(),
-            );
+            let screen_open = self.mod_mappings_screen_open();
             self.client
                 .vanilla_mappings
                 .toggle_state_mut(slot)
@@ -349,8 +339,7 @@ impl crate::game::ClientGame<'_> {
         &self,
         lp: &crate::game::ClientTurn,
     ) -> bool {
-        self.client.screen == Screen::Playing
-            && !self.screen_over_playing()
+        !self.mod_mappings_screen_open()
             && lp.common.pl.sleeping.is_none()
             && lp.common.pl.player.is_some()
     }

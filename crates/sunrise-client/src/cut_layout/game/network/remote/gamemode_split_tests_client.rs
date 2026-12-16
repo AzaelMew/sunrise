@@ -310,3 +310,142 @@ pub(crate) fn setup_client(
     game.client.screen = Screen::Playing;
     (peer, writer)
 }
+
+/// Event::Reconfiguring then Event::Reconfigured, the state between FinishConfiguration and Login.
+pub(crate) fn reconfigure_into_gap(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+) -> impl Sized + use<> {
+    use sunrise_client::net::{Event, PhaseChange, ingress};
+    use sunrise_client_gameplay::remote::chunks::Received;
+    let (tx, rx) = ingress::channel(1024, |_| 1).unwrap();
+    tx.send(Event::Reconfiguring(
+        Box::new(PhaseChange::dummy_for_test()),
+    ))
+    .unwrap();
+    tx.send(Event::Reconfigured {
+        registries: game.client.remote.as_ref().unwrap().registries.clone(),
+        datapacks: Default::default(),
+        custom_registries: Default::default(),
+    })
+    .unwrap();
+    game.client
+        .remote
+        .as_mut()
+        .unwrap()
+        .backlog
+        .extend(rx.take_turn().into_iter().map(|receipt| {
+            let (event, credit) = receipt.into_parts();
+            Received::Event(event, credit)
+        }));
+    game.poll_remote_events(lp, true).unwrap();
+    let remote = game.client.remote.as_ref().unwrap();
+    assert!(remote.reconfiguring.is_some() && !remote.logged_in);
+    tx
+}
+
+/// The server's Login and first teleport after a reconfiguration, the level loaded.
+pub(crate) fn log_in_again(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+) {
+    game.handle_packet(lp, login_packet(83081, 0, None))
+        .unwrap();
+    install_stone_floor(game, lp);
+    game.handle_packet(lp, position_packet(1, [0.5, 64.0, 0.5]))
+        .unwrap();
+    let remote = game.client.remote.as_mut().unwrap();
+    remote.loaded_sent = true;
+    remote.level_load.finish();
+    game.client.screen = Screen::Playing;
+}
+
+/// A new `MultiPlayerGameMode` at Login: a break held into the reconfiguration starts again.
+#[test]
+#[ignore = "daily"]
+fn digging_the_same_block_after_a_reconfiguration_starts_the_break_again() {
+    use crate::game::remote::interaction_event_tests::mapping_press_tests::stone_under_the_crosshair;
+    use crate::game::remote::passage_cross_tests::sent;
+    use sunrise_protocol::packets::play::Serverbound as S;
+    let starts = |packets: &[S]| {
+        packets
+            .iter()
+            .any(|p| matches!(p, S::PlayerAction(a) if a.action == 0))
+    };
+    with_client_game(|game| {
+        game.with_here(|game, lp| {
+            let (mut peer, _writer) = setup_client(game, lp, 0, None, [0.5, 64.0, 0.5]);
+            let attack = game.vanilla_key_mapping("key.attack").unwrap();
+            stone_under_the_crosshair(game, lp);
+            let _ = sent(&mut peer);
+            attack
+                .set_down(
+                    &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                    true,
+                )
+                .unwrap();
+            game.remote_handle_input(lp);
+            assert!(starts(&sent(&mut peer)), "the first dig starts the break");
+            let _gap = reconfigure_into_gap(game, lp);
+            log_in_again(game, lp);
+            stone_under_the_crosshair(game, lp);
+            attack
+                .set_down(
+                    &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                    true,
+                )
+                .unwrap();
+            game.remote_handle_input(lp);
+            assert!(
+                starts(&sent(&mut peer)),
+                "a new game mode digs the same block from the start"
+            );
+        });
+    });
+}
+
+/// A new `LocalPlayer` at Login: no item cooldown and no hurt flash carry over.
+#[test]
+#[ignore = "daily"]
+fn a_login_after_a_reconfiguration_keeps_no_cooldown_or_hurt_flash() {
+    with_client_game(|game| {
+        game.with_here(|game, lp| {
+            let (_peer, _writer) = setup_client(game, lp, 0, None, [0.5, 64.0, 0.5]);
+            let health = |health| {
+                C::SetHealth(play::SetHealth {
+                    health,
+                    food: 20,
+                    saturation: 5.0,
+                })
+            };
+            game.handle_packet(lp, health(20.0)).unwrap();
+            lp.common
+                .pl
+                .cooldowns
+                .add("minecraft:ender_pearl".into(), 100);
+            assert!(
+                lp.common
+                    .pl
+                    .cooldowns
+                    .is_on_cooldown("minecraft:ender_pearl")
+            );
+            lp.common
+                .pl
+                .stats
+                .add("minecraft:custom", "minecraft:jump", 3);
+            assert!(!lp.common.pl.stats.values.is_empty());
+            let _gap = reconfigure_into_gap(game, lp);
+            log_in_again(game, lp);
+            assert!(lp.common.pl.stats.values.is_empty());
+            game.handle_packet(lp, health(10.0)).unwrap();
+            assert!(
+                !lp.common
+                    .pl
+                    .cooldowns
+                    .is_on_cooldown("minecraft:ender_pearl")
+            );
+            let hurt = &lp.common.pl.player.as_ref().unwrap().health.hurt;
+            assert_eq!((hurt.cooldown, hurt.hurt_time), (0, 0));
+        });
+    });
+}

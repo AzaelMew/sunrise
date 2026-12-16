@@ -216,3 +216,108 @@ pub(crate) fn with_callback_game(
         })
     });
 }
+
+/// With no level between FinishConfiguration and Login the tick sends no held slot or options.
+#[test]
+#[ignore = "daily"]
+fn the_gap_before_login_sends_no_held_slot_or_client_information() {
+    use crate::game::client_side::remote_client::abilities::gamemode_split_tests::{
+        log_in_again, reconfigure_into_gap, setup_client,
+    };
+    use crate::game::remote::passage_cross_tests::sent as wire;
+    use crate::game::server_side::native_entity_refs::tests::with_client_game;
+    use sunrise_protocol::packets::play::Serverbound as S;
+    let slot_or_options = |packets: &[S]| {
+        packets
+            .iter()
+            .any(|p| matches!(p, S::SetCarriedItem(_) | S::ClientInformation(_)))
+    };
+    with_client_game(|game| {
+        game.with_here(|game, lp| {
+            let (mut peer, _writer) = setup_client(game, lp, 0, None, [0.5, 64.0, 0.5]);
+            let _ = wire(&mut peer);
+            let _gap = reconfigure_into_gap(game, lp);
+            lp.common.pl.selected = 3;
+            game.client.settings.main_hand_left = !game.client.settings.main_hand_left;
+            let _ = game.tick_remote_level(lp);
+            let gap = wire(&mut peer);
+            assert!(!slot_or_options(&gap), "{gap:?}");
+            log_in_again(game, lp);
+            lp.common.pl.selected = 3;
+            let _ = game.tick_remote_level(lp);
+            let level = wire(&mut peer);
+            assert!(
+                level.iter().any(|p| matches!(p, S::SetCarriedItem(_)))
+                    && level.iter().any(|p| matches!(p, S::ClientInformation(_))),
+                "{level:?}"
+            );
+        });
+    });
+}
+
+/// `ServerReconfigScreen` is a screen: keys pressed under it are not heard until Login.
+#[test]
+#[ignore = "daily"]
+fn the_reconfiguration_overlay_hears_no_keys() {
+    use crate::game::client_side::remote_client::abilities::gamemode_split_tests::{
+        log_in_again, reconfigure_into_gap, setup_client,
+    };
+    use crate::game::server_side::native_entity_refs::tests::with_client_game;
+    use winit::keyboard::KeyCode;
+    with_client_game(|game| {
+        game.with_here(|game, lp| {
+            let (_peer, _writer) = setup_client(game, lp, 0, None, [0.5, 64.0, 0.5]);
+            assert!(!game.mod_mappings_screen_open());
+            let _gap = reconfigure_into_gap(game, lp);
+            assert!(game.mod_mappings_screen_open());
+            game.client.physical_keys.insert(KeyCode::Digit4);
+            game.mapped_key_event(lp, KeyCode::Digit4, true, false)
+                .unwrap();
+            game.client.physical_keys.insert(KeyCode::KeyS);
+            game.mapped_key_event(lp, KeyCode::KeyS, true, false)
+                .unwrap();
+            assert_eq!(game.pending_mapping_clicks("key.hotbar.4"), 0);
+            assert!(!game.mapped_key_down("key.back"));
+            log_in_again(game, lp);
+            assert!(!game.mod_mappings_screen_open());
+            game.mapped_key_event(lp, KeyCode::Digit4, false, false)
+                .unwrap();
+            game.mapped_key_event(lp, KeyCode::Digit4, true, false)
+                .unwrap();
+            game.mapped_key_event(lp, KeyCode::KeyS, true, false)
+                .unwrap();
+            assert_eq!(game.pending_mapping_clicks("key.hotbar.4"), 1);
+            assert!(game.mapped_key_down("key.back"));
+        });
+    });
+}
+
+/// Sneak and sprint hear nothing under the reconfiguration overlay, and send nothing.
+#[test]
+#[ignore = "daily"]
+fn the_reconfiguration_overlay_ignores_sneak_and_sprint() {
+    use crate::game::client_side::remote_client::abilities::gamemode_split_tests::{
+        log_in_again, reconfigure_into_gap, setup_client,
+    };
+    use crate::game::remote::passage_cross_tests::sent as wire;
+    use crate::game::server_side::native_entity_refs::tests::with_client_game;
+    use winit::keyboard::KeyCode;
+    with_client_game(|game| {
+        game.with_here(|game, lp| {
+            let (mut peer, _writer) = setup_client(game, lp, 0, None, [0.5, 64.0, 0.5]);
+            let _gap = reconfigure_into_gap(game, lp);
+            let _ = wire(&mut peer);
+            for key in [KeyCode::ShiftLeft, KeyCode::ControlLeft] {
+                game.client.physical_keys.insert(key);
+                game.mapped_key_event(lp, key, true, false).unwrap();
+            }
+            assert!(!game.mapped_key_down("key.sneak") && !game.mapped_key_down("key.sprint"));
+            let _ = game.tick_remote_level(lp);
+            assert!(wire(&mut peer).is_empty());
+            log_in_again(game, lp);
+            game.mapped_key_event(lp, KeyCode::ShiftLeft, true, false)
+                .unwrap();
+            assert!(game.mapped_key_down("key.sneak"));
+        });
+    });
+}

@@ -191,6 +191,15 @@ impl crate::game::ClientGame<'_> {
             },
         );
     }
+    /// A new `MultiPlayerGameMode` (`handleLogin`; `clearClientLevel` drops the old one): no break, silently.
+    pub(in crate::game::client_side) fn reset_game_mode_state(&mut self) {
+        if let Some(r) = self.client.remote.as_mut() {
+            r.destroying = None;
+            r.destroying_item = None;
+            r.is_destroying = false;
+            r.destroy_delay = 0;
+        }
+    }
     /// `C::Login`: its arms of `apply_packet`, guard and order kept.
     pub(in crate::game::client_side) fn apply_login_packet(
         &mut self,
@@ -245,6 +254,11 @@ impl crate::game::ClientGame<'_> {
         // handleLogin creates a fresh LocalPlayer only when none exists yet.
         if self.client.remote.as_ref().is_none_or(|r| !r.logged_in) {
             self.client.post_effects.clear();
+            lp.common.pl.stats = Default::default();
+            lp.common.pl.cooldowns = Default::default();
+            if let Some(r) = self.client.remote.as_mut() {
+                r.flash_on_set_health = false;
+            }
         }
         if let Some(player) = lp.common.pl.player.as_mut() {
             player.entity_id = p.player_id;
@@ -253,6 +267,7 @@ impl crate::game::ClientGame<'_> {
             .packet_holds
             .borrow_mut()
             .clear_cauldron_continuations();
+        self.reset_game_mode_state();
         if let Some(r) = self.client.remote.as_mut() {
             r.carried.set(Some(0));
             r.pending_cauldrons.get_mut().clear();

@@ -26,7 +26,10 @@ impl crate::game::ClientGame<'_> {
         // server's SetHeldSlot), then its Connection.tick's ClientPacketListener.tick (the key
         // refresh and setKeyPair: a new chat session), ahead of a closing screen's packet, this
         // tick's actions and its move.
-        self.remote_send_carried(lp);
+        let has_level = self.client.remote.as_ref().is_some_and(Remote::has_level);
+        if has_level {
+            self.remote_send_carried(lp);
+        }
         self.tick_chat_session(lp);
         self.tick_debug_connection(lp);
         self.fire_pending_block_entity_loads(lp);
@@ -51,6 +54,7 @@ impl crate::game::ClientGame<'_> {
             .settings
             .client_information(client_view_distance(self.client.settings.render_distance));
         if let Some(r) = self.client.remote.as_mut()
+            && has_level
             && r.joined
             && r.sent_info != info
         {

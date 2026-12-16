@@ -236,13 +236,17 @@ impl ClientGame<'_> {
             .mod_keys
             .input(input, action, mouse, screen_open, held);
     }
-    /// A screen or overlay is open: the mappings hear no presses and are released.
+    /// A screen or overlay is open, ServerReconfigScreen's included: mappings hear no presses and are released.
     pub fn mod_mappings_screen_open(&self) -> bool {
         !gameplay_has_keyboard(
             self.client.screen,
             self.client.title.0.is_some(),
             self.screen_over_playing(),
-        )
+        ) || self
+            .client
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.reconfiguring.is_some())
     }
     /// `KeyMapping.isDown`: held, while its conflict context and modifiers are active.
     pub(in crate::game) fn mod_key_mapping_is_down(

@@ -148,7 +148,7 @@ fn random_uuid() -> u128 {
 
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
-    /// handleLogin: a new session state and signature cache, and prepareKeyPair.
+    /// handleLogin: a new session state, signature cache and chat index, and prepareKeyPair.
     /// The session itself goes out from `tick_chat_session`, never from here:
     /// vanilla's tick sends it once the key future is done, after the login's
     /// teleport confirm.
@@ -156,6 +156,7 @@ impl crate::game::ClientGame<'_> {
         if let Some(r) = self.client.remote.as_mut() {
             r.secure_chat = SecureChat::default();
             r.signatures = Default::default();
+            r.next_chat_index = 0;
         }
         // Only when the server says it is in online mode (handleLogin).
         if self.client.remote.as_ref().is_some_and(|r| r.online_mode)

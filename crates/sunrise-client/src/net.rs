@@ -220,6 +220,8 @@ pub enum Event {
     },
     /// `clear_dialog` in configuration.
     ClearDialog,
+    /// ClientboundResetChatPacket in configuration: the chat history is not restored.
+    ResetChat,
     /// ClientboundCodeOfConductPacket: the game shows it and answers with
     /// `Session::accept_code_of_conduct` or a disconnect; until then the
     /// server waits in configuration.
@@ -264,6 +266,7 @@ impl Event {
             | Self::PackPop(_)
             | Self::ShowDialog { .. }
             | Self::ClearDialog
+            | Self::ResetChat
             | Self::CodeOfConduct(_)
             | Self::ServerLinks(_)
             | Self::Reconfiguring(_)
@@ -310,7 +313,11 @@ impl Event {
             Self::FinishConfiguration(task) => task.owned_bytes(),
             Self::Configuration(task) => task.owned_bytes(),
             Self::Cookie(task) => size_of::<CookieTask>() + task.cookie.owned_bytes(),
-            Self::QuietCommands | Self::CustomBooks | Self::ClearDialog | Self::PackPop(_) => 0,
+            Self::QuietCommands
+            | Self::CustomBooks
+            | Self::ClearDialog
+            | Self::ResetChat
+            | Self::PackPop(_) => 0,
             Self::Features(values) => values.owned_heap_bytes(),
             // configure only inserts/replaces before freezing these snapshots.
             Self::Joined {
@@ -992,6 +999,10 @@ impl Session {
     /// ServerboundAcceptCodeOfConductPacket, sent in configuration.
     pub fn accept_code_of_conduct(&self) {
         let mut writer = self.writer.lock().unwrap();
+        if !self.configuring.load(Ordering::Relaxed) {
+            log::warn!("Sunrise: code of conduct accepted outside configuration; not sent");
+            return;
+        }
         if let Some(w) = writer.as_mut()
             && w.send_bypassing_held(&cfg::Serverbound::AcceptCodeOfConduct(Empty).encode())
                 .is_err()
@@ -2570,6 +2581,9 @@ fn configure(
             }
             cfg::Clientbound::ClearDialog(_) => {
                 let _ = send.send_wait(Event::ClearDialog);
+            }
+            cfg::Clientbound::ResetChat(_) => {
+                let _ = send.send_wait(Event::ResetChat);
             }
             cfg::Clientbound::CookieRequest(q) => {
                 io.queue_cookie(send, Cookie::Request(q))?;
@@ -5417,6 +5431,49 @@ mod tests {
         assert_eq!(
             play::Serverbound::decode(id, &bytes).unwrap(),
             play::Serverbound::ClientTickEnd(Empty)
+        );
+    }
+
+    #[test]
+    fn code_of_conduct_acceptance_is_written_only_in_configuration() {
+        let (client, server) = sunrise_protocol::connection::Pipe::pair();
+        let (_, writer) = Connection::local(client).split();
+        let (_, events) = event_channel();
+        let session = Session {
+            events,
+            payload_events: event_channel().0,
+            payloads: crate::raw_payloads::Transport::empty(),
+            writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
+            configuring: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            address: "local".into(),
+            name: "Player".into(),
+            counters: Arc::new(Mutex::new(None)),
+            cookies: Cookies::default(),
+            debug: false,
+            recorder: Arc::new(Mutex::new(None)),
+            pings: Arc::default(),
+            serial: next_serial(),
+            payload_output: std::sync::OnceLock::new(),
+        };
+        let (mut server, _server_writer) = Connection::local(server).split();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        session.accept_code_of_conduct();
+        session.send(play::Serverbound::ClientTickEnd(Empty));
+        let (id, bytes) = server.recv().unwrap();
+        assert_eq!(
+            play::Serverbound::decode(id, &bytes).unwrap(),
+            play::Serverbound::ClientTickEnd(Empty),
+            "nothing precedes the tick: the acceptance was refused in play"
+        );
+        session.configuring.store(true, Ordering::Relaxed);
+        session.accept_code_of_conduct();
+        let (id, bytes) = server.recv().unwrap();
+        assert_eq!(
+            cfg::Serverbound::decode(id, &bytes).unwrap(),
+            cfg::Serverbound::AcceptCodeOfConduct(Empty)
         );
     }
 

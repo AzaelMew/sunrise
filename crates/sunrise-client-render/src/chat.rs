@@ -856,6 +856,11 @@ impl Chat {
         self.deletions.clear();
         self.scroll = 0;
     }
+    /// `ChatComponent.clearMessages(true)`: the messages go and the sent history is the command history again.
+    pub fn clear_messages(&mut self) {
+        self.clear();
+        self.recent = self.commands.clone();
+    }
     /// `ChatComponent.deleteMessage`: the server deleted a message. One
     /// shown for 60 ticks becomes the grey "deleted" marker now; a newer
     /// one waits until then (`messageDeletionQueue`).
