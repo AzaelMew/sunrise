@@ -187,8 +187,10 @@ fn blue_ice_keeps_a_boat_gliding_far_past_ice_and_stone() {
         let mut factors = Vec::new();
         for (&key, (floor, _, friction)) in boats.iter().zip(floors) {
             let factor = base_of(lp, key).velocity.x / 0.5;
+            // AbstractBoat.getGroundFriction sums the 9 floor blocks under the hull in float, then divides.
+            let averaged = (0..9).fold(0.0_f32, |sum, _| sum + friction) / 9.0;
             assert!(
-                (factor - f64::from(friction)).abs() < 1e-9,
+                (factor - f64::from(averaged)).abs() < 1e-9,
                 "{floor}: an uncontrolled boat keeps {factor} of its speed a tick"
             );
             factors.push(factor);
@@ -445,7 +447,6 @@ fn shot_zombie_flesh(
     let mut damage = Damage::of(DamageKind::Arrow);
     damage.attacker = Some(Who::Player);
     victim.last_damage = Some((damage, 0));
-    game.remember_mob_player_credit(lp, id);
     let base = EntityBase::new(
         EntityId::new(id).unwrap(),
         ty.type_key,
@@ -454,6 +455,7 @@ fn shot_zombie_flesh(
         DEFAULT_MAX_AIR,
     );
     let key = game.admit_new_mob(lp, base, ColdBase::new(), victim);
+    game.remember_mob_player_credit(lp, id);
     let body = lp.common.lv.bodies.mobs.get(key).unwrap().clone();
     let base = lp.common.lv.store.base(key).copied().unwrap();
     let synced = lend_mob_synced(&lp.common.lv.store, key).unwrap();

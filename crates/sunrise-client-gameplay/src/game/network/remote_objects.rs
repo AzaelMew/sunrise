@@ -141,7 +141,7 @@ pub(in crate::game) enum Placement {
     Placed,
     /// The kind is not one of this placer's families.
     NotFamily,
-    /// The family discards the entity, as `FishingHook.recreateFromPacket` does an ownerless hook.
+    /// The family discards the entity, as `recreateFromPacket` does an ownerless hook (see `fishing_client.rs`).
     Refused,
 }
 
@@ -1083,7 +1083,7 @@ impl ClientGame<'_> {
         }
     }
 
-    /// One interpolation tick of the objects `ticks` lets tick (`TickRateManager.isEntityFrozen`): `step` and `turn` ease a pose toward the last sent one; `lerp_cart` moves a `NewMinecartBehavior` cart (true when it did).
+    /// One interpolation tick of the objects `ticks` lets tick (`isEntityFrozen`, see `text_displays.rs`): `step` and `turn` ease a pose toward the last sent one; `lerp_cart` moves a `NewMinecartBehavior` cart (true when it did).
     pub fn tick_remote_objects(
         &mut self,
         lp: &mut crate::game::ClientTurn,

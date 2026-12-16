@@ -696,7 +696,7 @@ impl crate::game::ClientGame<'_> {
         };
         Some((base.kind, state))
     }
-    /// `Entity.displayFireAnimation` of a projectile, submitted once before any renderer-specific drawing; a pickup arrow whose replica left reads its own fire at `at`.
+    /// `displayFireAnimation` (see `replica_effects.rs`) of a projectile, submitted once before any renderer-specific drawing; a pickup arrow whose replica left reads its own fire at `at`.
     fn projectile_flames(
         &self,
         lp: &crate::game::ClientTurn,

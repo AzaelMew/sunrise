@@ -196,7 +196,7 @@ impl crate::game::ClientGame<'_> {
             cur_yaw
         };
         let next_pitch = if at.pitch.is_finite() {
-            (at.pitch % 360.0).clamp(-90.0, 90.0)
+            clamp_pitch(at.pitch)
         } else {
             cur_pitch
         };
@@ -941,7 +941,7 @@ impl crate::game::ClientGame<'_> {
                     moved.yaw += wrap_degrees(yaw - moved.yaw);
                 }
                 if pitch.is_finite() {
-                    moved.pitch = (pitch % 360.0).clamp(-90.0, 90.0);
+                    moved.pitch = clamp_pitch(pitch);
                 }
                 self.write_replica_motion(
                     key,

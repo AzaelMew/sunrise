@@ -18,7 +18,7 @@ pub fn tick_swing(m: &mut Mob) {
     }
     m.anim.attack_anim = m.ai.swing_time as f32 / duration as f32;
 }
-/// `LivingEntity.baseTick` refills a breather's air by 4, then `Axolotl.handleAirSupply` (a mob with AI): water or rain fills it, anywhere else it runs down from the pre-tick value, and at -20 the axolotl dries out.
+/// `baseTick` (see `hand.rs`) refills a breather's air by 4, then `Axolotl.handleAirSupply` (a mob with AI): water or rain fills it, anywhere else it runs down from the pre-tick value, and at -20 the axolotl dries out.
 pub(super) fn axolotl_air_step(
     m: &Mob,
     base: &EntityBase,
@@ -28,7 +28,7 @@ pub(super) fn axolotl_air_step(
     let breathes = base.flags.contains(BaseFlags::IN_WATER) || in_rain(m, base, w);
     AirStep::own(synced.air(), crate::mobs::axolotl::MAX_AIR, breathes)
 }
-/// `Nautilus.baseTick`: `LivingEntity.baseTick` refills the air of this water breather, then `Nautilus.handleAirSupply` (a mob with AI) takes it back out of water, where the nautilus dries out.
+/// `Nautilus.baseTick`: the living `baseTick` refills the air of this water breather, then `handleAirSupply` (see `breathing.rs`; a mob with AI) takes it back out of water, where the nautilus dries out.
 pub(super) fn nautilus_air_step(base: &EntityBase, synced: &mut MobSyncedWork) -> Option<AirStep> {
     const MAX_AIR: i32 = 300;
     if !synced.alive() {
@@ -433,7 +433,7 @@ pub(super) fn continue_base_tick(
         };
     }
 }
-/// `LivingEntity.aiStep`'s freezing, after movement and the block walk and before cramming and the water's hurt, on `isInPowderSnow` as the tick's block walk left it (`m.in_powder_snow`).
+/// `aiStep`'s freezing (see `inventory_tick.rs`), after movement and the block walk and before cramming and the water's hurt, on `isInPowderSnow` as the tick's block walk left it (`m.in_powder_snow`).
 pub(super) fn freeze_tick(
     m: &mut Mob,
     base: &mut EntityBase,

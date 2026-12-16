@@ -34,7 +34,7 @@ impl ServerGame<'_> {
         }
         let _ = self.handle_mob_events(lp, vec![up]);
     }
-    /// `HappyGhast.setServerStillTimeout` outside the ghast's turn: the timeout through [`happy_ghast::set_still_timeout`], its positive edge's exact pose sent at once.
+    /// `setServerStillTimeout` outside the ghast's turn: the timeout through [`happy_ghast::set_still_timeout`], its positive edge's exact pose sent at once.
     pub(in crate::game) fn set_happy_ghast_still_timeout(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,

@@ -21,6 +21,14 @@ class RemoteMotionTests(unittest.TestCase):
         method_source = source[start:rust_tests.matching_brace(code, opening)]
         motion_start = code.index("struct Motion {")
         motion_struct = "#[derive(Default)]\n" + source[motion_start:rust_tests.matching_brace(code, code.index("{", motion_start))]
+        family_source = (ROOT / "crates/sunrise-sim/src/store/family.rs").read_text(encoding="utf-8")
+        family_code = rust_tests.blank(family_source)
+        family_start = family_code.index("pub enum Family {")
+        family_enum = "#[derive(Clone, Copy, PartialEq)]\n" + family_source[family_start:rust_tests.matching_brace(family_code, family_code.index("{", family_start))]
+        column_source = (ROOT / "crates/sunrise-client-gameplay/src/game/network/replicas.rs").read_text(encoding="utf-8")
+        column_code = rust_tests.blank(column_source)
+        column_start = column_code.index("pub enum ReplicaColumn {")
+        column_enum = "#[derive(Clone, Copy)]\n" + column_source[column_start:rust_tests.matching_brace(column_code, column_code.index("{", column_start))]
         fixture = r'''
 #![allow(dead_code)]
 use std::collections::HashMap;
@@ -67,10 +75,24 @@ mod game { pub use super::ClientTurn; }
 #[derive(Default)]
 struct CommonGame { end: End }
 // Every wire id names a replica whose key is the id itself; 999 has a key but no body.
+FAMILY_ENUM
+COLUMN_ENUM
 #[derive(Default)]
 struct Replicas;
 impl Replicas {
     fn key_by_wire_i32(&self, wire: i32) -> Option<EntityKey> { (wire != 0).then_some(EntityKey(wire as u32)) }
+    fn column_of(&self, key: EntityKey) -> Option<ReplicaColumn> {
+        let family = match key.0 {
+            42 => Family::Mob,
+            43 => Family::Item,
+            44 => Family::Cart,
+            45 => Family::Trident,
+            46 => Family::Projectile,
+            47 => Family::Boat,
+            _ => return None,
+        };
+        Some(ReplicaColumn::Body(family))
+    }
 }
 #[derive(Clone, Copy)]
 struct ClientOccupant(EntityKey);
@@ -150,7 +172,7 @@ fn main() {
     assert!(!t.in_ground);
     assert_eq!(t.life, 0);
 }
-'''.replace("METHOD", method_source).replace("MOTION_STRUCT", motion_struct).replace("WRITE_MOTION", rust_fn("write_replica_motion", owner="sunrise-client-gameplay"))
+'''.replace("METHOD", method_source).replace("MOTION_STRUCT", motion_struct).replace("FAMILY_ENUM", family_enum).replace("COLUMN_ENUM", column_enum).replace("WRITE_MOTION", rust_fn("write_replica_motion", owner="sunrise-client-gameplay"))
         with tempfile.TemporaryDirectory(prefix="remote-motion-") as directory:
             path = Path(directory)
             (path / "main.rs").write_text(fixture)

@@ -21,7 +21,7 @@ use sunrise_sim::lan::{
 
 /// The host among a map's holders (the guests are their connections).
 pub(in crate::game) const HOST: u32 = u32::MAX;
-/// `MapItem.getSavedData` of a loaded map `id`: the innermost open transaction's new map, else the saved data.
+/// `getSavedData` of a loaded map `id` (see `menu.rs`): the innermost open transaction's new map, else the saved data.
 fn resolve_map<'m>(
     frames: &'m mut [Box<Frame>],
     maps: &'m mut Maps,
@@ -43,7 +43,7 @@ pub(in crate::game) fn framed_map_id(f: &sunrise_sim::entities::ItemFrame) -> Op
         .filter(|i| &*i.item == "minecraft:filled_map")
         .and_then(map_id)
 }
-/// One player of a level as `MapItemSavedData.tickCarriedBy` reads it for a framed map.
+/// One player of a level as `tickCarriedBy` reads it for a framed map (see `data.rs`).
 struct FramedMapViewer {
     conn: u32,
     to: ConnIncarnation,
@@ -750,7 +750,7 @@ impl ServerGame<'_> {
         let ids = carried_maps.iter().filter_map(map_id).collect();
         self.send_map_updates(conn, ids);
     }
-    /// The turn level's framed filled maps loaded (`MapItem.getSavedData` reads one from disk on first use) and its players as a scheduled tracker pass's frames tick them; None without a hub.
+    /// The turn level's framed filled maps loaded (`getSavedData` reads one from disk on first use) and its players as a scheduled tracker pass's frames tick them; None without a hub.
     pub(in crate::game) fn lan_frame_map_inputs(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,

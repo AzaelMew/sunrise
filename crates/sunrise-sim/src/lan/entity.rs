@@ -541,7 +541,7 @@ fn general_spawn_message(
     }
 }
 
-/// `ServerEntity.sendPairingData`'s inputs: last-sent pose and saved snapshot, live add-data, attributes, equipment, seats and leash.
+/// `sendPairingData`'s inputs (see `lan/attributes.rs`): last-sent pose and saved snapshot, live add-data, attributes, equipment, seats and leash.
 fn build_pairing_inputs(
     row: &TrackedRow<PlayerBody>,
     id: i32,

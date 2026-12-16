@@ -99,7 +99,7 @@ impl<'a> TeamsView<'a> {
         self.board.players_team(self.actors.player_name(id)?)
     }
 
-    /// `Entity.isAlliedTo` between a mob and the real player whose body has `player_id`, either direction.
+    /// `isAlliedTo` between a mob and the real player whose body has `player_id`, either direction.
     pub fn player_allied(&self, mob_id: u32, player_id: u32) -> bool {
         if mob_id == player_id {
             return true;

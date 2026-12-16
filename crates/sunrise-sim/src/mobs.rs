@@ -5185,7 +5185,7 @@ impl Mob {
             ai::tick(t, old_pos, w, level, events)
         })
     }
-    /// [`Self::tick`] for a client that predicts the mob from its own history: `old_pos` is the previous tick's position (`Entity.computeSpeed`), `start` the pre-motion pose the tick records.
+    /// [`Self::tick`] for a client that predicts the mob from its own history: `old_pos` is the previous tick's position (`computeSpeed`, see `mobs/ai.rs`), `start` the pre-motion pose the tick records.
     pub fn drive_tick(
         &mut self,
         old_pos: Vec3,
@@ -6022,7 +6022,7 @@ impl Mob {
         self.previous = pos;
     }
 
-    /// `Entity.setOldPosAndRot` with `LivingEntity`'s old head and body on the server: the current values become the previous tick's.
+    /// `setOldPosAndRot` (see `native_entity_previous_common.rs`) with `LivingEntity`'s old head and body on the server: the current values become the previous tick's.
     pub fn snap_server_old(&mut self, base: &EntityBase) {
         self.set_server_old(OldLiving {
             pos: base.position(),

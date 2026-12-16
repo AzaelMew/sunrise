@@ -19,6 +19,8 @@ use crate::rows::{ItemRow, RowRegistry};
 use std::borrow::Cow;
 use sunrise_core::{identifier::Identifier, nbt::Compound};
 
+const AIR: &str = "minecraft:air";
+
 /// Where an expanded entry sends each offer, with the session it must keep using.
 pub(super) type Emit<'o, 'g, S> =
     &'o mut dyn FnMut(&mut S, &mut VisitStack, Offered<'g>) -> Result<(), LootError>;
@@ -495,13 +497,31 @@ pub(super) fn slot_span(ids: &[i32]) -> Option<SlotRange> {
 }
 
 /// `ItemStack.isEmpty`: air or a count of zero or less.
-pub(super) fn stack_is_empty(stack: &dyn LootStackAccess) -> bool {
-    stack.count() <= 0 || stack.item_id() == "minecraft:air"
+pub(in crate::loot) fn stack_is_empty(stack: &dyn LootStackAccess) -> bool {
+    stack.count() <= 0 || stack.item_id() == AIR
+}
+
+/// `ItemStack.getCount`: 0 for an empty stack, whose stored count may be negative.
+pub(in crate::loot) fn stack_count(stack: &dyn LootStackAccess) -> i32 {
+    if stack_is_empty(stack) {
+        0
+    } else {
+        stack.count()
+    }
+}
+
+/// `ItemStack.EMPTY` as a fresh candidate: air, no count and no components.
+pub(in crate::loot) fn empty_candidate<I: LootItems>(items: &I) -> Result<I::Candidate, LootError> {
+    let row = Identifier::parse(AIR)
+        .ok()
+        .and_then(|id| items.registries().row(RowRegistry::ITEM, &id))
+        .ok_or_else(|| LootError::Effect(format!("{AIR} has no item row")))?;
+    Ok(items.candidate(ItemRow(row), 0))
 }
 
 /// `ItemStack.EMPTY` as an item predicate reads it.
 pub(super) fn empty_stack() -> ComponentStack {
-    ComponentStack::new("minecraft:air", 0, &Compound::new())
+    ComponentStack::new(AIR, 0, &Compound::new())
 }
 
 /// `SlotRanges.nameToIds`: the slot ids a range name stands for, in vanilla order.

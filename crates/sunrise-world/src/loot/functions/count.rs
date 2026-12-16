@@ -4,12 +4,12 @@ use super::super::LootToolAccess;
 use super::super::MAX_LOOT_LEVEL;
 use super::super::access::{LevelRead, LootError, LootItems, LootSession};
 use super::super::bind::LootGeneration;
+use super::super::pool::{stack_count, stack_is_empty};
 use super::super::providers::{eval_float_in, eval_int_in};
 use super::super::roll_random::RollRandom;
 use super::super::schema::FunctionBody;
 use super::super::tree::BonusFormula;
 use super::super::visit::VisitStack;
-use super::components::is_empty;
 use sunrise_core::identifier::Identifier;
 use sunrise_core::jmath::round_f32;
 
@@ -65,7 +65,7 @@ pub(super) fn apply<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
         FunctionBody::SetCount { count, add } => {
             let value = eval_int_in(gen_, *count, session, visit)?;
             let edit = items.edit(&mut stack);
-            let base = if *add { edit.count() } else { 0 };
+            let base = if *add { stack_count(edit.as_view()) } else { 0 };
             edit.set_count(base.wrapping_add(value));
         }
         FunctionBody::LimitCount { limit } => {
@@ -78,7 +78,7 @@ pub(super) fn apply<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
                 .map(|id| eval_int_in(gen_, id, session, visit))
                 .transpose()?;
             let edit = items.edit(&mut stack);
-            let count = edit.count();
+            let count = stack_count(edit.as_view());
             edit.set_count(match (min, max) {
                 (None, None) => count,
                 (None, Some(max)) => max.min(count),
@@ -98,7 +98,12 @@ pub(super) fn apply<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
                     .min(MAX_LOOT_LEVEL);
                 session.with(|cx| {
                     let edit = items.edit(&mut stack);
-                    let count = bonus_count(*formula, &mut *cx.stream, edit.count(), level)?;
+                    let count = bonus_count(
+                        *formula,
+                        &mut *cx.stream,
+                        stack_count(edit.as_view()),
+                        level,
+                    )?;
                     edit.set_count(count);
                     Ok(())
                 })?;
@@ -123,8 +128,11 @@ pub(super) fn apply<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
             if level > 0 {
                 let addition = level as f32 * eval_float_in(gen_, *count, session, visit)?;
                 let edit = items.edit(&mut stack);
-                edit.set_count(edit.count().wrapping_add(round_f32(addition)));
-                if *limit > 0 && !is_empty(edit.as_view()) && edit.count() > *limit {
+                edit.set_count(stack_count(edit.as_view()).wrapping_add(round_f32(addition)));
+                if *limit > 0
+                    && !stack_is_empty(edit.as_view())
+                    && stack_count(edit.as_view()) > *limit
+                {
                     edit.set_count(*limit);
                 }
             }
@@ -135,7 +143,7 @@ pub(super) fn apply<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
                     let keep_chance = 1.0 / radius;
                     let edit = items.edit(&mut stack);
                     let mut kept = 0;
-                    for _ in 0..edit.count() {
+                    for _ in 0..stack_count(edit.as_view()) {
                         if cx.stream.next_float() <= keep_chance {
                             kept += 1;
                         }

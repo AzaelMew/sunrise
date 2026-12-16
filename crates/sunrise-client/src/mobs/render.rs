@@ -55,7 +55,7 @@ pub trait RenderDataSource {
     fn riding(&self, _id: u32) -> Riding {
         Riding::default()
     }
-    /// `EntityRenderer.getRenderOffset` of `m` this frame, sampled once and shared by its model, shadow and flames.
+    /// `getRenderOffset` (owner: `mob_render_offset` in `game_client.rs`) of `m` this frame, sampled once and shared by its model, shadow and flames.
     fn render_offset(&self, m: &Mob, base: &EntityBase, alpha: f32) -> glam::DVec3;
     fn synced_flags(&self, _id: u32) -> super::cem_anim::SyncedFlags {
         super::cem_anim::SyncedFlags::default()
@@ -1156,7 +1156,7 @@ pub fn origin_transform(
         + offset;
     glam::Mat4::from_translation(p.as_vec3())
 }
-/// `EntityRenderer.getRenderOffset`'s one sampler (creepy enderman jitter, shulker peek); only a frame's offset owner calls it.
+/// `getRenderOffset`'s one sampler (creepy enderman jitter, shulker peek); only a frame's offset owner calls it.
 pub fn sample_render_offset(m: &Mob, base: &EntityBase, alpha: f32) -> glam::DVec3 {
     enderman_render_offset(m, base, alpha) + super::shulker::render_offset(m, base, alpha)
 }

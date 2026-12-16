@@ -186,7 +186,7 @@ pub(super) fn split_candidates<I: LootItems>(
     for mut rest in rolled {
         let max = items.max_stack(&rest);
         loop {
-            let count = items.edit(&mut rest).count();
+            let count = pool::stack_count(items.edit(&mut rest).as_view());
             if max <= 0 || count <= max {
                 generated.push(rest);
                 break;

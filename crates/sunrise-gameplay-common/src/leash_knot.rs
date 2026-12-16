@@ -86,7 +86,7 @@ pub fn resolve_pending_leash(
     }
 }
 
-/// What `Leashable.restoreLeashFromSave` does with a pending holder on one tick.
+/// What `restoreLeashFromSave` does with a pending holder on one tick (see `boat_leads.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingLeash {
     Tie(Holder, Option<[i32; 4]>),

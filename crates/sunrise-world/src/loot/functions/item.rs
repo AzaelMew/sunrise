@@ -2,10 +2,10 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 use super::super::access::{LootCx, LootError, LootItems};
 use super::super::bind::LootGeneration;
+use super::super::pool::{empty_candidate, stack_count, stack_is_empty};
 use super::super::providers::{eval_float, eval_int};
 use super::super::schema::FunctionBody;
 use super::super::visit::VisitStack;
-use super::components::is_empty;
 use crate::rows::{ItemRow, RowRegistry};
 
 const SUSPICIOUS_STEW: &str = "minecraft:suspicious_stew";
@@ -27,7 +27,11 @@ pub(super) fn apply<I: LootItems>(
                     item.0
                 ))
             })?;
-            items.edit(&mut stack).set_item_id(id.as_str());
+            if stack_is_empty(items.edit(&mut stack).as_view()) {
+                stack = empty_candidate(items)?;
+            } else {
+                items.edit(&mut stack).set_item_id(id.as_str());
+            }
         }
         FunctionBody::SetDamage { damage, add } => {
             if let Some(max) = items.max_damage(&stack).filter(|max| *max > 0) {
@@ -45,8 +49,8 @@ pub(super) fn apply<I: LootItems>(
         }
         FunctionBody::FurnaceSmelt { use_input_count } => {
             let input = items.edit(&mut stack);
-            if !is_empty(input.as_view()) {
-                let input_count = input.count();
+            if !stack_is_empty(input.as_view()) {
+                let input_count = stack_count(input.as_view());
                 if let Some((result_id, result_count)) =
                     cx.ops.reads.smelting_result(input.as_view())?
                     && result_count > 0

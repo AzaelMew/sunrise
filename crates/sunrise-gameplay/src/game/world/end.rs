@@ -17,12 +17,8 @@ use sunrise_level::containers::BlockEntity;
 #[cfg(test)]
 use sunrise_sim::projectiles::Projectile;
 use sunrise_sim::store::{
-    base::{BaseFlags, RemovalReason, SHARED_FLAG_ON_FIRE},
-    classes_generated::{EntityC, EyeOfEnderC},
-    entity_store::SyncBits,
-    family::Family,
-    key::EntityKey,
-    occupant::ServerOccupant,
+    base::RemovalReason, classes_generated::EyeOfEnderC, entity_store::SyncBits, family::Family,
+    key::EntityKey, occupant::ServerOccupant,
 };
 use sunrise_sim::{mobs::Who, projectiles::ProjectileKind, world_spawn::PlayerSpawnFinder};
 
@@ -74,16 +70,14 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         key: EntityKey,
     ) {
+        self.burn_down_inert(lp, key);
         let Some(base) = lp.common.lv.store.base(key).filter(|b| !b.is_removed()) else {
             return;
         };
-        let (at, delta, fire) = (base.position(), base.velocity, base.fire_ticks);
-        let visual_fire = base.flags.contains(BaseFlags::HAS_VISUAL_FIRE);
+        let (at, delta) = (base.position(), base.velocity);
         let Some(eye) = lp.common.lv.bodies.eyes.get_mut(key) else {
             return;
         };
-        // Entity.baseTick: the eye burns down, and its hurt does nothing.
-        let fire = if fire > 0 { fire - 1 } else { fire };
         let to = Vec3::new(at.x + delta.x, at.y + delta.y, at.z + delta.z);
         let steered = eye.target.map(|target| {
             EyeOfEnder::update_delta(
@@ -97,24 +91,10 @@ impl crate::game::ServerGame<'_> {
         let occupant = ServerOccupant::Entity(key);
         {
             let mut edit = self.edit_server(lp);
-            if let Some((mut actor, _)) = edit.turn_view(key) {
-                actor.set_fire_ticks(fire);
-                if let Some(v) = steered {
-                    actor.set_velocity(Vec3::new(v.x, v.y, v.z));
-                }
-            }
-            // Entity.setSharedFlagOnFire ORs in hasVisualFire.
-            if let Some(mut synced) = edit.synced(occupant)
-                && let Some(mut view) = synced.view::<EntityC>()
+            if let Some(v) = steered
+                && let Some((mut actor, _)) = edit.turn_view(key)
             {
-                let on_fire = SHARED_FLAG_ON_FIRE as i8;
-                let flags = view.get(EntityC::DATA_SHARED_FLAGS_ID);
-                let flags = if fire > 0 || visual_fire {
-                    flags | on_fire
-                } else {
-                    flags & !on_fire
-                };
-                let _ = view.set(EntityC::DATA_SHARED_FLAGS_ID, flags);
+                actor.set_velocity(Vec3::new(v.x, v.y, v.z));
             }
             let _ = edit.set_position(occupant, to);
         }

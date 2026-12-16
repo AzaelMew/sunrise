@@ -214,7 +214,7 @@ impl crate::game::ClientGame<'_> {
         self.hand_geometry_into(lp, alpha, &mut out, &mut runs);
         (out, runs)
     }
-    /// `Entity.getXRot(partial)` for `FirstPersonHandsAndItemsRenderer`, from `player_model_old`, the `xRotO` turns and snaps move.
+    /// `getXRot(partial)` (see `text_displays.rs`) for `FirstPersonHandsAndItemsRenderer`, from `player_model_old`, the `xRotO` turns and snaps move.
     pub(in crate::game) fn first_person_pitch(&self, lp: &crate::game::ClientTurn, a: f32) -> f32 {
         let pitch = lp.common.pl.pitch;
         self.client

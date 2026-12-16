@@ -381,7 +381,7 @@ impl<'a> MobWorld<'a> {
             None => self.world.chunk_at(cx, cz),
         }
     }
-    /// `BlockGetter.getBlockState`: air in a column not loaded.
+    /// `getBlockState`: air in a column not loaded.
     #[inline]
     pub fn block_at(&self, x: i32, y: i32, z: i32) -> BlockStateId {
         match self.bound_cursor() {
@@ -397,7 +397,7 @@ impl<'a> MobWorld<'a> {
             None => self.world.light(x, y, z),
         }
     }
-    /// `ChunkAccess.getNoiseBiome` at a block: `None` where the chunk isn't loaded.
+    /// `getNoiseBiome` at a block: `None` where the chunk isn't loaded.
     #[inline]
     pub fn noise_biome_at(&self, x: i32, y: i32, z: i32) -> Option<u16> {
         match self.bound_cursor() {
@@ -405,7 +405,7 @@ impl<'a> MobWorld<'a> {
             None => self.world.noise_biome(x, y, z),
         }
     }
-    /// `LevelReader.getBiome` through `zoom`: `None` where the picked cell's chunk isn't loaded.
+    /// `getBiome` through `zoom`: `None` where the picked cell's chunk isn't loaded.
     #[inline]
     pub fn biome_at(&self, zoom: BiomeZoom, x: i32, y: i32, z: i32) -> Option<u16> {
         match self.bound_cursor() {

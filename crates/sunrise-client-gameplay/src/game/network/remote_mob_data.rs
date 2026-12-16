@@ -632,7 +632,7 @@ impl ClientGame<'_> {
             r.entity_id,
             &professions,
         );
-        if is_cube_size_entry(m.species(), values) {
+        if is_cube_size_entry(m, values) {
             let mut edit = self.client.replica_store.edit();
             if let Some((mut live, _)) = edit.turn_view(key) {
                 live.set_rotation(m.head_yaw, base.pitch);
@@ -667,13 +667,11 @@ impl ClientGame<'_> {
 }
 
 /// Whether `values` carry `AbstractCubeMob.ID_SIZE`, whose update turns the body to the head (`setYRot(yHeadRot)`).
-fn is_cube_size_entry(species: Species, values: &[(u8, i32, Value)]) -> bool {
-    matches!(
-        species,
-        Species::Slime | Species::MagmaCube | Species::SulfurCube
-    ) && values
-        .iter()
-        .any(|(index, _, value)| *index == slot::CUBE_SIZE && matches!(value, Value::Int(_)))
+fn is_cube_size_entry(m: &Mob, values: &[(u8, i32, Value)]) -> bool {
+    kind_spec(m.kind.type_key).is_some_and(|k| k.has_class(ClassId::AbstractCubeMob))
+        && values
+            .iter()
+            .any(|(index, _, value)| *index == slot::CUBE_SIZE && matches!(value, Value::Int(_)))
 }
 
 /// A mob as a client constructs it before its data arrives: the synched defaults the server leaves out.
@@ -1030,9 +1028,61 @@ pub mod tests {
         }
     }
 
+    /// One scheduled tracker tick, with entity 99's client watching when `joined`: the packets it was sent.
+    fn tick_trace_viewer(
+        level: &mut sunrise_sim::lan::entity::Entities,
+        keys: &[sunrise_sim::lan::entity::RowKey],
+        fx: &mut TrackFixture,
+        chunks: &sunrise_sim::fast_hash::FxHashSet<(i32, i32)>,
+        tracker: &mut sunrise_sim::lan::entity::Tracker,
+        joined: bool,
+    ) -> Vec<sunrise_sim::lan::Body> {
+        let mut packets = Vec::new();
+        let mut viewer = [sunrise_sim::lan::entity::Viewer {
+            entity_id: 99,
+            spectator: false,
+            permission: 0,
+            sunrise: true,
+            general_entity: true,
+            attachment_sender: None,
+            moved: true,
+            position: [0.0; 3],
+            view_distance: 10,
+            chunks,
+            sources: None,
+            far: &[],
+            tracker,
+            out: &mut packets,
+        }];
+        let viewers: &mut [_] = if joined { &mut viewer } else { &mut [] };
+        level.tick(keys, fx, viewers, None, |_, _| Some(100));
+        packets
+    }
+
+    // ChunkMap.addEntity while the data is still default, so each trace follows an already-tracked entity.
+    fn admit_unchanged(
+        level: &mut sunrise_sim::lan::entity::Entities,
+        keys: &[sunrise_sim::lan::entity::RowKey],
+        fx: &mut TrackFixture,
+    ) {
+        level.pair_after_tick(
+            keys,
+            fx,
+            &sunrise_mod_runtime::attachments::SharedCodecContext::empty(),
+            &mut [],
+            None,
+            |_, _| Some(100),
+        );
+    }
+
     fn air_trace(kind: &str, sequence: &[(i32, i32)]) -> Vec<String> {
+        air_trace_joining(kind, sequence, 0)
+    }
+
+    /// [`air_trace`] with the viewer away for the first `joins` steps, whose changes go out to nobody.
+    fn air_trace_joining(kind: &str, sequence: &[(i32, i32)], joins: usize) -> Vec<String> {
         use sunrise_protocol::{buf::Reader, packets::play::Clientbound};
-        use sunrise_sim::lan::entity::{Entities, Tracker, Viewer};
+        use sunrise_sim::lan::entity::{Entities, Tracker};
         let name = format!("minecraft:{kind}");
         let server = fixture_mob(&name);
         let mut client = fixture_mob(&name);
@@ -1043,9 +1093,10 @@ pub mod tests {
         let chunks = [(0, 0)].into_iter().collect();
         let mut fx = TrackFixture::new().with(FixtureRow::new(1, 1, server.kind.type_key));
         let keys = fx.keys();
+        admit_unchanged(&mut level, &keys, &mut fx);
         let mut last = Vec::new();
         let mut trace = Vec::new();
-        for &(air, frozen) in sequence {
+        for (step, &(air, frozen)) in sequence.iter().enumerate() {
             let state = fx.get_mut(1).expect("the fixture row");
             state.sync = SyncBits::NEEDS;
             set_meta(
@@ -1066,29 +1117,9 @@ pub mod tests {
                     ),
                 ],
             );
-            let mut packets = Vec::new();
-            level.tick(
-                &keys,
-                &mut fx,
-                &mut [Viewer {
-                    entity_id: 99,
-                    spectator: false,
-                    permission: 0,
-                    sunrise: true,
-                    general_entity: true,
-                    attachment_sender: None,
-                    moved: true,
-                    position: [0.0; 3],
-                    view_distance: 10,
-                    chunks: &chunks,
-                    sources: None,
-                    far: &[],
-                    tracker: &mut tracker,
-                    out: &mut packets,
-                }],
-                None,
-                |_, _| Some(100),
-            );
+            let joined = step >= joins;
+            let packets =
+                tick_trace_viewer(&mut level, &keys, &mut fx, &chunks, &mut tracker, joined);
             let mut sent = Vec::new();
             for body in packets {
                 let mut reader = Reader::new(&body);
@@ -1117,7 +1148,9 @@ pub mod tests {
                     .join(",")
             };
             let synced = client.synced();
-            trace.push(format!("{sent}:{},{}", synced.air(), synced.ticks_frozen()));
+            if joined {
+                trace.push(format!("{sent}:{},{}", synced.air(), synced.ticks_frozen()));
+            }
         }
         trace
     }
@@ -1146,6 +1179,11 @@ pub mod tests {
                 air_trace(kind, &[(100, -3)]),
                 vec!["1=100,7=-3:100,-3"],
                 "joining while changed: {kind}"
+            );
+            assert_eq!(
+                air_trace_joining(kind, &[(100, -3), (100, -3)], 1),
+                vec!["1=100,7=-3:100,-3"],
+                "joining after the change went out: {kind}"
             );
         }
     }
@@ -1219,6 +1257,14 @@ pub mod tests {
     }
 
     fn celebration_trace(kind: &str, sequence: &[bool]) -> Vec<(Vec<bool>, bool)> {
+        celebration_trace_joining(kind, sequence, 0)
+    }
+
+    fn celebration_trace_joining(
+        kind: &str,
+        sequence: &[bool],
+        joins: usize,
+    ) -> Vec<(Vec<bool>, bool)> {
         use sunrise_sim::mobs::raider;
         raider_flag_trace(
             kind,
@@ -1226,6 +1272,7 @@ pub mod tests {
             |m, on| raider::state_mut(m).celebrating = on,
             |m| raider::state(m).is_some_and(|state| state.celebrating),
             sequence,
+            joins,
         )
     }
 
@@ -1238,9 +1285,10 @@ pub mod tests {
         set: impl Fn(&mut Mob, bool),
         read: impl Fn(&Mob) -> bool,
         sequence: &[bool],
+        joins: usize,
     ) -> Vec<(Vec<bool>, bool)> {
         use sunrise_protocol::{buf::Reader, packets::play::Clientbound};
-        use sunrise_sim::lan::entity::{Entities, Tracker, Viewer};
+        use sunrise_sim::lan::entity::{Entities, Tracker};
         let name = format!("minecraft:{kind}");
         let mut server = fixture_mob(&name);
         let mut client = fixture_mob(&name);
@@ -1250,9 +1298,10 @@ pub mod tests {
         let chunks = [(0, 0)].into_iter().collect();
         let mut fx = TrackFixture::new().with(FixtureRow::new(1, 1, server.kind.type_key));
         let keys = fx.keys();
+        admit_unchanged(&mut level, &keys, &mut fx);
         let mut last = Vec::new();
         let mut trace = Vec::new();
-        for &on in sequence {
+        for (step, &on) in sequence.iter().enumerate() {
             set(&mut server, on);
             let mut entries = Vec::new();
             if raider::is_raider(server.species()) {
@@ -1274,29 +1323,9 @@ pub mod tests {
             let state = fx.get_mut(1).expect("the fixture row");
             state.sync = SyncBits::NEEDS;
             set_meta(state, &mut last, &entries);
-            let mut packets = Vec::new();
-            level.tick(
-                &keys,
-                &mut fx,
-                &mut [Viewer {
-                    entity_id: 99,
-                    spectator: false,
-                    permission: 0,
-                    sunrise: true,
-                    general_entity: true,
-                    attachment_sender: None,
-                    moved: true,
-                    position: [0.0; 3],
-                    view_distance: 10,
-                    chunks: &chunks,
-                    sources: None,
-                    far: &[],
-                    tracker: &mut tracker,
-                    out: &mut packets,
-                }],
-                None,
-                |_, _| Some(100),
-            );
+            let joined = step >= joins;
+            let packets =
+                tick_trace_viewer(&mut level, &keys, &mut fx, &chunks, &mut tracker, joined);
             let mut sent = Vec::new();
             for body in packets {
                 let mut reader = Reader::new(&body);
@@ -1321,7 +1350,9 @@ pub mod tests {
                     );
                 }
             }
-            trace.push((sent, read(&client)));
+            if joined {
+                trace.push((sent, read(&client)));
+            }
         }
         trace
     }
@@ -1349,6 +1380,7 @@ pub mod tests {
             drink,
             |m| m.extra.flag,
             &sequence,
+            0,
         );
         assert_eq!(trace, expected);
 
@@ -1390,6 +1422,11 @@ pub mod tests {
                 celebration_trace(kind, &[true]),
                 vec![(vec![true], true)],
                 "joining mid-celebration: {kind}"
+            );
+            assert_eq!(
+                celebration_trace_joining(kind, &[true, true], 1),
+                vec![(vec![true], true)],
+                "joining after the celebration went out: {kind}"
             );
         }
     }

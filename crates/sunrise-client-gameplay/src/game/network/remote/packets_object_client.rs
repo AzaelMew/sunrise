@@ -22,7 +22,7 @@ impl crate::game::ClientGame<'_> {
         self.add_entity_of_kind(lp, p, &kind);
     }
 
-    /// `ClientLevel.addEntity` of `p` as the entity type `kind` names: one replica, admitted once and placed by its family.
+    /// `addEntity` (see `entities/lightning.rs`) of `p` as the entity type `kind` names: one replica, admitted once and placed by its family.
     pub(in crate::game::client_side) fn add_entity_of_kind(
         &mut self,
         lp: &mut crate::game::ClientTurn,

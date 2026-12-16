@@ -1,4 +1,4 @@
-//! Per-kind presentation effects of a placed replica: its blob shadow (`EntityRenderer.extractShadow`) and flames (`displayFireAnimation`).
+//! Per-kind presentation effects of a placed replica: its blob shadow (`extractShadow`, see `shadows.rs`) and flames (`displayFireAnimation`).
 use mod_api::__private::entity_types as t;
 use mod_api::EntityTypeKey;
 use sunrise_core::geometry::Vec3;
@@ -28,7 +28,7 @@ pub struct VisualState {
     pub size: i32,
     /// The vanilla kind whose renderer draws the body: a mob's own, or a content type's template.
     pub template: Option<EntityTypeKey>,
-    /// `EntityRenderer.getRenderOffset` this frame: it moves the flames, and the shadow unless the body is an avatar.
+    /// `getRenderOffset` (see `game_client.rs`) this frame: it moves the flames, and the shadow unless the body is an avatar.
     pub render_offset: Vec3,
     /// `Blaze.isCharged` (synced flag 1 of the blaze).
     pub blaze_charged: bool,
@@ -40,11 +40,11 @@ pub struct VisualState {
     pub shared_on_fire: bool,
     /// The client-local `remainingFireTicks`.
     pub fire_ticks: i32,
-    /// For a dropped item, whether its stack can be hurt by `minecraft:in_fire` (`ItemEntity.fireImmune` inverted).
+    /// For a dropped item, whether its stack can be hurt by `minecraft:in_fire` (`fireImmune` in `item_draw.rs`, inverted).
     pub stack_burns: bool,
     /// A client cart's local lava fire timer, filled from the client cart's `fire_ticks`.
     pub cart_fire_ticks: i32,
-    /// A display's interpolated shadow radius and strength (`DisplayRenderer.getShadowRadius`/`getShadowStrength`).
+    /// A display's interpolated shadow radius and strength (`getShadowRadius`/`getShadowStrength` in `text_displays.rs`).
     pub display_shadow: Option<(f32, f32)>,
     /// A content renderer's shadow radius and strength, present only for custom entity types.
     pub renderer_shadow: Option<(f32, f32)>,
@@ -124,7 +124,7 @@ impl VisualState {
     }
 }
 
-/// `AvatarRenderer.getRenderOffset`: a crouching avatar sinks by `scale * -2 / 16`; nothing for other kinds.
+/// `getRenderOffset` (see `perspective.rs`): a crouching avatar sinks by `scale * -2 / 16`; nothing for other kinds.
 pub fn avatar_offset(kind: EntityTypeKey, scale: f32, crouching: bool) -> Vec3 {
     if crouching && is_avatar(kind) {
         Vec3::new(0.0, f64::from(scale * -2.0 / 16.0), 0.0)
@@ -133,7 +133,7 @@ pub fn avatar_offset(kind: EntityTypeKey, scale: f32, crouching: bool) -> Vec3 {
     }
 }
 
-/// `EntityRenderDispatcher.submit`: an avatar's shadow drops the renderer offset again, any other keeps it.
+/// `submit` (see `mobs/render.rs`): an avatar's shadow drops the renderer offset again, any other keeps it.
 pub fn shadow_offset(kind: EntityTypeKey, state: &VisualState) -> Vec3 {
     if is_avatar(kind) {
         Vec3::ZERO
@@ -182,7 +182,7 @@ pub fn sampled_once<T: Copy>(
     value
 }
 
-/// `EntityRenderer.extractShadow`'s radius and strength for `kind` before the distance fade; `None` when it casts none.
+/// `extractShadow`'s radius and strength for `kind` before the distance fade; `None` when it casts none.
 pub fn shadow_style(kind: EntityTypeKey, state: &VisualState) -> Option<(f32, f32)> {
     if state.invisible {
         return None;
@@ -235,7 +235,7 @@ fn mob_age_radius(kind: EntityTypeKey, radius: f32, baby: bool) -> f32 {
     }
 }
 
-/// `EntityType.fireImmune()` entries of vanilla's registry.
+/// `fireImmune()` (see `general.rs`) entries of vanilla's registry.
 fn registry_fire_immune(kind: EntityTypeKey) -> bool {
     matches!(
         kind,

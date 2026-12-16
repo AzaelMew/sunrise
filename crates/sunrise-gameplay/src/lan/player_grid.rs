@@ -329,7 +329,7 @@ impl PlayerGrid {
             .is_some_and(|rows| rows.iter().any(|&i| ok(self.rows[i as usize].facts)))
     }
 
-    /// `EntityGetter.getNearestPlayer` over the tier: the first strictly nearer than every earlier one.
+    /// `getNearestPlayer` (see `natural_spawning.rs`) over the tier: the first strictly nearer than every earlier one.
     pub fn nearest(&self, at: Vec3, tier: Tier) -> Option<&GridRow> {
         if self.count_in(tier) == 0 {
             self.count(|c| c.empty_tiers += 1);
@@ -411,7 +411,7 @@ impl PlayerGrid {
         best.map(|(row, _)| row)
     }
 
-    /// The ordinals, ascending, whose bounds intersect `area` (`AABB.intersects`, strict).
+    /// The ordinals, ascending, whose bounds intersect `area` (`intersects` in `geometry/mod.rs`, strict).
     pub fn overlapping(&self, area: Aabb, out: &mut Vec<u32>) {
         out.clear();
         let Some((x0, z0, x1, z1)) = bounds_span(area) else {

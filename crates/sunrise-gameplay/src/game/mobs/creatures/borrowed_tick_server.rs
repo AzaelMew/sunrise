@@ -1673,7 +1673,7 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    /// `Mob.convertTo`'s `discard()` of the source once its replacement joined and took its rides: the departure, then the store row and body.
+    /// `convertTo`'s `discard()` (see `mob_conversion.rs`) of the source once its replacement joined and took its rides: the departure, then the store row and body.
     pub(in crate::game) fn discard_converted_mob(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,

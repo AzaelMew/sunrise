@@ -24,7 +24,7 @@ impl TrackPhase {
     }
 }
 
-/// `PersistentEntitySectionManager`'s accessibility of the section at `Entity.position`: its column is loaded in `chunks`.
+/// `PersistentEntitySectionManager`'s accessibility of the section at `position` (owner: `native_entity_refs_common.rs`): its column is loaded in `chunks`.
 pub fn entity_section_accessible(
     chunks: &sunrise_level::chunk_map::ChunkMap,
     [x, _, z]: [f64; 3],
@@ -37,14 +37,14 @@ pub fn entity_section_accessible(
         ))
 }
 
-/// One tracked row's live facts as `ServerEntity.sendChanges` reads them, re-read after every `before_sync`.
+/// One tracked row's live facts as `sendChanges` reads them, re-read after every `before_sync`.
 #[derive(Clone, Copy, Debug)]
 pub struct TrackFacts {
     pub id: i32,
     pub kind: EntityTypeKey,
     /// `Entity.trackingPosition`: the delta codec's base and every sent position.
     pub position: [f64; 3],
-    /// `Entity.position`: the section, chunk and range a row is tracked by, and a new-behaviour cart's codec base.
+    /// `position` (owner: `native_entity_refs_common.rs`): the section, chunk and range a row is tracked by, and a new-behaviour cart's codec base.
     pub entity_position: [f64; 3],
     pub velocity: [f64; 3],
     pub yaw: f32,
@@ -95,9 +95,9 @@ pub trait TrackSource {
     fn admitted_key(&self, k: RowKey) -> Option<EntityKey>;
     fn identity(&self, k: RowKey) -> TrackIdentity<'_>;
     fn facts(&self, k: RowKey) -> TrackFacts;
-    /// `LivingEntity.updateDirtyEffects` before pairing and before each eligible `sendChanges`.
+    /// [`project_dirty_effects`](crate::mobs::turn::project_dirty_effects) before pairing and before each eligible `sendChanges`.
     fn before_sync(&mut self, k: RowKey);
-    /// `SynchedEntityData.isDirty`: attribute dirt alone does not count.
+    /// `isDirty` (owner: `entity_store.rs`): attribute dirt alone does not count.
     fn meta_dirty(&self, k: RowKey) -> bool;
     /// Replaces `out` with the non-default synched values now (`getNonDefaultValues`).
     fn non_default(&self, k: RowKey, out: &mut Vec<DataEntry>);
@@ -109,7 +109,7 @@ pub trait TrackSource {
     fn take_cart_steps(&mut self, k: RowKey, out: &mut Vec<MinecartStep>);
     /// Clears exactly `bits` of the row's sync requests.
     fn ack_sync(&mut self, k: RowKey, bits: SyncBits);
-    /// `ServerEntity.sendChanges` (SE:106-119) for item frame `k`: ticks its filled map for every player of the level and appends the update packets owed, in player order.
+    /// `sendChanges` (SE:106-119) for item frame `k`: ticks its filled map for every player of the level and appends the update packets owed, in player order.
     fn frame_map(&mut self, k: RowKey, out: &mut Vec<FrameMapPacket>);
     fn riding(&self) -> &dyn RidingLookup;
 }
@@ -135,7 +135,7 @@ mod fixture {
         pub custom_kind: Option<String>,
         pub general: Option<General>,
         pub position: [f64; 3],
-        /// `Entity.position` where it differs from the tracking `position` (a painting's anchor).
+        /// The vanilla `position` where it differs from the tracking `position` (a painting's anchor).
         pub physical: Option<[f64; 3]>,
         pub velocity: [f64; 3],
         pub yaw: f32,

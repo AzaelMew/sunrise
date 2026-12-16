@@ -286,7 +286,7 @@ impl crate::game::ClientGame<'_> {
             self.client.settings.entity_distance,
         )
     }
-    /// `Entity.shouldRenderAtSqrDistance` from the current position `at`: 64 times `edge` (the box's mean edge) times `scale`; the vehicle the player rides always draws (`LevelExtractor.isEntityVisible`). One gate for a body's model, shadow and flames.
+    /// `shouldRenderAtSqrDistance` (see `entity_occlusion.rs`) from the current position `at`: 64 times `edge` (the box's mean edge) times `scale`; the vehicle the player rides always draws (`isEntityVisible`, see `item_draw.rs`). One gate for a body's model, shadow and flames.
     pub(in crate::game) fn within_render_distance(
         &self,
         wire: u32,

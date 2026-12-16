@@ -3,9 +3,10 @@
 use super::super::access::{LootError, LootItems, LootSession};
 use super::super::bind::LootGeneration;
 use super::super::eval;
+use super::super::pool::stack_is_empty;
 use super::super::schema::FunctionBody;
 use super::super::visit::VisitStack;
-use super::components::{is_empty, put_component};
+use super::components::put_component;
 use sunrise_core::nbt::{Compound, Tag};
 
 const CONTAINER_LOOT: &str = "minecraft:container_loot";
@@ -20,7 +21,7 @@ pub(super) fn apply<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
     let items = session.items();
     match body {
         FunctionBody::SetContents { component, entries } => {
-            if is_empty(items.edit(&mut stack).as_view()) {
+            if stack_is_empty(items.edit(&mut stack).as_view()) {
                 return Ok(stack);
             }
             let mut raw = Vec::new();
@@ -34,7 +35,7 @@ pub(super) fn apply<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
             component,
             modifier,
         } => {
-            if is_empty(items.edit(&mut stack).as_view()) {
+            if stack_is_empty(items.edit(&mut stack).as_view()) {
                 return Ok(stack);
             }
             items.modify_contents(&mut stack, *component, &mut |inner| {
@@ -46,7 +47,7 @@ pub(super) fn apply<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
             seed,
         } => {
             let edit = items.edit(&mut stack);
-            if is_empty(edit.as_view()) {
+            if stack_is_empty(edit.as_view()) {
                 return Ok(stack);
             }
             let mut loot = Compound::new();

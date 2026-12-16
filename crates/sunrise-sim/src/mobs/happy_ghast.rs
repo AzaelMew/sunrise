@@ -29,7 +29,7 @@ const HARNESSES: &str = "minecraft:harnesses";
 // the end tick of the follow-an-adult range pick.
 // `scratch[1]` is `leashHolderTime` on the server and `IS_LEASH_HOLDER` (1 or 0) on a client.
 
-/// The pose `ClientboundEntityPositionSyncPacket.of(this)` reads at a positive still-timeout edge, kept in `extra.still_edge` until the trackers get it.
+/// The pose the position-sync packet's `of(this)` reads at a positive still-timeout edge, kept in `extra.still_edge` until the trackers get it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StillEdgePose {
     pub position: [f64; 3],

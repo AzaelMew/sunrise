@@ -251,7 +251,7 @@ impl LivePose {
         }
     }
 
-    /// `Entity.setOldPosAndRot` and `LivingEntity`'s old head and body: the current values become the previous tick's, leaving age, interpolation and codec alone.
+    /// `setOldPosAndRot` (see `native_entity_previous_common.rs`) and `LivingEntity`'s old head and body: the current values become the previous tick's, leaving age, interpolation and codec alone.
     pub fn snap_living(&mut self, base: &EntityBase, head: f32, body: f32) {
         self.set_old_living(OldLiving {
             pos: base.position(),

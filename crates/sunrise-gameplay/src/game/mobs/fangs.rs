@@ -122,12 +122,13 @@ impl ServerGame<'_> {
         self.native_entity_left(lp, id);
     }
 
-    /// `EvokerFangs.tick` after `baseTick` for the fangs `key`: the warmup, the bite and the 22 ticks of life.
+    /// `EvokerFangs.tick` for the fangs `key`: `baseTick`'s fire, then the warmup, the bite and the 22 ticks of life.
     pub fn tick_fangs_body(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         key: EntityKey,
     ) -> sunrise_game_data::Result<()> {
+        self.burn_down_inert(lp, key);
         let Some(base) = lp.common.lv.store.base(key).filter(|b| !b.is_removed()) else {
             return Ok(());
         };

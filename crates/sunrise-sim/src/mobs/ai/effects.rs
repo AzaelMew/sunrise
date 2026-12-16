@@ -123,7 +123,7 @@ pub(super) struct EffectTick {
     pub(super) changes: std::vec::IntoIter<crate::mobs::MobEffectAction>,
     pub(super) detached_expiry: Option<(usize, i32)>,
 }
-/// `LivingEntity.tickEffects`: each active effect's `MobEffectInstance.tickServer`. `after_effect` runs after each effect's tick, before its countdown, so a hurt the tick dealt finishes there: `Enderman.hurtServer` teleports inside the hurt, before the next effect's hurt draws (#1608).
+/// `LivingEntity.tickEffects`: each active effect's `MobEffectInstance.tickServer`. `after_effect` runs after each effect's tick, before its countdown, so a hurt the tick dealt finishes there: `hurtServer` teleports inside the hurt, before the next effect's hurt draws (#1608).
 pub(super) fn tick_effects_until_hurt(
     m: &mut Mob,
     base: &mut EntityBase,

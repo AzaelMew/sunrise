@@ -199,12 +199,13 @@ impl ServerGame<'_> {
         self.native_entity_left(lp, id);
     }
 
-    /// `OminousItemSpawner.tick` after `baseTick` for the spawner `key`: `commonTick`'s count, `tickServer` (the warning sound, then the item).
+    /// `OminousItemSpawner.tick` for the spawner `key`: `baseTick`'s fire, `commonTick`'s count, `tickServer` (the warning sound, then the item).
     pub fn tick_ominous_spawner_body(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         key: EntityKey,
     ) -> sunrise_game_data::Result<()> {
+        self.burn_down_inert(lp, key);
         let Some(base) = lp.common.lv.store.base(key).filter(|b| !b.is_removed()) else {
             return Ok(());
         };

@@ -120,7 +120,8 @@ fn die(m: &mut Mob, synced: &mut MobSyncedWork, killed_by_player: bool) -> Vec<d
 }
 
 fn first_draw_seed(draws_zero: bool) -> i64 {
-    (0..1000)
+    // Java's first nextInt(4) is the same for every seed below ~2800.
+    (0..1 << 16)
         .find(|seed| {
             let mut random = LegacyRandom::new(*seed);
             (random.next_int_bound(4).unwrap_or(1) == 0) == draws_zero

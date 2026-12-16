@@ -175,7 +175,7 @@ pub(in crate::game) fn accumulate_rotation(c: &mut Minecart, base: &EntityBase, 
         c.rotation_offset %= 360.0;
     }
 }
-/// `AbstractMinecart.tick`'s lava check on a client cart after its behaviour and fluid update: `isInLava` is false on the first tick, then `lavaIgnite` keeps the longer fire and clears the frost; leaving lava clears nothing. True when it ignited.
+/// `tick` (see `entity_types.rs`)'s lava check on a client cart after its behaviour and fluid update: `isInLava` is false on the first tick, then `lavaIgnite` keeps the longer fire and clears the frost; leaving lava clears nothing. True when it ignited.
 pub(in crate::game) fn ignite_in_lava(c: &mut Minecart, lava_height: f64) -> bool {
     let first_tick = std::mem::replace(&mut c.first_tick, false);
     let ignites = lava_height > 0.0 && !first_tick;
@@ -185,9 +185,9 @@ pub(in crate::game) fn ignite_in_lava(c: &mut Minecart, lava_height: f64) -> boo
     }
     ignites
 }
-/// A minecart's box edge for `Entity.shouldRenderAtSqrDistance`, shared by its model, shadow and flames.
+/// A minecart's box edge for `shouldRenderAtSqrDistance` (see `entity_occlusion.rs`), shared by its model, shadow and flames.
 pub(in crate::game) const CART_EDGE: f64 = (WIDTH + HEIGHT + WIDTH) / 3.0;
-/// `Entity.lavaIgnite`: `igniteForSeconds(15)`.
+/// `lavaIgnite` (see `boats/mod.rs`): `igniteForSeconds(15)`.
 const LAVA_IGNITE_TICKS: i32 = 300;
 /// `Minecart.positionRider`: double rotLerp, then round back to float.
 /// Only yaw follows; the player's pitch and manual look remain their own.

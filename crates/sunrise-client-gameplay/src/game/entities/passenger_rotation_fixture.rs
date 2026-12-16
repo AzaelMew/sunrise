@@ -69,11 +69,21 @@ impl crate::game::ClientGame<'_> {
                 }
             }
             "boat" => {
-                let boat = key
-                    .and_then(|key| lp.common.lv.bodies.boats.get_mut(key))
+                let key = key.expect("fixture boat is spawned");
+                let boat = lp
+                    .common
+                    .lv
+                    .bodies
+                    .boats
+                    .get_mut(key)
                     .expect("fixture boat is registered");
                 boat.yaw = yaw;
                 boat.previous_yaw = yaw_old;
+                let mut edit = self.client.replica_store.edit();
+                if let Some((mut live, _)) = edit.turn_view(key) {
+                    live.set_rotation(yaw, pitch);
+                }
+                edit.commit();
             }
             _ => {
                 let Some(key) = key else {

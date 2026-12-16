@@ -3,12 +3,13 @@
 use super::super::access::{LootCx, LootError, LootFacts, LootItems, MapSpec};
 use super::super::bind::LootGeneration;
 use super::super::kinds::{ContextArg, EntityTarget};
+use super::super::pool::stack_is_empty;
 use super::super::providers::eval_int;
 use super::super::schema::FunctionBody;
 use super::super::visit::VisitStack;
 use super::components::{
-    Patched, arg_entity, clear_patch, existing_compound, existing_list, is_empty, json_tag,
-    list_op, patched, put_component, target_entity,
+    Patched, arg_entity, clear_patch, existing_compound, existing_list, json_tag, list_op, patched,
+    put_component, target_entity,
 };
 use serde_json::Value;
 use sunrise_core::mth;
@@ -137,7 +138,7 @@ pub(super) fn apply<I: LootItems>(
             search_radius,
             skip_existing_chunks,
         } => {
-            if is_empty(items.edit(&mut stack).as_view()) {
+            if stack_is_empty(items.edit(&mut stack).as_view()) {
                 return Ok(stack);
             }
             let Some(origin) = facts.origin else {

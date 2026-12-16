@@ -43,10 +43,6 @@ impl ComponentStack {
                 .collect(),
         }
     }
-
-    fn is_empty(&self) -> bool {
-        self.count <= 0 || self.item == "minecraft:air"
-    }
 }
 
 impl LootToolAccess for ComponentStack {
@@ -114,7 +110,7 @@ pub fn matches(
     {
         return false;
     }
-    if !int_bounds(&predicate["count"], stack.count()) {
+    if !int_bounds(&predicate["count"], super::pool::stack_count(stack)) {
         return false;
     }
     let predicates = &predicate["predicates"];
@@ -245,7 +241,7 @@ fn contained_stack(item: &Tag) -> Option<ComponentStack> {
         _ => &empty,
     };
     let stack = ComponentStack::new(&id.to_string_lossy(), count, components);
-    (!stack.is_empty()).then_some(stack)
+    (!super::pool::stack_is_empty(&stack)).then_some(stack)
 }
 
 /// The levels of a `minecraft:enchantments` component (`ItemEnchantments.CODEC`: enchantment

@@ -37,7 +37,7 @@ pub(in crate::game) struct NameTagLayouts {
     pub(in crate::game) lines: Vec<Option<NameTagLine>>,
     scratch: NameTagScratch,
     patches: Vec<Patch>,
-    tags: Vec<NameTag>,
+    name_tags: Vec<NameTag>,
     content: String,
 }
 
@@ -777,7 +777,7 @@ impl crate::game::ClientGame<'_> {
         let mut layouts = std::mem::take(&mut self.client.name_tag_layouts);
         layouts.begin_frame(&self.client.gui.atlas);
         let mut patches = std::mem::take(&mut layouts.patches);
-        let mut tags = std::mem::take(&mut layouts.tags);
+        let mut tags = std::mem::take(&mut layouts.name_tags);
         let mut content = std::mem::take(&mut layouts.content);
         patches.clear();
         tags.clear();
@@ -866,7 +866,7 @@ impl crate::game::ClientGame<'_> {
         layouts.end_frame();
         self.client.map_patches.append(&mut patches);
         layouts.patches = patches;
-        layouts.tags = tags;
+        layouts.name_tags = tags;
         layouts.content = content;
         self.client.name_tag_layouts = layouts;
     }

@@ -900,7 +900,7 @@ impl crate::game::ServerGame<'_> {
         self.leash_guest_here(lp, owner)
             .unwrap_or_else(|| lp.common.pl.player.is_some())
     }
-    /// `Leashable.restoreLeashFromSave`: `ServerLevel.getEntity` looks only in this level, so a holder elsewhere stays pending until the lead drops.
+    /// `restoreLeashFromSave`: `getEntity` looks only in this level, so a holder elsewhere stays pending until the lead drops.
     pub(crate) fn restore_mob_leash(&mut self, lp: &mut ServerTurn, key: EntityKey) {
         let Some((pending, age)) = lp
             .common

@@ -205,7 +205,7 @@ impl crate::game::ClientGame<'_> {
         for v in &mut out[start..] {
             v.layer |= u32::from(sunrise_client::mesher::BRIGHT) << 16;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         super::native_render_pair_tests::witness_body(id, start, out.len());
         if let Some(target) = crystal.beam {
             // The beam from the target's centre up to the bobbing crystal.

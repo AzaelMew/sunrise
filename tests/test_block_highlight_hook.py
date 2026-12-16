@@ -16,7 +16,7 @@ class BlockHighlightHookTests(unittest.TestCase):
         source = (ROOT / "crates/sunrise-client-gameplay/src/game/game_client.rs").read_text(encoding="utf-8")
         call = source.index("self.native_block_highlight(")
         start = source.rindex(".filter(|h| {", 0, call)
-        end = source.index(".map(|h| {", call)
+        end = source.index("\n        });", call) + len("\n        })")
         self.assertLess(source.index(".block_outline_hit(lp)"), start)
         gate_hit = rust_fn("block_outline_hit", owner="sunrise-client-gameplay")
         gate_fn = rust_fn("should_render_block_outline_for_hit", owner="sunrise-client-gameplay")

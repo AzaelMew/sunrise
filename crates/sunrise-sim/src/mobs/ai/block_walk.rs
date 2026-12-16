@@ -3,7 +3,7 @@ use super::*;
 use smallvec::SmallVec;
 use sunrise_world::entity_move::MovementRecord;
 
-/// `pushEntities` (cramming) and the water's hurt (#1760). `isInPowderSnow` was cleared by `Entity.baseTick`; the walk's FREEZE effect sets it for a powder snow cell on the tick's path, so a hurt that teleports the mob during the walk keeps it.
+/// `pushEntities` (cramming) and the water's hurt (#1760). `isInPowderSnow` was cleared by `baseTick` (see `client_ambient.rs`); the walk's FREEZE effect sets it for a powder snow cell on the tick's path, so a hurt that teleports the mob during the walk keeps it.
 #[cfg(test)]
 pub(super) fn walk_and_freeze(
     m: &mut Mob,
@@ -18,7 +18,7 @@ pub(super) fn walk_and_freeze(
         freeze_tick(m, base, synced, w, level, events);
     }
 }
-/// `LivingEntity.aiStep` -> `Entity.applyEffectsFromBlocks` for the blocks that hurt, hold or slide a mob: the cactus (`CactusBlock.entityInside`, 1), the cobweb (stuck at 0.25, 0.05, 0.25), the sweet berry bush (`SweetBerryBushBlock.entityInside`: stuck at 0.8, 0.75, 0.8, and a grown bush pricks for 1 when the mob moved at least 0.003 on X or Z this tick) and the honey block (`honey_slide`). The blocks are those vanilla's own sweep reaches along the mob's move this tick, on the shared inside walk; a part's contact fires mid-walk there.
+/// `aiStep` (see `inventory_tick.rs`) -> `Entity.applyEffectsFromBlocks` for the blocks that hurt, hold or slide a mob: the cactus (`CactusBlock.entityInside`, 1), the cobweb (stuck at 0.25, 0.05, 0.25), the sweet berry bush (`SweetBerryBushBlock.entityInside`: stuck at 0.8, 0.75, 0.8, and a grown bush pricks for 1 when the mob moved at least 0.003 on X or Z this tick) and the honey block (`honey_slide`). The blocks are those vanilla's own sweep reaches along the mob's move this tick, on the shared inside walk; a part's contact fires mid-walk there.
 #[cfg(test)]
 pub(crate) fn effects_from_blocks(
     m: &mut Mob,

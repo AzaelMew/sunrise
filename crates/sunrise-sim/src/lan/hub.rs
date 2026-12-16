@@ -910,7 +910,7 @@ pub struct Hub {
     pub riding: super::entity::Riding,
     /// The host's own player body and entity id (`PlayerKey::CONSOLE`) a store-backed pass reads as a rider or vehicle; None without one.
     pub console_rider: Option<(super::player_record::PlayerBody, i32)>,
-    /// `LivingEntity.lastEquipmentItems`: each entity's equipment as last broadcast from its tick, by entity id.
+    /// `lastEquipmentItems` (see `living_attributes.rs`): each entity's equipment as last broadcast from its tick, by entity id.
     pub equipment_sent:
         crate::fast_hash::FxHashMap<u32, Box<[Option<sunrise_items::items::ItemStack>; 8]>>, // LOOKUP
     /// The scoreboard's teams, set by the game each tick, for players' display names.
@@ -3543,7 +3543,7 @@ impl Hub {
         );
     }
 
-    /// Moves `lvl`'s entities retired on entering an inaccessible section onto `out` (`ChunkMap.addEntity` admits them again once it is accessible).
+    /// Moves `lvl`'s entities retired on entering an inaccessible section onto `out` (`addEntity` admits them again once it is accessible).
     pub fn take_inaccessible_entities(
         &mut self,
         lvl: HubLevelId,

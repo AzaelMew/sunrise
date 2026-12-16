@@ -3573,7 +3573,7 @@ impl<'a> StoreTrackIo<'a> {
         }
     }
 
-    /// `SynchedEntityData.packDirty`: appends `occupant`'s dirty slots in slot order and clears the latches it packed.
+    /// `packDirty` (see `lan/track/pack.rs`): appends `occupant`'s dirty slots in slot order and clears the latches it packed.
     pub fn drain_dirty_data(&mut self, occupant: ServerOccupant, out: &mut Vec<DataEntry>) {
         match occupant {
             ServerOccupant::Entity(key) => {
@@ -5084,7 +5084,7 @@ impl EntityStore<ServerOccupant> {
         )
     }
 
-    /// The tracker and its I/O for `ChunkMap.addEntity` at an add point: an at-rest view onto the level stream, or, inside a scope, one journaling into it; the flag is true when scoped.
+    /// The tracker and its I/O for `addEntity` at an add point: an at-rest view onto the level stream, or, inside a scope, one journaling into it; the flag is true when scoped.
     pub fn split_for_join(&mut self) -> (TrackingView<'_, PlayerBody>, StoreTrackIo<'_>, bool) {
         self.journal.flush_pending_tag_undo();
         let Self {
@@ -8772,6 +8772,71 @@ mod turn_change_tests {
         let mut edit = store.edit_server_direct(directory, lives.pin(lifetime).unwrap());
         edit.spawn(base(id, kind), ColdBase::new(), at_rest_box(), true)
             .unwrap()
+    }
+
+    #[test]
+    fn lookup_iteration_preserves_insertion_order_not_id_or_family_order() {
+        let mut lives = LevelLives::default();
+        let home_life = lives.open(LevelKey::OVERWORLD);
+        let away_life = lives.open(LevelKey::NETHER);
+        let mut home = EntityStore::<ServerOccupant>::new(home_life);
+        let mut away = EntityStore::<ServerOccupant>::new(away_life);
+        let mut directory = ServerDirectory::default();
+        let order = |store: &EntityStore<ServerOccupant>| -> Vec<u32> {
+            let ids: Vec<u32> = store
+                .iter_live_lookup_order()
+                .map(|(_, base)| base.id.get())
+                .collect();
+            println!("lookup-order: {ids:?}");
+            ids
+        };
+
+        let first = spawn(&lives, home_life, &mut home, &mut directory, 90, vt::PIG);
+        spawn(
+            &lives,
+            home_life,
+            &mut home,
+            &mut directory,
+            3,
+            vt::OAK_BOAT,
+        );
+        spawn(&lives, home_life, &mut home, &mut directory, 40, vt::ITEM);
+        spawn(&lives, away_life, &mut away, &mut directory, 1, vt::PIG);
+        assert_eq!(order(&home), [90, 3, 40]);
+
+        {
+            let mut edit = home.edit_server(&mut directory, lives.pin(home_life).unwrap());
+            assert!(edit.remove(first, RemovalReason::Discarded).is_some());
+            assert!(edit.abort());
+        }
+        assert_eq!(order(&home), [90, 3, 40]);
+
+        {
+            let mut edit = home.edit_server_direct(&mut directory, lives.pin(home_life).unwrap());
+            assert!(edit.remove(first, RemovalReason::Discarded).is_some());
+        }
+        spawn(&lives, home_life, &mut home, &mut directory, 90, vt::PIG);
+        assert_eq!(order(&home), [3, 40, 90]);
+
+        let back = home
+            .iter_live_lookup_order()
+            .find(|(_, base)| base.id.get() == 90)
+            .map(|(key, _)| key)
+            .unwrap();
+        {
+            let mut edit = home.edit_server_direct(&mut directory, lives.pin(home_life).unwrap());
+            assert!(edit.remove(back, RemovalReason::Discarded).is_some());
+        }
+        let moved = spawn(&lives, away_life, &mut away, &mut directory, 90, vt::PIG);
+        assert_eq!(order(&home), [3, 40]);
+        assert_eq!(order(&away), [1, 90]);
+
+        {
+            let mut edit = away.edit_server_direct(&mut directory, lives.pin(away_life).unwrap());
+            assert!(edit.remove(moved, RemovalReason::Discarded).is_some());
+        }
+        spawn(&lives, home_life, &mut home, &mut directory, 90, vt::PIG);
+        assert_eq!(order(&home), [3, 40, 90]);
     }
 
     #[test]

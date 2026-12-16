@@ -42,11 +42,6 @@ pub(super) fn patched<'a>(view: &'a dyn LootStackAccess, id: &str) -> Patched<'a
     Patched::Untouched
 }
 
-/// `ItemStack.isEmpty`: air or a non-positive count.
-pub(super) fn is_empty(view: &dyn LootStackAccess) -> bool {
-    view.count() <= 0 || view.item_id() == "minecraft:air"
-}
-
 pub(super) fn existing_compound(view: &dyn LootStackAccess, id: &str) -> Compound {
     if let Patched::Set(Tag::Compound(compound)) = patched(view, id) {
         compound.clone()

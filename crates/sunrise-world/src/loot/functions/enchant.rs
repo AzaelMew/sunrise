@@ -3,10 +3,11 @@
 use super::super::LootStackEditAccess;
 use super::super::access::{LootCx, LootError, LootItems, LootParam};
 use super::super::bind::LootGeneration;
+use super::super::pool::stack_is_empty;
 use super::super::providers::eval_int;
 use super::super::schema::FunctionBody;
 use super::super::visit::VisitStack;
-use super::components::{is_empty, put_component};
+use super::components::put_component;
 use crate::rows::{ItemRow, RowRegistry};
 use sunrise_core::identifier::Identifier;
 use sunrise_core::nbt::Tag;
@@ -68,7 +69,7 @@ pub(super) fn apply<I: LootItems>(
                     .facts
                     .set
                     .contains(LootParam::AdditionalCostComponentAllowed)
-                && !is_empty(edit.as_view())
+                && !stack_is_empty(edit.as_view())
                 && cost > 0
             {
                 put_component(edit, ADDITIONAL_TRADE_COST, Some(Tag::Int(cost)));

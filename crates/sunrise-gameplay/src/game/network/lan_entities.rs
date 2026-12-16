@@ -361,7 +361,7 @@ fn add_anchor(bodies: &LevelBodies, family: Family, key: EntityKey) -> Option<[f
     anchor.map(|pos| pos.map(f64::from))
 }
 
-/// One store entity as `ChunkMap.addEntity` meets it: admitted, parked until its section is accessible, or not the tracker's.
+/// One store entity as `addEntity` (see `lan/mod.rs`) meets it: admitted, parked until its section is accessible, or not the tracker's.
 enum Arrival {
     Admit(RowKey),
     Park,
@@ -673,7 +673,7 @@ impl TrackSource for LiveWorld<'_> {
         f
     }
 
-    /// `Entity.updateDataBeforeSync`: a mob's `LivingEntity.updateDirtyEffects`.
+    /// `Entity.updateDataBeforeSync`: a mob's `updateDirtyEffects` (see `turn.rs`).
     fn before_sync(&mut self, k: RowKey) {
         if self.scoped {
             return;
@@ -953,7 +953,7 @@ impl ServerGame<'_> {
         }
     }
 
-    /// `ChunkMap.addEntity` at an add point (`addFreshEntity`) for live store entity `key`.
+    /// `addEntity` at an add point (`addFreshEntity`) for live store entity `key`.
     pub(in crate::game) fn lan_add_joined(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -1166,7 +1166,7 @@ impl ServerGame<'_> {
         }
     }
 
-    /// `ServerLevel.broadcastEntityEvent` for a live store entity under LAN: the event enters its tracker stream at emission (journaled with an open transaction), ordered after its `Pair` and before its `Unpair`; false for players and without LAN.
+    /// `broadcastEntityEvent` (see `lan/containers.rs`) for a live store entity under LAN: the event enters its tracker stream at emission (journaled with an open transaction), ordered after its `Pair` and before its `Unpair`; false for players and without LAN.
     pub(in crate::game::server_side) fn route_tracked_entity_event(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -1263,7 +1263,7 @@ fn classify_joins(
     }
 }
 
-/// `Entity.getSelfAndPassengers` from `o`, depth first, calling `take` for each node among `keys`.
+/// `getSelfAndPassengers` (see `game/world/persist.rs`) from `o`, depth first, calling `take` for each node among `keys`.
 fn self_and_passengers(
     riding: &sunrise_sim::store::riding::RidingGraph<ServerOccupant>,
     o: ServerOccupant,
@@ -1296,7 +1296,7 @@ fn lan_tracking_range(lp: &crate::game::server_side::ServerTurn, key: EntityKey)
     }
 }
 
-/// `ChunkMap.addEntity` keys a delivery point still admits, in commit order: `parked` arrivals whose section became accessible, then every live entity when the level's tracker starts (`initial`); every other arrival was admitted at its add point. Released `Joined` notices are drained (debug builds check each was admitted).
+/// `addEntity` keys a delivery point still admits, in commit order: `parked` arrivals whose section became accessible, then every live entity when the level's tracker starts (`initial`); every other arrival was admitted at its add point. Released `Joined` notices are drained (debug builds check each was admitted).
 pub(in crate::game::server_side) fn lan_admission_keys(
     lp: &mut crate::game::server_side::ServerTurn,
     initial: bool,

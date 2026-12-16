@@ -47,13 +47,7 @@ pub(super) fn route<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
                 None => Ok(stack),
             }
         }
-        FunctionBody::Discard => {
-            let mut stack = stack;
-            let edit = items.edit(&mut stack);
-            edit.set_item_id("minecraft:air");
-            edit.set_count(0);
-            Ok(stack)
-        }
+        FunctionBody::Discard => super::pool::empty_candidate(items),
         FunctionBody::Registered(rule) => {
             let mut stack = stack;
             session.with(|cx| {

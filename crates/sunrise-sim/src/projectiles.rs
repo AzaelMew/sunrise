@@ -2097,8 +2097,12 @@ impl Projectile {
         mode: TickMode,
     ) -> (bool, Hit) {
         let base_first = self.base_first();
+        let is_bullet = matches!(self.kind, ProjectileKind::ShulkerBullet { .. });
         if base_first {
-            self.base_fire_tick(mode.client_side);
+            // `tick_bullet` runs the bullet's own `baseTick`, whose fire can hurt it.
+            if !is_bullet {
+                self.base_fire_tick(mode.client_side);
+            }
             self.tick_shoot_event(*pos);
         }
         self.bubble_surfaces.clear();
@@ -2110,7 +2114,6 @@ impl Projectile {
             self.first_tick_bubble_column(w, *pos, vel);
         }
         let from = *pos;
-        let is_bullet = matches!(self.kind, ProjectileKind::ShulkerBullet { .. });
         let result = self.tick_inner(w, pos, vel, random, mode);
         if !is_bullet {
             // A server's block contacts (fire, lava, water, cauldrons, powder snow and

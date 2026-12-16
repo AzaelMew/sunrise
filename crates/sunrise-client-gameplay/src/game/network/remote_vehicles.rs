@@ -808,7 +808,7 @@ impl crate::game::ClientGame<'_> {
         }
     }
 
-    /// `AbstractBoat.positionRider` for the local player: the seat of its place among the boat's passengers, a `teleport` leaving no previous seat.
+    /// `positionRider` (see `boat_passengers.rs`) for the local player: the seat of its place among the boat's passengers, a `teleport` leaving no previous seat.
     fn seat_local_on_boat(
         &mut self,
         lp: &mut crate::game::ClientTurn,
@@ -1006,7 +1006,7 @@ impl crate::game::ClientGame<'_> {
         self.driven_heading(lp, root).map(|(at, _, _)| at)
     }
 
-    /// `Entity.getClientPositionAndRotation` of a vehicle this client moves: where its interpolation is headed, else where it is.
+    /// `getClientPositionAndRotation` (see `text_displays.rs`) of a vehicle this client moves: where its interpolation is headed, else where it is.
     fn driven_heading(
         &self,
         lp: &crate::game::ClientTurn,

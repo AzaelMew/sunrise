@@ -467,7 +467,7 @@ impl ClientGame<'_> {
             let full = sunrise_client::mobs::render::FULL_BRIGHT;
             sunrise_client::mobs::render::draw(model, base, &poses, glow, color, full, 0, out);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some((_, w)) = world
             && !GUI
         {

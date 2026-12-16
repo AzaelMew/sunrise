@@ -395,7 +395,7 @@ impl EquipmentChanges {
     }
 }
 
-/// `ItemStack.matches` over possibly empty slots.
+/// `matches` over possibly empty slots.
 fn stacks_match(a: Option<&ItemStack>, b: Option<&ItemStack>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a.matches(b),

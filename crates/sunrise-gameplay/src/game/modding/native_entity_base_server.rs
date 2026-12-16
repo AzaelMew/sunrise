@@ -117,6 +117,39 @@ impl ServerGame<'_> {
         done
     }
 
+    /// `baseTick`'s fire (see `client_ambient.rs`) for a kind whose `hurtServer` does nothing (eye, fangs, ominous spawner): it burns down and syncs `setSharedFlagOnFire`, which ORs in `hasVisualFire`.
+    pub(in crate::game) fn burn_down_inert(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) {
+        let Some(base) = lp.common.lv.store.base(key).filter(|b| !b.is_removed()) else {
+            return;
+        };
+        let burning = base.fire_ticks > 0;
+        let fire = base.fire_ticks - i32::from(burning);
+        let on_fire = fire > 0 || base.flags.contains(BaseFlags::HAS_VISUAL_FIRE);
+        let mut edit = self.edit_server(lp);
+        if burning && let Some((mut actor, _)) = edit.turn_view(key) {
+            actor.set_fire_ticks(fire);
+        }
+        if let Some(mut synced) = edit.synced(ServerOccupant::Entity(key))
+            && let Some(mut view) = synced.view::<EntityC>()
+        {
+            let flag = SHARED_FLAG_ON_FIRE as i8;
+            let shared = view.get(EntityC::DATA_SHARED_FLAGS_ID);
+            let next = if on_fire {
+                shared | flag
+            } else {
+                shared & !flag
+            };
+            if next != shared {
+                let _ = view.set(EntityC::DATA_SHARED_FLAGS_ID, next);
+            }
+        }
+        edit.commit();
+    }
+
     /// Writes the store's fire ticks and invulnerable flag for `key` through a journaled edit.
     fn set_store_fire_and_invulnerable(
         &mut self,

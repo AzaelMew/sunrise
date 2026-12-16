@@ -917,7 +917,7 @@ fn passenger_seat(level: &CommonLevel, vehicle: ServerOccupant) -> Option<Server
     level.store.riding().first_passenger(vehicle)
 }
 
-/// `Mob.getTarget` of the mob `key`; `Who::Player` carries no player, so it names the acting one, as `Target::Player` does.
+/// `getTarget` of the mob `key` (see `native_dragon_refs.rs`); `Who::Player` carries no player, so it names the acting one, as `Target::Player` does.
 fn target_seat(
     level: &CommonLevel,
     key: EntityKey,

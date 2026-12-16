@@ -68,7 +68,7 @@ pub trait CustomSpawnerLevel {
     fn village_centers(&self) -> HashSet<(i32, i32, i32)>;
     /// `SpawnPlacements.checkSpawnRules` at a block position.
     fn is_spawn_position_ok(&self, kind: &str, species: Species, pos: [i32; 3]) -> bool;
-    /// `EntityType.create` then `finalizeSpawn`, snapped to `yaw` when given (its facing then takes no draw), in the store but not yet added: the caller adds it with [`add_fresh_entity_with_passengers`](Self::add_fresh_entity_with_passengers) after its setup.
+    /// `create` then `finalizeSpawn`, snapped to `yaw` when given (its facing then takes no draw), in the store but not yet added: the caller adds it with [`add_fresh_entity_with_passengers`](Self::add_fresh_entity_with_passengers) after its setup.
     fn create_mob(
         &mut self,
         kind: &str,
@@ -79,7 +79,7 @@ pub trait CustomSpawnerLevel {
     ) -> Option<CreatedMob>;
     /// `ServerLevel.addFreshEntityWithPassengers` of a mob [`create_mob`](Self::create_mob) made.
     fn add_fresh_entity_with_passengers(&mut self, mob: CreatedMob);
-    /// `EntityType.spawn`: [`create_mob`](Self::create_mob), then added at once.
+    /// `spawn`: [`create_mob`](Self::create_mob), then added at once.
     fn spawn_mob(
         &mut self,
         kind: &str,

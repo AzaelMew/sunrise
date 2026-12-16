@@ -138,7 +138,7 @@ pub fn despawn_check(
     }
     check_despawn(m, base, synced, w)
 }
-/// `Mob.requiresCustomPersistence` and its overrides: a passenger or a leashed mob, a raider in a raid, an enderman carrying a block, a tame nautilus, a sulfur cube holding a block or let out of a bucket, a fish or axolotl let out of a bucket and every tadpole (`AbstractFish`/`Axolotl`: `fromBucket()`). The spawn caps do not count these mobs either (`NaturalSpawner.createState`).
+/// `Mob.requiresCustomPersistence` and its overrides: a passenger or a leashed mob, a raider in a raid, an enderman carrying a block, a tame nautilus, a sulfur cube holding a block or let out of a bucket, a fish or axolotl let out of a bucket and every tadpole (`AbstractFish`/`Axolotl`: `fromBucket()`). The spawn caps do not count these mobs either (`createState` in `spawn_cap.rs`).
 pub fn requires_custom_persistence(
     id: u32,
     m: &Mob,

@@ -1127,7 +1127,7 @@ fn derived_shared(m: &Mob, base: &EntityBase) -> u8 {
 
 const GLOWING: &str = "minecraft:glowing";
 
-/// The wire particles `LivingEntity.updateSynchronizedMobEffectParticles` shows; inline for up to four effects.
+/// The wire particles `updateSynchronizedMobEffectParticles` shows (see `effect_particle_modification.rs`); inline for up to four effects.
 type EffectParticles = smallvec::SmallVec<[Particle; 4]>;
 
 /// `MobEffect.createParticleOptions` of `effect` on the wire; `None` for an effect the registry lacks.
