@@ -2887,7 +2887,16 @@ fn a_general_rows_silent_and_no_gravity_are_tracked_to_clients() {
             };
             let row = TrackKey::Entity(TrackTag { id: *id });
             let dirty_meta = game
-                .with_lan_live(lp, |live, _| live.drain_dirty(row).data)
+                .with_lan_live(lp, |live, _| {
+                    live.drain_dirty(
+                        row,
+                        sunrise_sim::lan::entity::RowDirt {
+                            data: true,
+                            attributes: true,
+                        },
+                    )
+                    .data
+                })
                 .expect("a hub at rest");
             for index in [4, 5] {
                 assert!(

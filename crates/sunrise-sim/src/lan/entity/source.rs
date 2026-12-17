@@ -67,6 +67,44 @@ pub struct TrackFacts {
     pub hidden: Option<u8>,
 }
 
+impl TrackFacts {
+    /// The subset pairing and unpairing read, copied field for field.
+    pub const fn probe(&self) -> TrackProbe {
+        TrackProbe {
+            id: self.id,
+            kind: self.kind,
+            entity_position: self.entity_position,
+            spectator: self.spectator,
+            watching: self.watching,
+            hidden: self.hidden,
+        }
+    }
+}
+
+/// What a row's next `sendDirtyEntityData` would consume: packed synched data, pending attributes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowDirt {
+    pub data: bool,
+    pub attributes: bool,
+}
+
+impl RowDirt {
+    pub const fn any(self) -> bool {
+        self.data || self.attributes
+    }
+}
+
+/// The fields pairing and unpairing read of a row: [`TrackFacts`] without what only `sendChanges` reads.
+#[derive(Clone, Copy, Debug)]
+pub struct TrackProbe {
+    pub id: i32,
+    pub kind: EntityTypeKey,
+    pub entity_position: [f64; 3],
+    pub spectator: bool,
+    pub watching: bool,
+    pub hidden: Option<u8>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrackIdentity<'a> {
     pub uuid: u128,
@@ -95,16 +133,22 @@ pub trait TrackSource {
     fn admitted_key(&self, k: RowKey) -> Option<EntityKey>;
     fn identity(&self, k: RowKey) -> TrackIdentity<'_>;
     fn facts(&self, k: RowKey) -> TrackFacts;
-    /// [`project_dirty_effects`](crate::mobs::turn::project_dirty_effects) before pairing and before each eligible `sendChanges`.
-    fn before_sync(&mut self, k: RowKey);
-    /// `isDirty` (owner: `entity_store.rs`): attribute dirt alone does not count.
-    fn meta_dirty(&self, k: RowKey) -> bool;
+    /// `facts(k)` when the directory still names `admitted`, else `None` with nothing read.
+    fn current_facts(&self, k: RowKey, admitted: Option<EntityKey>) -> Option<TrackFacts> {
+        (self.admitted_key(k) == admitted).then(|| self.facts(k))
+    }
+    /// `current_facts(k, admitted)` projected to the fields pairing and unpairing read.
+    fn current_probe(&self, k: RowKey, admitted: Option<EntityKey>) -> Option<TrackProbe> {
+        self.current_facts(k, admitted).map(|f| f.probe())
+    }
+    /// `project_dirty_effects` before pairing and before each eligible `sendChanges`; returns the dirt the next drain would consume and never changes the row's `TrackFacts`.
+    fn before_sync(&mut self, k: RowKey) -> RowDirt;
     /// Replaces `out` with the non-default synched values now (`getNonDefaultValues`).
     fn non_default(&self, k: RowKey, out: &mut Vec<DataEntry>);
     /// Fills the live pairing inputs (`add.data`, attributes, equipment, passengers, vehicle, leash holder) into `out`.
     fn pairing_live(&self, k: RowKey, out: &mut PairingInputs);
-    /// `packDirty` clearing only the consumed slot latches, then the pending attributes it consumed.
-    fn drain_dirty(&mut self, k: RowKey) -> DirtyBatch;
+    /// `packDirty` clearing only the consumed slot latches then the pending attributes it consumed; `dirt` is this row's `before_sync` answer cleared by earlier drains; may return an empty batch without reading when `!dirt.any()`.
+    fn drain_dirty(&mut self, k: RowKey, dirt: RowDirt) -> DirtyBatch;
     /// Moves `NewMinecartBehavior.lerpSteps` into `out` and clears them.
     fn take_cart_steps(&mut self, k: RowKey, out: &mut Vec<MinecartStep>);
     /// Clears exactly `bits` of the row's sync requests.
@@ -338,36 +382,19 @@ mod fixture {
         }
 
         fn facts(&self, k: RowKey) -> TrackFacts {
-            let r = self.row(k);
-            r.facts_reads.set(r.facts_reads.get() + 1);
-            TrackFacts {
-                id: r.id,
-                kind: r.kind,
-                position: r.position,
-                entity_position: r.physical.unwrap_or(r.position),
-                velocity: r.velocity,
-                yaw: r.yaw,
-                pitch: r.pitch,
-                head_yaw: r.head_yaw,
-                data: r.data,
-                on_ground: r.on_ground,
-                vertical_collision: r.vertical_collision,
-                horizontal_collision: r.horizontal_collision,
-                precise: r.precise,
-                stepped: r.stepped,
-                improved_cart: r.cart_steps.is_some(),
-                fall_flying: r.fall_flying,
-                acceleration: r.acceleration,
-                leash: r.leash,
-                sync: r.sync,
-                in_ticking_range: r.in_ticking_range,
-                spectator: r.spectator,
-                watching: r.watching,
-                hidden: r.hidden,
-            }
+            facts_of(self.row(k))
         }
 
-        fn before_sync(&mut self, k: RowKey) {
+        fn current_facts(&self, k: RowKey, admitted: Option<EntityKey>) -> Option<TrackFacts> {
+            let r = match self.get(k.id() as i32) {
+                Some(r) => r,
+                None if admitted.is_none() => panic!("fixture has no row {}", k.id()),
+                None => return None,
+            };
+            (r.entity_key == admitted).then(|| facts_of(r))
+        }
+
+        fn before_sync(&mut self, k: RowKey) -> RowDirt {
             let r = self.row_mut(k);
             r.before_sync_calls += 1;
             let effects = std::mem::take(&mut r.effects_on_sync);
@@ -380,10 +407,10 @@ mod fixture {
                 r.dirty_data.push(entry);
             }
             r.dirty_data.sort_by_key(|e| e.index);
-        }
-
-        fn meta_dirty(&self, k: RowKey) -> bool {
-            !self.row(k).dirty_data.is_empty()
+            RowDirt {
+                data: !r.dirty_data.is_empty(),
+                attributes: !r.dirty_attributes.is_empty(),
+            }
         }
 
         fn non_default(&self, k: RowKey, out: &mut Vec<DataEntry>) {
@@ -408,7 +435,7 @@ mod fixture {
             out.leash_holder = r.leash;
         }
 
-        fn drain_dirty(&mut self, k: RowKey) -> DirtyBatch {
+        fn drain_dirty(&mut self, k: RowKey, _dirt: RowDirt) -> DirtyBatch {
             let r = self.row_mut(k);
             r.drains += 1;
             DirtyBatch {
@@ -439,6 +466,35 @@ mod fixture {
 
         fn riding(&self) -> &dyn RidingLookup {
             &self.riding
+        }
+    }
+
+    fn facts_of(r: &FixtureRow) -> TrackFacts {
+        r.facts_reads.set(r.facts_reads.get() + 1);
+        TrackFacts {
+            id: r.id,
+            kind: r.kind,
+            position: r.position,
+            entity_position: r.physical.unwrap_or(r.position),
+            velocity: r.velocity,
+            yaw: r.yaw,
+            pitch: r.pitch,
+            head_yaw: r.head_yaw,
+            data: r.data,
+            on_ground: r.on_ground,
+            vertical_collision: r.vertical_collision,
+            horizontal_collision: r.horizontal_collision,
+            precise: r.precise,
+            stepped: r.stepped,
+            improved_cart: r.cart_steps.is_some(),
+            fall_flying: r.fall_flying,
+            acceleration: r.acceleration,
+            leash: r.leash,
+            sync: r.sync,
+            in_ticking_range: r.in_ticking_range,
+            spectator: r.spectator,
+            watching: r.watching,
+            hidden: r.hidden,
         }
     }
 }

@@ -258,7 +258,15 @@ fn tracked_entries(
     let row = TrackKey::Entity(TrackTag { id });
     game.with_lan_live(lp, |live, keys| {
         assert!(keys.contains(&row), "the hanging entity is tracked");
-        let mut entries = live.drain_dirty(row).data;
+        let mut entries = live
+            .drain_dirty(
+                row,
+                sunrise_sim::lan::entity::RowDirt {
+                    data: true,
+                    attributes: true,
+                },
+            )
+            .data;
         let mut current = Vec::new();
         live.non_default(row, &mut current);
         entries.extend(current);

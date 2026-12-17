@@ -27,7 +27,16 @@ fn no_gravity_entry(
             assert!(keys.contains(&row), "the entity is tracked");
             let mut pairing = Vec::new();
             live.non_default(row, &mut pairing);
-            (live.drain_dirty(row), pairing)
+            (
+                live.drain_dirty(
+                    row,
+                    sunrise_sim::lan::entity::RowDirt {
+                        data: true,
+                        attributes: true,
+                    },
+                ),
+                pairing,
+            )
         })
         .expect("a hub at rest");
     let sent = batch

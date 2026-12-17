@@ -208,7 +208,8 @@ pub(crate) mod tests {
             let row = sunrise_sim::lan::track::TrackKey::Entity(sunrise_sim::lan::track::TrackTag { id });
             let dirty_meta = game
                 .with_lan_live(lp, |live, _| {
-                    sunrise_sim::lan::entity::TrackSource::drain_dirty(live, row).data
+                    let dirt = sunrise_sim::lan::entity::TrackSource::before_sync(live, row);
+                    sunrise_sim::lan::entity::TrackSource::drain_dirty(live, row, dirt).data
                 })
                 .expect("a hub at rest");
             let entry = dirty_meta.iter().find(|e| e.index == 10).unwrap();

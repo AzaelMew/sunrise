@@ -1,8 +1,8 @@
 //! Entity tracking (ChunkMap.TrackedEntity / ServerEntity) for a level's clients.
 pub mod source;
 pub use source::{
-    DirtyBatch, FrameMapPacket, RowKey, TrackFacts, TrackIdentity, TrackPhase, TrackSource,
-    entity_section_accessible,
+    DirtyBatch, FrameMapPacket, RowDirt, RowKey, TrackFacts, TrackIdentity, TrackPhase, TrackProbe,
+    TrackSource, entity_section_accessible,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use source::{FixtureRow, TrackFixture};
@@ -79,6 +79,16 @@ pub trait RidingLookup {
     fn is_passenger(&self, id: i32) -> bool {
         self.vehicle_of(id).is_some()
     }
+    /// Conservative prefilter: whether `vehicle` may carry any wired passenger (`false` proves none; `true` still resolves `passengers`); `known` is the store entity the caller validated as its occupant this pass.
+    fn carries(&self, vehicle: i32, _known: Option<EntityKey>) -> bool {
+        let mut s = SmallVec::new();
+        self.passengers(vehicle, &mut s);
+        !s.is_empty()
+    }
+    /// [`Self::is_passenger`] with the same `known` hint; unhinted (`None`) stays equivalent to `is_passenger(passenger)` and `vehicle_of(passenger).is_some()`.
+    fn rides(&self, passenger: i32, _known: Option<EntityKey>) -> bool {
+        self.is_passenger(passenger)
+    }
 }
 
 impl RidingLookup for Riding {
@@ -88,6 +98,9 @@ impl RidingLookup for Riding {
     }
     fn vehicle_of(&self, passenger: i32) -> Option<i32> {
         self.vehicle.get(&passenger).copied()
+    }
+    fn carries(&self, vehicle: i32, _known: Option<EntityKey>) -> bool {
+        self.passengers.get(&vehicle).is_some_and(|p| !p.is_empty())
     }
 }
 
@@ -216,6 +229,26 @@ impl<S: RidingStore + ?Sized> RidingLookup for RidingWire<'_, S> {
     fn vehicle_of(&self, passenger: i32) -> Option<i32> {
         let passenger = self.occupant_of(passenger)?;
         self.wire_of(self.store.riding_graph().vehicle_of(passenger)?)
+    }
+    fn carries(&self, vehicle: i32, known: Option<EntityKey>) -> bool {
+        let graph = self.store.riding_graph();
+        match known {
+            Some(key) => graph.has_passengers(ServerOccupant::Entity(key)),
+            None => self
+                .occupant_of(vehicle)
+                .is_some_and(|o| graph.has_passengers(o)),
+        }
+    }
+    fn rides(&self, passenger: i32, known: Option<EntityKey>) -> bool {
+        match known {
+            Some(key) => {
+                self.store
+                    .riding_graph()
+                    .is_passenger(ServerOccupant::Entity(key))
+                    && self.vehicle_of(passenger).is_some()
+            }
+            None => self.is_passenger(passenger),
+        }
     }
 }
 
@@ -686,15 +719,18 @@ fn emit_trackers(
 fn send_changes<S: TrackSource>(
     row: &mut TrackedRow<PlayerBody>,
     source: &mut S,
+    f: &TrackFacts,
+    carries: bool,
     rest: &LevelAtRest,
     self_caps: Option<ViewerCaps>,
     stream: &mut Vec<TrackOutput>,
 ) -> bool {
     let key = row.key;
-    source.before_sync(key);
-    let f = source.facts(key);
+    let mut dirt = source.before_sync(key);
     let mut passengers: SmallVec<[i32; 4]> = SmallVec::new();
-    source.riding().passengers(f.id, &mut passengers);
+    if carries {
+        source.riding().passengers(f.id, &mut passengers);
+    }
     if passengers.as_slice() != row.last_sent.passengers.as_slice() {
         row.last_sent.passengers.clear();
         row.last_sent.passengers.extend_from_slice(&passengers);
@@ -706,7 +742,7 @@ fn send_changes<S: TrackSource>(
             });
         }
     }
-    emit_k9_leash(row, &f, stream);
+    emit_k9_leash(row, f, stream);
     let mut drained_data = false;
     if row.clock.tick_count.is_multiple_of(10)
         && (f.kind == entity_types::ITEM_FRAME || f.kind == entity_types::GLOW_ITEM_FRAME)
@@ -719,7 +755,7 @@ fn send_changes<S: TrackSource>(
             to: Audience::single(m.to, m.caps),
             packet: play::Clientbound::MapItemData(m.packet),
         }));
-        drained_data |= emit_k9_dirty(row, source, rest, self_caps, stream);
+        drained_data |= emit_k9_dirty(row, source, &mut dirt, rest, self_caps, stream);
     }
     let sync_position = f.sync.contains(SyncBits::POSITION);
     if f.stepped {
@@ -731,12 +767,12 @@ fn send_changes<S: TrackSource>(
         row.clock.advance_sync_position();
     }
     let needs_sync = f.sync.contains(SyncBits::NEEDS);
-    if row.clock.interval_due() || needs_sync || source.meta_dirty(key) {
+    if row.clock.interval_due() || needs_sync || dirt.data {
         let yaw = pack_degrees(f.yaw);
         let pitch = pack_degrees(f.pitch);
         let turned = |a: i8, b: i8| (i32::from(a) - i32::from(b)).abs() >= 1;
         let rotate = turned(yaw, row.last_sent.yaw) || turned(pitch, row.last_sent.pitch);
-        if source.riding().is_passenger(f.id) {
+        if source.riding().rides(f.id, row.aux.admitted_key) {
             if rotate {
                 emit_trackers(
                     row,
@@ -754,13 +790,13 @@ fn send_changes<S: TrackSource>(
             row.aux.tracked_steps.clear();
             row.aux.ticks_since_step = 0;
             row.last_sent.position = f.position;
-            drained_data |= emit_k9_dirty(row, source, rest, self_caps, stream);
+            drained_data |= emit_k9_dirty(row, source, &mut dirt, rest, self_caps, stream);
             row.aux.was_riding = true;
         } else if f.improved_cart {
-            drained_data |= emit_k9_dirty(row, source, rest, self_caps, stream);
+            drained_data |= emit_k9_dirty(row, source, &mut dirt, rest, self_caps, stream);
             let mut steps = Vec::new();
             source.take_cart_steps(key, &mut steps);
-            emit_k9_minecart(row, &f, steps, yaw, pitch, rotate, stream);
+            emit_k9_minecart(row, f, steps, yaw, pitch, rotate, stream);
         } else {
             row.aux.teleport_delay += 1;
             let d: f64 = (0..3)
@@ -781,13 +817,13 @@ fn send_changes<S: TrackSource>(
                 row.last_sent.on_ground = f.on_ground;
                 row.aux.teleport_delay = 0;
                 Some(play::Clientbound::EntityPositionSync(position_sync(
-                    &f,
+                    f,
                     &row.aux.tracked_steps,
                 )))
             } else if send_position {
                 let delta =
                     try_encode_steps(row.last_sent.position, &row.aux.tracked_steps, f.position)
-                        .filter(|d| !full_precision_required(&f, delta_axes(d)));
+                        .filter(|d| !full_precision_required(f, delta_axes(d)));
                 if let Some(delta) = delta {
                     let m = MoveEntity {
                         id: f.id,
@@ -802,7 +838,7 @@ fn send_changes<S: TrackSource>(
                     })
                 } else {
                     Some(play::Clientbound::EntityPositionSync(position_sync(
-                        &f,
+                        f,
                         &row.aux.tracked_steps,
                     )))
                 }
@@ -869,7 +905,7 @@ fn send_changes<S: TrackSource>(
                     _ => (false, true),
                 };
                 emit_trackers(row, stream, packet);
-                drained_data |= emit_k9_dirty(row, source, rest, self_caps, stream);
+                drained_data |= emit_k9_dirty(row, source, &mut dirt, rest, self_caps, stream);
                 if position {
                     row.last_sent.position = f.position;
                 }
@@ -878,11 +914,11 @@ fn send_changes<S: TrackSource>(
                     row.last_sent.pitch = pitch;
                 }
             } else {
-                drained_data |= emit_k9_dirty(row, source, rest, self_caps, stream);
+                drained_data |= emit_k9_dirty(row, source, &mut dirt, rest, self_caps, stream);
             }
             row.aux.was_riding = false;
         }
-        emit_k9_head(row, &f, stream);
+        emit_k9_head(row, f, stream);
     }
     row.clock.step_tick();
     if f.sync.contains(SyncBits::VELOCITY) {
@@ -974,12 +1010,13 @@ fn emit_k9_minecart(
 fn emit_k9_dirty<S: TrackSource>(
     row: &mut TrackedRow<PlayerBody>,
     source: &mut S,
+    dirt: &mut RowDirt,
     rest: &LevelAtRest,
     self_caps: Option<ViewerCaps>,
     stream: &mut Vec<TrackOutput>,
 ) -> bool {
     let key = row.key;
-    let batch = source.drain_dirty(key);
+    let batch = source.drain_dirty(key, std::mem::take(dirt));
     if batch.data.is_empty() && batch.attributes.is_empty() {
         return false;
     }
@@ -1328,6 +1365,14 @@ pub struct Entities {
     section_changed: Vec<bool>,
     eligible: Vec<bool>,
     leash_changed: Vec<bool>,
+    /// The pass's one read of each kept row, by probe index.
+    row_reads: Vec<TrackProbe>,
+    /// Each kept row's full facts in a sending pass, by probe index; empty otherwise.
+    row_facts: Vec<TrackFacts>,
+    /// Whether each kept row may carry a wired passenger ([`RidingLookup::carries`]), by probe index.
+    carries: Vec<bool>,
+    /// Indexes of the active rows with a viewer transition, in active order.
+    transitioning: Vec<usize>,
     standalone_order: Option<TrackOrder<PlayerBody>>,
     standalone_stream: Vec<TrackOutput>,
     standalone_viewer_meta: Vec<(ConnIncarnation, ViewerCaps)>,
@@ -1644,6 +1689,8 @@ fn publish_capped_stops(
 
 /// Viewers per parallel visibility scan chunk; a pass with no more scans them in place, without allocating.
 const VIEWER_SCAN_CHUNK: usize = 16;
+/// Below this many viewer-probe pairs a parallel scan's pool wake and join cost more than it saves.
+const PARALLEL_SCAN_PAIRS: usize = 8 * 1024;
 
 /// What every viewer's visibility scan of one pass reads.
 struct VisibilityScan<'p> {
@@ -2177,6 +2224,9 @@ impl Entities {
         self.section_changed.clear();
         self.eligible.clear();
         self.leash_changed.clear();
+        self.row_reads.clear();
+        self.row_facts.clear();
+        self.carries.clear();
         self.drained_dirty.clear();
         for (v, &(conn, _)) in viewers.iter_mut().zip(viewer_meta) {
             if v.tracker.k9_cleared {
@@ -2200,25 +2250,27 @@ impl Entities {
             }
         }
         self.gone.clear();
-        for (id, row) in order.iter() {
-            if source.admitted_key(row.key) != row.aux.admitted_key {
+        let mut stale_rows = 0usize;
+        let mut chunk_run: Option<((i32, i32), u32)> = None;
+        let riding = source.riding();
+        for (id, row) in order.iter_mut() {
+            let read = if sends {
+                source
+                    .current_facts(row.key, row.aux.admitted_key)
+                    .map(|f| (f.probe(), Some(f)))
+            } else {
+                source
+                    .current_probe(row.key, row.aux.admitted_key)
+                    .map(|p| (p, None))
+            };
+            let Some((f, facts)) = read else {
                 log::error!(
                     "Sunrise: tracked row {id} no longer names its admitted entity; retiring it"
                 );
                 self.gone.push(id);
-            }
-        }
-        let stale_rows = self.gone.len();
-        if stale_rows > 0 {
-            let mut view = TrackingView::at_rest(order, rest, stream);
-            for &id in &self.gone {
-                view.retire(id);
-            }
-        }
-        self.gone.clear();
-        let mut chunk_run: Option<((i32, i32), u32)> = None;
-        for (id, row) in order.iter_mut() {
-            let f = source.facts(row.key);
+                stale_rows += 1;
+                continue;
+            };
             let section_key = section_pack(f.entity_position);
             let section_changed = sends && row.last_section != section_key;
             // `PersistentEntitySectionManager.Callback.onMove`: leaving for an inaccessible section ends tracking.
@@ -2255,11 +2307,17 @@ impl Entities {
             }
             self.is_moved.push(recheck);
             self.section_changed.push(section_changed);
-            self.eligible.push(
-                sends
-                    && (section_changed || f.sync.contains(SyncBits::NEEDS) || f.in_ticking_range),
-            );
-            self.leash_changed.push(sends && f.leash != row.aux.leash);
+            self.eligible.push(facts.is_some_and(|facts| {
+                section_changed || facts.sync.contains(SyncBits::NEEDS) || facts.in_ticking_range
+            }));
+            self.leash_changed
+                .push(facts.is_some_and(|facts| facts.leash != row.aux.leash));
+            self.row_reads.push(f);
+            if let Some(facts) = facts {
+                self.row_facts.push(facts);
+            }
+            self.carries
+                .push(riding.carries(f.id, row.aux.admitted_key));
             let at = chunk_of(f.entity_position);
             let chunk = match chunk_run {
                 Some((last, chunk)) if last == at => chunk,
@@ -2297,9 +2355,11 @@ impl Entities {
         }
         let mut pending = std::mem::take(&mut self.pending_passengers);
         let mut seats = SmallVec::new();
-        let riding = source.riding();
         // Each vehicle takes its widest indirect passenger's range into its own probe.
         for index in 0..self.probes.len() {
+            if !self.carries[index] {
+                continue;
+            }
             riding.passengers(self.probes[index].id, &mut seats);
             if seats.is_empty() {
                 continue;
@@ -2339,7 +2399,8 @@ impl Entities {
                 order: &*order,
                 now,
             };
-            let serial = viewers.len() <= VIEWER_SCAN_CHUNK;
+            let serial = viewers.len() <= VIEWER_SCAN_CHUNK
+                || viewers.len() * self.probes.len() < PARALLEL_SCAN_PAIRS;
             let scans = viewers
                 .iter()
                 .zip(viewer_meta.iter().map(|&(conn, _)| conn))
@@ -2384,26 +2445,26 @@ impl Entities {
         }
         let mut active = std::mem::take(&mut self.active);
         active.clear();
-        let (eligible, transitions, leash_changed) =
-            (&self.eligible, &self.transitions, &self.leash_changed);
-        active.extend(
-            order
-                .iter()
-                .map(|(_, row)| row.aux.index)
-                .filter(|&index| eligible[index] || transitions[index] || leash_changed[index]),
-        );
+        let mut transitioning = std::mem::take(&mut self.transitioning);
+        transitioning.clear();
+        for (_, row) in order.iter() {
+            let index = row.aux.index;
+            let transitions = self.transitions[index];
+            if self.eligible[index] || transitions || self.leash_changed[index] {
+                active.push(index);
+                if transitions {
+                    transitioning.push(index);
+                }
+            }
+        }
         laps.lap("lan_track_visibility");
-        for &index in &active {
-            if let Some(row) = order.get_mut(self.probes[index].id as u32)
-                && self.transitions[index]
-            {
+        for &index in &transitioning {
+            if let Some(row) = order.get_mut(self.probes[index].id as u32) {
                 publish_capped_stops(row, rest, stream, viewers, &self.flags, viewer_meta);
             }
         }
-        for &index in &active {
-            if let Some(row) = order.get_mut(self.probes[index].id as u32)
-                && self.transitions[index]
-            {
+        for &index in &transitioning {
+            if let Some(row) = order.get_mut(self.probes[index].id as u32) {
                 publish_transitions(
                     row,
                     source,
@@ -2422,13 +2483,13 @@ impl Entities {
             let Some(row) = order.get_mut(self.probes[index].id as u32) else {
                 continue;
             };
-            let f = source.facts(row.key);
-            let self_caps = if f.kind == entity_types::PLAYER {
+            let read = self.row_reads[index];
+            let self_caps = if read.kind == entity_types::PLAYER {
                 viewers
                     .iter()
                     .zip(viewer_meta)
                     .find_map(|(v, &(conn, caps))| {
-                        (v.sources.is_none() && v.entity_id == f.id).then_some((conn, caps))
+                        (v.sources.is_none() && v.entity_id == read.id).then_some((conn, caps))
                     })
                     .map(|(conn, caps)| {
                         let target = Delivery::TrackersAndSelf(conn);
@@ -2456,16 +2517,22 @@ impl Entities {
             }
             if !self.eligible[index] {
                 if self.leash_changed[index] {
-                    emit_k9_leash(row, &f, stream);
+                    emit_k9_leash(row, &self.row_facts[index], stream);
                 }
-            } else if send_changes(row, source, rest, self_caps, stream) {
-                self.drained_dirty.push(f.id);
+            } else if send_changes(
+                row,
+                source,
+                &self.row_facts[index],
+                self.carries[index],
+                rest,
+                self_caps,
+                stream,
+            ) {
+                self.drained_dirty.push(read.id);
             }
         }
-        for &index in &active {
-            if let Some(row) = order.get_mut(self.probes[index].id as u32)
-                && self.transitions[index]
-            {
+        for &index in &transitioning {
+            if let Some(row) = order.get_mut(self.probes[index].id as u32) {
                 publish_transitions(
                     row,
                     source,
@@ -2481,6 +2548,7 @@ impl Entities {
             }
         }
         self.active = active;
+        self.transitioning = transitioning;
         self.deliver_outputs_to_viewers(stream, codec_context, viewers, viewer_meta, attachments);
         laps.lap("lan_track_diff_encode_fanout");
         debug_assert_eq!(stale_rows, 0, "stale tracked rows reached a K9 pass");
@@ -2817,10 +2885,22 @@ mod tests {
             .collect()
     }
 
+    /// `send_changes` fed the facts and riding prefilter the K9 index loop reads for `row`.
+    fn send_row(
+        row: &mut TrackedRow<PlayerBody>,
+        fx: &mut TrackFixture,
+        rest: &LevelAtRest,
+        stream: &mut Vec<TrackOutput>,
+    ) -> bool {
+        let f = fx.facts(row.key);
+        let carries = fx.riding().carries(f.id, row.aux.admitted_key);
+        send_changes(row, fx, &f, carries, rest, None, stream)
+    }
+
     fn changes(row: &mut TrackedRow<PlayerBody>, fx: &mut TrackFixture) -> Vec<play::Clientbound> {
         let rest = LevelAtRest::assert_at_rest(0).expect("test at rest");
         let mut stream = Vec::new();
-        send_changes(row, fx, &rest, None, &mut stream);
+        send_row(row, fx, &rest, &mut stream);
         stream
             .iter()
             .flat_map(|output| encode_output_for_caps(output, ViewerCaps::SUNRISE))
@@ -3118,7 +3198,7 @@ mod tests {
             let mut ticked = Vec::new();
             for tick in 0..=20 {
                 let mut stream = Vec::new();
-                send_changes(&mut *row, &mut fx, &rest, None, &mut stream);
+                send_row(&mut *row, &mut fx, &rest, &mut stream);
                 let maps: Vec<_> = stream
                     .iter()
                     .filter(|o| {
@@ -3557,7 +3637,7 @@ mod tests {
     ) -> Vec<play::Clientbound> {
         let rest = LevelAtRest::assert_at_rest(0).expect("test at rest");
         let mut stream = Vec::new();
-        send_changes(row, fx, &rest, None, &mut stream);
+        send_row(row, fx, &rest, &mut stream);
         stream
             .into_iter()
             .filter_map(|output| match output {

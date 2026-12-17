@@ -278,11 +278,8 @@ impl MobBlockWalk {
             self.stationary_done = true;
         }
         // Stationary mobs whose deflated box held no contacting block or fluid already checked every cell the zero-length move would re-sweep.
-        if let [only] = self.movements.as_slice()
-            && only.from == only.to
-            && only.original.is_none_or(|original| original == Vec3::ZERO)
-            && self.visited.is_empty()
-        {
+        let at = self.movements[0].from;
+        if self.visited.is_empty() && self.movements.iter().all(|mv| mv.from == at && mv.to == at) {
             return true;
         }
         !matches!(

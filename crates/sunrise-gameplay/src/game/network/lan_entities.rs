@@ -17,8 +17,8 @@ use sunrise_sim::{
     lan::{
         PlayerBodies as _, PlayerKey,
         entity::{
-            DirtyBatch, FrameMapPacket, Riding, RidingLookup, RidingWire, RowKey, TrackFacts,
-            TrackIdentity, TrackSource, entity_section_accessible,
+            DirtyBatch, FrameMapPacket, Riding, RidingLookup, RidingWire, RowDirt, RowKey,
+            TrackFacts, TrackIdentity, TrackProbe, TrackSource, entity_section_accessible,
         },
         hub::WorldTrackSource,
         player_record::PlayerBody,
@@ -470,6 +470,15 @@ impl<'s> LiveWorld<'s> {
         MobSyncedRef::stored(self.io.base(key)?, self.io.cold(key)?, self.io.body(key)?)
     }
 
+    fn attributes_dirty(&self, key: EntityKey) -> bool {
+        let bodies = &*self.bodies;
+        match bodies.mobs.get(key) {
+            Some(m) => m.extra.live.built(),
+            None => bodies.armor_stands.get(key).and_then(|a| a.live.built()),
+        }
+        .is_some_and(|l| !l.sync().is_empty())
+    }
+
     fn guest_entity(&self, found: impl Fn(&GuestWire) -> bool) -> Option<i32> {
         self.inputs
             .guests
@@ -519,38 +528,8 @@ impl<'s> LiveWorld<'s> {
             Some(Who::Player) | None => 0,
         }
     }
-}
 
-impl TrackSource for LiveWorld<'_> {
-    fn admitted_key(&self, k: RowKey) -> Option<EntityKey> {
-        self.resolve(k)
-    }
-
-    fn identity(&self, k: RowKey) -> TrackIdentity<'_> {
-        let (key, base) = self.live(k);
-        let (custom_kind, general) = match track_family(&*self.bodies, key, base) {
-            Family::General => {
-                let catalog = super::general::general_type_catalog();
-                let slot = self.bodies.general.get(key).map(|row| row.type_slot);
-                (
-                    slot.map(|slot| catalog.key(slot)),
-                    slot.map(|slot| catalog.tracking(slot)),
-                )
-            }
-            Family::Other if kind_spec(base.kind).is_none() => {
-                (self.bodies.others.get(key).map(|o| o.kind.as_str()), None)
-            }
-            _ => (None, None),
-        };
-        TrackIdentity {
-            uuid: base.uuid_u128(),
-            custom_kind,
-            general,
-        }
-    }
-
-    fn facts(&self, k: RowKey) -> TrackFacts {
-        let (key, base) = self.live(k);
+    fn facts_of(&self, key: EntityKey, base: &EntityBase) -> TrackFacts {
         let family = track_family(&*self.bodies, key, base);
         let at = base.position();
         // `Painting.trackingPosition` is its block's lower corner; every other entity tracks where it is.
@@ -672,24 +651,78 @@ impl TrackSource for LiveWorld<'_> {
         }
         f
     }
+}
+
+impl TrackSource for LiveWorld<'_> {
+    fn admitted_key(&self, k: RowKey) -> Option<EntityKey> {
+        self.resolve(k)
+    }
+
+    fn identity(&self, k: RowKey) -> TrackIdentity<'_> {
+        let (key, base) = self.live(k);
+        let (custom_kind, general) = match track_family(&*self.bodies, key, base) {
+            Family::General => {
+                let catalog = super::general::general_type_catalog();
+                let slot = self.bodies.general.get(key).map(|row| row.type_slot);
+                (
+                    slot.map(|slot| catalog.key(slot)),
+                    slot.map(|slot| catalog.tracking(slot)),
+                )
+            }
+            Family::Other if kind_spec(base.kind).is_none() => {
+                (self.bodies.others.get(key).map(|o| o.kind.as_str()), None)
+            }
+            _ => (None, None),
+        };
+        TrackIdentity {
+            uuid: base.uuid_u128(),
+            custom_kind,
+            general,
+        }
+    }
+
+    fn facts(&self, k: RowKey) -> TrackFacts {
+        let (key, base) = self.live(k);
+        self.facts_of(key, base)
+    }
+
+    fn current_facts(&self, k: RowKey, admitted: Option<EntityKey>) -> Option<TrackFacts> {
+        if self.resolve(k) != admitted {
+            return None;
+        }
+        let (key, base) = self.live(k);
+        Some(self.facts_of(key, base))
+    }
+
+    fn current_probe(&self, k: RowKey, admitted: Option<EntityKey>) -> Option<TrackProbe> {
+        if self.resolve(k) != admitted {
+            return None;
+        }
+        let (_, base) = self.live(k);
+        Some(TrackProbe {
+            id: base.id.get() as i32,
+            kind: base.kind,
+            entity_position: base.position().components(),
+            spectator: false,
+            watching: false,
+            hidden: None,
+        })
+    }
 
     /// `Entity.updateDataBeforeSync`: a mob's `updateDirtyEffects` (see `turn.rs`).
-    fn before_sync(&mut self, k: RowKey) {
-        if self.scoped {
-            return;
-        }
+    fn before_sync(&mut self, k: RowKey) -> RowDirt {
         let (key, _) = self.live(k);
-        if let Some(m) = self.bodies.mobs.get_mut(key)
+        if !self.scoped
+            && let Some(m) = self.bodies.mobs.get_mut(key)
             && m.effects_dirty
             && let Some(mut synced) = self.io.synced(ServerOccupant::Entity(key))
         {
             sunrise_sim::mobs::turn::project_dirty_effects(m, &mut synced);
         }
-    }
-
-    fn meta_dirty(&self, k: RowKey) -> bool {
-        let (key, _) = self.live(k);
-        self.io.has_dirty_data(ServerOccupant::Entity(key))
+        RowDirt {
+            data: self.io.has_dirty_data(ServerOccupant::Entity(key)),
+            attributes: self.attributes_dirty(key),
+        }
     }
 
     fn non_default(&self, k: RowKey, out: &mut Vec<DataEntry>) {
@@ -737,7 +770,24 @@ impl TrackSource for LiveWorld<'_> {
         out.leash_holder = f.leash;
     }
 
-    fn drain_dirty(&mut self, k: RowKey) -> DirtyBatch {
+    fn drain_dirty(&mut self, k: RowKey, dirt: RowDirt) -> DirtyBatch {
+        if !dirt.any() {
+            #[cfg(debug_assertions)]
+            {
+                let (key, _) = self.live(k);
+                debug_assert!(
+                    !self.io.has_dirty_data(ServerOccupant::Entity(key)),
+                    "K9 row {} drained clean with dirty synched data",
+                    k.id()
+                );
+                debug_assert!(
+                    !self.attributes_dirty(key),
+                    "K9 row {} drained clean with dirty attributes",
+                    k.id()
+                );
+            }
+            return DirtyBatch::default();
+        }
         let (key, _) = self.live(k);
         let mut batch = DirtyBatch::default();
         self.io

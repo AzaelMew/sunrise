@@ -671,6 +671,14 @@ fn vec3_bits_eq(a: Vec3, b: Vec3) -> bool {
     a.components().map(f64::to_bits) == b.components().map(f64::to_bits)
 }
 
+fn aabb_has_neg_zero(b: Aabb) -> bool {
+    let neg_zero = (-0.0_f64).to_bits();
+    [b.min_position(), b.max_position()]
+        .into_iter()
+        .flat_map(Vec3::components)
+        .any(|c| c.to_bits() == neg_zero)
+}
+
 /// Whether `a` and `b` hold the same bits in every turn-owned field, so a `+0.0` to `-0.0` change counts as one.
 pub(super) fn base_bits_eq(a: &EntityBase, b: &EntityBase) -> bool {
     vec3_bits_eq(a.position(), b.position())
@@ -696,7 +704,13 @@ pub(in crate::game) fn write_turn_base(
     key: EntityKey,
     base: &EntityBase,
 ) {
-    let _ = edit.set_position(ServerOccupant::Entity(key), base.position());
+    let needs_move = edit
+        .base(key)
+        .is_none_or(|stored| !vec3_bits_eq(stored.position(), base.position()))
+        || edit.view().bounds(key).is_some_and(aabb_has_neg_zero);
+    if needs_move {
+        let _ = edit.set_position(ServerOccupant::Entity(key), base.position());
+    }
     if let Some((mut actor, _)) = edit.turn_view(key) {
         actor.set_velocity(base.velocity);
         actor.set_rotation(base.yaw, base.pitch);
@@ -2005,6 +2019,9 @@ impl crate::game::ServerGame<'_> {
                         sunrise_core::mth::floor(at.z) >> 4,
                     )
                 });
+                let rides =
+                    self.mob_rides(lp)
+                        .with_known_key(id, lp.common.lv.store.instance(), key);
                 let w = MobWorld {
                     side: at,
                     variant_tables: Some(self.world_variants()),
@@ -2039,7 +2056,7 @@ impl crate::game::ServerGame<'_> {
                     others_grid: Some(seen.grid()),
                     others_index: Some(seen.index()),
                     passenger_objects: &[],
-                    rides: at,
+                    rides: &rides,
                     others_villagers: Some(seen.villagers()),
                     others_solid: Some(seen.solids()),
                     daylight: inputs.daylight,
@@ -2091,7 +2108,6 @@ impl crate::game::ServerGame<'_> {
                     who_lookup: Some(at),
                     border: Some(lp.common.lv.border.geometry()),
                 };
-                let rides = self.mob_rides(lp);
                 let mut level = sunrise_sim::health::DamageLevel::lent(
                     &lp.common.lv.world,
                     self.common.level_data.game_time,

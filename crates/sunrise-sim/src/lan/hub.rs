@@ -13,8 +13,8 @@ use super::{
     chunks::ChunkEncoder,
     data::SyncData,
     entity::{
-        DirtyBatch, RidingLookup, RidingWire, RowKey, TrackFacts, TrackIdentity, TrackPhase,
-        TrackSource,
+        DirtyBatch, RidingLookup, RidingWire, RowDirt, RowKey, TrackFacts, TrackIdentity,
+        TrackPhase, TrackProbe, TrackSource,
     },
     guest::{Guest, InboxItem, SentEffect, resident_stack},
     player_parts::NO_RECORD,
@@ -280,10 +280,7 @@ impl TrackSource for NoWorld<'_> {
     fn facts(&self, k: RowKey) -> TrackFacts {
         no_world_row(k)
     }
-    fn before_sync(&mut self, k: RowKey) {
-        no_world_row(k)
-    }
-    fn meta_dirty(&self, k: RowKey) -> bool {
+    fn before_sync(&mut self, k: RowKey) -> RowDirt {
         no_world_row(k)
     }
     fn non_default(&self, k: RowKey, _out: &mut Vec<super::track::DataEntry>) {
@@ -292,7 +289,7 @@ impl TrackSource for NoWorld<'_> {
     fn pairing_live(&self, k: RowKey, _out: &mut PairingInputs) {
         no_world_row(k)
     }
-    fn drain_dirty(&mut self, k: RowKey) -> DirtyBatch {
+    fn drain_dirty(&mut self, k: RowKey, _dirt: RowDirt) -> DirtyBatch {
         no_world_row(k)
     }
     fn take_cart_steps(&mut self, k: RowKey, _out: &mut Vec<play::MinecartStep>) {
@@ -443,6 +440,24 @@ impl<P: PlayerBodies + ?Sized> RidingLookup for HubSource<'_, '_, P> {
             HubWorld::Standalone(world) => world.riding().vehicle_of(passenger),
         }
     }
+
+    fn carries(&self, vehicle: i32, known: Option<crate::store::key::EntityKey>) -> bool {
+        match &self.world {
+            HubWorld::Store(world) => {
+                RidingWire::new(world.store_read(), self.riders).carries(vehicle, known)
+            }
+            HubWorld::Standalone(world) => world.riding().carries(vehicle, known),
+        }
+    }
+
+    fn rides(&self, passenger: i32, known: Option<crate::store::key::EntityKey>) -> bool {
+        match &self.world {
+            HubWorld::Store(world) => {
+                RidingWire::new(world.store_read(), self.riders).rides(passenger, known)
+            }
+            HubWorld::Standalone(world) => world.riding().rides(passenger, known),
+        }
+    }
 }
 
 impl<P: PlayerBodies + ?Sized> TrackSource for HubSource<'_, '_, P> {
@@ -511,20 +526,44 @@ impl<P: PlayerBodies + ?Sized> TrackSource for HubSource<'_, '_, P> {
         }
     }
 
-    fn before_sync(&mut self, k: RowKey) {
-        // Players: `run_k9_level_tracking` projects effects first (`sync_level_guest_live_metadata`) and nothing writes during the pass.
-        if let TrackKey::Entity(_) = k {
-            self.world_mut().before_sync(k);
+    fn current_facts(
+        &self,
+        k: RowKey,
+        admitted: Option<crate::store::key::EntityKey>,
+    ) -> Option<TrackFacts> {
+        match k {
+            TrackKey::Entity(_) => self.world().current_facts(k, admitted),
+            TrackKey::Player(_) => admitted.is_none().then(|| self.facts(k)),
         }
     }
 
-    fn meta_dirty(&self, k: RowKey) -> bool {
+    fn current_probe(
+        &self,
+        k: RowKey,
+        admitted: Option<crate::store::key::EntityKey>,
+    ) -> Option<TrackProbe> {
+        match k {
+            TrackKey::Entity(_) => self.world().current_probe(k, admitted),
+            TrackKey::Player(_) => admitted.is_none().then(|| self.facts(k).probe()),
+        }
+    }
+
+    fn before_sync(&mut self, k: RowKey) -> RowDirt {
+        // Players: `run_k9_level_tracking` projects effects first (`sync_level_guest_live_metadata`) and nothing writes during the pass.
         if let TrackKey::Entity(_) = k {
-            return self.world().meta_dirty(k);
+            return self.world_mut().before_sync(k);
         }
         let at = self.guest_at(k);
-        !self.guests[at].drained
-            && (self.guest_body(at).1).is_some_and(crate::lan::track::player_entity_has_dirty_data)
+        let g = self.guests[at];
+        if g.drained {
+            return RowDirt::default();
+        }
+        let entity = self.guest_body(at).1;
+        RowDirt {
+            data: entity.is_some_and(crate::lan::track::player_entity_has_dirty_data),
+            attributes: g.attributes_ready
+                && entity.is_some_and(|e| !e.motion.attributes.sync().is_empty()),
+        }
     }
 
     fn non_default(&self, k: RowKey, out: &mut Vec<super::track::DataEntry>) {
@@ -578,9 +617,9 @@ impl<P: PlayerBodies + ?Sized> TrackSource for HubSource<'_, '_, P> {
         self.fill_seats(id, out);
     }
 
-    fn drain_dirty(&mut self, k: RowKey) -> DirtyBatch {
+    fn drain_dirty(&mut self, k: RowKey, dirt: RowDirt) -> DirtyBatch {
         if let TrackKey::Entity(_) = k {
-            return self.world_mut().drain_dirty(k);
+            return self.world_mut().drain_dirty(k, dirt);
         }
         let at = self.guest_at(k);
         let mut batch = DirtyBatch::default();
@@ -9117,11 +9156,8 @@ pub(super) mod tests {
         fn facts(&self, k: RowKey) -> TrackFacts {
             self.fx.facts(k)
         }
-        fn before_sync(&mut self, k: RowKey) {
+        fn before_sync(&mut self, k: RowKey) -> RowDirt {
             self.fx.before_sync(k)
-        }
-        fn meta_dirty(&self, k: RowKey) -> bool {
-            self.fx.meta_dirty(k)
         }
         fn non_default(&self, k: RowKey, out: &mut Vec<super::super::track::DataEntry>) {
             self.fx.non_default(k, out)
@@ -9129,8 +9165,8 @@ pub(super) mod tests {
         fn pairing_live(&self, k: RowKey, out: &mut PairingInputs) {
             self.fx.pairing_live(k, out)
         }
-        fn drain_dirty(&mut self, k: RowKey) -> DirtyBatch {
-            self.fx.drain_dirty(k)
+        fn drain_dirty(&mut self, k: RowKey, dirt: RowDirt) -> DirtyBatch {
+            self.fx.drain_dirty(k, dirt)
         }
         fn take_cart_steps(&mut self, k: RowKey, out: &mut Vec<play::MinecartStep>) {
             self.fx.take_cart_steps(k, out)

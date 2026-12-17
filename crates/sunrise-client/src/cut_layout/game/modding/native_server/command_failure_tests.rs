@@ -343,7 +343,14 @@ fn cart_failure_metadata_keeps_timestamp_and_literal_fragments() {
                         let dirty = game
                             .with_lan_live(lp, |live, keys| {
                                 assert!(keys.contains(&row), "the cart is tracked");
-                                live.drain_dirty(row).data
+                                live.drain_dirty(
+                                    row,
+                                    sunrise_sim::lan::entity::RowDirt {
+                                        data: true,
+                                        attributes: true,
+                                    },
+                                )
+                                .data
                             })
                             .expect("a hub at rest");
                         let body = Clientbound::SetEntityData(SetEntityData {
