@@ -570,6 +570,7 @@ cargo = [
   { package = "sunrise-sim", target = "lib", filter = "advancements::tests::an_entity_type_predicate_matches_an_id_a_list_and_a_tag" },
   { package = "sunrise-mod-vocab", target = "lib", filter = "content::resource_util::tests::" },
   { package = "sunrise-sim", target = "lib", filter = "mod_content::" },
+  { package = "sunrise-client", target = "lib", filter = "cut_layout::game::client_side::remote_tags::tests::recipe_fluid_ingredient_follows_live_tags_and_reloads" },
 ]
 harnesses = []
 lan = ["recipes-smod"]
