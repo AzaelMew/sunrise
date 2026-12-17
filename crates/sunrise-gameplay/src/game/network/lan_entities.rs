@@ -18,7 +18,8 @@ use sunrise_sim::{
         PlayerBodies as _, PlayerKey,
         entity::{
             DirtyBatch, FrameMapPacket, Riding, RidingLookup, RidingWire, RowDirt, RowKey,
-            TrackFacts, TrackIdentity, TrackProbe, TrackSource, entity_section_accessible,
+            RowSyncHint, TrackFacts, TrackIdentity, TrackProbe, TrackSource,
+            entity_section_accessible,
         },
         hub::WorldTrackSource,
         player_record::PlayerBody,
@@ -470,6 +471,7 @@ impl<'s> LiveWorld<'s> {
         MobSyncedRef::stored(self.io.base(key)?, self.io.cold(key)?, self.io.body(key)?)
     }
 
+    #[cfg(debug_assertions)]
     fn attributes_dirty(&self, key: EntityKey) -> bool {
         let bodies = &*self.bodies;
         match bodies.mobs.get(key) {
@@ -565,7 +567,9 @@ impl<'s> LiveWorld<'s> {
             spectator: false,
             watching: false,
             hidden: None,
+            sync_hint: RowSyncHint::UNKNOWN,
         };
+        let data_dirty = self.io.has_dirty_data(ServerOccupant::Entity(key));
         let bodies = &*self.bodies;
         match family {
             Family::Mob => {
@@ -577,6 +581,12 @@ impl<'s> LiveWorld<'s> {
                     f.precise = m.species() == Species::HappyGhast
                         && sunrise_sim::mobs::happy_ghast::on_still_timeout(m);
                     f.leash = self.mob_leash(key, m);
+                    let attrs_dirty = m.extra.live.built().is_some_and(|l| !l.sync().is_empty());
+                    f.sync_hint = RowSyncHint::known(
+                        !self.scoped && m.effects_dirty,
+                        data_dirty,
+                        attrs_dirty,
+                    );
                 }
             }
             Family::Item => {
@@ -586,19 +596,29 @@ impl<'s> LiveWorld<'s> {
                     f.vertical_collision = d.vertical_collision;
                     f.horizontal_collision = d.ground.horizontal_collision;
                 }
+                f.sync_hint = RowSyncHint::known(false, data_dirty, false);
             }
             Family::Orb => {
                 if let Some(o) = bodies.orbs.get(key) {
                     (f.yaw, f.pitch) = (0.0, 0.0);
                     f.on_ground = o.ground.on_ground;
                 }
+                f.sync_hint = RowSyncHint::known(false, data_dirty, false);
             }
-            Family::Boat => f.leash = bodies.boats.get(key).and_then(|b| self.boat_leash(b)),
-            Family::Cart => f.improved_cart = self.inputs.improved_carts,
+            Family::Boat => {
+                f.leash = bodies.boats.get(key).and_then(|b| self.boat_leash(b));
+                f.sync_hint = RowSyncHint::known(false, data_dirty, false);
+            }
+            Family::Cart => {
+                f.improved_cart = self.inputs.improved_carts;
+                f.sync_hint = RowSyncHint::known(false, data_dirty, false);
+            }
             Family::ArmorStand => {
                 if let Some(a) = bodies.armor_stands.get(key) {
                     f.head_yaw = a.head_yaw;
                     f.fall_flying = fall_flying;
+                    let attrs_dirty = a.live.built().is_some_and(|l| !l.sync().is_empty());
+                    f.sync_hint = RowSyncHint::known(false, data_dirty, attrs_dirty);
                 }
             }
             Family::ItemFrame => {
@@ -616,30 +636,38 @@ impl<'s> LiveWorld<'s> {
                     };
                     f.data = i32::from(frame.facing);
                 }
+                f.sync_hint = RowSyncHint::known(false, data_dirty, false);
             }
             Family::Painting => {
                 if let Some(p) = bodies.paintings.get(key) {
                     f.yaw = f32::from(p.facing & 3) * 90.0;
                     f.data = [3, 4, 2, 5][usize::from(p.facing & 3)];
                 }
+                f.sync_hint = RowSyncHint::known(false, data_dirty, false);
             }
             Family::Projectile => {
                 if let Some(p) = bodies.projectiles.get(key) {
                     f.acceleration = p.is_hurting().then_some(p.acceleration);
                     f.data = self.owner_data(p.guest, p.owner);
                 }
+                f.sync_hint = RowSyncHint::known(false, data_dirty, false);
             }
             Family::Trident => {
                 if let Some(t) = bodies.tridents.get(key) {
                     f.data = self.owner_data(t.guest, Some(Who::Player));
                 }
+                f.sync_hint = RowSyncHint::known(false, data_dirty, false);
             }
             Family::Falling => {
                 if let Some(falling) = bodies.falling.get(key) {
                     f.data = falling.state.0 as i32;
                 }
+                f.sync_hint = RowSyncHint::known(false, data_dirty, false);
             }
-            Family::Tnt => f.precise = f.on_ground,
+            Family::Tnt => {
+                f.precise = f.on_ground;
+                f.sync_hint = RowSyncHint::known(false, data_dirty, false);
+            }
             Family::Dragon => {
                 f.pitch = 0.0;
                 f.head_yaw = base.yaw;
@@ -712,17 +740,39 @@ impl TrackSource for LiveWorld<'_> {
     /// `Entity.updateDataBeforeSync`: a mob's `updateDirtyEffects` (see `turn.rs`).
     fn before_sync(&mut self, k: RowKey) -> RowDirt {
         let (key, _) = self.live(k);
-        if !self.scoped
-            && let Some(m) = self.bodies.mobs.get_mut(key)
-            && m.effects_dirty
-            && let Some(mut synced) = self.io.synced(ServerOccupant::Entity(key))
-        {
-            sunrise_sim::mobs::turn::project_dirty_effects(m, &mut synced);
-        }
+        let attributes = match self.bodies.mobs.get_mut(key) {
+            Some(m) => {
+                if !self.scoped
+                    && m.effects_dirty
+                    && let Some(mut synced) = self.io.synced(ServerOccupant::Entity(key))
+                {
+                    sunrise_sim::mobs::turn::project_dirty_effects(m, &mut synced);
+                }
+                m.extra.live.built().is_some_and(|l| !l.sync().is_empty())
+            }
+            None => self
+                .bodies
+                .armor_stands
+                .get(key)
+                .and_then(|a| a.live.built())
+                .is_some_and(|l| !l.sync().is_empty()),
+        };
         RowDirt {
             data: self.io.has_dirty_data(ServerOccupant::Entity(key)),
-            attributes: self.attributes_dirty(key),
+            attributes,
         }
+    }
+
+    fn before_sync_with_facts(&mut self, k: RowKey, f: &TrackFacts) -> RowDirt {
+        if let Some(dirt) = f.sync_hint.clean_effects_dirt() {
+            #[cfg(debug_assertions)]
+            {
+                let actual = self.before_sync(k);
+                debug_assert_eq!(actual, dirt, "K9 row {} sync_hint mismatch", k.id());
+            }
+            return dirt;
+        }
+        self.before_sync(k)
     }
 
     fn non_default(&self, k: RowKey, out: &mut Vec<DataEntry>) {

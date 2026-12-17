@@ -1,8 +1,8 @@
 //! Entity tracking (ChunkMap.TrackedEntity / ServerEntity) for a level's clients.
 pub mod source;
 pub use source::{
-    DirtyBatch, FrameMapPacket, RowDirt, RowKey, TrackFacts, TrackIdentity, TrackPhase, TrackProbe,
-    TrackSource, entity_section_accessible,
+    DirtyBatch, FrameMapPacket, RowDirt, RowKey, RowSyncHint, TrackFacts, TrackIdentity,
+    TrackPhase, TrackProbe, TrackSource, entity_section_accessible,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use source::{FixtureRow, TrackFixture};
@@ -726,7 +726,7 @@ fn send_changes<S: TrackSource>(
     stream: &mut Vec<TrackOutput>,
 ) -> bool {
     let key = row.key;
-    let mut dirt = source.before_sync(key);
+    let mut dirt = source.before_sync_with_facts(key, f);
     let mut passengers: SmallVec<[i32; 4]> = SmallVec::new();
     if carries {
         source.riding().passengers(f.id, &mut passengers);
@@ -1690,7 +1690,7 @@ fn publish_capped_stops(
 /// Viewers per parallel visibility scan chunk; a pass with no more scans them in place, without allocating.
 const VIEWER_SCAN_CHUNK: usize = 16;
 /// Below this many viewer-probe pairs a parallel scan's pool wake and join cost more than it saves.
-const PARALLEL_SCAN_PAIRS: usize = 8 * 1024;
+const PARALLEL_SCAN_PAIRS: usize = 4 * 1024;
 
 /// What every viewer's visibility scan of one pass reads.
 struct VisibilityScan<'p> {
@@ -2514,6 +2514,9 @@ impl Entities {
                     (self.section_changed[index], self.is_moved[index]),
                     Publish::AtRow,
                 );
+                if sends {
+                    self.row_facts[index].sync_hint = RowSyncHint::UNKNOWN;
+                }
             }
             if !self.eligible[index] {
                 if self.leash_changed[index] {

@@ -13,8 +13,8 @@ use super::{
     chunks::ChunkEncoder,
     data::SyncData,
     entity::{
-        DirtyBatch, RidingLookup, RidingWire, RowDirt, RowKey, TrackFacts, TrackIdentity,
-        TrackPhase, TrackProbe, TrackSource,
+        DirtyBatch, RidingLookup, RidingWire, RowDirt, RowKey, RowSyncHint, TrackFacts,
+        TrackIdentity, TrackPhase, TrackProbe, TrackSource,
     },
     guest::{Guest, InboxItem, SentEffect, resident_stack},
     player_parts::NO_RECORD,
@@ -523,6 +523,7 @@ impl<P: PlayerBodies + ?Sized> TrackSource for HubSource<'_, '_, P> {
             spectator: mode.spectator(),
             watching: view.presence.watching,
             hidden: g.hidden,
+            sync_hint: RowSyncHint::UNKNOWN,
         }
     }
 
@@ -563,6 +564,13 @@ impl<P: PlayerBodies + ?Sized> TrackSource for HubSource<'_, '_, P> {
             data: entity.is_some_and(crate::lan::track::player_entity_has_dirty_data),
             attributes: g.attributes_ready
                 && entity.is_some_and(|e| !e.motion.attributes.sync().is_empty()),
+        }
+    }
+
+    fn before_sync_with_facts(&mut self, k: RowKey, f: &TrackFacts) -> RowDirt {
+        match k {
+            TrackKey::Entity(_) => self.world_mut().before_sync_with_facts(k, f),
+            TrackKey::Player(_) => self.before_sync(k),
         }
     }
 

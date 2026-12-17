@@ -65,6 +65,7 @@ pub struct TrackFacts {
     pub spectator: bool,
     pub watching: bool,
     pub hidden: Option<u8>,
+    pub sync_hint: RowSyncHint,
 }
 
 impl TrackFacts {
@@ -91,6 +92,39 @@ pub struct RowDirt {
 impl RowDirt {
     pub const fn any(self) -> bool {
         self.data || self.attributes
+    }
+}
+
+/// Compact snapshot of effect-projection need and [`RowDirt`] captured during `facts` so `before_sync_with_facts` can skip store lookups on clean rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowSyncHint(u8);
+
+impl RowSyncHint {
+    pub const UNKNOWN: Self = Self(0);
+    const KNOWN: u8 = 1 << 0;
+    const EFFECTS_DIRTY: u8 = 1 << 1;
+    const DATA_DIRTY: u8 = 1 << 2;
+    const ATTRS_DIRTY: u8 = 1 << 3;
+
+    pub const fn known(effects_dirty: bool, data: bool, attributes: bool) -> Self {
+        Self(
+            Self::KNOWN
+                | ((effects_dirty as u8) << 1)
+                | ((data as u8) << 2)
+                | ((attributes as u8) << 3),
+        )
+    }
+
+    /// Pre-captured [`RowDirt`] when the row is known to need no effect projection, else `None`.
+    pub const fn clean_effects_dirt(self) -> Option<RowDirt> {
+        if (self.0 & Self::KNOWN) != 0 && (self.0 & Self::EFFECTS_DIRTY) == 0 {
+            Some(RowDirt {
+                data: (self.0 & Self::DATA_DIRTY) != 0,
+                attributes: (self.0 & Self::ATTRS_DIRTY) != 0,
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -143,6 +177,10 @@ pub trait TrackSource {
     }
     /// `project_dirty_effects` before pairing and before each eligible `sendChanges`; returns the dirt the next drain would consume and never changes the row's `TrackFacts`.
     fn before_sync(&mut self, k: RowKey) -> RowDirt;
+    /// [`Self::before_sync`] allowed to reuse `f.sync_hint` captured in the same pass when no effect projection is needed.
+    fn before_sync_with_facts(&mut self, k: RowKey, _f: &TrackFacts) -> RowDirt {
+        self.before_sync(k)
+    }
     /// Replaces `out` with the non-default synched values now (`getNonDefaultValues`).
     fn non_default(&self, k: RowKey, out: &mut Vec<DataEntry>);
     /// Fills the live pairing inputs (`add.data`, attributes, equipment, passengers, vehicle, leash holder) into `out`.
@@ -495,6 +533,7 @@ mod fixture {
             spectator: r.spectator,
             watching: r.watching,
             hidden: r.hidden,
+            sync_hint: RowSyncHint::UNKNOWN,
         }
     }
 }
