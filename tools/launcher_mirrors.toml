@@ -18,7 +18,7 @@ surface = "sha256:02aa8d50ef8f7b90e624ece6e9069a8ff1ae43a552ec1a9a3f0c47f85e3ac7
 launcher = "nbt"
 sources = ["crates/sunrise-core/src/nbt.rs"]
 note = "Java NBT, without SNBT"
-surface = "sha256:359d4a55663d19c5765484bec8cc8ba13cc3117edd0518b489af60c495910509"
+surface = "sha256:3b2ecb4dfd7d3d53b7e3a9ae97f630e203e1f866c48341d03684b7f3ed60d293"
 
 [[mirror]]
 launcher = "resolver"
