@@ -237,7 +237,9 @@ fn admit_shot(
         lp,
         p.clone(),
         Vec3::new(0.0, 0.0, 0.0),
-        sunrise_core::random::EntityRandom::own(sunrise_core::random::LegacyRandom::new(0)),
+        sunrise_sim::save::Constructed::from_random(sunrise_core::random::EntityRandom::own(
+            sunrise_core::random::LegacyRandom::new(0),
+        )),
     )
     .expect("the projectile is admitted")
 }

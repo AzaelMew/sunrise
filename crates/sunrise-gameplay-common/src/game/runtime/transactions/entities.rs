@@ -367,10 +367,10 @@ pub trait EntityRemovalGameExt<'g>: crate::game::SideGame<'g> {
         };
         let open = self.transactions.iter().any(|frame| {
             frame.levels.iter().any(|journal| {
-                journal.key.dim == dimension
-                    && (journal.lifetimes.removals.iter()).any(|removal| {
-                        matches!(removal, Removal::Other(e) | Removal::Kill(e) if e.id().get() == id)
-                    })
+                journal.key.dim == dimension && (journal.lifetimes.removals.iter()).any(|removal| {
+                    matches!(removal, Removal::Other(e) | Removal::Kill(e) if e.id().get() == id)
+                        || matches!(removal, Removal::Mob { id: r_id, .. } if *r_id == id)
+                })
             })
         });
         // A commit's removals wait for its joins to be told: its entities read as gone until then.

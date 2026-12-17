@@ -336,7 +336,7 @@ pub(crate) fn with_removal_test_hooks(
     });
 }
 
-pub(crate) fn finish_death_on_next_tick(
+pub(crate) fn arm_death_tick(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
     lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     id: u32,
@@ -349,6 +349,14 @@ pub(crate) fn finish_death_on_next_tick(
     let mob = game.mob_object_mut(lp, id).unwrap();
     mob.death_time = 19;
     lp.common.lv.bodies.ensure_living_mut(key).died = true;
+}
+
+pub(crate) fn finish_death_on_next_tick(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+) {
+    arm_death_tick(game, lp, id);
     game.tick_creature_entities(lp).unwrap();
 }
 
@@ -419,7 +427,8 @@ pub(crate) fn run_mob_removal_order_witness() {
             for (rider, vehicle) in [(71, 70), (73, 71), (72, 71), (75, 72)] {
                 assert!(game.try_mount_mob(lp, rider, vehicle));
             }
-            finish_death_on_next_tick(game, lp, 71);
+            arm_death_tick(game, lp, 71);
+            game.tick_entities_walk(lp, true).unwrap();
             assert!(game.entity(lp, 71).is_none());
             assert_eq!(game.native_vehicle_id(lp, Target::Mob(73)), None);
             assert_eq!(game.native_vehicle_id(lp, Target::Mob(75)), Some(72));

@@ -2133,7 +2133,7 @@ pub mod tests {
     }
 
     /// Stage the world's content tables into a fixture game unless a mod listens for the pack hooks.
-    pub(in crate::game) fn stage_fixture_world_tables(
+    pub fn stage_fixture_world_tables(
         game: &mut crate::game::ServerGame<'_>,
         lp: &mut crate::game::server_side::ServerTurn,
         role: ExecutionRole,

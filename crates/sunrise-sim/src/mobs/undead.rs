@@ -334,23 +334,15 @@ fn drowned_throw(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
             stack.enchant(e, *l);
         }
     }
-    let mut trident = crate::thrown_trident::ThrownTrident::remote(start, 0.0, 0.0);
-    let mut velocity = Vec3::ZERO;
-    let mut random = crate::random_source::fresh_entity_random();
-    trident.shoot(
-        &mut velocity,
-        &mut random,
-        [xd, yd + dist * f64::from(0.2_f32), zd],
-        1.6,
-        ranged_attack_uncertainty(cx.w.difficulty.id),
-    );
+    let own = crate::save::Constructed::fresh();
     cx.events.push(MobEvent::Trident {
-        trident,
         stack,
         owner: Who::Mob(cx.base.id.get()),
         at: start,
-        velocity,
-        random,
+        aim: [xd, yd + dist * f64::from(0.2_f32), zd],
+        power: 1.6,
+        uncertainty: ranged_attack_uncertainty(cx.w.difficulty.id),
+        own,
     });
     let pitch = 1.0 / (m.random.next_float() * 0.4 + 0.8);
     cx.events.push(MobEvent::Sound(
@@ -1088,8 +1080,8 @@ pub(super) fn bow_shot(m: &mut Mob, who: Who, cx: &mut Cx, power: f32) {
         start,
         Some(Who::Mob(cx.base.id.get())),
     );
-    let mut random = crate::random_source::fresh_entity_random();
-    let damage = f64::from(power) * 2.0 + random.triangle(f64::from(id) * 0.11, 0.574_25);
+    let mut own = crate::save::Constructed::fresh();
+    let damage = f64::from(power) * 2.0 + own.random.triangle(f64::from(id) * 0.11, 0.574_25);
     if let ProjectileKind::Arrow { base_damage, .. } = &mut p.kind {
         *base_damage = damage;
     }
@@ -1098,7 +1090,7 @@ pub(super) fn bow_shot(m: &mut Mob, who: Who, cx: &mut Cx, power: f32) {
     let mut velocity = Vec3::ZERO;
     p.shoot(
         &mut velocity,
-        &mut random,
+        &mut own.random,
         [xd, yd + dist * f64::from(0.2_f32), zd],
         1.6,
         (14 - id * 4) as f32,
@@ -1116,7 +1108,7 @@ pub(super) fn bow_shot(m: &mut Mob, who: Who, cx: &mut Cx, power: f32) {
         .unwrap_or_else(|| crate::items::ItemStack::new("minecraft:bow", 1)),
         arrow: Box::new(p),
         velocity,
-        random,
+        own,
     });
     let pitch = 1.0 / (m.random.next_float() * 0.4 + 0.8);
     cx.events.push(MobEvent::Sound(

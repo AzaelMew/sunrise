@@ -316,6 +316,17 @@ impl<'s, 'g> TransitScope<'s, 'g> {
         let (entity, fresh) =
             scope.step(|g, lp, conn| g.prepare_old_player_removal(lp, conn, was_death));
         fresh.inspect_err(went_stale)?;
+        let dest_instance = scope.dest.lifetime().instance;
+        if let Some(refusal) =
+            scope
+                .game
+                .player_respawn_home_refusal(scope.lp, trip.actor().key, dest_instance)
+        {
+            log::warn!("respawn of connection {conn} refused home admission: {refusal:?}");
+            return Err(RespawnStale {
+                which: StaleWhich::Dest,
+            });
+        }
         let attachments = scope.game.retain_attachments(trip.actor());
         let removed = RemovedPlayer {
             conn,

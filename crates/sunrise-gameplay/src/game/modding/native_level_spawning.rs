@@ -216,13 +216,13 @@ impl crate::game::ServerGame<'_> {
             shot.set_thrown_item(Some(carried.clone()));
         }
         shot.item = Some(carried);
-        let random = sunrise_level::random_source::fresh_entity_random();
+        let own = sunrise_sim::save::Constructed::fresh();
         self.spawn_owned_projectile(
             lp,
             owner.map(|(_, target)| target),
             shot,
             velocity,
-            random,
+            own,
             stack,
         )
     }

@@ -2,7 +2,6 @@
 use super::commands::Target;
 use mod_api::{Identifier, LivingRef, ProjectileRef};
 use sunrise_core::geometry::Vec3;
-use sunrise_core::random::EntityRandom;
 use sunrise_items::items::ItemStack;
 use sunrise_sim::projectiles::{Projectile, ProjectileKind};
 
@@ -58,10 +57,10 @@ impl crate::game::ServerGame<'_> {
         let mut shot = Projectile::new(kind, Vec3::new(x, start_y, z), who);
         (shot.owner_ref, shot.guest, shot.owner_vehicle) = (uuid, guest, vehicle);
         let mut velocity = Vec3::ZERO;
-        let mut random = sunrise_level::random_source::fresh_entity_random();
+        let mut own = sunrise_sim::save::Constructed::fresh();
         shot.shoot_from_rotation(
             &mut velocity,
-            &mut random,
+            &mut own.random,
             pitch,
             yaw,
             offset,
@@ -74,7 +73,7 @@ impl crate::game::ServerGame<'_> {
             shot.set_thrown_item(Some(carried.clone()));
         }
         shot.item = Some(carried);
-        let id = self.spawn_owned_projectile(lp, Some(target), shot, velocity, random, stack)?;
+        let id = self.spawn_owned_projectile(lp, Some(target), shot, velocity, own, stack)?;
         self.projectile(lp, self.entity(lp, id)?)
     }
 
@@ -87,16 +86,16 @@ impl crate::game::ServerGame<'_> {
         owner: Option<Target>,
         shot: Projectile,
         velocity: Vec3,
-        random: EntityRandom,
+        own: sunrise_sim::save::Constructed,
         stack: &ItemStack,
     ) -> Option<u32> {
         match owner {
             Some(t @ (Target::Player | Target::Guest(_))) => {
                 self.for_player(lp, t, |game, lp| {
-                    game.spawn_projectile(lp, shot, velocity, random, stack)
+                    game.spawn_projectile(lp, shot, velocity, own, stack)
                 })?
             }
-            _ => self.spawn_projectile(lp, shot, velocity, random, stack),
+            _ => self.spawn_projectile(lp, shot, velocity, own, stack),
         }
     }
 }

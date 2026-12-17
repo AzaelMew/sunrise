@@ -247,21 +247,24 @@ pub(crate) fn run_continuing_wind_charge_keeps_tick_order_and_skips_relaunch_in_
                         .find(|(key, _)| {
                             lp.common.lv.store.base(*key).unwrap().position().x == 12.5
                         })
-                        .expect("nested snowball restored ahead of survivors");
+                        .expect("nested snowball admitted");
                     lp.common.lv.store.base(key).unwrap().id.get()
                 });
                 let expected_ids: Vec<u32> = match (case.as_str(), spawned) {
                     ("reversed", None) => vec![86, 85],
-                    (_, Some(id)) => vec![id, 85, 86],
+                    // EntityTickList.add during forEach appends after the listed survivors.
+                    (_, Some(id)) => vec![85, 86, id],
                     (_, None) => vec![85, 86],
                 };
                 let actual_ids: Vec<u32> = lp
                     .common
                     .lv
-                    .bodies
-                    .projectiles
-                    .iter()
-                    .map(|(key, _)| lp.common.lv.store.base(key).unwrap().id.get())
+                    .store
+                    .tick_list()
+                    .iter_live()
+                    .filter_map(|o| o.entity_key())
+                    .filter(|key| lp.common.lv.bodies.projectiles.contains(*key))
+                    .map(|key| lp.common.lv.store.base(key).unwrap().id.get())
                     .collect();
                 assert_eq!(actual_ids, expected_ids);
                 let expected_launches: Vec<u32> = spawned.into_iter().collect();

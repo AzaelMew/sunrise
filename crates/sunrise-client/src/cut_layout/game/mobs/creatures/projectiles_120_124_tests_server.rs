@@ -21,7 +21,10 @@ pub(crate) fn alive_124(
         Target124::Frame(id) => live(lp, &lp.common.lv.bodies.item_frames, id).is_some(),
         Target124::Painting(id) => live(lp, &lp.common.lv.bodies.paintings, id).is_some(),
         Target124::Falling(id) => live(lp, &lp.common.lv.bodies.falling, id).is_some(),
-        Target124::Knot(id) => live(lp, &lp.common.lv.bodies.knots, id).is_some(),
+        Target124::Knot(id) => {
+            live(lp, &lp.common.lv.bodies.knots, id).is_some()
+                || live(lp, &lp.common.lv.bodies.others, id).is_some()
+        }
         Target124::Cushion(id) => live(lp, &lp.common.lv.bodies.cushions, id).is_some(),
         Target124::Crystal(id) => live(lp, &lp.common.lv.bodies.crystals, id).is_some(),
         Target124::Tnt(id) => live(lp, &lp.common.lv.bodies.tnts, id).is_some(),
@@ -98,7 +101,7 @@ pub(crate) fn run_witness_firework_rocket_targets_124() {
                 assert!(game.run_command(lp, "summon minecraft:leash_knot 3.5 64.375 4.5 {}"));
                 targets.insert(
                     "knot".into(),
-                    Target124::Knot(newest_id(lp, &lp.common.lv.bodies.knots)),
+                    Target124::Knot(newest_id(lp, &lp.common.lv.bodies.others)),
                 );
             }
             "cushion" => {

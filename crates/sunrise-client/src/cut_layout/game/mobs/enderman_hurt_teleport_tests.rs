@@ -327,7 +327,9 @@ fn a_shulker_bullets_hit_teleports_an_open_shulker_before_it_returns() {
                     lp,
                     bullet,
                     Vec3::ZERO,
-                    EntityRandom::own(LegacyRandom::new(0)),
+                    sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                        LegacyRandom::new(0),
+                    )),
                 )
                 .unwrap();
             let bullet = lp

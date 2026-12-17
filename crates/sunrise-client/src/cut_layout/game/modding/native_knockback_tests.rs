@@ -575,8 +575,10 @@ fn a_mobs_fireball_on_the_player_names_the_shooter_and_its_bow() {
                     lp,
                     arrow.clone(),
                     Vec3::ZERO,
-                    sunrise_core::random::EntityRandom::own(
-                        sunrise_core::random::LegacyRandom::new(0),
+                    sunrise_sim::save::Constructed::from_random(
+                        sunrise_core::random::EntityRandom::own(
+                            sunrise_core::random::LegacyRandom::new(0),
+                        ),
                     ),
                 )
                 .unwrap();

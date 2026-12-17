@@ -192,12 +192,12 @@ fn spit(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
         Some(Who::Mob(cx.base.id.get())),
     );
     let mut velocity = Vec3::ZERO;
-    let mut random = crate::random_source::fresh_entity_random();
-    p.shoot(&mut velocity, &mut random, [xd, yd + yo, zd], 1.5, 10.0);
+    let mut own = crate::save::Constructed::fresh();
+    p.shoot(&mut velocity, &mut own.random, [xd, yd + yo, zd], 1.5, 10.0);
     cx.events.push(MobEvent::Projectile {
         projectile: Box::new(p),
         velocity,
-        random,
+        own,
     });
     let pitch = 1.0 + (m.random.next_float() - m.random.next_float()) * 0.2;
     cx.events.push(MobEvent::Sound(

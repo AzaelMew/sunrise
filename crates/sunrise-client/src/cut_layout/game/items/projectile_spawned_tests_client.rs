@@ -54,7 +54,10 @@ fn requirements_draw_the_level_random_before_each_effect() {
                 let mut level = lp.common.lv.world.random.get().clone();
                 // LootItemRandomChanceCondition: nextFloat() < chance.
                 let flipped = level.next_float() < 0.5;
-                let mut own = LegacyRandom::new(seed);
+                let mut own = sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                    LegacyRandom::new(seed),
+                ))
+                .random;
                 // UniformFloat.sample: nextFloat() * (max - min) + min, volume first.
                 let mut uniform = |min: f32, max: f32| own.next_float() * (max - min) + min;
                 let mut expected = Vec::new();
@@ -70,7 +73,13 @@ fn requirements_draw_the_level_random_before_each_effect() {
                     Projectile::new(ProjectileKind::Snowball, Vec3::new(0.5, 70.0, 0.5), None);
                 let random = EntityRandom::own(LegacyRandom::new(seed));
                 let id = game
-                    .spawn_projectile(lp, shot, Vec3::ZERO, random, &stack)
+                    .spawn_projectile(
+                        lp,
+                        shot,
+                        Vec3::ZERO,
+                        sunrise_sim::save::Constructed::from_random(random),
+                        &stack,
+                    )
                     .unwrap();
                 assert_eq!(played(game), expected, "seed {seed}");
                 let key = entity_key(lp, id).unwrap();
@@ -168,7 +177,9 @@ fn stack_then_weapon_in_component_order() {
                     lp,
                     arrow(&bow),
                     Vec3::ZERO,
-                    EntityRandom::own(LegacyRandom::new(7)),
+                    sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                        LegacyRandom::new(7),
+                    )),
                     &ammo,
                 )
                 .unwrap();
@@ -188,7 +199,9 @@ fn stack_then_weapon_in_component_order() {
                     lp,
                     arrow(&ammo),
                     Vec3::ZERO,
-                    EntityRandom::own(LegacyRandom::new(7)),
+                    sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                        LegacyRandom::new(7),
+                    )),
                     &ammo,
                 )
                 .unwrap();

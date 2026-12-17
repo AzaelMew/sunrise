@@ -251,10 +251,10 @@ fn witch_attack(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     );
     // Splash potions throw with gravity 0.05.
     let mut velocity = Vec3::ZERO;
-    let mut random = crate::random_source::fresh_entity_random();
+    let mut own = crate::save::Constructed::fresh();
     proj.shoot(
         &mut velocity,
-        &mut random,
+        &mut own.random,
         [xd, yd + dist * 0.2, zd],
         if dist <= 2.0 { 0.45 } else { 0.75 },
         8.0,
@@ -262,7 +262,7 @@ fn witch_attack(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     cx.events.push(MobEvent::Projectile {
         projectile: Box::new(proj),
         velocity,
-        random,
+        own,
     });
     // Witch.performRangedAttack: the throw sound, and its pitch draw, only
     // when the witch is not silent.

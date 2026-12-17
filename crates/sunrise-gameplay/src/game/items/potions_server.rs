@@ -2212,11 +2212,11 @@ impl crate::game::ServerGame<'_> {
                 };
                 let mut shot =
                     thrown_projectile(one, Vec3::new(eye[0], eye[1] - 0.1, eye[2]), true);
-                let mut random = random_source::fresh_entity_random();
+                let mut own = sunrise_sim::save::Constructed::fresh();
                 let mut velocity = Vec3::ZERO;
                 shot.shoot_from_rotation(
                     &mut velocity,
-                    &mut random,
+                    &mut own.random,
                     lp.common.pl.pitch,
                     lp.common.pl.yaw,
                     -20.0,
@@ -2226,7 +2226,7 @@ impl crate::game::ServerGame<'_> {
                     on_ground,
                 );
                 shot.guest = self.server.players.actor_conn();
-                self.add_fresh_projectile(lp, shot, velocity, random);
+                self.add_fresh_projectile(lp, shot, velocity, own);
                 // ThrowablePotionItem.use / ExperienceBottleItem.use: awardStat(ITEM_USED).
                 self.award_stat(lp, "used", &stack.item, 1);
                 self.swing_arm(lp);

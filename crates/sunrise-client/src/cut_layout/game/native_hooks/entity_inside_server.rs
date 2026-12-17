@@ -1474,8 +1474,10 @@ pub(crate) mod sweep_tests {
                             lp,
                             arrow_shot((1.2, 100.0, 0.5), (1.5, 100.0, 0.5)),
                             sunrise_core::geometry::Vec3::ZERO,
-                            sunrise_core::random::EntityRandom::own(
-                                sunrise_core::random::LegacyRandom::new(9),
+                            sunrise_sim::save::Constructed::from_random(
+                                sunrise_core::random::EntityRandom::own(
+                                    sunrise_core::random::LegacyRandom::new(9),
+                                ),
                             ),
                         )
                         .unwrap();

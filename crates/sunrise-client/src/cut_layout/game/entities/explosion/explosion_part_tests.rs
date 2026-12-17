@@ -733,8 +733,10 @@ fn a_block_part_keeps_its_block_from_a_dangerous_skull_cap() {
                             lp,
                             skull,
                             Vec3::new(0.6, 0.0, 0.0),
-                            sunrise_core::random::EntityRandom::own(
-                                sunrise_core::random::LegacyRandom::new(0),
+                            sunrise_sim::save::Constructed::from_random(
+                                sunrise_core::random::EntityRandom::own(
+                                    sunrise_core::random::LegacyRandom::new(0),
+                                ),
                             ),
                         );
                         for _ in 0..5 {

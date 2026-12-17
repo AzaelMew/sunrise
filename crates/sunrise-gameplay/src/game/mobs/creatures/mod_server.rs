@@ -212,16 +212,16 @@ fn a_hand_egg_checks_and_spawns_the_type_named_by_its_component() {
 }
 
 impl crate::game::ServerGame<'_> {
-    /// Adds a projectile at `previous` moving at `velocity` with a counter id and UUID from `random`.
+    /// Adds a projectile at `previous` moving at `velocity` with a counter id and the UUID in `own`.
     pub fn add_projectile(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         mut p: Projectile,
         velocity: Vec3,
-        mut random: sunrise_core::random::EntityRandom,
+        own: sunrise_sim::save::Constructed,
     ) -> Option<(EntityKey, u32)> {
         let id = commit_next_entity_id(&mut self.server.next_entity);
-        let uuid = sunrise_sim::save::insecure_uuid(&mut random);
+        let uuid = own.uuid;
         // Projectile.setOwner: the owner's UUID, which its save keeps once the owner is gone.
         if p.owner_ref.is_none() {
             let owner = match p.owner {
@@ -263,7 +263,7 @@ impl crate::game::ServerGame<'_> {
             self,
             lp,
             base,
-            sunrise_sim::store::cold::ColdBase::with_random(random),
+            sunrise_sim::store::cold::ColdBase::with_random(own.random),
             bounds,
             sunrise_sim::store::entity_store::FamilyBody::for_entity(
                 kind,
@@ -285,12 +285,12 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         mut projectile: Projectile,
         velocity: Vec3,
-        random: sunrise_core::random::EntityRandom,
+        own: sunrise_sim::save::Constructed,
     ) -> Option<u32> {
         if projectile.owner == Some(Who::Player) && projectile.guest.is_none() {
             projectile.guest = self.server.players.actor_conn();
         }
-        let (key, id) = self.add_projectile(lp, projectile, velocity, random)?;
+        let (key, id) = self.add_projectile(lp, projectile, velocity, own)?;
         if !self.announce_fresh_join(lp, key, id) {
             return None;
         }
@@ -1827,6 +1827,10 @@ impl crate::game::ServerGame<'_> {
                 } else {
                     self.arrow_hit_one_entity(lp, arrow_key, &mut arrow, hit_who, amount, None)?
                 };
+                if let Some(base) = lp.common.lv.store.base(arrow_key) {
+                    pos = base.position();
+                    vel = base.velocity;
+                }
                 sunrise_sim::entities::arrows::apply_pierce_hit(
                     &mut arrow,
                     sunrise_sim::entities::arrows::ArrowBody {
@@ -2980,33 +2984,34 @@ impl crate::game::ServerGame<'_> {
                 MobEvent::Projectile {
                     projectile,
                     velocity,
-                    random,
-                } => self.launch_mob_projectile(lp, *projectile, velocity, random),
+                    own,
+                } => self.launch_mob_projectile(lp, *projectile, velocity, own),
                 MobEvent::BowShot {
                     mob,
                     weapon,
                     arrow,
                     velocity,
-                    random,
+                    own,
                 } => {
                     let mut arrow = self.mob_bow_ammo(lp, mob, &weapon, *arrow);
                     if let Some(state) = arrow.arrow.as_mut() {
                         state.fired_from_weapon = Some(weapon);
                         arrow.bonus.damage = 0.0;
                     }
-                    self.launch_mob_projectile(lp, arrow, velocity, random);
+                    self.launch_mob_projectile(lp, arrow, velocity, own);
                 }
                 MobEvent::Trident {
-                    mut trident,
                     stack,
                     owner,
                     at,
-                    velocity,
-                    mut random,
+                    aim,
+                    power,
+                    uncertainty,
+                    mut own,
                 } => {
-                    let (mut base, loyal) = self.new_trident(lp, at, stack, &mut random);
-                    trident.stack = loyal.stack;
-                    trident.loyalty = loyal.loyalty;
+                    let (mut base, mut trident) = self.new_trident(lp, at, stack, &mut own);
+                    let mut velocity = Vec3::ZERO;
+                    trident.shoot(&mut velocity, &mut own.random, aim, power, uncertainty);
                     let owner_uuid = match owner {
                         Who::Mob(id) => self.mob_uuid(lp, id),
                         Who::Player => self.acting_player_uuid(lp),
@@ -3015,7 +3020,7 @@ impl crate::game::ServerGame<'_> {
                     base.velocity = velocity;
                     base.yaw = trident.yaw;
                     base.pitch = trident.pitch;
-                    if let Some(key) = self.spawn_trident(lp, base, trident, random) {
+                    if let Some(key) = self.spawn_trident(lp, base, trident, own.random) {
                         self.lan_add_joined(lp, key);
                     }
                 }
@@ -3023,16 +3028,17 @@ impl crate::game::ServerGame<'_> {
                     ammo,
                     arrow,
                     velocity,
-                    random,
+                    own,
                 } => {
                     if &*ammo.item == "minecraft:firework_rocket" {
                         // `CrossbowItem.createProjectile`: a rocket, from 0.15 under the eyes.
                         let mut at = arrow.previous;
                         at.y -= f64::from(0.15f32) - 0.1;
+                        // A firework draws its own entity random and UUID, discarding the arrow `own`.
                         self.launch_angled_rocket(lp, at, &ammo, arrow.owner, |_| velocity);
                     } else {
                         let arrow = Self::arrow_from_ammo(&ammo, *arrow);
-                        self.launch_mob_projectile(lp, arrow, velocity, random);
+                        self.launch_mob_projectile(lp, arrow, velocity, own);
                     }
                 }
                 MobEvent::CrossbowLoad {
@@ -5153,9 +5159,9 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         p: Projectile,
         velocity: Vec3,
-        random: sunrise_core::random::EntityRandom,
+        own: sunrise_sim::save::Constructed,
     ) {
-        self.spawn_mob_projectile(lp, p, velocity, random);
+        self.spawn_mob_projectile(lp, p, velocity, own);
     }
     /// `LivingEntity.die` / `dropAllDeathLoot`. Does not finish a hurt.
     pub fn mob_die(
@@ -6870,11 +6876,11 @@ impl crate::game::ServerGame<'_> {
         let start = Vec3::new(eye[0], eye[1] - 0.1, eye[2]);
         let mut proj = Projectile::new(kind.clone(), start, Some(Who::Player));
         proj.set_thrown_item(Some(stack.clone()));
-        let mut random = sunrise_level::random_source::fresh_entity_random();
+        let mut own = sunrise_sim::save::Constructed::fresh();
         let mut thrown = Vec3::ZERO;
         proj.shoot_from_rotation(
             &mut thrown,
-            &mut random,
+            &mut own.random,
             lp.common.pl.pitch,
             lp.common.pl.yaw,
             0.0,
@@ -6883,7 +6889,7 @@ impl crate::game::ServerGame<'_> {
             velocity,
             on_ground,
         );
-        self.spawn_projectile(lp, proj, thrown, random, stack);
+        self.spawn_projectile(lp, proj, thrown, own, stack);
         // SnowballItem.use / EggItem.use / EnderpearlItem.use: awardStat(ITEM_USED).
         self.award_stat(lp, "used", item, 1);
         // ItemStack.use's applyAfterUseComponentSideEffects: the pearl's
@@ -10505,7 +10511,7 @@ mod unregistered_kind_tests {
                     DEFAULT_MAX_AIR,
                 );
                 let cold = sunrise_sim::store::cold::ColdBase::with_random(
-                    sunrise_level::random_source::fresh_entity_random(),
+                    sunrise_sim::save::Constructed::fresh().random,
                 );
                 let key = game.admit_new_mob(lp, base, cold, mob);
                 assert!(matches!(

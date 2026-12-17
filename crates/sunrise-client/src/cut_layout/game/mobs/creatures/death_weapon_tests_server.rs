@@ -259,12 +259,14 @@ pub(crate) fn weapon_case(item: &str, enchantment: &str, level: u32, projectile:
                     );
                     if trident {
                         let at = Vec3::new(0.5, 64.5, 0.0);
-                        let mut own = EntityRandom::own(LegacyRandom::new(0));
+                        let mut own = sunrise_sim::save::Constructed::from_random(
+                            EntityRandom::own(LegacyRandom::new(0)),
+                        );
                         let (mut base, mut thrown) = game.new_trident(lp, at, weapon, &mut own);
                         thrown.set_owner_uuid(Some([0, 0, 0, 41]));
                         thrown.previous = at;
                         base.velocity = Vec3::new(4.0, 0.0, 0.0);
-                        let key = game.spawn_trident(lp, base, thrown, own).unwrap();
+                        let key = game.spawn_trident(lp, base, thrown, own.random).unwrap();
                         game.tick_trident_body(lp, key).unwrap();
                         game.tick_creature_entities(lp).unwrap();
                     } else {
@@ -283,7 +285,9 @@ pub(crate) fn weapon_case(item: &str, enchantment: &str, level: u32, projectile:
                                 lp,
                                 shot.clone(),
                                 Vec3::ZERO,
-                                EntityRandom::own(LegacyRandom::new(0)),
+                                sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                                    LegacyRandom::new(0),
+                                )),
                             )
                             .unwrap();
                         damage.kind = game.projectile_damage_kind(&shot);

@@ -733,6 +733,25 @@ pub fn insecure_uuid(random: &mut impl sunrise_core::random::RandomSource) -> [i
         least as i32,
     ]
 }
+/// An entity's own random paired with the UUID drawn first at construction.
+#[derive(Clone, Debug)]
+pub struct Constructed {
+    pub random: sunrise_core::random::EntityRandom,
+    pub uuid: [i32; 4],
+}
+
+impl Constructed {
+    /// Draws a fresh entity random and consumes its constructor UUID first.
+    pub fn fresh() -> Self {
+        Self::from_random(crate::random_source::fresh_entity_random())
+    }
+
+    /// Consumes the constructor UUID from a caller-supplied unconsumed entity random.
+    pub fn from_random(mut random: sunrise_core::random::EntityRandom) -> Self {
+        let uuid = insecure_uuid(&mut random);
+        Self { random, uuid }
+    }
+}
 pub(crate) fn uuid_tag(u: [i32; 4]) -> Tag {
     Tag::IntArray(u.to_vec())
 }

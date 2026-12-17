@@ -904,8 +904,10 @@ fn a_panicking_guest_turn_restores_cross_level_state_and_quarantines_its_join_li
                                         Some(Who::Player),
                                     ),
                                     Vec3::ZERO,
-                                    sunrise_core::random::EntityRandom::own(
-                                        sunrise_core::random::LegacyRandom::new(0),
+                                    sunrise_sim::save::Constructed::from_random(
+                                        sunrise_core::random::EntityRandom::own(
+                                            sunrise_core::random::LegacyRandom::new(0),
+                                        ),
                                     ),
                                 );
                                 panic!("cross-level command body");

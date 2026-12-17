@@ -2657,7 +2657,7 @@ impl Mob {
         self.pushable_on(synced, self.on_climbable, id, rides)
     }
 
-    fn pushable_on(
+    pub(crate) fn pushable_on(
         &self,
         synced: MobSyncedRef<'_>,
         climbable: bool,
@@ -2689,6 +2689,21 @@ impl Mob {
 /// LivingEntity.onClimbable for the pusher (Spider.onClimbable: climbing a wall).
 fn on_climbable(m: &Mob, base: &EntityBase, synced: MobSyncedRef<'_>, w: &MobWorld) -> bool {
     m.on_climbable(base, synced, w)
+}
+/// Evaluates peer pushability live from `live_mobs` when attached, or live climbable state over the seen row on the ordinary mob fast path.
+pub(crate) fn peer_pushable(o: &super::Seen, w: &MobWorld) -> bool {
+    match w.live_mobs {
+        Some(mobs) => mobs.find(o.id).is_some_and(|live| {
+            !live.is_removed()
+                && live.mob.pushable_on(
+                    live.synced,
+                    on_climbable(live.mob, live.base, live.synced, w),
+                    o.id,
+                    w.rides,
+                )
+        }),
+        None => (o.pushable || o.climbable_suppressed_push) && !Mob::seen_on_climbable(o, w),
+    }
 }
 /// `LivingEntity.aiStep`, with or without AI: a mob's motion below 0.003 on an axis stops.
 fn drop_tiny_motion(_m: &mut Mob, base: &mut EntityBase) {
@@ -2738,7 +2753,7 @@ fn push_entities_until_hurt(
         targets.push((Who::Player, p.passenger, None));
     }
     for o in w.others_near(bounds) {
-        if o.id != base.id.get() && o.alive && o.pushable && o.bounds.intersects(bounds) {
+        if o.id != base.id.get() && o.alive && o.bounds.intersects(bounds) && peer_pushable(o, w) {
             targets.push((Who::Mob(o.id), o.passenger, None));
         }
     }
@@ -2827,7 +2842,7 @@ fn apply_entity_pushes(
                     let climbable = on_climbable(live.mob, live.base, live.synced, w);
                     live.mob.pushable_on(live.synced, climbable, id, w.rides)
                 } else {
-                    peer.pushable
+                    peer_pushable(peer, w)
                 };
                 (
                     peer.position,

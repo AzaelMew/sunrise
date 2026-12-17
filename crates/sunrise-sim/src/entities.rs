@@ -2491,60 +2491,55 @@ impl ArmorStand {
         pitch
     }
     pub fn new(position: Vec3, yaw: f32) -> Self {
-        Self::new_with_uuid(position, yaw).0
+        Self {
+            size_answer: None,
+            attachment_lifetime: Default::default(),
+            previous_pitch: 0.0,
+            mod_fire_immune: false,
+            death_time: 0,
+            health: 20.0,
+            last_hurt_mob: None,
+            hurt_time: 0,
+            air: 300,
+            fall_flying: false,
+            impulse_grace: 0,
+            previous: position,
+            body_yaw: yaw,
+            previous_yaw: yaw,
+            previous_body_yaw: yaw,
+            head_yaw: yaw,
+            previous_head_yaw: yaw,
+            equipment: Default::default(),
+            small: false,
+            show_arms: false,
+            no_base_plate: false,
+            invisible: false,
+            marker: false,
+            no_gravity: false,
+            no_physics: None,
+            custom_name: None,
+            name_visible: false,
+            last_hit: i64::MIN / 2,
+            pose: Self::DEFAULT_POSE,
+            disabled_slots: 0,
+            enchantment_block: None,
+            enchantment_equipment: Default::default(),
+            live: Default::default(),
+            first_tick: true,
+            ground: Default::default(),
+            speed_instance: false,
+            nameplate: Default::default(),
+            client_effects: Default::default(),
+            darkness_blend: (0.0, 0.0),
+        }
     }
 
     /// A stand with the UUID and own random `LivingEntity.<init>` drew, for `ColdBase::with_random`.
     pub fn new_with_uuid(position: Vec3, yaw: f32) -> (Self, [i32; 4], EntityRandom) {
-        let mut random = sunrise_level::random_source::fresh_entity_random();
-        let uuid = crate::save::insecure_uuid(&mut random);
+        let mut own = crate::save::Constructed::fresh();
         // LivingEntity's initial yaw draw, even when placement or loading replaces it.
-        random.next_float();
-        (
-            Self {
-                size_answer: None,
-                attachment_lifetime: Default::default(),
-                previous_pitch: 0.0,
-                mod_fire_immune: false,
-                death_time: 0,
-                health: 20.0,
-                last_hurt_mob: None,
-                hurt_time: 0,
-                air: 300,
-                fall_flying: false,
-                impulse_grace: 0,
-                previous: position,
-                body_yaw: yaw,
-                previous_yaw: yaw,
-                previous_body_yaw: yaw,
-                head_yaw: yaw,
-                previous_head_yaw: yaw,
-                equipment: Default::default(),
-                small: false,
-                show_arms: false,
-                no_base_plate: false,
-                invisible: false,
-                marker: false,
-                no_gravity: false,
-                no_physics: None,
-                custom_name: None,
-                name_visible: false,
-                last_hit: i64::MIN / 2,
-                pose: Self::DEFAULT_POSE,
-                disabled_slots: 0,
-                enchantment_block: None,
-                enchantment_equipment: Default::default(),
-                live: Default::default(),
-                first_tick: true,
-                ground: Default::default(),
-                speed_instance: false,
-                nameplate: Default::default(),
-                client_effects: Default::default(),
-                darkness_blend: (0.0, 0.0),
-            },
-            uuid,
-            random,
-        )
+        own.random.next_float();
+        (Self::new(position, yaw), own.uuid, own.random)
     }
     /// `Entity.getOnPos(0.2)` (`getOnPosLegacy`): the supporting block's
     /// column 0.2 below the feet, the supporting block itself when `tall`

@@ -801,7 +801,12 @@ impl crate::game::ServerGame<'_> {
                     let random = sunrise_core::random::EntityRandom::own(
                         sunrise_core::random::LegacyRandom::new(0),
                     );
-                    self.launch_mob_projectile(lp, p, Vec3::new(0.0, 0.0, 1.5), random);
+                    self.launch_mob_projectile(
+                        lp,
+                        p,
+                        Vec3::new(0.0, 0.0, 1.5),
+                        sunrise_sim::save::Constructed::from_random(random),
+                    );
                 }
                 "event" => {
                     let event = sunrise_level::sculk::intern(&words[1])

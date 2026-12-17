@@ -88,7 +88,9 @@ pub(crate) mod tests {
                                 lp,
                                 shot.clone(),
                                 Vec3::ZERO,
-                                sunrise_core::random::EntityRandom::own(LegacyRandom::new(0)),
+                                sunrise_sim::save::Constructed::from_random(
+                                    sunrise_core::random::EntityRandom::own(LegacyRandom::new(0)),
+                                ),
                             )
                             .unwrap();
                         game.projectile_hit(

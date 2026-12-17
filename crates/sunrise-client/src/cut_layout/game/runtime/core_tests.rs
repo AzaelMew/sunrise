@@ -1116,8 +1116,10 @@ pub(crate) mod wind_charge_burst_tests {
                         lp,
                         Projectile::new(ProjectileKind::WindCharge, at, Some(Who::Player)),
                         Vec3::ZERO,
-                        sunrise_core::random::EntityRandom::own(
-                            sunrise_core::random::LegacyRandom::new(0),
+                        sunrise_sim::save::Constructed::from_random(
+                            sunrise_core::random::EntityRandom::own(
+                                sunrise_core::random::LegacyRandom::new(0),
+                            ),
                         ),
                     )
                     .unwrap();
@@ -1165,8 +1167,10 @@ pub(crate) mod wind_charge_burst_tests {
                         lp,
                         p.clone(),
                         Vec3::ZERO,
-                        sunrise_core::random::EntityRandom::own(
-                            sunrise_core::random::LegacyRandom::new(0),
+                        sunrise_sim::save::Constructed::from_random(
+                            sunrise_core::random::EntityRandom::own(
+                                sunrise_core::random::LegacyRandom::new(0),
+                            ),
                         ),
                     )
                     .unwrap();

@@ -1534,6 +1534,22 @@ impl crate::game::ServerGame<'_> {
                 {
                     return None;
                 }
+                let bodies = &lp.common.lv.bodies;
+                if bodies.item_frames.contains(live) || bodies.paintings.contains(live) {
+                    let b = store.bounds(live)?;
+                    let (lo, hi) = (b.min_position(), b.max_position());
+                    return Some((
+                        Vec3::new(
+                            (lo.x + hi.x) * 0.5,
+                            (lo.y + hi.y) * 0.5,
+                            (lo.z + hi.z) * 0.5,
+                        ),
+                        f64::from(0.5_f32),
+                    ));
+                }
+                if base.kind == mod_api::__private::entity_types::LEASH_KNOT {
+                    return Some((base.position(), f64::from(0.5_f32)));
+                }
                 let height = store
                     .bounds(live)
                     .map_or(0.0, |b| b.max_position().y - b.min_position().y);

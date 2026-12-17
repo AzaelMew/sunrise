@@ -599,12 +599,14 @@ impl crate::game::ServerGame<'_> {
     ) -> Result<Option<ExitFault>, TurnRefused> {
         let (exit_fault, clean) = self.guest_scope_turn(lp, admitted, outer_dimension, run)?;
         // The outermost turn drains the transfers it raised once its scope has finished.
-        let drain_fault = (clean && self.open_scopes(lp).is_closed())
-            .then(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain_transfers(lp)))
-                    .err()
-            })
-            .flatten();
+        let drain_fault = (clean
+            && self.open_scopes(lp).is_closed()
+            && !self.server.levels.0.is_draining_transfers())
+        .then(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain_transfers(lp)))
+                .err()
+        })
+        .flatten();
         Ok(keep_primary_fault(exit_fault, drain_fault))
     }
 

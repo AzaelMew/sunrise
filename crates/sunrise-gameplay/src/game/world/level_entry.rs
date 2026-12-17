@@ -120,6 +120,25 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
+    /// `run_in_level` for a scheduled level tick: the entered frame is the one a level-tick transfer drain may stand in.
+    pub(in crate::game) fn run_level_tick<R>(
+        &mut self,
+        lp: &mut ServerTurn,
+        id: LevelId,
+        f: impl FnOnce(&mut Self, &mut ServerTurn) -> R,
+    ) -> Result<R, NotEntered> {
+        if self.common.options.execution_role.is_client() {
+            return Err(NotEntered::ClientRole);
+        }
+        if id.epoch != self.common.native_lifecycle.epoch() {
+            return Err(NotEntered::Stale);
+        }
+        match LevelLocator::check(&self.server.levels.0, lp, id)? {
+            Located::Installed => Ok(self.run_installed_level_tick(lp, f)),
+            Located::Home(slot) => self.run_in_slot_level_tick(lp, slot, f),
+        }
+    }
+
     /// Enters the exact storage lifetime `key` names, or why it was not entered.
     pub(in crate::game) fn in_level_key<R>(
         &mut self,

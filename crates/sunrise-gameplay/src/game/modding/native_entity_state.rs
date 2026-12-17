@@ -725,9 +725,14 @@ pub mod tests {
         let random = sunrise_core::random::EntityRandom::own(
             sunrise_core::random::LegacyRandom::new(i64::from(game.server.next_entity)),
         );
-        game.add_projectile(lp, projectile, Vec3::ZERO, random)
-            .expect("a test projectile is admitted")
-            .1
+        game.add_projectile(
+            lp,
+            projectile,
+            Vec3::ZERO,
+            sunrise_sim::save::Constructed::from_random(random),
+        )
+        .expect("a test projectile is admitted")
+        .1
     }
 
     #[cfg(test)]

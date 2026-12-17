@@ -132,7 +132,7 @@ fn shoot(
     events.push(MobEvent::Projectile {
         projectile: Box::new(projectile),
         velocity,
-        random: crate::random_source::fresh_entity_random(),
+        own: crate::save::Constructed::fresh(),
     });
 }
 /// `WitherBoss.aiStep` before travel: climb above and close in on the

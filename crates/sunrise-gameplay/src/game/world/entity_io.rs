@@ -682,7 +682,8 @@ pub(in crate::game) fn encode_entity_with_children(
             return None;
         }
     }
-    let mut tag = game.own_entity_nbt(lp, key)?;
+    let with_id = !matches!(top, TopEncode::SaveWithoutId { with_id: false });
+    let mut tag = game.own_entity_nbt(lp, key, with_id)?;
     let Tag::Compound(out) = &mut tag else {
         return None;
     };
@@ -1655,7 +1656,7 @@ mod family_slot_tests {
                         lp,
                         snowball,
                         Vec3::ZERO,
-                        sunrise_level::random_source::fresh_entity_random(),
+                        sunrise_sim::save::Constructed::fresh(),
                     )
                     .unwrap();
                 assert!(thrown_item_set(game, lp, key));

@@ -104,10 +104,18 @@ pub(crate) fn run_discarded_mob_leaves_selectors_and_saves_while_frozen() {
         .world
         .chunks
         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-    lp.common.pl.player.set_live(PlayerMotion::new(
-        game.motion,
-        Vec3::new(0.5, 64.0, 0.5),
-    ));
+    game.hold_console_body(
+        lp,
+        Box::new(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5))),
+    );
+    let world = game.server.session.fixture_root_path();
+    sunrise_gameplay::game::game_tests::tests::stage_fixture_world_tables(
+        game,
+        lp,
+        execution_role::ExecutionRole::IntegratedServer,
+        &root,
+        &world,
+    );
     game.build_registries();
     game.set_allow_commands(true);
     assert!(game.run_command(lp, "tick freeze"));
@@ -145,7 +153,6 @@ pub(crate) fn run_discarded_mob_leaves_selectors_and_saves_while_frozen() {
     // completes. Both roots are savable before the explicit discard.
     assert_eq!(saved.iter().map(|(_, tags)| tags.len()).sum::<usize>(), 2);
     let before_save = saved.iter().any(|(_, tags)| !tags.is_empty());
-    let health = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, k42).unwrap().health();
     let world_time = game.level_data.game_time;
     assert!(!game.entity_discard(
         lp,
@@ -160,11 +167,10 @@ pub(crate) fn run_discarded_mob_leaves_selectors_and_saves_while_frozen() {
         entity_ref(game.native_lifecycle.epoch().unwrap(), 42)
     ));
     assert_eq!(game.level_data.game_time, world_time);
-    assert_eq!(
-        sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, k42).unwrap().health(), health,
-        "discard is not lethal damage"
+    assert!(
+        lp.common.lv.store.base(k42).is_none() && lp.common.lv.bodies.mobs.get(k42).is_none(),
+        "discard retires the mob row immediately"
     );
-    assert_eq!(lp.common.lv.bodies.mobs.get(k42).unwrap().death_time, 0);
     assert!(
         lp.common.lv.bodies.items.iter().len() == 0,
         "discard must not roll death loot"
@@ -209,7 +215,7 @@ pub(crate) fn run_discarded_mob_leaves_selectors_and_saves_while_frozen() {
         "after_uuid": game.target_with_uuid(lp, removed_uuid).is_some(),
         "after_enumeration": after_enumeration,
         "after_save": saved_ids(&saved).contains(&42),
-        "removed": lp.common.lv.store.base(k42).unwrap().is_removed(),
+        "removed": lp.common.lv.store.base(k42).is_none_or(|b| b.is_removed()),
     });
     if let Some(path) = std::env::var_os("SUNRISE_DISCARD_REPORT") {
         std::fs::write(path, serde_json::to_vec(&report).unwrap()).unwrap();

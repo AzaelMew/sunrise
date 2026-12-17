@@ -1605,8 +1605,8 @@ pub fn mob_contacts(m: &mut Mob, base: &EntityBase, w: &MobWorld, events: &mut V
     for other in w.others_near(bounds) {
         if other.id != base.id.get()
             && other.alive
-            && other.pushable
             && other.bounds.intersects(bounds)
+            && super::ai::peer_pushable(other, w)
             && crate::scoreboard::pushable_by(own_team, w.teams.of(super::Who::Mob(other.id)), true)
         {
             events.push(MobEvent::ContactDamageMob {

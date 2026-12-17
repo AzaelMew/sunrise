@@ -933,20 +933,20 @@ impl Goal for ShulkerAttack {
             2 | 3 => 2,
             _ => 0,
         };
-        let mut random = crate::random_source::fresh_entity_random();
+        let mut own = crate::save::Constructed::fresh();
         let bullet = Projectile::shulker_bullet(
             &probe,
             bullet_origin(m, cx.base),
             Who::Mob(cx.base.id.get()),
             who,
             axis,
-            &mut random,
+            &mut own.random,
         );
         cx.events
             .push(cx.w.route_player_event(MobEvent::Projectile {
                 projectile: Box::new(bullet),
                 velocity: Vec3::ZERO,
-                random,
+                own,
             }));
         let pitch = (m.random.next_float() - m.random.next_float()) * 0.2 + 1.0;
         cx.events.push(MobEvent::Sound(

@@ -149,7 +149,7 @@ mod tests {
             let boat = game.entity(lp, boat_id).unwrap();
             let p = Projectile::new(ProjectileKind::Snowball, Vec3::new(-1.1, 0.2, 0.0), None);
             let (key, id) = game
-                .add_projectile(lp, p, Vec3::new(1.0, 0.0, 0.0), own_random())
+                .add_projectile(lp, p, Vec3::new(1.0, 0.0, 0.0), sunrise_sim::save::Constructed::from_random(own_random()))
                 .unwrap();
             let entity = game.entity(lp, id).unwrap();
             let projectile = game.projectile(lp, entity).unwrap();
@@ -215,7 +215,7 @@ mod tests {
                         lp,
                         arrow(Who::Mob(99)),
                         Vec3::new(1.0, 2.0, 3.0),
-                        own_random(),
+                        sunrise_sim::save::Constructed::from_random(own_random()),
                     )
                     .unwrap();
                 let entity = game.entity(lp, id).unwrap();
@@ -466,8 +466,14 @@ mod tests {
                     &mut fired,
                 );
                 ball.acceleration = 0.1;
-                let (ball_key, ball_id) =
-                    game.add_projectile(lp, ball, fired, own_random()).unwrap();
+                let (ball_key, ball_id) = game
+                    .add_projectile(
+                        lp,
+                        ball,
+                        fired,
+                        sunrise_sim::save::Constructed::from_random(own_random()),
+                    )
+                    .unwrap();
                 let ball = game
                     .projectile(lp, game.entity(lp, ball_id).unwrap())
                     .unwrap();
@@ -861,7 +867,7 @@ mod tests {
                         lp,
                         Projectile::new(ProjectileKind::WindCharge, Vec3::ZERO, Some(Who::Mob(99))),
                         Vec3::new(0.0, 1.0, 0.0),
-                        own_random(),
+                        sunrise_sim::save::Constructed::from_random(own_random()),
                     )
                     .unwrap();
                 let charge = game
@@ -940,7 +946,7 @@ mod tests {
                         lp,
                         arrow(Who::Mob(99)),
                         Vec3::new(0.0, 0.0, 1.0),
-                        own_random(),
+                        sunrise_sim::save::Constructed::from_random(own_random()),
                     )
                     .unwrap();
                 let arrow_ref = game
@@ -1031,7 +1037,7 @@ mod tests {
                         lp,
                         arrow(Who::Mob(99)),
                         Vec3::new(1.0, 0.0, 0.0),
-                        own_random(),
+                        sunrise_sim::save::Constructed::from_random(own_random()),
                     )
                     .unwrap();
                 let arrow_ref = game
@@ -1057,7 +1063,7 @@ mod tests {
                         lp,
                         Projectile::new(ProjectileKind::WindCharge, Vec3::ZERO, Some(Who::Mob(99))),
                         Vec3::new(0.0, 1.0, 0.0),
-                        own_random(),
+                        sunrise_sim::save::Constructed::from_random(own_random()),
                     )
                     .unwrap();
                 lp.pl.attack_ticks = 50;

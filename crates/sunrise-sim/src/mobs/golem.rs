@@ -615,10 +615,10 @@ fn snowball_attack(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     );
     // SnowGolem.rangedAttackUncertainty: 12 on every difficulty.
     let mut velocity = Vec3::ZERO;
-    let mut random = crate::random_source::fresh_entity_random();
+    let mut own = crate::save::Constructed::fresh();
     p.shoot(
         &mut velocity,
-        &mut random,
+        &mut own.random,
         [xd, yd + yo - start.y, zd],
         1.6,
         12.0,
@@ -626,7 +626,7 @@ fn snowball_attack(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     cx.events.push(MobEvent::Projectile {
         projectile: Box::new(p),
         velocity,
-        random,
+        own,
     });
     let pitch = 0.4 / (m.random.next_float() * 0.4 + 0.8);
     cx.events.push(MobEvent::Sound(

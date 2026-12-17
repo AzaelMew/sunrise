@@ -204,11 +204,11 @@ impl ServerGame<'_> {
         let velocity = self.known_player_movement(lp);
         let start = Vec3::new(pos.x, eye[1], pos.z);
         let mut proj = Projectile::new(ProjectileKind::WindCharge, start, Some(Who::Player));
-        let mut own = sunrise_level::random_source::fresh_entity_random();
+        let mut own = sunrise_sim::save::Constructed::fresh();
         let mut shot_velocity = Vec3::ZERO;
         proj.shoot_from_rotation(
             &mut shot_velocity,
-            &mut own,
+            &mut own.random,
             lp.common.pl.pitch,
             lp.common.pl.yaw,
             0.0,

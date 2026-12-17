@@ -150,7 +150,7 @@ impl crate::game::ServerGame<'_> {
                             self.find_entity_portals(lp);
                             self.resolve_arrivals(lp);
                         });
-                        self.drain_transfers(lp);
+                        self.drain_transfers_at_level_tick(lp);
                     }
                     Step::HubLevelPass => {
                         if self.server.players.actor().is_none_or(|key| {

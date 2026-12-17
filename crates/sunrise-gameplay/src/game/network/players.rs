@@ -25,6 +25,7 @@ use sunrise_sim::lan::{
 };
 use sunrise_sim::store::{
     level_lifetime::LevelInstance, occupant::ServerOccupant, owner::DirectoryRow,
+    owner::ServerTarget,
 };
 use sunrise_sim::turn_changes::{CheckedRevision, RevisionStamp};
 
@@ -1754,11 +1755,13 @@ enum Throw {
     Rest(Option<[i32; 4]>),
 }
 
-/// Why a player body could not be homed: the record or its wire id is gone, and nothing was written.
+/// Why a player body could not be homed: no home was published and the previous directory row stays bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::game) enum HomeRefusal {
     NoRecord,
     NoWireId,
+    LevelGone,
+    DirectoryClash,
 }
 
 /// A record's home level and directory row, read before the record leaves.
@@ -1766,7 +1769,75 @@ pub(in crate::game) enum HomeRefusal {
 type HomeRow = (LevelInstance, DirectoryRow);
 
 impl crate::game::ServerGame<'_> {
-    /// Homes a settled `body` in `level` over `conn`: its directory row moves from any previous home, then its record home settles and the revisions it changed move.
+    /// Why player `key` could not be homed in the turn's level now, read before anything moves it there: the level must be editable and its wire id and UUID free or already this exact body's; an unsettled body is not homed at all.
+    pub(in crate::game) fn player_home_refusal(
+        &self,
+        lp: &ServerTurn,
+        key: sunrise_sim::lan::PlayerKey,
+    ) -> Option<HomeRefusal> {
+        let body = ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl)
+            .current_player_body(key)?;
+        self.player_home_refusal_in(lp, key, lp.common.lv.store.instance(), Some(body))
+    }
+
+    /// Why a replacement respawn for `key` into `dest` could not be homed, read before the old body is removed.
+    pub(in crate::game) fn player_respawn_home_refusal(
+        &self,
+        lp: &ServerTurn,
+        key: sunrise_sim::lan::PlayerKey,
+        dest: LevelInstance,
+    ) -> Option<HomeRefusal> {
+        let old_body = ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl)
+            .current_player_body(key);
+        self.player_home_refusal_in(lp, key, dest, old_body)
+    }
+
+    fn player_home_refusal_in(
+        &self,
+        lp: &ServerTurn,
+        key: sunrise_sim::lan::PlayerKey,
+        dest: LevelInstance,
+        allowed: Option<PlayerBody>,
+    ) -> Option<HomeRefusal> {
+        let Some(identity) = self.server.players.identity(key) else {
+            return Some(HomeRefusal::NoRecord);
+        };
+        let Some(id) = EntityId::from_wire(identity.entity_id) else {
+            return Some(HomeRefusal::NoWireId);
+        };
+        if self.pin_level(dest).is_none() {
+            return Some(HomeRefusal::LevelGone);
+        }
+        let dest_store = if dest == lp.common.lv.store.instance() {
+            &lp.common.lv.store
+        } else {
+            let Some((common, _)) = self.server.levels.0.parked_level_by_instance(dest) else {
+                return Some(HomeRefusal::LevelGone);
+            };
+            &common.store
+        };
+        let ours = |at: Option<ServerOccupant>| {
+            at.is_none_or(|at| allowed.is_some_and(|body| at == ServerOccupant::Player(body)))
+        };
+        let ours_target = |target: Option<ServerTarget>| match target {
+            None => true,
+            Some(ServerTarget::Entity(entry)) => ours(Some(entry.occupant)),
+            Some(ServerTarget::Part(_)) => false,
+        };
+        let levels = &self.server.levels.0;
+        let home = levels.player_homes().home(key).map(|home| home.level);
+        let route_free = match levels.directory().route(id) {
+            None => ours_target(dest_store.resolve_reserved_in(dest, id)),
+            Some(level) if Some(level) == home => {
+                level != dest || ours_target(dest_store.resolve_reserved_in(dest, id))
+            }
+            Some(level) => level == dest && ours_target(dest_store.resolve_reserved_in(dest, id)),
+        };
+        (!route_free || !ours(dest_store.by_uuid(identity.uuid)))
+            .then_some(HomeRefusal::DirectoryClash)
+    }
+
+    /// Homes a settled `body` in `level` over `conn`: its directory row moves there, the body leaves the store of a previous home in another level, then its record home settles; a refused bind publishes nothing.
     pub(in crate::game) fn register_player_home(
         &mut self,
         lp: &mut ServerTurn,
@@ -1781,35 +1852,52 @@ impl crate::game::ServerGame<'_> {
             .ok_or(HomeRefusal::NoRecord)?;
         let uuid = identity.uuid;
         let id = EntityId::from_wire(identity.entity_id).ok_or(HomeRefusal::NoWireId)?;
-        let installed = lp.common.lv.store.instance();
+        let row = DirectoryRow {
+            id,
+            uuid,
+            at: ServerOccupant::Player(body),
+        };
         let prev = self.server.levels.0.player_homes().home(body.key);
-        if let Some(prev) = prev {
+        if self.player_directory_row_in(lp, level, body) != Some(row) {
+            if let Some(prev) = prev {
+                self.unbind_player_row(lp, prev.level, prev.body, id, prev.uuid);
+            }
+            match self.bind_player_row(lp, level, body, id, uuid) {
+                Some(Ok(())) => {}
+                refused => {
+                    log::warn!("player {:?} not homed in {level:?}: {refused:?}", body.key);
+                    if let Some(prev) = prev
+                        && let Some(Err(clash)) =
+                            self.bind_player_row(lp, prev.level, prev.body, id, prev.uuid)
+                    {
+                        log::error!("player {:?} lost its previous row: {clash:?}", body.key);
+                    }
+                    return Err(match refused {
+                        None => HomeRefusal::LevelGone,
+                        Some(_) => HomeRefusal::DirectoryClash,
+                    });
+                }
+            }
+        }
+        if let Some(prev) = prev
+            && prev.level != level
+        {
+            let installed = lp.common.lv.store.instance();
             if prev.level == installed {
-                if self.pin_level(installed).is_some() {
-                    self.edit_server(lp)
-                        .unbind_player_directory(prev.body, id, prev.uuid);
+                if lp.common.lv.store.player_body(prev.body).is_some()
+                    && self.pin_level(installed).is_some()
+                {
+                    crate::game::server_side::levels::retire_player_body(
+                        &mut self.edit_server(lp),
+                        prev.body,
+                    );
                 }
             } else {
                 self.server
                     .levels
                     .0
-                    .unbind_parked_player_directory(prev.level, prev.body, id, prev.uuid);
+                    .unregister_parked_player_body(prev.level, prev.body);
             }
-        }
-        let bind_result = if level == installed {
-            self.pin_level(installed)
-                .map(|_| self.edit_server(lp).bind_player_directory(body, id, uuid))
-        } else {
-            self.server
-                .levels
-                .0
-                .bind_parked_player_directory(level, body, id, uuid)
-        };
-        if let Some(Err(clash)) = bind_result {
-            log::warn!(
-                "player {:?} homed in {level:?} over a clashing directory row: {clash:?}",
-                body.key
-            );
         }
         let home = PlayerRecordHome {
             level,
@@ -1820,6 +1908,62 @@ impl crate::game::ServerGame<'_> {
         self.server.levels.0.player_homes_mut().register(home);
         self.server.players.note_home_settled(prev, home);
         Ok(())
+    }
+
+    /// The directory row `body` holds in `level`'s store, installed or parked.
+    fn player_directory_row_in(
+        &self,
+        lp: &ServerTurn,
+        level: LevelInstance,
+        body: PlayerBody,
+    ) -> Option<DirectoryRow> {
+        if level == lp.common.lv.store.instance() {
+            lp.common.lv.store.player_directory_row(body)
+        } else {
+            let (common, _) = self.server.levels.0.parked_level_by_instance(level)?;
+            common.store.player_directory_row(body)
+        }
+    }
+
+    /// Binds `body`'s directory row in `level`'s store, installed or parked; none when the level cannot be edited.
+    fn bind_player_row(
+        &mut self,
+        lp: &mut ServerTurn,
+        level: LevelInstance,
+        body: PlayerBody,
+        id: EntityId,
+        uuid: u128,
+    ) -> Option<Result<(), sunrise_sim::store::owner::ServerClash>> {
+        if level == lp.common.lv.store.instance() {
+            self.pin_level(level)
+                .map(|_| self.edit_server(lp).bind_player_directory(body, id, uuid))
+        } else {
+            self.server
+                .levels
+                .0
+                .bind_parked_player_directory(level, body, id, uuid)
+        }
+    }
+
+    /// Unbinds `body`'s exact directory row from `level`'s store, installed or parked.
+    fn unbind_player_row(
+        &mut self,
+        lp: &mut ServerTurn,
+        level: LevelInstance,
+        body: PlayerBody,
+        id: EntityId,
+        uuid: u128,
+    ) {
+        if level == lp.common.lv.store.instance() {
+            if self.pin_level(level).is_some() {
+                self.edit_server(lp).unbind_player_directory(body, id, uuid);
+            }
+        } else {
+            self.server
+                .levels
+                .0
+                .unbind_parked_player_directory(level, body, id, uuid);
+        }
     }
 
     #[allow(dead_code)]

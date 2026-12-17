@@ -409,8 +409,10 @@ fn skeleton_arrow_death_credits_the_skeleton_not_the_player() {
                             lp,
                             shot,
                             Vec3::new(4.0, 0.0, 0.0),
-                            sunrise_core::random::EntityRandom::own(
-                                sunrise_core::random::LegacyRandom::new(0),
+                            sunrise_sim::save::Constructed::from_random(
+                                sunrise_core::random::EntityRandom::own(
+                                    sunrise_core::random::LegacyRandom::new(0),
+                                ),
                             ),
                         )
                         .unwrap();
@@ -959,7 +961,9 @@ pub(crate) fn skeleton_shot_at_guest(
             lp,
             shot,
             Vec3::new(4.0, 0.0, 0.0),
-            sunrise_core::random::EntityRandom::own(sunrise_core::random::LegacyRandom::new(0)),
+            sunrise_sim::save::Constructed::from_random(sunrise_core::random::EntityRandom::own(
+                sunrise_core::random::LegacyRandom::new(0),
+            )),
         )
         .unwrap();
     id

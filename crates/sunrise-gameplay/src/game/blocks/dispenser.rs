@@ -1255,10 +1255,10 @@ impl crate::game::ServerGame<'_> {
             | "minecraft:lingering_potion" => {
                 let mut shot =
                     crate::game::server_side::potions_server::thrown_projectile(one, at, false);
-                let mut random = sunrise_level::random_source::fresh_entity_random();
+                let mut own = sunrise_sim::save::Constructed::fresh();
                 let mut velocity = Vec3::ZERO;
-                shot.shoot(&mut velocity, &mut random, dir, power, uncertainty);
-                self.add_fresh_projectile(lp, shot, velocity, random);
+                shot.shoot(&mut velocity, &mut own.random, dir, power, uncertainty);
+                self.add_fresh_projectile(lp, shot, velocity, own);
             }
             _ => {
                 let kind = match item.as_str() {
@@ -1304,10 +1304,10 @@ impl crate::game::ServerGame<'_> {
                     a.set_item(&one);
                     a.pickup = sunrise_sim::entities::arrows::Pickup::Allowed;
                 }
-                let mut random = sunrise_level::random_source::fresh_entity_random();
+                let mut own = sunrise_sim::save::Constructed::fresh();
                 let mut velocity = Vec3::ZERO;
-                shot.shoot(&mut velocity, &mut random, dir, power, uncertainty);
-                self.spawn_projectile(lp, shot, velocity, random, &one);
+                shot.shoot(&mut velocity, &mut own.random, dir, power, uncertainty);
+                self.spawn_projectile(lp, shot, velocity, own, &one);
             }
         }
     }

@@ -2532,21 +2532,37 @@ impl ServerGame<'_> {
 
     /// The one outer transfer boundary: after `ActorScope::finish` returns or at a root turn's apply, with no scope open.
     pub(in crate::game) fn drain_transfers(&mut self, lp: &mut ServerTurn) {
+        self.drain_transfers_inner(lp, DrainAllowance::OuterOnly);
+    }
+
+    /// The transfer boundary at a scheduled level tick: the active `run_level_tick` frame's scopes count as closed.
+    pub(in crate::game) fn drain_transfers_at_level_tick(&mut self, lp: &mut ServerTurn) {
+        self.drain_transfers_inner(lp, DrainAllowance::LevelTick);
+    }
+
+    fn drain_transfers_inner(&mut self, lp: &mut ServerTurn, allowance: DrainAllowance) {
+        assert!(
+            !self.server.levels.0.is_draining_transfers(),
+            "transfers cannot re-enter drain while a drain is active"
+        );
         if self.server.levels.0.transfer_boundary().is_empty() {
             return;
         }
+        self.server.levels.0.set_draining_transfers(true);
         let mut boundary = self.server.levels.0.take_transfer_boundary();
         let drained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             boundary.drain_at_outer_boundary(&mut GameTransferSteps {
                 game: self,
                 lp,
                 staging: None,
+                allowance,
             })
         }));
         for intent in self.transfer_boundary_mut().take_raised() {
             boundary.raise_for_next_drain(intent);
         }
         self.server.levels.0.restore_transfer_boundary(boundary);
+        self.server.levels.0.set_draining_transfers(false);
         let outcomes = match drained {
             Ok(outcomes) => outcomes,
             Err(payload) => std::panic::resume_unwind(payload),
@@ -2561,11 +2577,19 @@ impl ServerGame<'_> {
     }
 }
 
+/// Which open scopes a drain stands in: none, or the active `run_level_tick` frame's.
+#[derive(Clone, Copy)]
+enum DrainAllowance {
+    OuterOnly,
+    LevelTick,
+}
+
 /// The game as the transfer boundary's outer host: it stages, fires vetoes, lends the commit operand and publishes.
 struct GameTransferSteps<'s, 'g> {
     game: &'s mut ServerGame<'g>,
     lp: &'s mut ServerTurn,
     staging: Option<TransferIntent>,
+    allowance: DrainAllowance,
 }
 
 impl GameTransferSteps<'_, '_> {
@@ -2582,6 +2606,12 @@ impl GameTransferSteps<'_, '_> {
             return;
         }
         let (from, to) = (committed.from(), committed.to());
+        if let Some(root) = committed.nodes().iter().find(|node| node.plan_index == 0)
+            && let (ActorRef::Entity(old), Some(new)) = (root.source_actor, root.dest_id)
+        {
+            self.game
+                .follow_vehicle_transfer(from, to, old.get(), new.get());
+        }
         let mut moves: Vec<(EntityKey, EntityKey, u32, Option<u32>, Family, u16)> = Vec::new();
         {
             let Some(dest) = level_side(&mut self.game.server.levels.0, self.lp, to) else {
@@ -2880,7 +2910,10 @@ impl GameTransferSteps<'_, '_> {
 
 impl TransferOuterSteps for GameTransferSteps<'_, '_> {
     fn open_scopes(&self) -> OpenScopes {
-        self.game.open_scopes(self.lp)
+        match self.allowance {
+            DrainAllowance::OuterOnly => self.game.open_scopes(self.lp),
+            DrainAllowance::LevelTick => self.game.level_tick_open_scopes(self.lp),
+        }
     }
 
     fn stage(&mut self, intent: &TransferIntent) -> Option<TransferPlan> {
@@ -3148,8 +3181,20 @@ impl TransferOuterSteps for GameTransferSteps<'_, '_> {
 }
 
 #[cfg(test)]
+type TransitPublishHook = Box<dyn FnOnce(&mut ServerGame<'_>, &mut ServerTurn)>;
+
+#[cfg(test)]
 std::thread_local! {
     static FAULT_NEXT_TRANSIT_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NEXT_TRANSIT_PUBLISH_HOOK: std::cell::RefCell<Option<TransitPublishHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `hook` once inside the next committed transfer's publication, with the drain still active.
+#[cfg(test)]
+pub(in crate::game) fn set_next_transit_publish_hook(
+    hook: impl FnOnce(&mut ServerGame<'_>, &mut ServerTurn) + 'static,
+) {
+    NEXT_TRANSIT_PUBLISH_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
 /// Delivers one committed transfer's effects to the game in §6.5 order while the ledger holds both pins.
@@ -3169,6 +3214,10 @@ impl TransferPublisher for GamePublisher<'_, '_, '_> {
         #[cfg(test)]
         if FAULT_NEXT_TRANSIT_PUBLISH.with(|flag| flag.replace(false)) {
             panic!("injected publication fault after settlement");
+        }
+        #[cfg(test)]
+        if let Some(hook) = NEXT_TRANSIT_PUBLISH_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook(&mut *self.game, &mut *self.lp);
         }
         debug_assert!(
             packets.is_empty(),
@@ -3301,20 +3350,7 @@ impl GamePublisher<'_, '_, '_> {
             };
             let vehicle = mod_api::EntityRef::new(epoch, new, mod_api::Incarnation::ENTITY);
             for conn in riders {
-                let Some(rider) = g
-                    .server
-                    .lan
-                    .as_ref()
-                    .and_then(|host| host.hub.guest(conn))
-                    .and_then(|guest| {
-                        let id = mod_api::EntityId::new(u32::try_from(guest.entity_id).ok()?)?;
-                        Some(mod_api::EntityRef::new(
-                            epoch,
-                            id,
-                            mod_api::Incarnation::ENTITY,
-                        ))
-                    })
-                else {
+                let Some(rider) = g.guest_body_ref(lp, conn) else {
                     continue;
                 };
                 if let Err(refusal) = g.entity_start_riding(lp, rider, vehicle, true) {

@@ -1452,8 +1452,10 @@ pub(in crate::game) mod tests {
                     lp,
                     Projectile::new(ProjectileKind::EnderPearl, Vec3::ZERO, None),
                     Vec3::ZERO,
-                    sunrise_core::random::EntityRandom::own(
-                        sunrise_core::random::LegacyRandom::new(0),
+                    sunrise_sim::save::Constructed::from_random(
+                        sunrise_core::random::EntityRandom::own(
+                            sunrise_core::random::LegacyRandom::new(0),
+                        ),
                     ),
                 );
                 let id = lp

@@ -118,7 +118,11 @@ fn ender_pearl_clears_impulse_before_next_fall() {
                 lp2,
                 pearl.clone(),
                 Vec3::ZERO,
-                sunrise_core::random::EntityRandom::own(sunrise_core::random::LegacyRandom::new(0)),
+                sunrise_sim::save::Constructed::from_random(
+                    sunrise_core::random::EntityRandom::own(
+                        sunrise_core::random::LegacyRandom::new(0),
+                    ),
+                ),
             )
             .unwrap();
         game.projectile_hit(

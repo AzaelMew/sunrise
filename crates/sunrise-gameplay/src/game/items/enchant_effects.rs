@@ -170,6 +170,7 @@ struct PostAttack<'a> {
     kind: &'a str,
     attack: &'a Attack,
     source: HurtSource<'a>,
+    victim_position: Option<[f64; 3]>,
 }
 
 pub(in crate::game) struct EntityEffectUse<'a> {
@@ -620,11 +621,37 @@ impl ServerGame<'_> {
         weapon: Option<&ItemStack>,
         attackerless_on_break: bool,
     ) {
+        self.post_attack_at(
+            lp,
+            victim,
+            kind,
+            attack,
+            source,
+            weapon,
+            attackerless_on_break,
+            None,
+        );
+    }
+
+    /// `post_attack` with a fallback victim position for entities removed during the hit (such as a broken armor stand).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::game) fn post_attack_at(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        victim: u32,
+        kind: &str,
+        attack: &Attack,
+        source: HurtSource<'_>,
+        weapon: Option<&ItemStack>,
+        attackerless_on_break: bool,
+        victim_position: Option<[f64; 3]>,
+    ) {
         let actors = PostAttack {
             victim,
             kind,
             attack,
             source,
+            victim_position,
         };
         if let Some(target) = self.post_attack_target(lp, victim) {
             for slot in EquipmentSlot::ALL {
@@ -738,6 +765,7 @@ impl ServerGame<'_> {
                     ctx.sees_sky = self
                         .post_attack_target(lp, actors.victim)
                         .and_then(|target| self.target_position(lp, target))
+                        .or(actors.victim_position)
                         .map(|at| self.enchantment_sees_sky(lp, at));
                 }
                 if entry.get("requirements").is_some_and(|req| {
@@ -761,6 +789,7 @@ impl ServerGame<'_> {
                     continue;
                 }
                 let effect = &entry["effect"];
+                let fallback_pos = actors.victim_position.filter(|_| affected == actors.victim);
                 if let Some(bound) = enchantments.entity_effect(id, "minecraft:post_attack", index)
                 {
                     let invocation = EntityEffectUse {
@@ -769,7 +798,7 @@ impl ServerGame<'_> {
                         slot,
                         affected,
                         level: *level,
-                        position: None,
+                        position: fallback_pos,
                         attack: Some((actors.victim, actors.source)),
                     };
                     self.apply_bound_entity_effect(
@@ -777,11 +806,27 @@ impl ServerGame<'_> {
                         bound,
                         &invocation,
                         &mut |game, lp, effect| {
-                            game.apply_post_attack(lp, effect, *level, affected, holder, slot);
+                            game.apply_post_attack_at(
+                                lp,
+                                effect,
+                                *level,
+                                affected,
+                                holder,
+                                slot,
+                                fallback_pos,
+                            );
                         },
                     );
                 } else {
-                    self.apply_post_attack(lp, effect, *level, affected, holder, slot);
+                    self.apply_post_attack_at(
+                        lp,
+                        effect,
+                        *level,
+                        affected,
+                        holder,
+                        slot,
+                        fallback_pos,
+                    );
                 }
             }
         }
@@ -910,6 +955,20 @@ impl ServerGame<'_> {
         holder: Option<u32>,
         slot: Option<EquipmentSlot>,
     ) {
+        self.apply_post_attack_at(lp, effect, level, affected, holder, slot, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_post_attack_at(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        effect: &Value,
+        level: u32,
+        affected: u32,
+        holder: Option<u32>,
+        slot: Option<EquipmentSlot>,
+        fallback_pos: Option<[f64; 3]>,
+    ) {
         let target = self.post_attack_target(lp, affected);
         match effect["type"]
             .as_str()
@@ -962,12 +1021,18 @@ impl ServerGame<'_> {
                 self.apply_post_attack_mob_effect(lp, effect, level, affected, target);
             }
             Some("summon_entity") => {
-                if let Some(at) = target.and_then(|target| self.target_position(lp, target)) {
+                if let Some(at) = target
+                    .and_then(|target| self.target_position(lp, target))
+                    .or(fallback_pos)
+                {
                     self.summon_enchantment_entity(lp, effect, at, holder);
                 }
             }
             Some("play_sound") => {
-                if let Some(at) = target.and_then(|target| self.target_position(lp, target)) {
+                if let Some(at) = target
+                    .and_then(|target| self.target_position(lp, target))
+                    .or(fallback_pos)
+                {
                     self.play_enchantment_sound(lp, effect, level, affected, at);
                 }
             }

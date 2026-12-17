@@ -131,8 +131,10 @@ fn mob_thorns_melee_projectiles_and_non_attacks() {
                         lp,
                         p,
                         Vec3::new(-1.0, 0.0, 0.0),
-                        sunrise_core::random::EntityRandom::own(
-                            sunrise_core::random::LegacyRandom::new(0),
+                        sunrise_sim::save::Constructed::from_random(
+                            sunrise_core::random::EntityRandom::own(
+                                sunrise_core::random::LegacyRandom::new(0),
+                            ),
                         ),
                     )
                     .unwrap();

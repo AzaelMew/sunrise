@@ -1376,10 +1376,10 @@ fn shoot_tick(m: &mut Mob, cx: &mut Bx) {
     // The new entity's own random spreads the shot (5 - difficulty id * 4):
     // not the breeze's.
     let mut velocity = Vec3::ZERO;
-    let mut random = crate::random_source::fresh_entity_random();
+    let mut own = crate::save::Constructed::fresh();
     p.shoot(
         &mut velocity,
-        &mut random,
+        &mut own.random,
         [xd, yd, zd],
         0.7,
         5.0 - f32::from(cx.w.difficulty.id) * 4.0,
@@ -1387,7 +1387,7 @@ fn shoot_tick(m: &mut Mob, cx: &mut Bx) {
     cx.events.push(MobEvent::Projectile {
         projectile: Box::new(p),
         velocity,
-        random,
+        own,
     });
     breeze_sound(cx, "entity.breeze.shoot", 1.5);
 }

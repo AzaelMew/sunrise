@@ -301,6 +301,26 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
+    /// Like `open_scopes`, but the active `run_level_tick` frame's own level scopes count as closed.
+    pub(in crate::game) fn level_tick_open_scopes(&self, lp: &ServerTurn) -> OpenScopes {
+        let levels = &self.server.levels.0;
+        let parked_edits = levels
+            .parked_stores()
+            .map(|store| store.journal().depth() as u32)
+            .sum::<u32>();
+        let level_scopes = match levels.level_tick_depth() {
+            Some(d) => {
+                debug_assert!(levels.depth() >= d);
+                levels.depth() - d
+            }
+            None => levels.depth(),
+        };
+        OpenScopes {
+            actor_scopes: self.server.players.depth() + level_scopes,
+            edits: lp.common.lv.store.journal().depth() as u32 + parked_edits,
+        }
+    }
+
     pub(in crate::game) fn transfer_boundary_mut(&mut self) -> &mut TransferBoundary {
         self.server.levels.0.transfer_boundary_mut()
     }
@@ -491,6 +511,17 @@ fn parked_store(
     }
 }
 
+/// Takes a player body that left for another level out of `edit`'s store, as a transfer commit does: its passengers off, off its vehicle, then unregistered with its directory row.
+pub(in crate::game) fn retire_player_body(
+    edit: &mut sunrise_sim::store::entity_store::ServerEdit<'_>,
+    body: sunrise_sim::lan::player_record::PlayerBody,
+) -> bool {
+    let occupant = ServerOccupant::Player(body);
+    edit.eject_passengers(occupant);
+    edit.stop_riding(occupant);
+    edit.unregister_player_body(body).is_ok()
+}
+
 /// Whether the turn holds `lifetime`'s boxes in a healthy, non-shell slot.
 fn holds_installed(slot: &LevelSlot, lifetime: LevelLifetime) -> bool {
     matches!(&slot.state, SlotState::InTurn { life, .. } if !life.is_faulted() && life.lifetime() == lifetime)
@@ -501,6 +532,8 @@ pub(in crate::game) struct LevelToken {
     from: LevelSlotId,
     target: LevelSlotId,
     depth: u32,
+    prev_level_tick_depth: Option<u32>,
+    as_level_tick: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -711,6 +744,10 @@ pub struct Levels {
     root: Option<LevelSlotId>,
     turn: Option<LevelSlotId>,
     depth: u32,
+    /// The `depth` the active `run_level_tick` frame opened at, which a scheduled level-tick drain may stand in.
+    level_tick_depth: Option<u32>,
+    /// Whether a transfer drain is running; a drain never re-enters itself.
+    draining_transfers: bool,
     order: Vec<Dim>,
     tick_order: Vec<Dim>,
     tick_dimensions: Vec<Dim>,
@@ -1105,6 +1142,8 @@ impl Levels {
         self.root = None;
         self.turn = None;
         self.depth = 0;
+        self.level_tick_depth = None;
+        self.draining_transfers = false;
         self.ticket = None;
         self.clock_synced = None;
         self.order
@@ -1365,9 +1404,21 @@ impl Levels {
         &mut self.lives
     }
 
-    /// How deep `run_in_level` nests now; a transfer drains only at depth zero.
+    /// How deep `run_in_level` nests now; guest exits drain only at depth zero, a scheduled level-tick drain at the active `run_level_tick` frame's depth.
     pub(in crate::game) fn depth(&self) -> u32 {
         self.depth
+    }
+
+    pub(in crate::game) fn level_tick_depth(&self) -> Option<u32> {
+        self.level_tick_depth
+    }
+
+    pub(in crate::game) fn is_draining_transfers(&self) -> bool {
+        self.draining_transfers
+    }
+
+    pub(in crate::game) fn set_draining_transfers(&mut self, active: bool) {
+        self.draining_transfers = active;
     }
 
     pub(in crate::game) fn directory(&self) -> &ServerDirectory {
@@ -1541,6 +1592,44 @@ impl Levels {
             .store
             .edit_server_direct(&mut self.directory, pin);
         edit.unbind_player_directory(body, id, uuid)
+    }
+
+    /// Retires one player body (and its directory row) from the parked level holding exactly `instance`.
+    pub(in crate::game) fn unregister_parked_player_body(
+        &mut self,
+        instance: LevelInstance,
+        body: sunrise_sim::lan::player_record::PlayerBody,
+    ) -> bool {
+        let Some(&slot_id) = self.by_instance.get(&instance.get()) else {
+            return false;
+        };
+        let Some(&position) = self.positions.get(slot_id.index as usize) else {
+            return false;
+        };
+        let Some(slot) = self.slots.get_mut(position as usize) else {
+            return false;
+        };
+        if slot.state.generation() != slot_id.generation {
+            return false;
+        }
+        let SlotState::Home { record, life, .. } = &mut slot.state else {
+            return false;
+        };
+        if life.lifetime().instance != instance
+            || life.is_faulted()
+            || life.phase() == LifePhase::Retired
+            || record.common.store.player_body(body).is_none()
+        {
+            return false;
+        }
+        let Ok(pin) = self.lives.pin(life.lifetime()) else {
+            return false;
+        };
+        let mut edit = record
+            .common
+            .store
+            .edit_server_direct(&mut self.directory, pin);
+        retire_player_body(&mut edit, body)
     }
 
     /// The two stores a transfer commit moves between, with the registry parts it writes; `installed` is the turn's.
@@ -1722,6 +1811,8 @@ impl Levels {
             from,
             target: id,
             depth: self.depth + 1,
+            prev_level_tick_depth: self.level_tick_depth,
+            as_level_tick: false,
         })
     }
 
@@ -1749,6 +1840,8 @@ impl Levels {
             from,
             target: id,
             depth: self.depth + 1,
+            prev_level_tick_depth: self.level_tick_depth,
+            as_level_tick: false,
         })
     }
 
@@ -1844,6 +1937,9 @@ impl Levels {
         self.turn = Some(token.target);
         self.depth += 1;
         debug_assert_eq!(self.depth, token.depth);
+        if token.as_level_tick {
+            self.level_tick_depth = Some(self.depth);
+        }
     }
 
     /// Restores the scope's origin slot into `lp` and releases its pin.
@@ -1862,6 +1958,7 @@ impl Levels {
         }
         self.depth -= 1;
         debug_assert_eq!(self.depth, token.depth - 1);
+        self.level_tick_depth = token.prev_level_tick_depth;
     }
 
     fn retarget(&mut self, target: LevelSlotId, lp: &mut ServerTurn) {
@@ -1904,6 +2001,8 @@ impl Levels {
         self.turn = Some(id);
         self.root = Some(id);
         self.depth = 0;
+        self.level_tick_depth = None;
+        self.draining_transfers = false;
         id
     }
 
@@ -2083,6 +2182,16 @@ impl Levels {
                 "a turn ended at non-zero level scope depth",
             ));
             self.depth = 0;
+        }
+        if self.level_tick_depth.take().is_some() {
+            report.fault = report.fault.or(Some(RestFault::Registry(
+                "a turn ended with an active level tick scope",
+            )));
+        }
+        if std::mem::take(&mut self.draining_transfers) {
+            report.fault = report.fault.or(Some(RestFault::Registry(
+                "a turn ended while draining transfers",
+            )));
         }
         let Some(turn) = self.turn.take() else {
             report.fault = Some(RestFault::Registry("a turn ended with no turn slot"));
@@ -2291,6 +2400,14 @@ impl Levels {
             return Err(RestFault::Registry(
                 "a turn ended at non-zero level scope depth",
             ));
+        }
+        if self.level_tick_depth.is_some() {
+            return Err(RestFault::Registry(
+                "a turn ended with an active level tick scope",
+            ));
+        }
+        if self.draining_transfers {
+            return Err(RestFault::Registry("a turn ended while draining transfers"));
         }
         let Some(root) = self.root else {
             return Err(RestFault::Registry(
@@ -2613,6 +2730,18 @@ impl Drop for LevelGuard<'_, '_> {
         if let Some(token) = self.token.take() {
             self.game.server.levels.0.swap_out(token, self.lp);
         }
+    }
+}
+
+/// Restores the level-tick depth an installed `run_level_tick` frame replaced, on normal exit or unwind.
+struct LevelTickDepthGuard<'s, 'g> {
+    game: &'s mut crate::game::ServerGame<'g>,
+    prev: Option<u32>,
+}
+
+impl Drop for LevelTickDepthGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.game.server.levels.0.level_tick_depth = self.prev;
     }
 }
 
@@ -3143,6 +3272,41 @@ impl crate::game::ServerGame<'_> {
         Ok(value)
     }
 
+    /// The installed level as the active level-tick frame, at the current depth.
+    fn run_installed_level_tick<R>(
+        &mut self,
+        lp: &mut ServerTurn,
+        f: impl FnOnce(&mut Self, &mut ServerTurn) -> R,
+    ) -> R {
+        let levels = &mut self.server.levels.0;
+        let prev = levels.level_tick_depth;
+        levels.level_tick_depth = Some(levels.depth);
+        let guard = LevelTickDepthGuard { game: self, prev };
+        let value = f(&mut *guard.game, lp);
+        drop(guard);
+        value
+    }
+
+    /// `run_in_slot` whose entered frame is the active level-tick frame.
+    fn run_in_slot_level_tick<R>(
+        &mut self,
+        lp: &mut ServerTurn,
+        slot: LevelSlotId,
+        f: impl FnOnce(&mut Self, &mut ServerTurn) -> R,
+    ) -> std::result::Result<R, NotEntered> {
+        let mut token = self.server.levels.0.begin(slot)?;
+        token.as_level_tick = true;
+        self.server.levels.0.swap_in(&token, lp);
+        let guard = LevelGuard {
+            game: self,
+            lp,
+            token: Some(token),
+        };
+        let value = f(&mut *guard.game, &mut *guard.lp);
+        drop(guard);
+        Ok(value)
+    }
+
     /// The hooks a newly opened level runs once, with it as the turn's level.
     fn level_opened(&mut self, lp: &mut ServerTurn, dim: Dim) {
         self.share_spawn_conditions(lp);
@@ -3505,7 +3669,7 @@ impl crate::game::ServerGame<'_> {
                 result = Err(format!("{} is not open", dim.id()).into());
                 break;
             };
-            let pass = self.run_in_level(lp, id, |g, lp| -> Result<()> {
+            let pass = self.run_level_tick(lp, id, |g, lp| -> Result<()> {
                 g.share_spawn_conditions(lp);
                 let mark = g.clock_sync_mark(lp);
                 if g.server.levels.0.clock_synced != Some(mark) {
@@ -6282,6 +6446,255 @@ mod tests {
             );
 
             game.server.levels.0.slots[position].pins = 0;
+            game.server.levels.0.assert_at_rest().unwrap();
+        });
+    }
+
+    fn spawn_level_tick_boat(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> u32 {
+        use crate::game::server_side::lan_entities::commit_next_entity_id;
+        use sunrise_core::geometry::Vec3;
+        use sunrise_gameplay_common::game::boats_common::Boat;
+        use sunrise_sim::store::{base::DEFAULT_MAX_AIR, base::EntityBase, cold::ColdBase};
+        let at = Vec3::new(0.5, 64.0, 0.5);
+        let id = commit_next_entity_id(&mut game.server.next_entity);
+        let base = EntityBase::new(
+            mod_api::EntityId::new(id).unwrap(),
+            mod_api::__private::entity_types::OAK_BOAT,
+            [0, 0, 0, id as i32],
+            at,
+            DEFAULT_MAX_AIR,
+        );
+        game.admit_new_boat(lp, base, ColdBase::new(), Boat::new("oak".into(), at, 0.0));
+        id
+    }
+
+    #[test]
+    fn a_level_tick_scope_or_an_active_drain_fails_rest() {
+        let mut levels = Levels {
+            level_tick_depth: Some(0),
+            ..Levels::default()
+        };
+        assert!(matches!(
+            levels.assert_at_rest(),
+            Err(RestFault::Registry(
+                "a turn ended with an active level tick scope"
+            ))
+        ));
+        levels.level_tick_depth = None;
+        levels.set_draining_transfers(true);
+        assert!(matches!(
+            levels.assert_at_rest(),
+            Err(RestFault::Registry("a turn ended while draining transfers"))
+        ));
+        levels.set_draining_transfers(false);
+        assert!(matches!(
+            levels.assert_at_rest(),
+            Err(RestFault::Registry(
+                "a turn ended without putting its level to rest"
+            ))
+        ));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_level_tick_frame_closes_only_its_own_scopes() {
+        use crate::game::native_entity_refs::tests::with_game;
+
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                let overworld = LevelId::loaded(lp, game, Dim::Overworld).unwrap();
+                let nether = LevelId::loaded(lp, game, Dim::Nether).unwrap();
+                game.run_level_tick(lp, overworld, |g, lp| {
+                    assert_eq!(g.server.levels.0.depth(), 0);
+                    assert_eq!(g.server.levels.0.level_tick_depth(), Some(0));
+                    assert!(g.level_tick_open_scopes(lp).is_closed());
+                })
+                .unwrap();
+                assert_eq!(game.server.levels.0.level_tick_depth(), None);
+                game.run_level_tick(lp, nether, |g, lp| {
+                    assert_eq!(lp.common.lv.dim(), Dim::Nether);
+                    assert_eq!(g.server.levels.0.depth(), 1);
+                    assert_eq!(g.server.levels.0.level_tick_depth(), Some(1));
+                    assert!(!g.open_scopes(lp).is_closed());
+                    assert!(g.level_tick_open_scopes(lp).is_closed());
+                    g.run_in_level(lp, overworld, |g, lp| {
+                        assert_eq!(g.server.levels.0.level_tick_depth(), Some(1));
+                        assert!(!g.level_tick_open_scopes(lp).is_closed());
+                    })
+                    .unwrap();
+                    assert!(g.level_tick_open_scopes(lp).is_closed());
+                    let pin = g
+                        .server
+                        .levels
+                        .0
+                        .pin_lifetime(lp.common.lv.store.lifetime())
+                        .expect("the installed level is open");
+                    lp.common.lv.store.begin_host_scope_pinned(pin);
+                    assert!(!g.level_tick_open_scopes(lp).is_closed());
+                    assert!(
+                        lp.common
+                            .lv
+                            .store
+                            .abort_host_scope(g.server.levels.0.directory_mut())
+                            .is_some()
+                    );
+                    assert!(g.level_tick_open_scopes(lp).is_closed());
+                    let player = sunrise_sim::lan::PlayerSlab::allocate(
+                        &mut g.server.players,
+                        sunrise_sim::lan::ActorIdentity {
+                            conn: 1,
+                            uuid: 123,
+                            entity_id: 20,
+                            fake: false,
+                            name: "guest".into(),
+                        },
+                    )
+                    .unwrap();
+                    let ticket = g.server.players.enter(player, lp, Dim::Nether).unwrap();
+                    assert!(!g.level_tick_open_scopes(lp).is_closed());
+                    assert!(g.server.players.exit(ticket, lp).is_ok());
+                    assert!(g.server.players.retire(player).is_ok());
+                    assert!(g.level_tick_open_scopes(lp).is_closed());
+                })
+                .unwrap();
+                assert_eq!(game.server.levels.0.depth(), 0);
+                assert_eq!(game.server.levels.0.level_tick_depth(), None);
+            });
+            game.server.levels.0.assert_at_rest().unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_level_tick_drain_moves_a_boat_and_refuses_to_reenter() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use crate::game::server_side::transfer::set_next_transit_publish_hook;
+        use std::cell::Cell;
+
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                let overworld = LevelId::loaded(lp, game, Dim::Overworld).unwrap();
+                let nether = LevelId::loaded(lp, game, Dim::Nether).unwrap();
+                let boats_before = lp.common.lv.bodies.boats.iter().count();
+                let ran = Rc::new(Cell::new(false));
+                let seen = Rc::clone(&ran);
+                game.run_level_tick(lp, nether, |g, lp| {
+                    let boat = spawn_level_tick_boat(g, lp);
+                    assert!(g.teleport_to_level(
+                        lp,
+                        Target::Boat(boat),
+                        Dim::Overworld,
+                        [1.5, 70.0, 1.5],
+                        None,
+                    ));
+                    set_next_transit_publish_hook(move |g, lp| {
+                        assert!(g.server.levels.0.is_draining_transfers());
+                        let depth = g
+                            .run_in_level(lp, overworld, |g, _| g.server.levels.0.depth())
+                            .unwrap();
+                        assert_eq!(depth, 2);
+                        let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            g.drain_transfers(lp)
+                        }));
+                        assert_eq!(
+                            panic_text(&*outer.expect_err("an outer drain re-entered")),
+                            "transfers cannot re-enter drain while a drain is active"
+                        );
+                        let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            g.drain_transfers_at_level_tick(lp)
+                        }));
+                        assert_eq!(
+                            panic_text(&*inner.expect_err("a level-tick drain re-entered")),
+                            "transfers cannot re-enter drain while a drain is active"
+                        );
+                        assert!(g.server.levels.0.is_draining_transfers());
+                        seen.set(true);
+                    });
+                    g.drain_transfers_at_level_tick(lp);
+                    assert!(!g.server.levels.0.is_draining_transfers());
+                    assert!(g.server.levels.0.transfer_boundary().is_empty());
+                    assert_eq!(lp.common.lv.bodies.boats.iter().count(), 0);
+                })
+                .unwrap();
+                assert!(ran.get());
+                assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                assert_eq!(lp.common.lv.bodies.boats.iter().count(), boats_before + 1);
+            });
+            game.server.levels.0.assert_at_rest().unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_panicking_level_tick_or_drain_leaves_the_registry_at_rest() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use crate::game::server_side::transfer::set_next_transit_publish_hook;
+
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                let overworld = LevelId::loaded(lp, game, Dim::Overworld).unwrap();
+                let nether = LevelId::loaded(lp, game, Dim::Nether).unwrap();
+                for id in [overworld, nether] {
+                    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = game.run_level_tick(lp, id, |_, _| panic!("level tick"));
+                    }));
+                    assert_eq!(
+                        panic_text(&*panicked.expect_err("the level tick panicked")),
+                        "level tick"
+                    );
+                    assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                    assert_eq!(game.server.levels.0.depth(), 0);
+                    assert_eq!(game.server.levels.0.level_tick_depth(), None);
+                }
+                let faulted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = game.run_level_tick(lp, nether, |g, lp| {
+                        let boat = spawn_level_tick_boat(g, lp);
+                        assert!(g.teleport_to_level(
+                            lp,
+                            Target::Boat(boat),
+                            Dim::Overworld,
+                            [1.5, 70.0, 1.5],
+                            None,
+                        ));
+                        set_next_transit_publish_hook(|_, _| panic!("level tick drain"));
+                        g.drain_transfers_at_level_tick(lp);
+                    });
+                }));
+                assert_eq!(
+                    panic_text(&*faulted.expect_err("the drain panicked")),
+                    "level tick drain"
+                );
+                assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                assert_eq!(game.server.levels.0.depth(), 0);
+                assert_eq!(game.server.levels.0.level_tick_depth(), None);
+                assert!(!game.server.levels.0.is_draining_transfers());
+                game.drain_transfers(lp);
+                assert!(!game.server.levels.0.is_draining_transfers());
+            });
+            game.server.levels.0.assert_at_rest().unwrap();
+
+            let turn = game.take_turn().unwrap();
+            game.server.levels.0.level_tick_depth = Some(0);
+            game.server.levels.0.set_draining_transfers(true);
+            let report = game.release_turn(turn);
+            assert!(report.orphan.is_none());
+            assert!(matches!(
+                report.into_result(),
+                Err(RestFault::Registry(
+                    "a turn ended with an active level tick scope"
+                ))
+            ));
+            assert_eq!(game.server.levels.0.level_tick_depth(), None);
+            assert!(!game.server.levels.0.is_draining_transfers());
             game.server.levels.0.assert_at_rest().unwrap();
         });
     }

@@ -12,8 +12,6 @@ pub(crate) mod teleport_hook_tests {
 
     use super::*;
 
-    use crate::game::server_side::native_entity_refs::tests::with_game;
-
     use mod_api::ModEntry;
 
     use std::sync::{
@@ -38,94 +36,93 @@ pub(crate) mod teleport_hook_tests {
         )]
         .into();
         mod_api::testing::engine_platform::with_mods(mods, || {
-            with_game(|game| {
+            sunrise_gameplay::game::native_guest_turn_tests::with_guests(|game| {
                 game.with_turn(|game, lp| {
                     let at = Vec3::new(0.0, 65.0, 0.0);
-                    lp.common
-                        .pl
-                        .player
-                        .set_live(PlayerMotion::new(game.motion, at));
-                    // This body belongs to the guest record installed below, never
-                    // to a separately admitted local player with the same runtime ID.
-                    lp.common.pl.player.as_mut().unwrap().entity_id = 2;
-                    game.server.players.forged_actor().conn = Some(12);
-                    game.server.players.forged_actor().uuid = Some(7);
-                    game.server.players.forged_actor().name = Some("ConsumedStackTest".into());
-                    game.server.players.forged_actor().entity = Some(2);
-                    lp.pl.permission = 4;
-                    sunrise_gameplay::game::native_entity_refs::tests::bind_acting_guest(game, lp);
-                    sunrise_gameplay::game::server_side::players::turn_mode_parts(
-                        &mut lp.common.pl,
-                        &mut lp.pl,
-                    )
-                    .set_mode(sunrise_core::game_mode::GameMode::Survival);
-                    let mut consumed = ItemStack::new("minecraft:chorus_fruit", 7);
-                    consumed.damage = 3;
-                    consumed.data_mut().set_loot_name(
-                        "minecraft:custom_name",
-                        &serde_json::json!("Captured fruit"),
-                    );
-                    let snapshot = test_snapshot(&consumed);
-                    lp.common.pl.inventory[lp.common.pl.selected] = Some(consumed.clone());
-                    let info = game.items().get(&consumed.item).unwrap().clone();
-                    let consumable = consumed.consumable(Some(&info)).unwrap().clone();
-                    game.finish_consuming(lp, &info, &consumable, &consumed);
-                    assert_eq!(
-                        heard.lock().unwrap().as_slice(),
-                        std::slice::from_ref(&snapshot)
-                    );
-                    assert_eq!(
-                        game.held(&lp.common).unwrap().count,
-                        6,
-                        "veto stops teleport, not consumption"
-                    );
-                    assert_eq!(lp.common.pl.player.as_ref().unwrap().position, at);
-
-                    // The source stack is explicit, even if the hand has since changed.
-                    lp.common.pl.inventory[lp.common.pl.selected] =
-                        Some(ItemStack::new("minecraft:stone", 1));
-                    let mut expected_random = lp.common.pl.player.as_ref().unwrap().random.clone();
-                    for _ in 0..3 {
-                        expected_random.next_double();
-                    }
-                    assert!(!game.teleport_randomly(
+                    sunrise_gameplay::game::native_guest_turn_tests::give_admitted_guest_body(
+                        game,
                         lp,
-                        &TeleportConsume {
-                            diameter: 16.0,
-                            directional_particles: true,
-                        },
-                        &consumed
-                    ));
-                    assert_eq!(*heard.lock().unwrap(), [snapshot.clone(), snapshot]);
-                    assert_eq!(
-                        lp.common.pl.player.as_mut().unwrap().random.next_long(),
-                        expected_random.next_long(),
-                        "veto ends the effect after the first candidate's three draws"
+                        12,
+                        PlayerMotion::new(game.motion, at),
+                        false,
                     );
-                    assert_eq!(lp.common.pl.player.as_ref().unwrap().position, at);
+                    game.as_player(lp, 12, |game, lp| {
+                        lp.pl.permission = 4;
+                        sunrise_gameplay::game::server_side::players::turn_mode_parts(
+                            &mut lp.common.pl,
+                            &mut lp.pl,
+                        )
+                        .set_mode(sunrise_core::game_mode::GameMode::Survival);
+                        let mut consumed = ItemStack::new("minecraft:chorus_fruit", 7);
+                        consumed.damage = 3;
+                        consumed.data_mut().set_loot_name(
+                            "minecraft:custom_name",
+                            &serde_json::json!("Captured fruit"),
+                        );
+                        let snapshot = test_snapshot(&consumed);
+                        lp.common.pl.inventory[lp.common.pl.selected] = Some(consumed.clone());
+                        let info = game.items().get(&consumed.item).unwrap().clone();
+                        let consumable = consumed.consumable(Some(&info)).unwrap().clone();
+                        game.finish_consuming(lp, &info, &consumable, &consumed);
+                        assert_eq!(
+                            heard.lock().unwrap().as_slice(),
+                            std::slice::from_ref(&snapshot)
+                        );
+                        assert_eq!(
+                            game.held(&lp.common).unwrap().count,
+                            6,
+                            "veto stops teleport, not consumption"
+                        );
+                        assert_eq!(lp.common.pl.player.as_ref().unwrap().position, at);
 
-                    moved.store(true, Ordering::SeqCst);
-                    expected_random = lp.common.pl.player.as_ref().unwrap().random.clone();
-                    for _ in 0..3 {
-                        expected_random.next_double();
-                    }
-                    assert!(!game.teleport_randomly(
-                        lp,
-                        &TeleportConsume {
-                            diameter: 16.0,
-                            directional_particles: true,
-                        },
-                        &consumed
-                    ));
-                    assert_eq!(
-                        lp.common.pl.player.as_ref().unwrap().position,
-                        Vec3::new(3.0, 70.0, 3.0),
-                        "a listener's direct move invalidates the consumption target"
-                    );
-                    assert_eq!(
-                        lp.common.pl.player.as_mut().unwrap().random.next_long(),
-                        expected_random.next_long()
-                    );
+                        // The source stack is explicit, even if the hand has since changed.
+                        lp.common.pl.inventory[lp.common.pl.selected] =
+                            Some(ItemStack::new("minecraft:stone", 1));
+                        let mut expected_random =
+                            lp.common.pl.player.as_ref().unwrap().random.clone();
+                        for _ in 0..3 {
+                            expected_random.next_double();
+                        }
+                        assert!(!game.teleport_randomly(
+                            lp,
+                            &TeleportConsume {
+                                diameter: 16.0,
+                                directional_particles: true,
+                            },
+                            &consumed
+                        ));
+                        assert_eq!(*heard.lock().unwrap(), [snapshot.clone(), snapshot]);
+                        assert_eq!(
+                            lp.common.pl.player.as_mut().unwrap().random.next_long(),
+                            expected_random.next_long(),
+                            "veto ends the effect after the first candidate's three draws"
+                        );
+                        assert_eq!(lp.common.pl.player.as_ref().unwrap().position, at);
+
+                        moved.store(true, Ordering::SeqCst);
+                        expected_random = lp.common.pl.player.as_ref().unwrap().random.clone();
+                        for _ in 0..3 {
+                            expected_random.next_double();
+                        }
+                        assert!(!game.teleport_randomly(
+                            lp,
+                            &TeleportConsume {
+                                diameter: 16.0,
+                                directional_particles: true,
+                            },
+                            &consumed
+                        ));
+                        assert_eq!(
+                            lp.common.pl.player.as_ref().unwrap().position,
+                            Vec3::new(3.0, 70.0, 3.0),
+                            "a listener's direct move invalidates the consumption target"
+                        );
+                        assert_eq!(
+                            lp.common.pl.player.as_mut().unwrap().random.next_long(),
+                            expected_random.next_long()
+                        );
+                    })
+                    .expect("guest 12 takes a turn");
                 });
             })
         });

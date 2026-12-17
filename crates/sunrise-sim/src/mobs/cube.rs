@@ -414,7 +414,12 @@ fn hurt_touching_golems(
     }
     let bounds = m.bounds(base);
     let own = w.teams.of(Who::Mob(base.id.get()));
-    let pushable = m.pushable(synced, base.id.get(), w.rides);
+    let pushable = m.pushable_on(
+        synced,
+        m.on_climbable(base, synced, w),
+        base.id.get(),
+        w.rides,
+    );
     let golems: Vec<u32> = w
         .others_near(bounds)
         .filter(|o| {

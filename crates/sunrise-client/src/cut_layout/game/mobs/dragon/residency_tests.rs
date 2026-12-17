@@ -673,7 +673,9 @@ fn the_dragons_killing_blow_fires_the_living_death_hooks() {
                         lp,
                         shot,
                         Vec3::new(3.0, 0.0, 0.0),
-                        EntityRandom::own(LegacyRandom::new(1)),
+                        sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                            LegacyRandom::new(1),
+                        )),
                     )
                     .unwrap();
                 let landed = lp

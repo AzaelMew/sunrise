@@ -217,8 +217,13 @@ pub(crate) fn with_batch(
                 .map(|(i, kind)| {
                     let x = if i == 2 { 5.5 } else { 0.5 };
                     let p = Projectile::new(kind, Vec3::new(x, 64.5, 0.5), None);
-                    game.add_projectile(lp, p, Vec3::new(3.0, 0.0, 0.0), spawn_random())
-                        .unwrap()
+                    game.add_projectile(
+                        lp,
+                        p,
+                        Vec3::new(3.0, 0.0, 0.0),
+                        sunrise_sim::save::Constructed::from_random(spawn_random()),
+                    )
+                    .unwrap()
                 })
                 .collect::<Vec<_>>();
                 let ids: [u32; 3] = std::array::from_fn(|i| added[i].1);
@@ -303,9 +308,14 @@ fn no_impact_expiration_retires_only_the_expired_owner() {
                 let mut p =
                     Projectile::new(ProjectileKind::Snowball, Vec3::new(x, 70.0, 0.5), None);
                 p.age = age;
-                game.add_projectile(lp, p, Vec3::new(0.25, 0.0, 0.0), spawn_random())
-                    .unwrap()
-                    .1
+                game.add_projectile(
+                    lp,
+                    p,
+                    Vec3::new(0.25, 0.0, 0.0),
+                    sunrise_sim::save::Constructed::from_random(spawn_random()),
+                )
+                .unwrap()
+                .1
             });
             let keys = ids.map(|id| entity_key(lp, id).unwrap());
             let bound = BoundProjectiles::bind_two(game, lp, keys);
@@ -440,7 +450,12 @@ pub(crate) fn terminal_egg(action: Action, abort: bool) {
             lp.common.lv.world.set(2, 64, 0, stone).unwrap();
             let egg = Projectile::new(ProjectileKind::Egg, Vec3::new(0.5, 64.5, 0.5), None);
             let (egg_key, egg_id) = game
-                .add_projectile(lp, egg, Vec3::new(3.0, 0.0, 0.0), spawn_random())
+                .add_projectile(
+                    lp,
+                    egg,
+                    Vec3::new(3.0, 0.0, 0.0),
+                    sunrise_sim::save::Constructed::from_random(spawn_random()),
+                )
                 .unwrap();
             let handle = game.entity(lp, egg_id).unwrap();
             game.native_joins_skip(lp);
@@ -529,8 +544,13 @@ fn two_discarded_eggs_leave_once_without_dying() {
             lp.common.lv.world.set(2, 64, 0, stone).unwrap();
             let added = [(); 2].map(|()| {
                 let egg = Projectile::new(ProjectileKind::Egg, Vec3::new(0.5, 64.5, 0.5), None);
-                game.add_projectile(lp, egg, Vec3::new(3.0, 0.0, 0.0), spawn_random())
-                    .unwrap()
+                game.add_projectile(
+                    lp,
+                    egg,
+                    Vec3::new(3.0, 0.0, 0.0),
+                    sunrise_sim::save::Constructed::from_random(spawn_random()),
+                )
+                .unwrap()
             });
             let handles = added.map(|(_, id)| game.entity(lp, id).unwrap());
             game.native_joins_skip(lp);
@@ -574,7 +594,12 @@ pub(crate) fn shoot_arrow_at_wall(
         None,
     );
     let (_, id) = game
-        .add_projectile(lp, arrow, Vec3::new(3.0, 0.0, 0.0), spawn_random())
+        .add_projectile(
+            lp,
+            arrow,
+            Vec3::new(3.0, 0.0, 0.0),
+            sunrise_sim::save::Constructed::from_random(spawn_random()),
+        )
         .unwrap();
     game.native_joins_skip(lp);
     game.tick_projectiles(lp).unwrap();
@@ -713,7 +738,12 @@ fn wind_charges_retrace_only_after_gameplay_breaks_a_vehicle() {
                 );
                 p.acceleration = 0.0;
                 let (_, id) = game
-                    .add_projectile(lp, p, Vec3::new(0.0, -0.5, 0.0), spawn_random())
+                    .add_projectile(
+                        lp,
+                        p,
+                        Vec3::new(0.0, -0.5, 0.0),
+                        sunrise_sim::save::Constructed::from_random(spawn_random()),
+                    )
                     .unwrap();
                 charge_ids.push(id);
             }
@@ -869,7 +899,12 @@ fn a_subscriber_enabled_by_a_section_callback_hears_the_flights_after_it() {
                         None,
                     );
                     arrow_ids[slot] = game
-                        .add_projectile(lp, arrow, Vec3::new(3.0, 0.0, 0.0), spawn_random())
+                        .add_projectile(
+                            lp,
+                            arrow,
+                            Vec3::new(3.0, 0.0, 0.0),
+                            sunrise_sim::save::Constructed::from_random(spawn_random()),
+                        )
                         .unwrap()
                         .1;
                 }
@@ -932,7 +967,7 @@ impl Hooks for WindContinuationObserver {
         if self.spawn_on_shoot && event.event == "minecraft:projectile_shoot" {
             let mut buffered = self.observed.buffered.lock().unwrap();
             if !*buffered {
-                // Spawn into the lifted buffer so SpawnsFirst restores it ahead of survivors.
+                // Spawns mid-walk: the tick list appends it after the survivors.
                 if let Some(level) = host.level(event.dimension) {
                     let _ = level.summon(
                         host,

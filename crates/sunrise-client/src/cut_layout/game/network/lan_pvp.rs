@@ -213,7 +213,9 @@ pub(crate) mod arrow_hit_sound_tests {
                         lp,
                         arrow,
                         Vec3::new(0.0, -1.0, 0.0),
-                        EntityRandom::own(LegacyRandom::new(0)),
+                        sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                            LegacyRandom::new(0),
+                        )),
                     )
                     .unwrap();
                 if case.silent {
@@ -465,7 +467,9 @@ mod tests {
                             lp,
                             arrow,
                             Vec3::new(2.0, 0.0, 0.0),
-                            EntityRandom::own(LegacyRandom::new(0)),
+                            sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                                LegacyRandom::new(0),
+                            )),
                         )
                         .unwrap();
                     let arrow = lp.common.lv.bodies.projectiles.get_mut(key).unwrap();

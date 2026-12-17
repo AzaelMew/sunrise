@@ -31,6 +31,7 @@ pub(crate) mod world_spawn_sync_tests {
     pub(crate) fn run_join_and_respawn_contexts_use_world_spawn_not_a_personal_spawn() {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
             game.with_turn(|game, lp| {
+                let _rx = host(game, lp);
                 game.level.world_spawn = Some([100, 140, -20]);
                 lp.common.pl.spawn = Some(sunrise_core::geometry::Vec3::new(96.5, 145.0, -31.5));
                 let ctx = game.server_ctx(lp);

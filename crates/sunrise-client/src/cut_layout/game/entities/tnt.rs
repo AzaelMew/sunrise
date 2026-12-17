@@ -716,8 +716,10 @@ pub(crate) mod tests {
                                     lp,
                                     Projectile::new(ProjectileKind::potion(stack), at, None),
                                     Vec3::ZERO,
-                                    sunrise_core::random::EntityRandom::own(
-                                        sunrise_core::random::LegacyRandom::new(seed),
+                                    sunrise_sim::save::Constructed::from_random(
+                                        sunrise_core::random::EntityRandom::own(
+                                            sunrise_core::random::LegacyRandom::new(seed),
+                                        ),
                                     ),
                                 )
                                 .unwrap();
@@ -846,8 +848,10 @@ pub(crate) mod tests {
                                 lp,
                                 shot,
                                 Vec3::new(0.0, -1.0, 0.0),
-                                sunrise_core::random::EntityRandom::own(
-                                    sunrise_core::random::LegacyRandom::new(0),
+                                sunrise_sim::save::Constructed::from_random(
+                                    sunrise_core::random::EntityRandom::own(
+                                        sunrise_core::random::LegacyRandom::new(0),
+                                    ),
                                 ),
                             )
                             .unwrap();
@@ -991,8 +995,10 @@ pub(crate) mod tests {
                                 lp,
                                 Projectile::new(ProjectileKind::ExperienceBottle, at, None),
                                 Vec3::ZERO,
-                                sunrise_core::random::EntityRandom::own(
-                                    sunrise_core::random::LegacyRandom::new(0),
+                                sunrise_sim::save::Constructed::from_random(
+                                    sunrise_core::random::EntityRandom::own(
+                                        sunrise_core::random::LegacyRandom::new(0),
+                                    ),
                                 ),
                             )
                             .unwrap();

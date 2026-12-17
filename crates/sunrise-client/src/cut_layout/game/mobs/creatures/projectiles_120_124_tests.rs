@@ -244,7 +244,7 @@ pub(crate) fn setup_game<'a>(
         let mut player =
             sunrise_sim::motion::PlayerMotion::new(game.motion, Vec3::new(4.5, 64.0, 17.5));
         player.client_loaded = true;
-        lp.common.pl.player.set_live(player);
+        game.hold_console_body(lp, Box::new(player));
         sunrise_gameplay::game::native_entity_refs::tests::bind_local_player(
             game,
             lp,
@@ -400,6 +400,9 @@ pub(crate) fn step_recording(
     let mut sounds = BTreeMap::new();
     for sound in std::mem::take(&mut game.server.pending_sounds) {
         *sounds.entry(sound.event).or_insert(0) += 1;
+    }
+    for sound in std::mem::take(&mut game.server.bound_sounds) {
+        *sounds.entry(sound.name).or_insert(0) += 1;
     }
     game.stop_audio_capture();
     (events, sounds)

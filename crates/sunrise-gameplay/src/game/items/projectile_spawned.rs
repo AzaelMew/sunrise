@@ -5,7 +5,7 @@
 //! bows, crossbows, thrown items, dispensers, mobs and the mod host.
 use super::enchant_effects::EntityEffectUse;
 use serde_json::Value;
-use sunrise_core::{geometry::Vec3, random::EntityRandom};
+use sunrise_core::geometry::Vec3;
 use sunrise_items::{enchant::EffectContext, items::ItemStack};
 use sunrise_sim::{mobs::Who, projectiles::Projectile};
 use sunrise_world::worldgen::value_provider::FloatProvider;
@@ -85,10 +85,10 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         projectile: Projectile,
         velocity: Vec3,
-        random: EntityRandom,
+        own: sunrise_sim::save::Constructed,
         stack: &ItemStack,
     ) -> Option<u32> {
-        let id = self.add_fresh_projectile(lp, projectile, velocity, random)?;
+        let id = self.add_fresh_projectile(lp, projectile, velocity, own)?;
         self.apply_on_projectile_spawned(lp, id, stack);
         Some(id)
     }
@@ -102,10 +102,10 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         projectile: Projectile,
         velocity: Vec3,
-        random: EntityRandom,
+        own: sunrise_sim::save::Constructed,
     ) {
         let ammo = projectile.arrow.as_ref().map(|a| a.pickup_item.clone());
-        let id = self.add_fresh_projectile(lp, projectile, velocity, random);
+        let id = self.add_fresh_projectile(lp, projectile, velocity, own);
         if let (Some(id), Some(ammo)) = (id, ammo) {
             self.apply_on_projectile_spawned(lp, id, &ammo);
         }

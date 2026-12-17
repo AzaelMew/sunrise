@@ -265,6 +265,11 @@ impl Trip {
     }
 }
 
+/// The refusal a trip reports when its guest's body cannot be homed where it would arrive.
+fn home_refused(why: crate::game::server_side::players::HomeRefusal) -> EnterFailure {
+    EnterFailure::Open(format!("the player cannot be homed there: {why:?}").into())
+}
+
 impl crate::game::ServerGame<'_> {
     /// The portal rule applied to the level in place, as a fresh choice for the trip's ingress.
     fn portal_choice(
@@ -676,7 +681,7 @@ impl crate::game::ServerGame<'_> {
             .unwrap_or(false)
     }
 
-    /// Whether this guest's dimension change may start (`travel_veto`).
+    /// Whether this guest's dimension change may start (`travel_veto`), asked of its exact current body.
     pub fn server_player_travel_allowed(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -684,16 +689,38 @@ impl crate::game::ServerGame<'_> {
         target: Dim,
         cause: TravelCause,
     ) -> bool {
-        let Some(g) = self
+        let Some(wire) = self
             .server
             .lan
             .as_ref()
             .and_then(|host| host.hub.guest(conn))
+            .map(|g| g.entity_id as u32)
         else {
             return false;
         };
-        let entity = g.entity_id;
-        self.travel_veto(lp, entity as u32, target, cause)
+        if !self.travel_asked() {
+            return true;
+        }
+        let Some(body) = self.guest_body_ref(lp, conn) else {
+            return false;
+        };
+        self.ask_travel(lp, wire, body, target, cause)
+    }
+
+    /// The exact handle of the guest's current body, minted from its full 32-bit wire id.
+    pub(in crate::game) fn guest_body_ref(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        conn: u32,
+    ) -> Option<mod_api::EntityRef> {
+        let wire = self.server.lan.as_ref()?.hub.guest(conn)?.entity_id as u32;
+        self.server_mint_entity(lp, wire)
+    }
+
+    /// Whether `EntityTravelToDimension` is asked at all: only a server asks, and only when a mod listens.
+    fn travel_asked(&self) -> bool {
+        self.native_authoritative()
+            && mod_api::__private::listened(mod_api::HookId::EntityTravelToDimension)
     }
 
     /// `EntityTravelToDimensionEvent` for one entity: true when `id` (the network id its handle names) may travel to `to`; only a server asks, and only when a mod listens.
@@ -704,9 +731,7 @@ impl crate::game::ServerGame<'_> {
         to: Dim,
         cause: TravelCause,
     ) -> bool {
-        if !self.native_authoritative()
-            || !mod_api::__private::listened(mod_api::HookId::EntityTravelToDimension)
-        {
+        if !self.travel_asked() {
             return true;
         }
         let Some(epoch) = self.common.native_lifecycle.epoch() else {
@@ -716,6 +741,18 @@ impl crate::game::ServerGame<'_> {
             return true;
         };
         let entity = mod_api::EntityRef::new(epoch, entity, mod_api::Incarnation::ENTITY);
+        self.ask_travel(lp, id, entity, to, cause)
+    }
+
+    /// Fires `EntityTravelToDimensionEvent` at the exact handle `entity` of wire id `id`: false when it is gone, cancelled or discarded.
+    fn ask_travel(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        entity: mod_api::EntityRef,
+        to: Dim,
+        cause: TravelCause,
+    ) -> bool {
         let held_out = self.server.held_out.contains(&id);
         if !held_out && self.native_entity_target(lp, entity).is_none() {
             return false;
@@ -1114,6 +1151,7 @@ impl crate::game::ServerGame<'_> {
                 return;
             }
         };
+        let mut refused_home = None;
         let started = self.run_in_level(lp, arrival, |g, lp| {
             let Some(i) = g.guest_index(conn) else {
                 if let Some(hold) = menu_hold.take() {
@@ -1121,6 +1159,15 @@ impl crate::game::ServerGame<'_> {
                 }
                 return;
             };
+            // The hub moves the guest only where its body can be homed.
+            refused_home = g
+                .server
+                .lan
+                .as_ref()
+                .and_then(|host| g.player_home_refusal(lp, host.hub.guests[i].player));
+            if refused_home.is_some() {
+                return;
+            }
             let arrival_actor = player.map(|player| ActorInLevel {
                 player,
                 level: arrival,
@@ -1164,6 +1211,7 @@ impl crate::game::ServerGame<'_> {
                     &mut ServerPlayers::new(&mut g.server.players, &mut lp.common.pl, &mut lp.pl),
                 );
             }
+            g.rehome_moved_guest(lp, conn);
             g.remove_viewer_from_levels_except_kept_views(lp, conn, viewer, source.id());
             g.bind_player_attachments(lp, conn, false);
             if let Some(hold) = menu_hold.take() {
@@ -1200,16 +1248,43 @@ impl crate::game::ServerGame<'_> {
                 left: Some(source),
             });
         });
-        if let Err(e) = started {
-            self.travel_destination_refused(
-                lp,
-                conn,
-                target,
-                e.into(),
-                retired_window,
-                &mut menu_hold,
-            );
+        let refused = match (started, refused_home) {
+            (Err(e), _) => Some(e.into()),
+            (Ok(()), Some(why)) => Some(home_refused(why)),
+            (Ok(()), None) => None,
+        };
+        if let Some(e) = refused {
+            self.travel_destination_refused(lp, conn, target, e, retired_window, &mut menu_hold);
         }
+    }
+
+    /// Settles the guest's body, directory row and home in the turn's level, right where the hub committed its move there.
+    fn rehome_moved_guest(&mut self, lp: &mut crate::game::server_side::ServerTurn, conn: u32) {
+        let Some((key, incarnation)) = self
+            .server
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guest(conn))
+            .map(|g| (g.player, g.incarnation()))
+        else {
+            return;
+        };
+        let Some(guard) = ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl)
+            .body_view(key)
+            .and_then(|view| view.body.current_guard())
+        else {
+            return;
+        };
+        self.register_settled_guest_body(lp, key, guard, incarnation);
+        let body = sunrise_sim::lan::player_record::PlayerBody { key, guard };
+        let homed = self
+            .server
+            .levels
+            .0
+            .player_homes()
+            .home(key)
+            .is_some_and(|home| home.level == lp.common.lv.store.instance() && home.body == body);
+        assert!(homed, "guest {key:?} moved past its checked home");
     }
 
     /// The trip's arrival level: the portal rule applied to the level in place; an End exit goes to the saved world spawn's level.
@@ -1743,6 +1818,25 @@ impl crate::game::ServerGame<'_> {
         self.release_held_arrivals();
     }
 
+    /// Riders still on their way from `from` to `to` follow a vehicle whose transfer committed under the fresh wire id `new`, so a later drain boards them again.
+    pub(in crate::game) fn follow_vehicle_transfer(
+        &mut self,
+        from: sunrise_sim::store::level_lifetime::LevelLifetime,
+        to: sunrise_sim::store::level_lifetime::LevelLifetime,
+        old: u32,
+        new: u32,
+    ) {
+        let levels = &self.server.levels.0;
+        for trip in &mut self.server.server_trips {
+            if trip.vehicle == Some(old)
+                && levels.lifetime_of_key(trip.departure.key) == Some(from)
+                && levels.lifetime_of_key(trip.arrival.key) == Some(to)
+            {
+                trip.vehicle = Some(new);
+            }
+        }
+    }
+
     /// The vehicle the player rode follows it to where it arrived, its riders boarding it again there (`Entity.teleportCrossDimension` carries the passengers); the mods were asked about it when the trips started.
     #[allow(clippy::too_many_arguments)]
     pub fn arrive_vehicle(
@@ -1756,13 +1850,11 @@ impl crate::game::ServerGame<'_> {
         cause: TravelCause,
         riders: &[u32],
     ) {
-        if departure.residence(lp, self).is_none() || arrival.residence(lp, self).is_none() {
+        if arrival.residence(lp, self).is_none() {
             return;
         }
-        let levels = &self.server.levels.0;
-        let (Some(from), Some(to), Some(vehicle)) = (
-            levels.lifetime_of_key(departure.key),
-            levels.lifetime_of_key(arrival.key),
+        let (Some(to), Some(vehicle)) = (
+            self.server.levels.0.lifetime_of_key(arrival.key),
             mod_api::EntityId::new(id),
         ) else {
             return;
@@ -1777,14 +1869,7 @@ impl crate::game::ServerGame<'_> {
                 return;
             };
             for &conn in riders {
-                let Some(rider) = self
-                    .server
-                    .lan
-                    .as_ref()
-                    .and_then(|host| host.hub.guest(conn))
-                    .and_then(|g| mod_api::EntityId::new(g.entity_id as u32))
-                    .map(|id| mod_api::EntityRef::new(epoch, id, mod_api::Incarnation::ENTITY))
-                else {
+                let Some(rider) = self.guest_body_ref(lp, conn) else {
                     continue;
                 };
                 let vehicle = mod_api::EntityRef::new(epoch, vehicle, mod_api::Incarnation::ENTITY);
@@ -1794,6 +1879,13 @@ impl crate::game::ServerGame<'_> {
             }
             return;
         }
+        if departure.residence(lp, self).is_none() {
+            return;
+        }
+        let levels = &self.server.levels.0;
+        let Some(from) = levels.lifetime_of_key(departure.key) else {
+            return;
+        };
         if entry.level != from.instance {
             return;
         }
@@ -1965,6 +2057,7 @@ impl crate::game::ServerGame<'_> {
             } else {
                 (None, None)
             };
+            let mut refused_home = None;
             let arrived = scope.arrive(|g, lp, conn, _| {
                 let Some(i) = g.guest_index(conn) else {
                     if let Some(hold) = menu_hold.take() {
@@ -1972,6 +2065,15 @@ impl crate::game::ServerGame<'_> {
                     }
                     return;
                 };
+                // The hub moves the guest only where its body can be homed.
+                refused_home = g
+                    .server
+                    .lan
+                    .as_ref()
+                    .and_then(|host| g.player_home_refusal(lp, host.hub.guests[i].player));
+                if refused_home.is_some() {
+                    return;
+                }
                 let ctx = server_ctx!(lp; g);
                 let Some(host) = g.server.lan.as_mut() else {
                     if let Some(hold) = menu_hold.take() {
@@ -2027,6 +2129,7 @@ impl crate::game::ServerGame<'_> {
                         ),
                     );
                 }
+                g.rehome_moved_guest(lp, conn);
                 g.remove_viewer_from_levels_except_kept_views(lp, conn, viewer, source.id());
                 let seated = ServerPlayersRef::new(&g.server.players, &lp.common.pl, &lp.pl)
                     .current_player_body(key)
@@ -2113,28 +2216,29 @@ impl crate::game::ServerGame<'_> {
                     }
                 }
             });
-            match arrived {
-                Ok(()) => Ok(()),
-                Err(ArrivalRefused::Entry(e)) => {
-                    scope.call(|g, lp| {
-                        g.travel_destination_refused(
-                            lp,
-                            conn,
-                            dest_dim,
-                            e.into(),
-                            retired_window,
-                            &mut menu_hold,
-                        );
-                    });
-                    Ok(())
-                }
+            let refused = match arrived {
+                Ok(()) => refused_home.map(home_refused),
+                Err(ArrivalRefused::Entry(e)) => Some(e.into()),
                 Err(ArrivalRefused::Stale(stale)) => {
                     if let Some(hold) = menu_hold.take() {
                         scope.call(|g, lp| g.resume_menu_opens(lp, hold));
                     }
-                    Err(stale)
+                    return Err(stale);
                 }
+            };
+            if let Some(e) = refused {
+                scope.call(|g, lp| {
+                    g.travel_destination_refused(
+                        lp,
+                        conn,
+                        dest_dim,
+                        e,
+                        retired_window,
+                        &mut menu_hold,
+                    );
+                });
             }
+            Ok(())
         });
         match applied {
             Ok(Ok(())) => TeleportOutcome::Applied,

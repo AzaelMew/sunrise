@@ -224,7 +224,9 @@ pub(crate) fn natural(kind: &str) {
                     lp,
                     p,
                     Vec3::new(0.0, 0.0, 1.0),
-                    EntityRandom::own(LegacyRandom::new(0)),
+                    sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                        LegacyRandom::new(0),
+                    )),
                 );
             }
             _ => unreachable!(),

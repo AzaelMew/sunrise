@@ -5010,7 +5010,7 @@ impl EntityStore<ServerOccupant> {
         })
     }
 
-    fn resolve_reserved_in(&self, level: LevelInstance, id: EntityId) -> Option<ServerTarget> {
+    pub fn resolve_reserved_in(&self, level: LevelInstance, id: EntityId) -> Option<ServerTarget> {
         if self.lifetime.instance != level {
             return None;
         }

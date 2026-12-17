@@ -1702,11 +1702,11 @@ pub enum MobEvent {
         mob: u32,
         at: Option<Vec3>,
     },
-    /// `projectile` leaving its shooter at `velocity`, with the fresh entity random it was made with.
+    /// `projectile` leaving its shooter at `velocity`, with the constructed entity random and UUID it was made with.
     Projectile {
         projectile: Box<crate::projectiles::Projectile>,
         velocity: Vec3,
-        random: sunrise_core::random::EntityRandom,
+        own: crate::save::Constructed,
     },
     /// An arrow `mob` shot with `weapon` (`AbstractSkeleton.performRangedAttack`):
     /// the game asks for the ammunition (`getProjectile`) before it flies.
@@ -1715,16 +1715,17 @@ pub enum MobEvent {
         weapon: crate::items::ItemStack,
         arrow: Box<crate::projectiles::Projectile>,
         velocity: Vec3,
-        random: sunrise_core::random::EntityRandom,
+        own: crate::save::Constructed,
     },
-    /// `Drowned.performRangedAttack`: `trident`, thrown by `owner` with `stack`, leaving `at` at `velocity`.
+    /// `Drowned.performRangedAttack`: `stack` thrown by `owner` from `at` along `aim` at `power` with `uncertainty`.
     Trident {
-        trident: crate::thrown_trident::ThrownTrident,
         stack: crate::items::ItemStack,
         owner: Who,
         at: Vec3,
-        velocity: Vec3,
-        random: sunrise_core::random::EntityRandom,
+        aim: [f64; 3],
+        power: f32,
+        uncertainty: f32,
+        own: crate::save::Constructed,
     },
     /// `mob` finished charging `weapon` (`CrossbowItem.onUseTick`): the game
     /// asks for the ammunition (`getProjectile`), and plays the end sound
@@ -1740,7 +1741,7 @@ pub enum MobEvent {
         ammo: crate::items::ItemStack,
         arrow: Box<crate::projectiles::Projectile>,
         velocity: Vec3,
-        random: sunrise_core::random::EntityRandom,
+        own: crate::save::Constructed,
     },
     /// Spawn a new mob at `at` (breeding, slime splitting, chicken eggs...).
     Spawn {
@@ -2467,7 +2468,11 @@ impl Mob {
         row.opened_chest = m.extra.opened_chest;
         row.passenger = vehicle.is_some();
         row.vehicle = vehicle;
-        row.pushable = m.pushable_with(synced, m.on_climbable, first_passenger);
+        let pushable_unclimbed = m.pushable_with(synced, false, first_passenger);
+        row.pushable = pushable_unclimbed && !m.on_climbable;
+        row.climbable_suppressed_push = pushable_unclimbed && m.on_climbable;
+        row.climbing = m.climbing;
+        row.fall_flying = synced.fall_flying();
         row.sleeping =
             villager::sleeping(m) || (species == Species::Fox && fox::flag(m, fox::SLEEPING));
         row.cold_strider = strider::suffocating(m);

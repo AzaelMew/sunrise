@@ -532,7 +532,9 @@ fn a_displaced_archer_receives_resistance_credit() {
             lp,
             arrow.clone(),
             Vec3::ZERO,
-            sunrise_core::random::EntityRandom::own(sunrise_core::random::LegacyRandom::new(0)),
+            sunrise_sim::save::Constructed::from_random(sunrise_core::random::EntityRandom::own(
+                sunrise_core::random::LegacyRandom::new(0),
+            )),
         )
         .unwrap();
     let source = Damage {

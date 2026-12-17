@@ -141,7 +141,7 @@ impl Goal for BlazeAttack {
                     cx.events.push(MobEvent::Projectile {
                         projectile: Box::new(projectile),
                         velocity,
-                        random: crate::random_source::fresh_entity_random(),
+                        own: crate::save::Constructed::fresh(),
                     });
                 }
             }
@@ -444,7 +444,7 @@ impl Goal for GhastShoot {
                 cx.events.push(MobEvent::Projectile {
                     projectile: Box::new(projectile),
                     velocity,
-                    random: crate::random_source::fresh_entity_random(),
+                    own: crate::save::Constructed::fresh(),
                 });
                 self.charge = -40;
             }

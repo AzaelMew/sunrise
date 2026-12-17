@@ -71,7 +71,9 @@ fn projectile_handle_pierce_level_changes_real_hits() {
                     lp,
                     shot,
                     Vec3::new(4.0, 0.0, 0.0),
-                    EntityRandom::own(LegacyRandom::new(0)),
+                    sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                        LegacyRandom::new(0),
+                    )),
                 )
                 .unwrap();
             let handle = game.projectile(lp, game.entity(lp, id).unwrap()).unwrap();
@@ -124,7 +126,9 @@ fn breeze_deflection_does_not_draw_from_level_random() {
                     lp,
                     projectile,
                     Vec3::new(3.0, 0.0, 0.0),
-                    EntityRandom::own(LegacyRandom::new(0)),
+                    sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                        LegacyRandom::new(0),
+                    )),
                 )
                 .unwrap();
             let before = lp.common.lv.world.random.get().state();

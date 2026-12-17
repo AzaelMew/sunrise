@@ -81,9 +81,8 @@ fn with_constructor_uuid(saved: Option<[i32; 4]>) -> Option<[i32; 4]> {
 fn with_constructor_random_and_uuid(
     saved: Option<[i32; 4]>,
 ) -> (sunrise_core::random::EntityRandom, Option<[i32; 4]>) {
-    let mut random = random_source::fresh_entity_random();
-    let made = sunrise_sim::save::insecure_uuid(&mut random);
-    (random, Some(saved.unwrap_or(made)))
+    let own = sunrise_sim::save::Constructed::fresh();
+    (own.random, Some(saved.unwrap_or(own.uuid)))
 }
 /// `Entity.saveWithoutId`: materialize the mandatory fields of an entity
 /// whose simulation state is still represented by its loaded compound.
@@ -946,7 +945,9 @@ impl crate::game::ServerGame<'_> {
         a.live
             .retain_supplier(self.common.motion.attributes(), "minecraft:armor_stand");
         // Entity.<init>: its own random's first draws, saved UUID or not.
-        let (random, uuid) = with_constructor_random_and_uuid(uuid);
+        let (mut random, uuid) = with_constructor_random_and_uuid(uuid);
+        // LivingEntity initial yaw draw.
+        random.next_float();
         let (id, bounds) = (self.server.next_entity, a.bounds_at(at));
         let raw = self.prepare_remembered_before_bound_install(
             lp,
@@ -2575,6 +2576,7 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         key: EntityKey,
+        with_id: bool,
     ) -> Option<Tag> {
         let base = lp.common.lv.store.base(key)?;
         let (id, uuid, at, velocity) = (base.id.get(), base.uuid, base.position(), base.velocity);
@@ -2584,7 +2586,7 @@ impl crate::game::ServerGame<'_> {
         let tag = match family {
             Family::Mob => {
                 bodies.mobs.contains(key).then_some(())?;
-                self.mob_object_nbt(lp, key)
+                self.mob_object_tag(lp, key, with_id)
             }
             Family::Item => {
                 let mut tag =
@@ -2694,11 +2696,12 @@ impl crate::game::ServerGame<'_> {
                 tag
             }
             Family::ArmorStand => {
-                let mut tag = entity_nbt::armor_stand_to_nbt(
+                let mut tag = entity_nbt::armor_stand_tag(
                     bodies.armor_stands.get(key)?,
                     base,
                     raw,
                     self.common.res.items(),
+                    with_id,
                 );
                 self.save_portal_cooldown(lp, id, &mut tag);
                 tag
@@ -2740,8 +2743,8 @@ impl crate::game::ServerGame<'_> {
                     raw,
                 )
             }
-            Family::Other => self.other_tag(lp, bodies.others.get(key)?, uuid, true),
-            Family::EyeOfEnder => self.eye_to_nbt(lp, key, true)?,
+            Family::Other => self.other_tag(lp, bodies.others.get(key)?, uuid, with_id),
+            Family::EyeOfEnder => self.eye_to_nbt(lp, key, with_id)?,
             Family::General => return self.general_own_nbt(lp, id, false),
             // EntityType.noSave, or a family whose save codec has not landed on its store body.
             Family::Knot | Family::Hook | Family::Bolt => return None,

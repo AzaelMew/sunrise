@@ -704,8 +704,7 @@ mod tests {
                 game.install_live_features();
                 let (uuids, replay) = random_source::record_seeds(|| {
                     EXPECTED.map(|_| {
-                        // ArmorStand::new draws its own seed before the load path draws the saved identity.
-                        let _ = random_source::entity();
+                        // ArmorStand::new draws no seed; the load path draws the constructor identity.
                         insecure_uuid(&mut random_source::entity())
                     })
                 });

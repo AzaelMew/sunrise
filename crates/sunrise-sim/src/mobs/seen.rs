@@ -79,6 +79,12 @@ pub struct Seen {
     pub hitbox: Aabb,
     /// `isPushable` and pushed by others (`Entity.push(Entity)` moves it).
     pub pushable: bool,
+    /// Pushable when not climbing, suppressed while on a climbable block.
+    pub climbable_suppressed_push: bool,
+    /// Whether the mob is climbing.
+    pub climbing: bool,
+    /// Whether the mob is fall flying.
+    pub fall_flying: bool,
     /// A sleeping villager, wandering trader or fox vetoes its own `push(Entity)`.
     pub sleeping: bool,
     /// A cold strider (`Strider.isSuffocating`).
@@ -173,6 +179,9 @@ impl Seen {
             vehicle: None,
             hitbox: none_box,
             pushable: false,
+            climbable_suppressed_push: false,
+            climbing: false,
+            fall_flying: false,
             sleeping: false,
             cold_strider: false,
             category: "misc",
@@ -246,6 +255,9 @@ impl Seen {
             vehicle,
             hitbox,
             pushable,
+            climbable_suppressed_push,
+            climbing,
+            fall_flying,
             sleeping,
             cold_strider,
             category,
@@ -313,6 +325,9 @@ impl Seen {
             passenger,
             vehicle,
             pushable,
+            climbable_suppressed_push,
+            climbing,
+            fall_flying,
             sleeping,
             cold_strider,
             category,

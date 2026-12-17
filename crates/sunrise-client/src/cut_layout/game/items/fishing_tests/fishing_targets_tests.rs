@@ -277,7 +277,7 @@ pub(crate) fn summon_target(
         }
         "leash_knot" => {
             assert!(game.run_command(lp, "summon minecraft:leash_knot 3.5 64.375 4.5 {}"));
-            TrackedTarget::ExplicitKnot(last_id(lp, &lp.common.lv.bodies.knots))
+            TrackedTarget::ExplicitKnot(last_id(lp, &lp.common.lv.bodies.others))
         }
         "leash_knot_tied" => {
             assert!(game.run_command(
@@ -441,6 +441,9 @@ pub(crate) fn spawn_test_hook(
     let id = game.server.next_entity;
     let mut hook = Hook::remote(pos);
     hook.yaw = -90.0;
+    hook.owner_ref = game
+        .own_profile_uuid(lp)
+        .map(sunrise_sim::store::owner::EntityOwner::new);
     let mut base = EntityBase::new(
         mod_api::EntityId::new(id).unwrap(),
         mod_api::__private::entity_types::FISHING_BOBBER,
@@ -504,3 +507,4 @@ pub(crate) fn run_witness_fishing_bobber_targets() {
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
+use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;

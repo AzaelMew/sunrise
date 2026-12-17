@@ -717,10 +717,10 @@ fn shoot_crossbow(m: &mut Mob, who: Who, cx: &mut Cx) {
     }
     // rangedAttackUncertainty: 14 - 4 * difficulty.
     let mut velocity = Vec3::ZERO;
-    let mut random = crate::random_source::fresh_entity_random();
+    let mut own = crate::save::Constructed::fresh();
     p.shoot(
         &mut velocity,
-        &mut random,
+        &mut own.random,
         [dx, dy, dz],
         1.6,
         (14 - i32::from(cx.w.difficulty.id) * 4) as f32,
@@ -729,7 +729,7 @@ fn shoot_crossbow(m: &mut Mob, who: Who, cx: &mut Cx) {
         ammo,
         arrow: Box::new(p),
         velocity,
-        random,
+        own,
     });
     let pitch = 1.0 / (m.random.next_float() * 0.5 + 1.8) + 0.53;
     cx.events.push(MobEvent::Sound(

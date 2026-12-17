@@ -556,14 +556,19 @@ pub(crate) mod tests {
                     )
                 };
                 let (_, arrow) = game
-                    .add_projectile(lp, arrow, Vec3::ZERO, random())
+                    .add_projectile(
+                        lp,
+                        arrow,
+                        Vec3::ZERO,
+                        sunrise_sim::save::Constructed::from_random(random()),
+                    )
                     .unwrap();
                 let (_, snowball) = game
                     .add_projectile(
                         lp,
                         Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None),
                         Vec3::ZERO,
-                        random(),
+                        sunrise_sim::save::Constructed::from_random(random()),
                     )
                     .unwrap();
                 let rocket = Rocket::remote(Vec3::ZERO);
@@ -702,8 +707,10 @@ pub(crate) mod tests {
                         lp,
                         Projectile::new(ProjectileKind::WindCharge, Vec3::ZERO, None),
                         Vec3::ZERO,
-                        sunrise_core::random::EntityRandom::own(
-                            sunrise_core::random::LegacyRandom::new(0),
+                        sunrise_sim::save::Constructed::from_random(
+                            sunrise_core::random::EntityRandom::own(
+                                sunrise_core::random::LegacyRandom::new(0),
+                            ),
                         ),
                     )
                     .unwrap();

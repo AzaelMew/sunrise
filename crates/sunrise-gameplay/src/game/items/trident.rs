@@ -12,7 +12,6 @@ use sunrise_core::{
 };
 use sunrise_gameplay_common::game::{dragon_common::SPECIAL, level_sounds_common::LevelSound};
 use sunrise_items::items::ItemStack;
-use sunrise_level::random_source;
 use sunrise_sim::{
     entities::arrows::{Pickup, clip_block_hit},
     mobs::{Damage, DamageKind, Species, Who},
@@ -244,7 +243,7 @@ impl crate::game::ServerGame<'_> {
                 (self.known_player_movement(lp), p.ground.on_ground)
             });
         let owner_uuid = self.acting_player_uuid(lp);
-        let mut own = random_source::fresh_entity_random();
+        let mut own = sunrise_sim::save::Constructed::fresh();
         let (mut base, mut trident) = self.new_trident(lp, start, thrown, &mut own);
         trident.pickup = if lp.common.pl.creative {
             Pickup::CreativeOnly
@@ -261,7 +260,7 @@ impl crate::game::ServerGame<'_> {
         let mut velocity = Vec3::ZERO;
         shot.shoot_from_rotation(
             &mut velocity,
-            &mut own,
+            &mut own.random,
             lp.common.pl.pitch,
             lp.common.pl.yaw,
             0.0,
@@ -279,7 +278,7 @@ impl crate::game::ServerGame<'_> {
         trident.previous_yaw = trident.yaw;
         trident.previous_pitch = trident.pitch;
         let id = base.id.get();
-        let Some(key) = self.spawn_trident(lp, base, trident, own) else {
+        let Some(key) = self.spawn_trident(lp, base, trident, own.random) else {
             return;
         };
         self.lan_add_joined(lp, key);
@@ -300,20 +299,19 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         at: Vec3,
         stack: ItemStack,
-        own: &mut EntityRandom,
+        own: &mut sunrise_sim::save::Constructed,
     ) -> (EntityBase, ThrownTrident) {
         let id = EntityId::new(self.take_entity_id()).expect("take_entity_id mints non-zero ids");
-        let uuid = sunrise_sim::save::insecure_uuid(own);
         let base = EntityBase::new(
             id,
             mod_api::__private::entity_types::TRIDENT,
-            uuid,
+            own.uuid,
             at,
             DEFAULT_MAX_AIR,
         );
         let mut trident = ThrownTrident::remote(at, 0.0, 0.0);
         trident.stack = stack;
-        self.resolve_trident_loyalty(lp, &mut trident, own);
+        self.resolve_trident_loyalty(lp, &mut trident, &mut own.random);
         (base, trident)
     }
     /// Admits a thrown trident to the level with the random its constructor and shot drew from.
@@ -1133,7 +1131,16 @@ impl crate::game::ServerGame<'_> {
                             })
                         });
                     if let Some((hit, Some(kind))) = hurt_living {
-                        self.post_attack(lp, hit, &kind, &attack, source, Some(&t.stack), true);
+                        self.post_attack_at(
+                            lp,
+                            hit,
+                            &kind,
+                            &attack,
+                            source,
+                            Some(&t.stack),
+                            true,
+                            hurt_stand.map(|(_, at)| at),
+                        );
                     }
                     if owner_who.is_some()
                         && let Some((hit, hit_key)) = hurt_mob

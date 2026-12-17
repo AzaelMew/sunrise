@@ -289,7 +289,7 @@ impl crate::game::ServerGame<'_> {
             Ok(first_error) => first_error,
             Err(payload) => std::panic::resume_unwind(payload),
         };
-        self.drain_transfers(lp);
+        self.drain_transfers_at_level_tick(lp);
         self.drain_entity_inside(lp);
         first_error.map_or(Ok(()), Err)
     }

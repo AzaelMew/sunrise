@@ -335,10 +335,16 @@ fn spawn_seed(index: usize) -> i64 {
 }
 
 /// A mob, its base and its synced slots, the mob's random seeded by its id and place.
-fn spawn(kind: Arc<MobType>, id: u32, at: Vec3, yaw: f32) -> Row {
+fn spawn(
+    kind: Arc<MobType>,
+    id: u32,
+    at: Vec3,
+    yaw: f32,
+    variants: Option<&sunrise_client::mobs::variants::VariantTables>,
+) -> Row {
     let mut m = Mob::with_random(kind, yaw, sunrise_client::mobs::entity_random(id, at));
     let base = base_of(&mut m, id, at, yaw);
-    let synced = MobSyncedWork::for_mob(&m, None);
+    let synced = MobSyncedWork::for_mob(&m, variants);
     (m, base, synced)
 }
 
@@ -493,7 +499,13 @@ fn summon_golem(
     let p = mobs.0[a].1.position();
     let start = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
     let golem = villager::summon_golem(w, start, level_random, |random, at, yaw| {
-        let (mut m, base, mut synced) = spawn(kind.clone(), 100_000 + index as u32, at, yaw);
+        let (mut m, base, mut synced) = spawn(
+            kind.clone(),
+            100_000 + index as u32,
+            at,
+            yaw,
+            w.variant_tables,
+        );
         villager::finalize_summoned_golem(&mut m, &mut synced, random);
         (m, base, synced)
     });
@@ -574,8 +586,13 @@ fn villager_events(
                 let index = mobs.0.len() + born.len();
                 let kind = types.types.get("minecraft:villager").expect("villager");
                 let p = mobs.0[a].1.position();
-                let (mut child, child_base, child_synced) =
-                    spawn(Arc::new(kind.clone()), 100_000 + index as u32, p, 0.0);
+                let (mut child, child_base, child_synced) = spawn(
+                    Arc::new(kind.clone()),
+                    100_000 + index as u32,
+                    p,
+                    0.0,
+                    w.variant_tables,
+                );
                 child.persistent = true;
                 // The flat world is all plains (type 0).
                 child.extra.variant = variant.unwrap_or(0);
@@ -772,7 +789,8 @@ impl HeartHost for Host<'_> {
         (id, mob_uuid(id), m)
     }
     fn add_mob(&mut self, id: u32, uuid: [i32; 4], at: Vec3, mut m: Mob, synced: MobSyncedWork) {
-        let mut base = base_of(&mut m, id, at, 0.0);
+        let yaw = m.server_old().yaw;
+        let mut base = base_of(&mut m, id, at, yaw);
         base.uuid = uuid;
         self.added.push((m, base, synced));
     }
@@ -1347,6 +1365,7 @@ pub fn main() -> sunrise_client::Result<()> {
                 100_000 + i as u32,
                 Vec3::new(spec.pos[0], spec.pos[1], spec.pos[2]),
                 spec.yaw,
+                Some(&variants),
             );
             if spec.baby {
                 // AgeableMob.setBaby: the species' getBabyStartAge (a sniffer's is -48000).

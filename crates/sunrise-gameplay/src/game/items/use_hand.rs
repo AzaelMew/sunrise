@@ -948,11 +948,11 @@ impl crate::game::ServerGame<'_> {
             // Flame: the arrow is spawned burning (EnchantmentHelper.onProjectileSpawned).
 
             // BowItem.shootProjectile: shootFromRotation(power * 3, inaccuracy 1).
-            let mut random = sunrise_level::random_source::fresh_entity_random();
+            let mut own = sunrise_sim::save::Constructed::fresh();
             let mut shot_velocity = Vec3::ZERO;
             arrow.shoot_from_rotation(
                 &mut shot_velocity,
-                &mut random,
+                &mut own.random,
                 lp.common.pl.pitch,
                 lp.common.pl.yaw + angle,
                 0.0,
@@ -961,7 +961,7 @@ impl crate::game::ServerGame<'_> {
                 velocity,
                 on_ground,
             );
-            self.spawn_projectile(lp, arrow, shot_velocity, random, ammo);
+            self.spawn_projectile(lp, arrow, shot_velocity, own, ammo);
             // ProjectileWeaponItem.shoot: one point of wear per arrow, and a
             // bow that breaks mid-volley shoots no more.
             let held = self.common.held(&lp.common).is_some();

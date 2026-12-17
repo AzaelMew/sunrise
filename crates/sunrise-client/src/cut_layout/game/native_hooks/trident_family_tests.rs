@@ -225,13 +225,14 @@ pub(crate) fn throw_mob(
     game.with_mob_synced(lp, owner_key, |w| w.set_no_ai(true));
     let stack = weapon();
     let at = Vec3::new(4.5, 80.5, 4.5);
-    let mut own = EntityRandom::own(LegacyRandom::new(0));
+    let mut own =
+        sunrise_sim::save::Constructed::from_random(EntityRandom::own(LegacyRandom::new(0)));
     let (mut base, mut shot) = game.new_trident(lp, at, stack.clone(), &mut own);
     shot.set_owner_uuid(Some([0, 0, 0, 42]));
     shot.previous = at;
     base.velocity = Vec3::new(4.0, 0.0, 0.0);
     let id = base.id.get();
-    game.spawn_trident(lp, base, shot, own).unwrap();
+    game.spawn_trident(lp, base, shot, own.random).unwrap();
     (id, stack)
 }
 pub(crate) fn step(

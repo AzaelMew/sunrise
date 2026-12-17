@@ -5134,7 +5134,8 @@ impl crate::game::ServerGame<'_> {
         );
         p.acceleration = 0.1;
         let velocity = Vec3::new(n.x * 0.1, n.y * 0.1, n.z * 0.1);
-        self.add_fresh_projectile(lp, p, velocity, random_source::fresh_entity_random());
+        let own = sunrise_sim::save::Constructed::fresh();
+        self.add_fresh_projectile(lp, p, velocity, own);
     }
 }
 

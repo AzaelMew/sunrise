@@ -1188,7 +1188,9 @@ fn a_wind_charge_source_brings_its_tag_calculator_unless_a_calculator_is_passed(
                             lp,
                             charge,
                             Vec3::ZERO,
-                            EntityRandom::own(LegacyRandom::new(0)),
+                            sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                                LegacyRandom::new(0),
+                            )),
                         )
                         .unwrap();
                     game.entity(lp, id).unwrap()
@@ -1319,7 +1321,7 @@ fn wind_charge(
             lp,
             charge,
             Vec3::ZERO,
-            EntityRandom::own(LegacyRandom::new(0)),
+            sunrise_sim::save::Constructed::from_random(EntityRandom::own(LegacyRandom::new(0))),
         )
         .unwrap();
     Some(game.entity(lp, id).expect("wind charge must be resident"))

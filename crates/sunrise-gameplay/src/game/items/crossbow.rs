@@ -377,11 +377,11 @@ impl crate::game::ServerGame<'_> {
                 }
                 // Flame: `spawn_projectile` runs EnchantmentHelper.onProjectileSpawned
                 // for the weapon the arrow was fired from.
-                let mut random = sunrise_level::random_source::fresh_entity_random();
+                let mut own = sunrise_sim::save::Constructed::fresh();
                 let mut velocity = Vec3::ZERO;
-                arrow.shoot(&mut velocity, &mut random, dir.to_array(), power, 1.0);
+                arrow.shoot(&mut velocity, &mut own.random, dir.to_array(), power, 1.0);
                 if let Some(key) = self
-                    .spawn_projectile(lp, arrow, velocity, random, ammo)
+                    .spawn_projectile(lp, arrow, velocity, own, ammo)
                     .and_then(|id| Self::live_key(lp, id))
                 {
                     self.sync_projectile_slots(lp, key);
