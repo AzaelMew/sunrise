@@ -5,7 +5,7 @@ use std::sync::Arc;
 #[test]
 #[ignore = "daily"]
 fn noai_mobs_still_run_their_own_ai_step() {
-    let ran = crate::mobs::world::with_built_test_world(
+    crate::mobs::world::with_prepared_built_test_world(
         &[],
         |world, registry| {
             for cx in 0..2 {
@@ -102,7 +102,6 @@ fn noai_mobs_still_run_their_own_ai_step() {
             assert!(!super::super::camel::sitting(&camel));
         },
     );
-    assert!(ran, "vanilla data is missing");
 }
 
 /// A saved NoAI bee with an extreme hive and anger deadline ticks without overflowing.
@@ -110,7 +109,7 @@ fn noai_mobs_still_run_their_own_ai_step() {
 #[ignore = "daily"]
 fn a_saved_noai_bee_with_extreme_hive_and_anger_ticks() {
     use sunrise_core::nbt::Tag;
-    let ran = crate::mobs::world::with_test_world(&[], |w, types| {
+    crate::mobs::world::with_prepared_test_world(&[], |w, types| {
         let kind = Arc::new(types.types["minecraft:bee"].clone());
         let fresh = Mob::new(kind.clone(), 0.0);
         let mut fresh_base = crate::mobs::living::test_base(&fresh, 1, Vec3::ZERO);
@@ -159,7 +158,6 @@ fn a_saved_noai_bee_with_extreme_hive_and_anger_ticks() {
         assert_eq!(b.hive, None, "a hive 2^31 blocks away is too far");
         assert_eq!(b.anger_end, i64::MAX);
     });
-    assert!(ran, "vanilla data is missing");
 }
 
 /// A saved `TicksFrozen` at an int extreme thaws with Java's wrapping `Math.max(0, ticks - 2)`.
@@ -167,7 +165,7 @@ fn a_saved_noai_bee_with_extreme_hive_and_anger_ticks() {
 #[ignore = "daily"]
 fn a_saved_noai_bee_with_extreme_ticks_frozen_thaws_like_vanilla() {
     use sunrise_core::nbt::Tag;
-    let ran = crate::mobs::world::with_test_world(&[], |w, types| {
+    crate::mobs::world::with_prepared_test_world(&[], |w, types| {
         let kind = Arc::new(types.types["minecraft:bee"].clone());
         let mob_types = super::super::HashMap::from([(kind.id.clone(), kind.clone())]);
         for (saved_ticks, thawed) in [(i32::MIN, i32::MAX - 1), (i32::MAX, i32::MAX - 2)] {
@@ -209,5 +207,4 @@ fn a_saved_noai_bee_with_extreme_ticks_frozen_thaws_like_vanilla() {
             assert_eq!(bee_synced.ticks_frozen(), thawed);
         }
     });
-    assert!(ran, "vanilla data is missing");
 }

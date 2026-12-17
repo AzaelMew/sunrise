@@ -1,6 +1,6 @@
 use super::*;
 use crate::mobs::PlayerView;
-use crate::mobs::world::with_test_world;
+use crate::mobs::world::with_prepared_test_world;
 
 fn player_at(x: f64) -> PlayerView {
     crate::mobs::world::test_player(Vec3::new(x, 64.0, 0.5))
@@ -29,70 +29,66 @@ fn sounds(w: &MobWorld<'_>, types: &crate::mobs::MobTypes) -> Vec<(&'static str,
 #[test]
 #[ignore = "daily"]
 fn a_fox_screeches_only_at_night_with_no_player_near() {
-    assert!(
-        with_test_world(&[], |w, types| {
-            let mut night = w.clone();
-            night.daylight = false;
-            night.env.sky_darken = 11;
-            let alone = sounds(&night, types);
-            assert_eq!(alone.len(), 200);
-            let screeches: Vec<_> = alone
+    with_prepared_test_world(&[], |w, types| {
+        let mut night = w.clone();
+        night.daylight = false;
+        night.env.sky_darken = 11;
+        let alone = sounds(&night, types);
+        assert_eq!(alone.len(), 200);
+        let screeches: Vec<_> = alone
+            .iter()
+            .filter(|s| s.0 == "entity.fox.screech")
+            .collect();
+        assert!(!screeches.is_empty(), "no screech in 200 night calls");
+        assert!(screeches.len() < 60, "{} screeches", screeches.len());
+        // Played by playAmbientSound itself at volume 2...
+        assert!(screeches.iter().any(|s| s.1 == 2.0));
+        // ...or picked again through Mob.playAmbientSound (makeSound, volume 1).
+        assert!(screeches.iter().all(|s| s.1 == 2.0 || s.1 == 1.0));
+        assert!(
+            alone
                 .iter()
-                .filter(|s| s.0 == "entity.fox.screech")
-                .collect();
-            assert!(!screeches.is_empty(), "no screech in 200 night calls");
-            assert!(screeches.len() < 60, "{} screeches", screeches.len());
-            // Played by playAmbientSound itself at volume 2...
-            assert!(screeches.iter().any(|s| s.1 == 2.0));
-            // ...or picked again through Mob.playAmbientSound (makeSound, volume 1).
-            assert!(screeches.iter().all(|s| s.1 == 2.0 || s.1 == 1.0));
-            assert!(
-                alone
-                    .iter()
-                    .all(|s| s.0 == "entity.fox.screech" || s.0 == "entity.fox.ambient")
-            );
+                .all(|s| s.0 == "entity.fox.screech" || s.0 == "entity.fox.ambient")
+        );
 
-            let by_day = sounds(w, types);
-            assert!(by_day.iter().all(|s| s.0 == "entity.fox.ambient"));
+        let by_day = sounds(w, types);
+        assert!(by_day.iter().all(|s| s.0 == "entity.fox.ambient"));
 
-            let mut end = night.clone();
-            end.daylight = true;
-            end.env.sky_darken = 0;
-            end.dimension_type =
-                sunrise_world::dimension_type::DimensionFacts::vanilla("minecraft:the_end")
-                    .unwrap();
-            assert!(
-                sounds(&end, types)
-                    .iter()
-                    .any(|s| s.0 == "entity.fox.screech")
-            );
+        let mut end = night.clone();
+        end.daylight = true;
+        end.env.sky_darken = 0;
+        end.dimension_type =
+            sunrise_world::dimension_type::DimensionFacts::vanilla("minecraft:the_end").unwrap();
+        assert!(
+            sounds(&end, types)
+                .iter()
+                .any(|s| s.0 == "entity.fox.screech")
+        );
 
-            let mut near = night.clone();
-            near.player = Some(player_at(16.0));
-            assert!(
-                sounds(&near, types)
-                    .iter()
-                    .all(|s| s.0 == "entity.fox.ambient")
-            );
+        let mut near = night.clone();
+        near.player = Some(player_at(16.0));
+        assert!(
+            sounds(&near, types)
+                .iter()
+                .all(|s| s.0 == "entity.fox.ambient")
+        );
 
-            let mut far = night.clone();
-            far.player = Some(player_at(18.0));
-            assert!(
-                sounds(&far, types)
-                    .iter()
-                    .any(|s| s.0 == "entity.fox.screech")
-            );
+        let mut far = night.clone();
+        far.player = Some(player_at(18.0));
+        assert!(
+            sounds(&far, types)
+                .iter()
+                .any(|s| s.0 == "entity.fox.screech")
+        );
 
-            let mut spectator = night.clone();
-            let mut p = player_at(2.0);
-            p.spectator = true;
-            spectator.player = Some(p);
-            assert!(
-                sounds(&spectator, types)
-                    .iter()
-                    .any(|s| s.0 == "entity.fox.screech")
-            );
-        }),
-        "vanilla data is missing"
-    );
+        let mut spectator = night.clone();
+        let mut p = player_at(2.0);
+        p.spectator = true;
+        spectator.player = Some(p);
+        assert!(
+            sounds(&spectator, types)
+                .iter()
+                .any(|s| s.0 == "entity.fox.screech")
+        );
+    });
 }

@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::mobs::teams::{NoActors, TeamHolder};
-use crate::mobs::world::{test_player, with_test_world};
+use crate::mobs::world::{test_player, with_prepared_test_world, with_test_world};
 use crate::mobs::{ActorTeams, Seen, TestMob, leash};
 use crate::save::uuid_text;
 use crate::scoreboard::Scoreboard;
@@ -227,7 +227,7 @@ fn empty_teams_view_matches_a_fresh_empty_view() {
     let others = [zombie(2, false), zombie(3, true)];
     let player = test_player(Vec3::new(0.5, 64.0, 2.5));
     let empty = Scoreboard::default();
-    let ran = with_test_world(&others, |w, types| {
+    with_prepared_test_world(&others, |w, types| {
         let warden = warden_mob(types, 1);
         let id = warden.base.id.get();
         let mut with_fresh = w.clone();
@@ -258,5 +258,4 @@ fn empty_teams_view_matches_a_fresh_empty_view() {
             can_receive_vibration(&warden, warden.synced.read(), 0, &fresh_heard)
         );
     });
-    assert!(ran, "vanilla data is missing");
 }

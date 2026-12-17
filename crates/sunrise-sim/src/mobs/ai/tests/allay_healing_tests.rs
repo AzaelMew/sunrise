@@ -4,7 +4,7 @@ use std::sync::Arc;
 #[test]
 #[ignore = "daily"]
 fn allays_heal_on_tenth_ticks_without_enabling_noai_work() {
-    let ran = crate::mobs::world::with_test_world(&[], |w, types| {
+    crate::mobs::world::with_prepared_test_world(&[], |w, types| {
         for no_ai in [true, false] {
             for initial in [10.0_f32, 19.5, 20.0] {
                 let kind = Arc::new(types.types["minecraft:allay"].clone());
@@ -55,7 +55,4 @@ fn allays_heal_on_tenth_ticks_without_enabling_noai_work() {
             }
         }
     });
-    if !ran {
-        eprintln!("Prepared mob data unavailable; Allay tick coverage did not run");
-    }
 }

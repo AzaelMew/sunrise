@@ -1,5 +1,5 @@
 use super::*;
-use crate::mobs::world::with_built_test_world;
+use crate::mobs::world::with_prepared_built_test_world;
 use std::sync::Arc;
 use sunrise_world::registry::BlockRegistry;
 
@@ -36,7 +36,7 @@ fn mob(types: &crate::mobs::MobTypes, id: &str) -> (Mob, EntityBase, MobSyncedWo
 #[test]
 #[ignore = "daily"]
 fn cow_gets_stuck_in_sweet_berry_bush() {
-    let ran = with_built_test_world(&[], build_with("minecraft:sweet_berry_bush"), |w, types| {
+    with_prepared_built_test_world(&[], build_with("minecraft:sweet_berry_bush"), |w, types| {
         let (mut m, mut base, mut synced) = mob(types, "minecraft:cow");
         base.fall_distance = 4.5;
         m.stuck_multiplier = Vec3::ZERO;
@@ -51,14 +51,13 @@ fn cow_gets_stuck_in_sweet_berry_bush() {
             "cow stuck multiplier applied"
         );
     });
-    assert!(ran, "vanilla data is missing");
 }
 
 /// `PowderSnowBlock.entityInside` -> `makeStuckInBlock`: a regular mob (e.g. cow) in powder snow is slowed down and its fall distance is reset to 0.
 #[test]
 #[ignore = "daily"]
 fn cow_gets_stuck_in_powder_snow() {
-    let ran = with_built_test_world(&[], build_with("minecraft:powder_snow"), |w, types| {
+    with_prepared_built_test_world(&[], build_with("minecraft:powder_snow"), |w, types| {
         let (mut m, mut base, mut synced) = mob(types, "minecraft:cow");
         base.fall_distance = 4.5;
         m.stuck_multiplier = Vec3::ZERO;
@@ -73,14 +72,13 @@ fn cow_gets_stuck_in_powder_snow() {
             "cow powder snow stuck multiplier applied"
         );
     });
-    assert!(ran, "vanilla data is missing");
 }
 
 /// `WitherBoss.makeStuckInBlock` is a NO-OP: a wither inside sweet berry bush does not receive stuck multiplier and preserves its fall distance.
 #[test]
 #[ignore = "daily"]
 fn wither_does_not_get_stuck_in_sweet_berry_bush() {
-    let ran = with_built_test_world(&[], build_with("minecraft:sweet_berry_bush"), |w, types| {
+    with_prepared_built_test_world(&[], build_with("minecraft:sweet_berry_bush"), |w, types| {
         let (mut m, mut base, mut synced) = mob(types, "minecraft:wither");
         base.fall_distance = 4.5;
         m.stuck_multiplier = Vec3::ZERO;
@@ -91,14 +89,13 @@ fn wither_does_not_get_stuck_in_sweet_berry_bush() {
         assert_eq!(base.fall_distance, 4.5, "wither fall distance preserved");
         assert_eq!(m.stuck_multiplier, Vec3::ZERO, "wither not slowed");
     });
-    assert!(ran, "vanilla data is missing");
 }
 
 /// `WitherBoss.makeStuckInBlock` is a NO-OP: a wither inside powder snow does not receive stuck multiplier and preserves its fall distance.
 #[test]
 #[ignore = "daily"]
 fn wither_does_not_get_stuck_in_powder_snow() {
-    let ran = with_built_test_world(&[], build_with("minecraft:powder_snow"), |w, types| {
+    with_prepared_built_test_world(&[], build_with("minecraft:powder_snow"), |w, types| {
         let (mut m, mut base, mut synced) = mob(types, "minecraft:wither");
         base.fall_distance = 4.5;
         m.stuck_multiplier = Vec3::ZERO;
@@ -109,14 +106,13 @@ fn wither_does_not_get_stuck_in_powder_snow() {
         assert_eq!(base.fall_distance, 4.5, "wither fall distance preserved");
         assert_eq!(m.stuck_multiplier, Vec3::ZERO, "wither not slowed");
     });
-    assert!(ran, "vanilla data is missing");
 }
 
 /// `SweetBerryBushBlock.entityInside`: Wither is NOT exempt from damage when moving through a mature bush (age > 0).
 #[test]
 #[ignore = "daily"]
 fn wither_takes_damage_when_moving_in_mature_sweet_berry_bush() {
-    let ran = with_built_test_world(
+    with_prepared_built_test_world(
         &[],
         |world, registry| {
             world.chunks.insert(
@@ -161,5 +157,4 @@ fn wither_takes_damage_when_moving_in_mature_sweet_berry_bush() {
             assert_eq!(m.stuck_multiplier, Vec3::ZERO, "wither still not slowed");
         },
     );
-    assert!(ran, "vanilla data is missing");
 }

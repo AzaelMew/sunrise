@@ -18,9 +18,8 @@ impl From<&str> for JavaString {
         Self(value.encode_utf16().collect())
     }
 }
-/// `key` in UTF-16 in a buffer kept per thread, to search a compound
-/// without allocating a key every time.
-fn with_key<R>(key: &str, f: impl FnOnce(&JavaString) -> R) -> R {
+/// Reuse a per-thread UTF-16 buffer so compound lookups allocate no key.
+pub fn with_key<R>(key: &str, f: impl FnOnce(&JavaString) -> R) -> R {
     thread_local! {
         static KEY: std::cell::RefCell<JavaString> = Default::default();
     }
@@ -47,6 +46,26 @@ impl JavaString {
 impl JavaKey for JavaString {
     fn java_hash(&self) -> i32 {
         java_string_hash(self.0.iter().copied())
+    }
+
+    fn comparable_compare(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+
+    fn tie_break(&self, _other: &Self) -> Ordering {
+        unreachable!("unequal strings are Comparable")
+    }
+}
+
+impl std::borrow::Borrow<[u16]> for JavaString {
+    fn borrow(&self) -> &[u16] {
+        &self.0
+    }
+}
+
+impl JavaKey for [u16] {
+    fn java_hash(&self) -> i32 {
+        java_string_hash(self.iter().copied())
     }
 
     fn comparable_compare(&self, other: &Self) -> Option<Ordering> {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 #[test]
 #[ignore = "daily"]
 fn sleep_answer_is_applied_with_or_without_ai() {
-    let ran = crate::mobs::world::with_test_world(&[], |w, types| {
+    crate::mobs::world::with_prepared_test_world(&[], |w, types| {
         for no_ai in [false, true] {
             for may_continue in [false, true] {
                 let kind = Arc::new(types.types["minecraft:villager"].clone());
@@ -38,16 +38,13 @@ fn sleep_answer_is_applied_with_or_without_ai() {
             }
         }
     });
-    if !ran {
-        eprintln!("sleep regression needs prepared vanilla resources");
-    }
 }
 
 /// Official Java 26.3: NoAI leaves both age clocks running. AgeLocked holds a baby's age, but a positive breeding cooldown still expires. An undead horse's `canAgeUp` is false, so its foal's age never moves.
 #[test]
 #[ignore = "daily"]
 fn age_clocks_tick_with_no_ai_and_respect_baby_age_lock() {
-    let ran = crate::mobs::world::with_test_world(&[], |w, types| {
+    crate::mobs::world::with_prepared_test_world(&[], |w, types| {
         for species in [
             "pig",
             "cow",
@@ -129,9 +126,6 @@ fn age_clocks_tick_with_no_ai_and_respect_baby_age_lock() {
             }
         }
     });
-    if !ran {
-        eprintln!("age clock regression needs prepared vanilla resources");
-    }
 }
 
 /// A baby goat `age` ticks from adulthood, from no vanilla data.
@@ -170,7 +164,7 @@ fn feeding_a_baby_goat_past_its_boundary_sets_the_adult_attack_damage() {
 #[ignore = "daily"]
 fn a_goat_that_grows_up_on_its_tick_gets_the_adult_attack_damage() {
     let mut out: Option<(bool, f32)> = None;
-    crate::mobs::world::with_test_world(&[], |w, types| {
+    crate::mobs::world::with_prepared_test_world(&[], |w, types| {
         let kind = Arc::new(types.types["minecraft:goat"].clone());
         let mut m = Mob::new(kind, 0.0);
         let mut base = crate::mobs::living::test_base(&m, 1, Vec3::ZERO);
@@ -199,9 +193,7 @@ fn a_goat_that_grows_up_on_its_tick_gets_the_adult_attack_damage() {
         );
         out = Some((m.is_baby(), m.attrs.attack_damage));
     });
-    let Some((baby, damage)) = out else {
-        return;
-    };
+    let (baby, damage) = out.unwrap();
     assert!(!baby, "the tick that reaches 0 grows it up");
     assert_eq!(damage, 2.0);
 }

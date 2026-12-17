@@ -129,7 +129,7 @@ pub(crate) mod controller_tests {
     #[test]
     #[ignore = "daily"]
     fn the_first_rider_in_drives_the_boat() {
-        let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
+        let root = crate::prepared_test_root::prepared_root(&[]);
         let settings = Settings::default();
         let loaded = load_resources(
             sunrise_assets::resource_source::ResourceRoot::directory(root.clone()),
@@ -617,7 +617,7 @@ pub(crate) mod controller_tests {
     #[test]
     #[ignore = "daily"]
     fn a_guests_horse_is_pricked_by_a_bush_on_an_accepted_move() {
-        let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
+        let root = crate::prepared_test_root::prepared_root(&[]);
         let settings = Settings::default();
         let loaded = load_resources(
             sunrise_assets::resource_source::ResourceRoot::directory(root.clone()),
@@ -753,7 +753,7 @@ pub(crate) mod controller_tests {
     #[test]
     #[ignore = "daily"]
     fn a_guests_horse_falls_and_lands() {
-        let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
+        let root = crate::prepared_test_root::prepared_root(&[]);
         let settings = Settings::default();
         let loaded = load_resources(
             sunrise_assets::resource_source::ResourceRoot::directory(root.clone()),

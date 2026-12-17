@@ -1,5 +1,5 @@
 use super::*;
-use crate::mobs::world::with_test_world;
+use crate::mobs::world::with_prepared_test_world;
 use std::sync::Arc;
 
 /// The effects of a cave spider's bite, a bare-handed husk's blow and a wither skeleton's hit go to the `LivingEntity` the hit landed on: `doHurtTarget` tests `target instanceof LivingEntity`, not `Player`. Biting a mob carries the effect with the hit — poison for 140 ticks on normal, hunger for 140 (effective difficulty 1.5), wither for 200 — where the mob is hit 2. Without the fix each of these is a plain `AttackMob` and the mob keeps no effect at all (0 ticks).
@@ -13,7 +13,7 @@ fn a_melee_effect_rides_the_hit_onto_a_mob() {
     ];
     let mut carried: Vec<(&str, Option<(u32, &'static str, i32, i32)>)> = Vec::new();
     let mut strays: Vec<(&str, bool, bool)> = Vec::new();
-    let ran = with_test_world(&[], |w, types| {
+    with_prepared_test_world(&[], |w, types| {
         for (kind, _, _) in cases {
             let mut m = Mob::new(Arc::new(types.types[kind].clone()), 0.0);
             let mut base = crate::mobs::living::test_base(&m, 1, Vec3::new(0.5, 64.0, 0.5));
@@ -52,9 +52,6 @@ fn a_melee_effect_rides_the_hit_onto_a_mob() {
             ));
         }
     });
-    if !ran {
-        return;
-    }
     let expected: Vec<(&str, Option<(u32, &'static str, i32, i32)>)> = cases
         .iter()
         .map(|(kind, effect, ticks)| (*kind, Some((2, *effect, *ticks, 0))))
@@ -71,7 +68,7 @@ fn a_melee_effect_rides_the_hit_onto_a_mob() {
 #[ignore = "daily"]
 fn an_easy_cave_spiders_bite_carries_no_effect() {
     let mut out: Option<Vec<String>> = None;
-    let ran = with_test_world(&[], |w, types| {
+    with_prepared_test_world(&[], |w, types| {
         let mut easy = w.clone();
         easy.difficulty = super::super::spawning::LocalDifficulty::new(1, 18000, 0, 0.0);
         let mut m = Mob::new(Arc::new(types.types["minecraft:cave_spider"].clone()), 0.0);
@@ -104,8 +101,5 @@ fn an_easy_cave_spiders_bite_carries_no_effect() {
                 .collect(),
         );
     });
-    if !ran {
-        return;
-    }
     assert_eq!(out, Some(vec!["plain 2".to_owned()]));
 }

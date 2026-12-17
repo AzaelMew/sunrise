@@ -138,7 +138,7 @@ fn updated_body(
 #[test]
 #[ignore = "daily"]
 fn update_player_pose_takes_the_desired_pose() {
-    let v = crate::test_fixtures::vanilla().expect("prepared resources required");
+    let v = crate::test_fixtures::prepared_vanilla();
     let mut scene = crate::world::World::test_scene_with_placements(&v.assets, &[], 2).unwrap();
     let (hub, _rx, _slab) = hub_with_a_guest();
     let entity = hub.guests[0].entity_id;

@@ -97,7 +97,7 @@ fn with_cache_mod(
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         mod_api::__private::mark_game_thread();
-        let base = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
+        let base = crate::prepared_test_root::prepared_root(&[]);
         let root = sunrise_gameplay_common::game::mods::content_root(&base, &Default::default())
             .unwrap()
             .prepared()

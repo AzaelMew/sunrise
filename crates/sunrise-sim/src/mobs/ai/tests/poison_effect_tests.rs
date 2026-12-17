@@ -3,17 +3,20 @@ use crate::mobs::MobTypes;
 use crate::mobs::turn::tests::Rig;
 use std::sync::Arc;
 
+fn prepared_types() -> &'static MobTypes {
+    static TYPES: std::sync::OnceLock<MobTypes> = std::sync::OnceLock::new();
+    TYPES.get_or_init(|| {
+        let root = crate::prepared_test_root::prepared_root(&[&["entity-types.json"]]);
+        MobTypes::load(&root).unwrap()
+    })
+}
+
 #[test]
+#[ignore = "daily"]
 fn poison_effect_damages_living_mobs_but_not_undead() {
     let mut test_level = crate::health::TestLevel::new(0);
     let level = &mut test_level.level();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/sunrise-client")
-        .join(sunrise_core::VANILLA_VERSION);
-    if !root.join("entity-types.json").exists() {
-        return;
-    }
-    let data = MobTypes::load(&root).unwrap();
+    let data = prepared_types();
 
     // Pig is not undead: should take damage from poison.
     let pig_kind = Arc::new(data.types.get("minecraft:pig").unwrap().clone());
@@ -61,15 +64,10 @@ fn poison_effect_damages_living_mobs_but_not_undead() {
 
 /// `LivingEntity.addEffect` runs `AbsorptionMobEffect.onEffectStarted` for every effect it accepts: the same Absorption given again refills the shield, and a weaker one still tops it up to its own level (#11386).
 #[test]
+#[ignore = "daily"]
 fn absorption_refills_on_every_accepted_add() {
     use std::sync::Arc;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/sunrise-client")
-        .join(sunrise_core::VANILLA_VERSION);
-    if !root.join("entity-types.json").exists() {
-        return;
-    }
-    let data = MobTypes::load(&root).unwrap();
+    let data = prepared_types();
     let kind = Arc::new(data.types.get("minecraft:cow").unwrap().clone());
     let mut cow = Mob::new(kind, 0.0);
     let mut cow_synced = MobSyncedWork::for_mob(&cow, None);
@@ -88,15 +86,10 @@ fn absorption_refills_on_every_accepted_add() {
 
 /// Instant health and harm given at amplifier 32 shift by 0, as Java's `<<` does (#11386).
 #[test]
+#[ignore = "daily"]
 fn instant_effects_shift_like_java_on_mobs() {
     use std::sync::Arc;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/sunrise-client")
-        .join(sunrise_core::VANILLA_VERSION);
-    if !root.join("entity-types.json").exists() {
-        return;
-    }
-    let data = MobTypes::load(&root).unwrap();
+    let data = prepared_types();
     let kind = Arc::new(data.types.get("minecraft:iron_golem").unwrap().clone());
     let mut golem = Mob::new(kind, 0.0);
     let mut golem_base = crate::mobs::living::test_base(&golem, 1, Vec3::new(0.0, 4.0, 0.0));
@@ -117,17 +110,12 @@ fn instant_effects_shift_like_java_on_mobs() {
 
 /// A mob's effects act on it: instant health and harm (inverted for the undead), Resistance taking 20% a level off a hit, Absorption soaking damage before health, Slow Falling capping gravity while it falls.
 #[test]
+#[ignore = "daily"]
 fn mob_effects_heal_harm_resist_absorb_and_slow_the_fall() {
     let mut test_level = crate::health::TestLevel::new(0);
     let level = &mut test_level.level();
     use std::sync::Arc;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/sunrise-client")
-        .join(sunrise_core::VANILLA_VERSION);
-    if !root.join("entity-types.json").exists() {
-        return;
-    }
-    let data = MobTypes::load(&root).unwrap();
+    let data = prepared_types();
     let make = |name: &str| {
         let kind = Arc::new(data.types.get(name).unwrap().clone());
         let mut m = Mob::new(kind, 0.0);
@@ -247,14 +235,8 @@ fn set_invisible(rig: &mut Rig, key: EntityKey, pig: &Mob, on: bool) {
 }
 
 /// A pig admitted into a test store with `effect` added through its lent slots.
-fn pig_with_effect(effect: &'static str, duration: i32) -> Option<(Rig, EntityKey, Mob)> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/sunrise-client")
-        .join(sunrise_core::VANILLA_VERSION);
-    if !root.join("entity-types.json").exists() {
-        return None;
-    }
-    let data = MobTypes::load(&root).unwrap();
+fn pig_with_effect(effect: &'static str, duration: i32) -> (Rig, EntityKey, Mob) {
+    let data = prepared_types();
     let kind = Arc::new(data.types.get("minecraft:pig").unwrap().clone());
     let mut pig = Mob::new(kind, 0.0);
     let mut rig = Rig::new();
@@ -262,16 +244,15 @@ fn pig_with_effect(effect: &'static str, duration: i32) -> Option<(Rig, EntityKe
     let mut work = rig.lend(key);
     pig.add_effect(&mut work, effect, duration, 0);
     rig.write_back(key, &pig, &work);
-    Some((rig, key, pig))
+    (rig, key, pig)
 }
 
 #[test]
+#[ignore = "daily"]
 fn invisibility_flag_updates_only_when_effects_change() {
     let mut test_level = crate::health::TestLevel::new(0);
     let level = &mut test_level.level();
-    let Some((mut rig, key, mut pig)) = pig_with_effect("invisibility", 4) else {
-        return;
-    };
+    let (mut rig, key, mut pig) = pig_with_effect("invisibility", 4);
     let mut pig_base = crate::mobs::living::test_base(&pig, 1, Vec3::new(0.0, 4.0, 0.0));
     assert!(!rig.invisible(key), "adding the effect waits for the sync");
     tick_then_sync(&mut rig, key, &mut pig, &mut pig_base, level);
@@ -295,12 +276,11 @@ fn invisibility_flag_updates_only_when_effects_change() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn effect_refresh_every_600_ticks_resets_manual_visibility() {
     let mut test_level = crate::health::TestLevel::new(0);
     let level = &mut test_level.level();
-    let Some((mut rig, key, mut pig)) = pig_with_effect("speed", 602) else {
-        return;
-    };
+    let (mut rig, key, mut pig) = pig_with_effect("speed", 602);
     let mut pig_base = crate::mobs::living::test_base(&pig, 1, Vec3::new(0.0, 4.0, 0.0));
     tick_then_sync(&mut rig, key, &mut pig, &mut pig_base, level);
     assert!(!rig.invisible(key));
@@ -329,18 +309,17 @@ fn effect_refresh_every_600_ticks_resets_manual_visibility() {
 
 /// `LivingEntity.tickEffects` ticks each effect with the mob's list in place: a Poison hit reads Resistance there (0.8 of 1.0 at level I).
 #[test]
+#[ignore = "daily"]
 fn effect_ticks_find_the_other_effects() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/sunrise-client")
-        .join(sunrise_core::VANILLA_VERSION);
-    if !root.join("entity-types.json").exists() {
-        return;
-    }
+    let root = crate::prepared_test_root::prepared_root(&[&[
+        "entity-types.json",
+        "data/minecraft/pig_sound_variant",
+    ]]);
     // A pig always holds a sound variant, so a hurt pig always makes its sound and draws the voice pitch before `onMobHurt` rolls Infested.
     let tables = crate::mobs::variants::VariantTables::load_prepared(&root);
     let mut test_level = crate::health::TestLevel::new(0);
     let level = &mut test_level.level().with_variants(&tables);
-    let data = MobTypes::load(&root).unwrap();
+    let data = prepared_types();
     let pig_kind = Arc::new(data.types.get("minecraft:pig").unwrap().clone());
     let mut pig = Mob::new(pig_kind.clone(), 0.0);
     let mut pig_base = crate::mobs::living::test_base(&pig, 1, Vec3::new(0.0, 4.0, 0.0));
@@ -392,14 +371,9 @@ fn effect_ticks_find_the_other_effects() {
 
 /// `MobEffectInstance.hasRemainingDuration` is false at 0 ticks, so an effect loaded with `duration: 0` is over on its first tick instead of counting down to -1, the value that means infinite.
 #[test]
+#[ignore = "daily"]
 fn a_zero_duration_effect_is_dropped_not_made_infinite() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/sunrise-client")
-        .join(sunrise_core::VANILLA_VERSION);
-    if !root.join("entity-types.json").exists() {
-        return;
-    }
-    let data = MobTypes::load(&root).unwrap();
+    let data = prepared_types();
     let pig_kind = Arc::new(data.types.get("minecraft:pig").unwrap().clone());
     let mut pig = Mob::new(pig_kind, 0.0);
     let mut pig_base = crate::mobs::living::test_base(&pig, 1, Vec3::new(0.0, 4.0, 0.0));
@@ -424,16 +398,11 @@ fn a_zero_duration_effect_is_dropped_not_made_infinite() {
 
 /// `checkTotemDeathProtection` inside a tick's damage adds the totem's effects to the live list: they stay on the mob after the tick.
 #[test]
+#[ignore = "daily"]
 fn a_totem_fired_by_effect_damage_keeps_its_effects() {
     let mut test_level = crate::health::TestLevel::new(0);
     let level = &mut test_level.level();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/sunrise-client")
-        .join(sunrise_core::VANILLA_VERSION);
-    if !root.join("entity-types.json").exists() {
-        return;
-    }
-    let data = MobTypes::load(&root).unwrap();
+    let data = prepared_types();
     let pig_kind = Arc::new(data.types.get("minecraft:pig").unwrap().clone());
     let mut pig = Mob::new(pig_kind, 0.0);
     let mut pig_base = crate::mobs::living::test_base(&pig, 1, Vec3::new(0.0, 4.0, 0.0));
@@ -471,16 +440,11 @@ fn a_totem_fired_by_effect_damage_keeps_its_effects() {
 
 /// `WitherMobEffect.applyEffectTick` hurts with `wither`, not `magic`: the damage the tick deals keeps its kind.
 #[test]
+#[ignore = "daily"]
 fn the_wither_effect_hurts_with_wither() {
     let mut test_level = crate::health::TestLevel::new(0);
     let level = &mut test_level.level();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/sunrise-client")
-        .join(sunrise_core::VANILLA_VERSION);
-    if !root.join("entity-types.json").exists() {
-        return;
-    }
-    let data = MobTypes::load(&root).unwrap();
+    let data = prepared_types();
     let pig_kind = Arc::new(data.types.get("minecraft:pig").unwrap().clone());
     let mut pig = Mob::new(pig_kind, 0.0);
     let mut pig_base = crate::mobs::living::test_base(&pig, 1, Vec3::new(0.0, 4.0, 0.0));

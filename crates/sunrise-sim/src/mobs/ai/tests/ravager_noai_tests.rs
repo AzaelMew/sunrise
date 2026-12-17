@@ -4,7 +4,7 @@ use std::sync::Arc;
 #[test]
 #[ignore = "daily"]
 fn ravager_counters_tick_without_ai_and_stun_starts_a_full_roar() {
-    crate::mobs::world::with_test_world(&[], |w, types| {
+    crate::mobs::world::with_prepared_test_world(&[], |w, types| {
         for no_ai in [false, true] {
             for initial in [(20, 30, 5), (0, 0, 0), (-2, -3, -4), (2, 2, 0)] {
                 let kind = Arc::new(types.types["minecraft:ravager"].clone());

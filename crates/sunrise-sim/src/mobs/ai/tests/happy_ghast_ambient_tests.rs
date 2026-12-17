@@ -4,12 +4,8 @@ use std::sync::Arc;
 #[test]
 #[ignore = "daily"]
 fn natural_happy_ghast_ambient_uses_entity_position() {
-    let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
-    let ran = crate::mobs::world::with_resource_test_world(
-        &root,
+    crate::mobs::world::with_prepared_built_test_world(
         &[],
-        true,
-        true,
         |world, _| {
             world
                 .chunks
@@ -95,5 +91,4 @@ fn natural_happy_ghast_ambient_uses_entity_position() {
             }
         },
     );
-    assert!(ran, "prepared-data callback did not run");
 }

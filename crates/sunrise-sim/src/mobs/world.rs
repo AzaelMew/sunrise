@@ -1191,6 +1191,44 @@ pub(crate) fn with_built_test_world_rules(
     };
     run_test_world(resources, others, mob_griefing, mob_drops, build, f)
 }
+/// `with_test_world` on the cached prepared root, panicking when prepared data is missing.
+#[cfg(test)]
+pub(crate) fn with_prepared_test_world(
+    others: &[Seen],
+    f: impl FnOnce(&MobWorld<'_>, &super::MobTypes),
+) {
+    with_prepared_built_test_world(others, |_, _| {}, f);
+}
+/// `with_built_test_world` on the cached prepared root.
+#[cfg(test)]
+pub(crate) fn with_prepared_built_test_world(
+    others: &[Seen],
+    build: impl FnOnce(&mut crate::world::World, &sunrise_world::registry::BlockRegistry),
+    f: impl FnOnce(&MobWorld<'_>, &super::MobTypes),
+) {
+    with_prepared_built_test_world_rules(others, true, true, build, f);
+}
+/// `with_built_test_world_rules` on the cached prepared root.
+#[cfg(test)]
+pub(crate) fn with_prepared_built_test_world_rules(
+    others: &[Seen],
+    mob_griefing: bool,
+    mob_drops: bool,
+    build: impl FnOnce(&mut crate::world::World, &sunrise_world::registry::BlockRegistry),
+    f: impl FnOnce(&MobWorld<'_>, &super::MobTypes),
+) {
+    assert!(
+        run_test_world(
+            TestResources::prepared(),
+            others,
+            mob_griefing,
+            mob_drops,
+            build,
+            f,
+        ),
+        "prepared mob test resources"
+    );
+}
 /// The same mob world loaded from a content mod's resource root.
 #[cfg(any(test, feature = "test-support"))]
 pub fn with_resource_test_world(
@@ -1284,6 +1322,17 @@ impl TestResources {
             })
             .as_ref()
     }
+    /// Cached mob resources from `prepared_test_root`; panics when the root is missing or stale.
+    fn prepared() -> &'static Self {
+        static PREPARED: std::sync::OnceLock<TestResources> = std::sync::OnceLock::new();
+        PREPARED.get_or_init(|| {
+            let root = crate::prepared_test_root::prepared_root(&[&[
+                "entity-types.json",
+                "movement-properties.nbt",
+            ]]);
+            Self::load(&root).expect("prepared mob test resources")
+        })
+    }
 }
 /// A built test world with the generic damage key installed for its mocked contact Part.
 #[cfg(test)]
@@ -1291,6 +1340,29 @@ pub(crate) fn with_built_contact_test_world(
     build: impl FnOnce(&mut crate::world::World, &sunrise_world::registry::BlockRegistry),
     f: impl FnOnce(&MobWorld<'_>, &super::MobTypes, mod_api::DamageTypeKey),
 ) -> bool {
+    with_contact_test_mods(|key| {
+        with_built_test_world(&[], build, |world, types| {
+            f(world, types, *key.get().unwrap())
+        })
+    })
+}
+/// `with_built_contact_test_world` on the cached prepared root.
+#[cfg(test)]
+pub(crate) fn with_prepared_built_contact_test_world(
+    build: impl FnOnce(&mut crate::world::World, &sunrise_world::registry::BlockRegistry),
+    f: impl FnOnce(&MobWorld<'_>, &super::MobTypes, mod_api::DamageTypeKey),
+) {
+    with_contact_test_mods(|key| {
+        with_prepared_built_test_world(&[], build, |world, types| {
+            f(world, types, *key.get().unwrap())
+        })
+    })
+}
+/// Installs the mocked contact Part and its generic damage key for `run`.
+#[cfg(test)]
+fn with_contact_test_mods<R>(
+    run: impl FnOnce(std::sync::Arc<std::sync::OnceLock<mod_api::DamageTypeKey>>) -> R,
+) -> R {
     struct Contact(std::sync::Arc<std::sync::OnceLock<mod_api::DamageTypeKey>>);
     #[mod_api::__subscriptions]
     impl mod_api::Hooks for Contact {
@@ -1307,9 +1379,7 @@ pub(crate) fn with_built_contact_test_world(
     .into();
     mod_platform::testing::with_mods(mods.clone(), || {
         mod_platform::__private::part_tests::install_parts_fixture(&mods).unwrap();
-        with_built_test_world(&[], build, |world, types| {
-            f(world, types, *key.get().unwrap())
-        })
+        run(key)
     })
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 
 /// A mob of `kind` in a pool, its eyes under, after `ticks` base ticks.
-fn air_after(kind: &str, air: i32, ticks: u32) -> Option<i32> {
+fn air_after(kind: &str, air: i32, ticks: u32) -> i32 {
     let build = |world: &mut crate::world::World,
                  registry: &sunrise_world::registry::BlockRegistry| {
         world.chunks.insert(
@@ -18,7 +18,7 @@ fn air_after(kind: &str, air: i32, ticks: u32) -> Option<i32> {
         }
     };
     let mut out = None;
-    crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+    crate::mobs::world::with_prepared_built_test_world(&[], build, |w, types| {
         let kind = std::sync::Arc::new(types.types[kind].clone());
         let mut m = Mob::new(kind, 0.0);
         let mut base = crate::mobs::living::test_base(&m, 1, Vec3::new(2.5, 3.0, 2.5));
@@ -38,7 +38,7 @@ fn air_after(kind: &str, air: i32, ticks: u32) -> Option<i32> {
         }
         out = Some(synced.air());
     });
-    out
+    out.unwrap()
 }
 
 /// `LivingEntity.canBreatheUnderWater` on the drown path: the `can_breathe_under_water` tag (a guardian and a copper golem are in it, an iron golem is not), with the baby happy ghast and the sulfur cube holding a block on top of it and the golem's own `decreaseAirSupply` holding its air. 300 ticks take the air from 300 to 0 and 20 more deal the drown's 2.
@@ -60,7 +60,7 @@ fn the_types_the_jar_lists_breathe_under_water() {
             }
         }
     };
-    let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+    crate::mobs::world::with_prepared_built_test_world(&[], build, |w, types| {
         let drowned = |w: &MobWorld, id: &str, baby: bool, body: Option<&str>| {
             let kind = std::sync::Arc::new(types.types[id].clone());
             let mut m = Mob::new(kind, 0.0);
@@ -117,17 +117,13 @@ fn the_types_the_jar_lists_breathe_under_water() {
         assert_eq!(drowned(&w, "minecraft:guardian", false, None), (2.0, 0));
         assert_eq!(drowned(&w, "minecraft:cow", false, None), (0.0, 300));
     });
-    // Without the extracted vanilla data the world cannot be built.
-    assert!(ran, "vanilla data is missing");
 }
 
 /// `Dolphin.handleAirSupply` is empty and the dolphin isn't in `#can_breathe_under_water`: under water it loses a breath a tick from its 4800, as `LivingEntity.baseTick` takes it, so it must surface.
 #[test]
 #[ignore = "daily"]
 fn a_dolphin_holds_its_breath_under_water() {
-    let Some(air) = air_after("minecraft:dolphin", 4800, 10) else {
-        return;
-    };
+    let air = air_after("minecraft:dolphin", 4800, 10);
     assert_eq!(air, 4790);
 }
 
@@ -150,7 +146,7 @@ fn a_dolphin_refills_to_its_own_maximum() {
             }
         }
     };
-    let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+    crate::mobs::world::with_prepared_built_test_world(&[], build, |w, types| {
         let after = |id: &str, start: i32, breathing: bool| {
             let kind = std::sync::Arc::new(types.types[id].clone());
             let mut m = Mob::new(kind, 0.0);
@@ -179,14 +175,13 @@ fn a_dolphin_refills_to_its_own_maximum() {
         assert_eq!(after("minecraft:zombie", 299, true).0, 300);
         assert_eq!(after("minecraft:cod", 100, false).0, 300);
     });
-    assert!(ran, "vanilla data is missing");
 }
 
 /// `WaterAnimal.handleAirSupply` asks `shouldTakeDrowningDamage`, which is `getAirSupply() <= -20`: a cod out of water with `{Air:-25}` still drowns, is reset to 0 and takes the 2.
 #[test]
 #[ignore = "daily"]
 fn a_water_creature_below_minus_twenty_still_drowns() {
-    let ran = crate::mobs::world::with_test_world(&[], |w, types| {
+    crate::mobs::world::with_prepared_test_world(&[], |w, types| {
         let drowned = |start: i32| {
             let kind = std::sync::Arc::new(types.types["minecraft:cod"].clone());
             let mut m = Mob::new(kind, 0.0);
@@ -209,15 +204,12 @@ fn a_water_creature_below_minus_twenty_still_drowns() {
         assert_eq!(drowned(-25), (2.0, 0));
         assert_eq!(drowned(-20), (2.0, 0));
     });
-    assert!(ran, "vanilla data is missing");
 }
 
 /// A copper golem is in `#can_breathe_under_water`: its air stays full.
 #[test]
 #[ignore = "daily"]
 fn a_copper_golem_breathes_under_water() {
-    let Some(air) = air_after("minecraft:copper_golem", 300, 10) else {
-        return;
-    };
+    let air = air_after("minecraft:copper_golem", 300, 10);
     assert_eq!(air, 300);
 }

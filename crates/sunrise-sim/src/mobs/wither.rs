@@ -797,13 +797,14 @@ mod upstream_sync_tests {
         assert!(!shielded(Species::Zombie, "minecraft:wither"));
     }
     #[test]
+    #[ignore = "daily"]
     fn wither_hunts_what_the_bound_wither_friends_tag_leaves_out() {
         use std::sync::Arc;
         let tags = crate::mobs::entity_tag_generation(&[(
             "minecraft:wither_friends",
             &["minecraft:skeleton", "minecraft:camel_husk"],
         )]);
-        crate::mobs::world::with_test_world(&[], |w, types| {
+        crate::mobs::world::with_prepared_test_world(&[], |w, types| {
             let seen = |id: &str| {
                 let mob = crate::mobs::TestMob::new(
                     1,

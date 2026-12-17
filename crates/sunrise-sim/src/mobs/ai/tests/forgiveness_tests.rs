@@ -39,7 +39,7 @@ fn forgiveness_keeps_cancelled_target_but_ends_anger() {
 #[test]
 #[ignore = "daily"]
 fn peaceful_drops_an_iron_golems_existing_player_target() {
-    crate::mobs::world::with_test_world(&[], |world, _| {
+    crate::mobs::world::with_prepared_test_world(&[], |world, _| {
         let mut world = world.clone();
         world.player = Some(crate::mobs::world::test_player(Vec3::new(1.0, 0.0, 0.0)));
         world.difficulty = super::super::spawning::LocalDifficulty::new(0, 18000, 0, 0.0);

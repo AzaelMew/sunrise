@@ -3426,8 +3426,527 @@ mod breathing_effect_tests;
 #[path = "ai/tests/bucket_axolotl_tests.rs"]
 mod bucket_axolotl_tests;
 #[cfg(test)]
-#[path = "ai/tests/burn_and_rose_tests.rs"]
-mod burn_and_rose_tests;
+mod burn_and_rose_tests {
+    use super::*;
+    use std::sync::Arc;
+    use sunrise_world::registry::BlockRegistry;
+
+    fn build_with(block: &'static str) -> impl FnOnce(&mut crate::world::World, &BlockRegistry) {
+        move |world, registry| {
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            let state = registry.default_state(block).unwrap();
+            for cx in -1..1 {
+                for cz in -1..1 {
+                    world
+                        .chunks
+                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                }
+            }
+            for x in -4..4 {
+                for z in -4..4 {
+                    world.set(x, 63, z, stone).unwrap();
+                }
+            }
+            world.set(0, 64, 0, state).unwrap();
+        }
+    }
+
+    /// Vanilla 26.3 witness recorded by `tools/test_first_tick_lava_burn_parity.py`: a NoAI pig in lava or dry air on its first and later ticks.
+    #[test]
+    #[ignore = "run by tools/test_first_tick_lava_burn_parity.py"]
+    fn a_mob_loaded_in_lava_burns_on_its_first_tick() {
+        let path = std::env::var("SUNRISE_FIRST_TICK_LAVA_BURN_WITNESS").expect(
+            "run through tools/test_first_tick_lava_burn_parity.py, which records the witness",
+        );
+        let witness = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+            panic!(
+                "missing witness {path} ({err}); run through tools/test_first_tick_lava_burn_parity.py"
+            )
+        });
+        struct Row {
+            in_lava: bool,
+            initial_fire: i32,
+            initial_absorption_bits: u32,
+            ticks: usize,
+            hurt_time: i32,
+            fire: i32,
+            health_bits: u32,
+            absorption_bits: u32,
+        }
+        let mut rows = Vec::new();
+        for line in witness.lines() {
+            if line.is_empty() || line.starts_with('#') || line.starts_with("in_lava\t") {
+                continue;
+            }
+            let mut cols = line.split('\t');
+            let in_lava = match cols.next().unwrap() {
+                "0" => false,
+                "1" => true,
+                other => panic!("unexpected in_lava flag {other} in {line}"),
+            };
+            let initial_fire: i32 = cols.next().unwrap().parse().unwrap();
+            let initial_absorption_bits: u32 =
+                u32::from_str_radix(cols.next().unwrap(), 16).unwrap();
+            let ticks: usize = cols.next().unwrap().parse().unwrap();
+            let hurt_time: i32 = cols.next().unwrap().parse().unwrap();
+            let fire: i32 = cols.next().unwrap().parse().unwrap();
+            let health_bits: u32 = u32::from_str_radix(cols.next().unwrap(), 16).unwrap();
+            let absorption_bits: u32 = u32::from_str_radix(cols.next().unwrap(), 16).unwrap();
+            assert!(
+                cols.next().is_none(),
+                "unexpected trailing column in {line}"
+            );
+            rows.push(Row {
+                in_lava,
+                initial_fire,
+                initial_absorption_bits,
+                ticks,
+                hurt_time,
+                fire,
+                health_bits,
+                absorption_bits,
+            });
+        }
+        assert!(!rows.is_empty(), "empty 26.3 witness");
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            build_with("minecraft:lava"),
+            |w, types| {
+                for row in &rows {
+                    let kind = Arc::new(types.types["minecraft:pig"].clone());
+                    let pos = if row.in_lava {
+                        Vec3::new(0.5, 64.0, 0.5)
+                    } else {
+                        Vec3::new(2.5, 64.0, 2.5)
+                    };
+                    let mut m = Mob::new(kind, 0.0);
+                    let mut base = crate::mobs::living::test_base(&m, 1, pos);
+                    let mut synced = MobSyncedWork::for_mob(&m, None);
+                    register(&mut m);
+                    synced.set_no_ai(true);
+                    m.persistent = true;
+                    base.fire_ticks = row.initial_fire;
+                    m.absorption = f32::from_bits(row.initial_absorption_bits);
+                    assert!(m.first_tick);
+                    let (mut lr, mut events) = (crate::health::TestLevel::new(0), Vec::new());
+                    for _ in 0..row.ticks {
+                        events.clear();
+                        let old_pos = m.server_old().pos;
+                        assert!(tick(
+                            &mut MobTurn {
+                                mob: &mut m,
+                                base: &mut base,
+                                synced: &mut synced
+                            },
+                            old_pos,
+                            w,
+                            &mut lr.level(),
+                            &mut events
+                        ));
+                    }
+                    assert_eq!(
+                        m.hurt_time, row.hurt_time,
+                        "lava:{} Fire:{} abs:{:08x} ticks:{}",
+                        row.in_lava, row.initial_fire, row.initial_absorption_bits, row.ticks
+                    );
+                    assert_eq!(
+                        base.fire_ticks, row.fire,
+                        "lava:{} Fire:{} abs:{:08x} ticks:{}",
+                        row.in_lava, row.initial_fire, row.initial_absorption_bits, row.ticks
+                    );
+                    assert_eq!(
+                        synced.health().to_bits(),
+                        row.health_bits,
+                        "lava:{} Fire:{} abs:{:08x} ticks:{}",
+                        row.in_lava,
+                        row.initial_fire,
+                        row.initial_absorption_bits,
+                        row.ticks
+                    );
+                    assert_eq!(
+                        m.absorption.to_bits(),
+                        row.absorption_bits,
+                        "lava:{} Fire:{} abs:{:08x} ticks:{}",
+                        row.in_lava,
+                        row.initial_fire,
+                        row.initial_absorption_bits,
+                        row.ticks
+                    );
+                }
+            },
+        );
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `LavaCauldronBlock.entityInside`: a pig in a lava cauldron is set alight and takes lava's 4, as a cooking chicken farm needs; one standing on the rim is not inside (#455).
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_in_a_lava_cauldron_burns() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                build_with("minecraft:lava_cauldron")(world, registry);
+                // A second cauldron with powder snow on top of it.
+                let cauldron = registry.default_state("minecraft:lava_cauldron").unwrap();
+                let snow = registry.default_state("minecraft:powder_snow").unwrap();
+                world.set(-3, 64, -3, cauldron).unwrap();
+                world.set(-3, 65, -3, snow).unwrap();
+            },
+            |w, types| {
+                for (y, hurt) in [(64.25, true), (65.0, false)] {
+                    let kind = Arc::new(types.types["minecraft:pig"].clone());
+                    let mut m = Mob::new(kind, 0.0);
+                    let mut base = crate::mobs::living::test_base(&m, 1, Vec3::new(0.5, y, 0.5));
+                    let mut synced = MobSyncedWork::for_mob(&m, None);
+                    register(&mut m);
+                    synced.set_no_ai(true);
+                    synced.set_no_gravity(true);
+                    let start = synced.health();
+                    let (mut lr, mut events) = (crate::health::TestLevel::new(0), Vec::new());
+                    let old_pos = m.server_old().pos;
+                    assert!(tick(
+                        &mut MobTurn {
+                            mob: &mut m,
+                            base: &mut base,
+                            synced: &mut synced
+                        },
+                        old_pos,
+                        w,
+                        &mut lr.level(),
+                        &mut events
+                    ));
+                    let expected = if hurt { start - 4.0 } else { start };
+                    assert_eq!(synced.health(), expected, "at y {y}");
+                    assert_eq!(base.fire_ticks > 0, hurt, "at y {y}");
+                }
+
+                let kind = Arc::new(types.types["minecraft:pig"].clone());
+                let mut m = Mob::new(kind, 0.0);
+                let mut base = crate::mobs::living::test_base(&m, 1, Vec3::new(0.5, 64.96875, 0.5));
+                let mut synced = MobSyncedWork::for_mob(&m, None);
+                register(&mut m);
+                crate::mobs::finalize::set_baby(&mut m, &mut base, &mut synced, true);
+                m.previous = base.position();
+                let start = synced.health();
+                let (mut lr, mut events) = (crate::health::TestLevel::new(0), Vec::new());
+                // A baby fits between the walls: above the fill but within the block bounds is still outside the inside shape.
+                effects_from_blocks(
+                    &mut m,
+                    &mut base,
+                    &mut synced,
+                    w,
+                    &mut lr.level(),
+                    &mut events,
+                );
+                assert_eq!(base.fire_ticks, 0);
+                assert_eq!(synced.health(), start);
+
+                // Neither box overlaps the cauldron at the ends of the move, but the sweep crosses it and ignites, thaws and hurts once.
+                m.previous = Vec3::new(-0.5, 64.5, 0.5);
+                crate::mobs::set_base_position(&mut base, Vec3::new(1.5, 64.5, 0.5));
+                synced.set_ticks_frozen(100);
+                effects_from_blocks(
+                    &mut m,
+                    &mut base,
+                    &mut synced,
+                    w,
+                    &mut lr.level(),
+                    &mut events,
+                );
+                assert_eq!(base.fire_ticks, 300);
+                assert_eq!(synced.health(), start - 4.0);
+                assert_eq!(synced.ticks_frozen(), 0);
+
+                // The hurt runs after the ignition: a pig the lava kills is already burning when it dies.
+                let kind = Arc::new(types.types["minecraft:pig"].clone());
+                let mut m = Mob::new(kind, 0.0);
+                let mut base = crate::mobs::living::test_base(&m, 1, Vec3::new(0.5, 64.25, 0.5));
+                let mut synced = MobSyncedWork::for_mob(&m, None);
+                register(&mut m);
+                m.previous = base.position();
+                synced.set_health(1.0);
+                effects_from_blocks(
+                    &mut m,
+                    &mut base,
+                    &mut synced,
+                    w,
+                    &mut lr.level(),
+                    &mut events,
+                );
+                assert!(!synced.alive());
+                assert_eq!(base.fire_ticks, 300);
+
+                // CLEAR_FREEZE thaws a fire-immune mob, which the lava neither lights nor hurts.
+                let kind = Arc::new(types.types["minecraft:blaze"].clone());
+                let mut m = Mob::new(kind, 0.0);
+                let mut base = crate::mobs::living::test_base(&m, 1, Vec3::new(0.5, 64.25, 0.5));
+                let mut synced = MobSyncedWork::for_mob(&m, None);
+                register(&mut m);
+                m.previous = base.position();
+                synced.set_ticks_frozen(100);
+                let (start, fire) = (synced.health(), base.fire_ticks);
+                effects_from_blocks(
+                    &mut m,
+                    &mut base,
+                    &mut synced,
+                    w,
+                    &mut lr.level(),
+                    &mut events,
+                );
+                assert_eq!(
+                    (synced.ticks_frozen(), base.fire_ticks, synced.health()),
+                    (0, fire, start)
+                );
+
+                // Feet in the lava and back in the powder snow above, in one step: the ignition comes first, so the burning pig melts the snow before EXTINGUISH puts it out.
+                let kind = Arc::new(types.types["minecraft:pig"].clone());
+                let mut m = Mob::new(kind, 0.0);
+                let mut base = crate::mobs::living::test_base(&m, 1, Vec3::new(-2.5, 64.25, -2.5));
+                let mut synced = MobSyncedWork::for_mob(&m, None);
+                register(&mut m);
+                m.previous = base.position();
+                let start = synced.health();
+                events.clear();
+                effects_from_blocks(
+                    &mut m,
+                    &mut base,
+                    &mut synced,
+                    w,
+                    &mut lr.level(),
+                    &mut events,
+                );
+                assert_eq!(synced.health(), start - 4.0);
+                assert!(!m.is_on_fire(&base));
+                assert!(events.iter().any(|event| matches!(
+                    event,
+                    MobEvent::BreakBlock {
+                        pos: [-3, 65, -3],
+                        ..
+                    }
+                )));
+            },
+        );
+        assert!(ran, "vanilla data is missing");
+    }
+
+    fn golem(types: &crate::mobs::MobTypes) -> (Mob, EntityBase, MobSyncedWork) {
+        let kind = Arc::new(types.types["minecraft:iron_golem"].clone());
+        let mut m = Mob::new(kind, 0.0);
+        let base = crate::mobs::living::test_base(&m, 1, Vec3::new(0.5, 64.0, 0.5));
+        let synced = MobSyncedWork::for_mob(&m, None);
+        register(&mut m);
+        (m, base, synced)
+    }
+
+    fn zombie(types: &crate::mobs::MobTypes) -> (Mob, EntityBase, MobSyncedWork) {
+        let kind = Arc::new(types.types["minecraft:zombie"].clone());
+        let mut m = Mob::new(kind, 0.0);
+        let base = crate::mobs::living::test_base(&m, 1, Vec3::new(0.5, 64.0, 0.5));
+        let mut synced = MobSyncedWork::for_mob(&m, None);
+        register(&mut m);
+        synced.set_no_ai(true);
+        m.random = sunrise_core::random::LegacyRandom::new(3);
+        (m, base, synced)
+    }
+
+    /// `Mob.isSunBurnTick`: `isInWaterOrRain() || isInPowderSnow || wasInPowderSnow` is not burnable, so a zombie standing in powder snow only freezes. The draws are the mob's own, so the answer over a run of them is fixed.
+    #[test]
+    #[ignore = "daily"]
+    fn powder_snow_keeps_a_zombie_from_burning_in_daylight() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            build_with("minecraft:powder_snow"),
+            |w, types| {
+                let mut day = w.clone();
+                day.monsters_burn = true;
+                let (mut m, mut base, _) = zombie(types);
+                let burns =
+                    |m: &mut Mob, base: &EntityBase| (0..500).any(|_| sun_burn_tick(m, base, &day));
+                assert!(!burns(&mut m, &base), "in the powder snow at (0, 64, 0)");
+                // The same mob out of it, in plain daylight: the same draws burn it.
+                crate::mobs::set_base_position(&mut base, Vec3::new(3.5, 64.0, 3.5));
+                assert!(!m.in_powder_snow);
+                assert!(burns(&mut m, &base), "in plain daylight");
+                // Having been in the powder snow last tick (`wasInPowderSnow`).
+                m.was_in_powder_snow = true;
+                assert!(!burns(&mut m, &base), "was in the powder snow");
+                // It waits that one tick before the sun reaches it.
+                m.was_in_powder_snow = false;
+                assert!(burns(&mut m, &base), "the tick after it stepped out");
+            },
+        );
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `PowderSnowBlock.entityInside`: a mob that is already burning destroys the powder snow (`mobGriefing`) and is put out, once, and then no longer catches fire there in daylight.
+    #[test]
+    #[ignore = "daily"]
+    fn a_burning_zombie_in_powder_snow_breaks_the_block_and_is_put_out() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            build_with("minecraft:powder_snow"),
+            |w, types| {
+                let mut day = w.clone();
+                day.monsters_burn = true;
+                let (mut m, mut base, mut synced) = zombie(types);
+                m.ignite_for_ticks(&mut base, &mut synced, 100);
+                assert!(m.is_on_fire(&base));
+                let (mut lr, mut events) = (crate::health::TestLevel::new(7), Vec::new());
+                let old_pos = m.server_old().pos;
+                assert!(tick(
+                    &mut MobTurn {
+                        mob: &mut m,
+                        base: &mut base,
+                        synced: &mut synced
+                    },
+                    old_pos,
+                    &day,
+                    &mut lr.level(),
+                    &mut events
+                ));
+                let broken: Vec<([i32; 3], bool)> = events
+                    .iter()
+                    .filter_map(|e| match e {
+                        MobEvent::BreakBlock { pos, drop, .. } => Some((*pos, *drop)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(broken, vec![([0, 64, 0], false)], "the powder snow breaks");
+                assert_eq!(base.fire_ticks, 0, "and puts the zombie out");
+                events.clear();
+                for _ in 0..200 {
+                    let old_pos = m.server_old().pos;
+                    tick(
+                        &mut MobTurn {
+                            mob: &mut m,
+                            base: &mut base,
+                            synced: &mut synced,
+                        },
+                        old_pos,
+                        &day,
+                        &mut lr.level(),
+                        &mut events,
+                    );
+                }
+                assert!(
+                    !base.is_removed() && synced.pending_removal().is_none(),
+                    "the zombie stays"
+                );
+                assert_eq!(base.fire_ticks, 0, "no sun burn while it stands in it");
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e, MobEvent::BreakBlock { .. })),
+                    "nothing left to destroy"
+                );
+            },
+        );
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `WitherRoseBlock.entityInside` tests the world difficulty and `isInvulnerableTo(wither)`, not the regional difficulty of a fresh chunk and not the hit timer: a golem that was just hurt still gets it.
+    #[test]
+    #[ignore = "daily"]
+    fn wither_rose_applies_wither_whatever_the_hit_timer_and_local_difficulty() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            build_with("minecraft:wither_rose"),
+            |w, types| {
+                let (mut m, base, mut synced) = golem(types);
+                m.invulnerable = 15;
+                assert_eq!(w.difficulty.base, 2);
+                flower_contact_effects(&mut m, &base, &mut synced, w);
+                assert!(m.has_effect("minecraft:wither"), "normal difficulty");
+
+                let mut peaceful = w.clone();
+                peaceful.difficulty = crate::mobs::spawning::LocalDifficulty::new(0, 18000, 0, 0.0);
+                let (mut m, base, mut synced) = golem(types);
+                flower_contact_effects(&mut m, &base, &mut synced, &peaceful);
+                assert!(!m.has_effect("minecraft:wither"), "peaceful");
+            },
+        );
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `Entity.checkInsideBlocks` runs `WitherRoseBlock.entityInside` for every block the box sweeps between the tick's start and end: a zombie falling three blocks in one tick (about terminal speed) passes through the rose's cell between the two boxes and gets wither, while one standing beside it does not.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_falling_past_a_wither_rose_gets_wither_and_one_beside_it_does_not() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            build_with("minecraft:wither_rose"),
+            |w, types| {
+                // Boxes 65..67 and 62..64: the rose's cell 64 is between them.
+                let (mut falling, mut falling_base, mut falling_synced) = zombie(types);
+                falling.previous = Vec3::new(0.5, 65.0, 0.5);
+                crate::mobs::set_base_position(&mut falling_base, Vec3::new(0.5, 62.0, 0.5));
+                flower_contact_effects(&mut falling, &falling_base, &mut falling_synced, w);
+                assert!(
+                    falling.has_effect("minecraft:wither"),
+                    "inside the rose on the way past it"
+                );
+
+                let (mut beside, mut beside_base, mut beside_synced) = zombie(types);
+                beside.previous = Vec3::new(3.5, 64.0, 0.5);
+                crate::mobs::set_base_position(&mut beside_base, Vec3::new(3.5, 64.0, 0.5));
+                flower_contact_effects(&mut beside, &beside_base, &mut beside_synced, w);
+                assert!(!beside.has_effect("minecraft:wither"), "beside it");
+            },
+        );
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `applyEffectsFromBlocks` runs after `baseTick` counted the fire and the invulnerable time down: standing in lava a golem reads Fire 300 (not 299) after its first tick, and the hit that tick starts has its full invulnerable time.
+    #[test]
+    #[ignore = "daily"]
+    fn lava_ignites_to_the_full_time_and_hits_after_the_timers_count_down() {
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            build_with("minecraft:lava"),
+            |w, types| {
+                let (mut m, mut base, mut synced) = golem(types);
+                synced.set_no_ai(true);
+                synced.set_no_gravity(true);
+                let mut events = Vec::new();
+                let start = synced.health();
+                let old_pos = m.server_old().pos;
+                assert!(tick(
+                    &mut MobTurn {
+                        mob: &mut m,
+                        base: &mut base,
+                        synced: &mut synced
+                    },
+                    old_pos,
+                    w,
+                    level,
+                    &mut events
+                ));
+                assert_eq!(synced.health(), start - 4.0, "one lava hit");
+                assert_eq!(base.fire_ticks, 300, "fire after the first tick");
+                assert_eq!(m.invulnerable, 20, "the hit's own invulnerable time");
+                for _ in 0..10 {
+                    let old_pos = m.server_old().pos;
+                    assert!(tick(
+                        &mut MobTurn {
+                            mob: &mut m,
+                            base: &mut base,
+                            synced: &mut synced
+                        },
+                        old_pos,
+                        w,
+                        level,
+                        &mut events
+                    ));
+                }
+                assert_eq!(synced.health(), start - 8.0, "second hit on tick 11");
+                assert_eq!(base.fire_ticks, 300);
+            },
+        );
+        assert!(ran, "the vanilla test resources must be available");
+    }
+}
 #[cfg(test)]
 #[path = "ai/tests/despawn_tests.rs"]
 mod despawn_tests;
@@ -3480,17 +3999,695 @@ mod inside_walk_tests;
 #[path = "ai/tests/iron_golem_push_tests.rs"]
 mod iron_golem_push_tests;
 #[cfg(test)]
-#[path = "ai/tests/noai_breather_air_tests.rs"]
-mod noai_breather_air_tests;
+mod noai_breather_air_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn witness_26_3_rows() -> Vec<String> {
+        let raw = std::env::var("SUNRISE_NOAI_BREATHER_AIR_WITNESS").expect(
+            "run through tools/test_noai_breather_air_parity.py, which records the 26.3 witness",
+        );
+        let mut path = std::path::PathBuf::from(&raw);
+        if path.is_dir() {
+            path.push("noai_breather_air.txt");
+        }
+        let witness = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+            panic!(
+                "failed to read {} (run tools/test_noai_breather_air_parity.py to record the 26.3 witness): {err}",
+                path.display()
+            )
+        });
+        witness
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn check(water: bool, no_ai: bool, initial: i32, expected: [i32; 2]) {
+        check_species("minecraft:nautilus", water, no_ai, initial, expected);
+    }
+
+    fn check_species(id: &str, water: bool, no_ai: bool, initial: i32, expected: [i32; 2]) {
+        let build = |world: &mut crate::world::World,
+                     registry: &sunrise_world::registry::BlockRegistry| {
+            world
+                .chunks
+                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+            if water {
+                let state = registry.default_state("minecraft:water").unwrap();
+                for x in 0..=4 {
+                    for z in 0..=4 {
+                        for y in 0..=8 {
+                            world.set(x, y, z, state).unwrap();
+                        }
+                    }
+                }
+            }
+        };
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let kind = Arc::new(types.types[id].clone());
+            if id == "minecraft:nautilus" {
+                assert!(kind.flags.needs_water);
+            }
+            assert!(
+                w.entity_tag_bit(&kind, crate::items::EntityTypeTags::CAN_BREATHE_UNDER_WATER,)
+            );
+            let mut mob = Mob::new(kind, 0.0);
+            let mut mob_base = crate::mobs::living::test_base(&mob, 1, Vec3::new(2.5, 3.0, 2.5));
+            let mut mob_synced = MobSyncedWork::for_mob(&mob, None);
+            mob_synced.set_no_ai(no_ai);
+            mob_synced.set_no_gravity(true);
+            mob.persistent = true;
+            mob.attrs.speed = 0.0;
+            mob_synced.set_health(10.0);
+            mob_synced.set_air(initial);
+            let mut test_level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            for (index, expected) in expected.into_iter().enumerate() {
+                let old_pos = mob.server_old().pos;
+                assert!(tick(
+                    &mut MobTurn {
+                        mob: &mut mob,
+                        base: &mut mob_base,
+                        synced: &mut mob_synced,
+                    },
+                    old_pos,
+                    w,
+                    &mut test_level.level(),
+                    &mut events
+                ));
+                assert_eq!(mob_base.tick_count, (index + 1) as u32);
+                assert_eq!(mob.fluids.eye_in_water, water);
+                assert_eq!(mob_synced.health(), 10.0);
+                assert_eq!(mob_synced.no_ai(), no_ai);
+                assert_eq!(
+                    mob_synced.air(),
+                    expected,
+                    "{id} water={water}, NoAI={no_ai}, initial={initial}, tick={}",
+                    index + 1
+                );
+            }
+        });
+        assert!(ran, "prepared mob data must run the {id} full-tick fixture");
+    }
+
+    /// `Nautilus.baseTick`: NoAI skips only handleAirSupply; super.baseTick still refills a breathing mob by four, capped at300.
+    #[test]
+    #[ignore = "daily"]
+    fn noai_nautilus_keeps_superclass_refill_in_both_media() {
+        for water in [false, true] {
+            check(water, true, 300, [300, 300]);
+            check(water, true, 100, [104, 108]);
+        }
+    }
+
+    /// Vanilla 26.3 (witness recorded by `tools/test_noai_breather_air_parity.py`): `LivingEntity.baseTick` refills only while the air is below the maximum, so a NoAI axolotl or nautilus loaded above it keeps its air across full mob ticks, and one just below tops up to it.
+    #[test]
+    #[ignore = "run by tools/test_noai_breather_air_parity.py"]
+    fn noai_breathers_keep_air_above_their_maximum() {
+        let rows = witness_26_3_rows();
+        let mut checked = 0usize;
+        for (species, max) in [("axolotl", 6000), ("nautilus", 300)] {
+            let id = format!("minecraft:{species}");
+            for (water, scene) in [(false, "0"), (true, "1")] {
+                for initial in [max + 1, 32767, max - 6] {
+                    let initial_str = initial.to_string();
+                    let row = rows
+                        .iter()
+                        .find(|line| {
+                            let mut cols = line.split_ascii_whitespace();
+                            cols.next() == Some(species)
+                                && cols.next() == Some(scene)
+                                && cols.next() == Some("0")
+                                && cols.next() == Some(initial_str.as_str())
+                        })
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "missing 26.3 witness row for {species} scene={scene} air={initial}"
+                            )
+                        });
+                    let cols: Vec<&str> = row.split_ascii_whitespace().collect();
+                    let expected = [
+                        cols[6].parse::<i32>().unwrap(),
+                        cols[9].parse::<i32>().unwrap(),
+                    ];
+                    check_species(&id, water, true, initial, expected);
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 12);
+    }
+
+    /// With AI, handleAirSupply still uses the pre-super air on land and writes300 in water. The NoAI exception must not alter that policy.
+    #[test]
+    #[ignore = "daily"]
+    fn normal_nautilus_keeps_its_custom_handler() {
+        check(false, false, 300, [299, 298]);
+        check(false, false, 100, [99, 98]);
+        check(true, false, 300, [300, 300]);
+        check(true, false, 100, [300, 300]);
+    }
+
+    /// Vanilla 26.3 (`VanillaNoAiBreatherAirOracle`, `tools/test_noai_breather_air_parity.py`): a NoAI axolotl or nautilus loaded with a signed-short `Air`, ticked, saved, reloaded and ticked again, over dry air, water, bubble columns at the eye and feet, the breathing effects and a lethal in-wall hurt.
+    #[test]
+    #[ignore = "run by tools/test_noai_breather_air_parity.py"]
+    fn noai_breathers_match_the_pinned_oracle() {
+        use super::super::HashMap;
+        use sunrise_core::nbt::Tag;
+        let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
+        let water = |scene: i32| (1..=4).contains(&scene);
+        let ran = crate::mobs::world::with_resource_test_world(
+            &root,
+            &[],
+            true,
+            true,
+            |world, registry| {
+                world
+                    .chunks
+                    .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+                for scene in 0..6 {
+                    let x = 2 * scene;
+                    let (eye, feet) = match scene {
+                        1 => ("minecraft:water", "minecraft:water"),
+                        2 => ("minecraft:bubble_column", "minecraft:bubble_column"),
+                        3 => ("minecraft:bubble_column", "minecraft:water"),
+                        4 => ("minecraft:water", "minecraft:bubble_column"),
+                        5 => ("minecraft:stone", "minecraft:air"),
+                        _ => ("minecraft:air", "minecraft:air"),
+                    };
+                    world
+                        .set(x, 65, 2, registry.default_state(eye).unwrap())
+                        .unwrap();
+                    world
+                        .set(x, 64, 2, registry.default_state(feet).unwrap())
+                        .unwrap();
+                }
+            },
+            |world, types| {
+                let types: HashMap<String, Arc<crate::mobs::MobType>> = types
+                    .types
+                    .iter()
+                    .map(|(id, kind)| (id.clone(), Arc::new(kind.clone())))
+                    .collect();
+                let saved_air = |tag: &Tag| match tag.get("Air") {
+                    Some(Tag::Short(air)) => i32::from(*air),
+                    other => panic!("no short Air: {other:?}"),
+                };
+                let mut rows = Vec::new();
+                for (species, max) in [("axolotl", 6000), ("nautilus", 300)] {
+                    let id = format!("minecraft:{species}");
+                    let probe = Mob::new(types[&id].clone(), 0.0);
+                    // The eye in block 65, the feet in block 64.
+                    let y = 65.05 - probe.eye_height();
+                    for scene in 0..6 {
+                        for mask in 0..8 {
+                            if scene == 5 && mask != 0 {
+                                continue;
+                            }
+                            for air in [10, max - 6, max - 1, max, max + 1, 32767] {
+                                let health = if scene == 5 { ",Health:1f" } else { "" };
+                                let snbt = format!(
+                                    "{{id:\"{id}\",Pos:[{}.5d,{y:?}d,2.5d],NoAI:1b,Air:{air}s{health}}}",
+                                    2 * scene
+                                );
+                                let tag = sunrise_core::nbt::parse_snbt(&snbt).unwrap().0;
+                                let (mut first_base, mut first, mut first_synced) =
+                                    crate::entity_nbt::mob_from_nbt(&tag, &types, 1, None).unwrap();
+                                for (bit, effect) in [
+                                    (1, "minecraft:water_breathing"),
+                                    (2, "minecraft:conduit_power"),
+                                    (4, "minecraft:breath_of_the_nautilus"),
+                                ] {
+                                    if mask & bit != 0 {
+                                        first.add_effect(&mut first_synced, effect, 100, 0);
+                                    }
+                                }
+                                let loaded = first_synced.air();
+                                let tick =
+                                    |mob: &mut Mob,
+                                     base: &mut EntityBase,
+                                     synced: &mut MobSyncedWork| {
+                                        base_tick(
+                                            mob,
+                                            base,
+                                            synced,
+                                            world,
+                                            &mut crate::health::TestLevel::new(0).level(),
+                                            &mut Vec::new(),
+                                        );
+                                        assert_eq!(
+                                            mob.fluids.eye_in_water,
+                                            water(scene),
+                                            "fixture immersion"
+                                        );
+                                        crate::entity_nbt::mob_to_nbt(
+                                            mob,
+                                            base,
+                                            synced.read(),
+                                            None,
+                                            None,
+                                            |_| None,
+                                            &Default::default(),
+                                        )
+                                    };
+                                let saved = tick(&mut first, &mut first_base, &mut first_synced);
+                                let ticked = first_synced.air();
+                                let (mut second_base, mut second, mut second_synced) =
+                                    crate::entity_nbt::mob_from_nbt(&saved, &types, 1, None)
+                                        .unwrap();
+                                let reloaded = second_synced.air();
+                                let again = tick(&mut second, &mut second_base, &mut second_synced);
+                                rows.push(format!(
+                                    "{species} {scene} {mask} {air} {:016x} {loaded} {ticked} {} {reloaded} {} {:08x}",
+                                    y.to_bits(),
+                                    saved_air(&saved),
+                                    saved_air(&again),
+                                    first_synced.health().to_bits()
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(path) = std::env::var_os("SUNRISE_NOAI_BREATHER_AIR_OUTPUT") {
+                    std::fs::write(path, rows.join("\n") + "\n").unwrap();
+                }
+                let expected = witness_26_3_rows();
+                assert_eq!(expected.len(), 2 * (5 * 8 + 1) * 6);
+                assert_eq!(rows.len(), expected.len());
+                for (index, (actual, expected)) in rows.iter().zip(expected.iter()).enumerate() {
+                    assert_eq!(
+                        actual.as_str(),
+                        expected.as_str(),
+                        "26.3 NoAI breather air row {index} diverged"
+                    );
+                }
+            },
+        );
+        assert!(ran, "prepared resources must run the NoAI breather fixture");
+    }
+}
 #[cfg(test)]
-#[path = "ai/tests/noai_ridden_tests.rs"]
-mod noai_ridden_tests;
+mod noai_ridden_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const WITNESS_ENV: &str = "SUNRISE_NOAI_RIDDEN_TRAVEL_WITNESS";
+
+    struct WitnessRow<'a> {
+        case: &'a str,
+        saddled: bool,
+        no_ai: bool,
+        client_auth: bool,
+        init_vx: f64,
+        init_vy: f64,
+        init_vz: f64,
+        forward: f32,
+        strafe: f32,
+        rider_yaw: f32,
+        rider_pitch: f32,
+        tick: u32,
+        px: u64,
+        py: u64,
+        pz: u64,
+        vx: u64,
+        vy: u64,
+        vz: u64,
+        yaw: u32,
+        pitch: u32,
+        body_yaw: u32,
+        head_yaw: u32,
+        on_ground: bool,
+    }
+
+    struct ActiveCase<'a> {
+        case: &'a str,
+        mob: Mob,
+        mob_base: EntityBase,
+        mob_synced: MobSyncedWork,
+        level: crate::health::TestLevel,
+        events: Vec<MobEvent>,
+        last_tick: u32,
+    }
+
+    fn parse_bool(s: &str) -> bool {
+        match s {
+            "0" => false,
+            "1" => true,
+            other => panic!("unexpected bool token {other:?}"),
+        }
+    }
+
+    fn parse_f64_bits(s: &str) -> u64 {
+        u64::from_str_radix(s, 16).unwrap_or_else(|e| panic!("bad f64 hex {s:?}: {e}"))
+    }
+
+    fn parse_f32_bits(s: &str) -> u32 {
+        u32::from_str_radix(s, 16).unwrap_or_else(|e| panic!("bad f32 hex {s:?}: {e}"))
+    }
+
+    fn parse_witness(text: &str) -> Vec<WitnessRow<'_>> {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let c: Vec<&str> = line.split('\t').collect();
+                assert_eq!(c.len(), 23, "unexpected column count: {line}");
+                WitnessRow {
+                    case: c[0],
+                    saddled: parse_bool(c[1]),
+                    no_ai: parse_bool(c[2]),
+                    client_auth: parse_bool(c[3]),
+                    init_vx: f64::from_bits(parse_f64_bits(c[4])),
+                    init_vy: f64::from_bits(parse_f64_bits(c[5])),
+                    init_vz: f64::from_bits(parse_f64_bits(c[6])),
+                    forward: f32::from_bits(parse_f32_bits(c[7])),
+                    strafe: f32::from_bits(parse_f32_bits(c[8])),
+                    rider_yaw: f32::from_bits(parse_f32_bits(c[9])),
+                    rider_pitch: f32::from_bits(parse_f32_bits(c[10])),
+                    tick: c[11].parse().unwrap(),
+                    px: parse_f64_bits(c[12]),
+                    py: parse_f64_bits(c[13]),
+                    pz: parse_f64_bits(c[14]),
+                    vx: parse_f64_bits(c[15]),
+                    vy: parse_f64_bits(c[16]),
+                    vz: parse_f64_bits(c[17]),
+                    yaw: parse_f32_bits(c[18]),
+                    pitch: parse_f32_bits(c[19]),
+                    body_yaw: parse_f32_bits(c[20]),
+                    head_yaw: parse_f32_bits(c[21]),
+                    on_ground: parse_bool(c[22]),
+                }
+            })
+            .collect()
+    }
+
+    /// Vanilla 26.3 parity (#3040): a ridden NoAI donkey matches the vanilla 26.3 witness `tools/test_noai_ridden_travel_parity.py` records bit-for-bit.
+    #[test]
+    #[ignore = "run by tools/test_noai_ridden_travel_parity.py"]
+    fn a_ridden_noai_donkey_travels_and_turns_with_its_rider() {
+        let witness_path = std::env::var(WITNESS_ENV).unwrap_or_else(|_| {
+            panic!(
+                "{WITNESS_ENV} is not set; run through tools/test_noai_ridden_travel_parity.py, which records the witness"
+            )
+        });
+        let witness_file = {
+            let path = std::path::PathBuf::from(&witness_path);
+            if path.is_dir() {
+                path.join("noai_ridden_travel.tsv")
+            } else {
+                path
+            }
+        };
+        let witness = std::fs::read_to_string(&witness_file).unwrap_or_else(|err| {
+            panic!(
+                "could not read {} (from {WITNESS_ENV}): {err}; run through tools/test_noai_ridden_travel_parity.py",
+                witness_file.display()
+            )
+        });
+        let rows = parse_witness(&witness);
+        assert!(!rows.is_empty(), "26.3 witness must not be empty");
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                world
+                    .chunks
+                    .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for x in 0..16 {
+                    for z in 0..16 {
+                        world.set(x, 63, z, stone).unwrap();
+                    }
+                }
+            },
+            |w, types| {
+                let kind = Arc::new(types.types["minecraft:donkey"].clone());
+                let mut active: Option<ActiveCase<'_>> = None;
+                for row in &rows {
+                    if active.as_ref().is_none_or(|a| a.case != row.case) {
+                        assert_eq!(row.tick, 1, "{}: first tick must be 1", row.case);
+                        let mut mob = Mob::new(kind.clone(), 0.0);
+                        let mut mob_base =
+                            crate::mobs::living::test_base(&mob, 1, Vec3::new(8.5, 64.0, 8.5));
+                        let mut mob_synced = MobSyncedWork::for_mob(&mob, None);
+                        mob_synced.set_no_ai(row.no_ai);
+                        mob.persistent = true;
+                        mob.extra.tame = true;
+                        if row.saddled {
+                            mob.set_saddle(Some(crate::items::ItemStack::new(
+                                "minecraft:saddle",
+                                1,
+                            )));
+                        }
+                        mob_base.velocity = Vec3::new(row.init_vx, row.init_vy, row.init_vz);
+                        active = Some(ActiveCase {
+                            case: row.case,
+                            mob,
+                            mob_base,
+                            mob_synced,
+                            level: crate::health::TestLevel::new(0),
+                            events: Vec::new(),
+                            last_tick: 0,
+                        });
+                    }
+                    let state = active.as_mut().unwrap();
+                    assert_eq!(
+                        row.tick,
+                        state.last_tick + 1,
+                        "{}: contiguous ticks",
+                        row.case
+                    );
+                    state.last_tick = row.tick;
+                    state.mob.rider = Some(super::super::equine::Rider {
+                        forward: row.forward,
+                        strafe: row.strafe,
+                        yaw: row.rider_yaw,
+                        pitch: row.rider_pitch,
+                        client: row.client_auth,
+                        ..Default::default()
+                    });
+                    let old_pos = state.mob.server_old().pos;
+                    assert!(tick(
+                        &mut MobTurn {
+                            mob: &mut state.mob,
+                            base: &mut state.mob_base,
+                            synced: &mut state.mob_synced,
+                        },
+                        old_pos,
+                        w,
+                        &mut state.level.level(),
+                        &mut state.events
+                    ));
+                    let ctx = format!("{} tick {}", row.case, row.tick);
+                    let (position, velocity) = (state.mob_base.position(), state.mob_base.velocity);
+                    assert_eq!(position.x.to_bits(), row.px, "{ctx}: px");
+                    assert_eq!(position.y.to_bits(), row.py, "{ctx}: py");
+                    assert_eq!(position.z.to_bits(), row.pz, "{ctx}: pz");
+                    assert_eq!(velocity.x.to_bits(), row.vx, "{ctx}: vx");
+                    assert_eq!(velocity.y.to_bits(), row.vy, "{ctx}: vy");
+                    assert_eq!(velocity.z.to_bits(), row.vz, "{ctx}: vz");
+                    assert_eq!(state.mob_base.yaw.to_bits(), row.yaw, "{ctx}: yaw");
+                    assert_eq!(state.mob_base.pitch.to_bits(), row.pitch, "{ctx}: pitch");
+                    assert_eq!(
+                        state.mob.body_yaw.to_bits(),
+                        row.body_yaw,
+                        "{ctx}: body_yaw"
+                    );
+                    assert_eq!(
+                        state.mob.head_yaw.to_bits(),
+                        row.head_yaw,
+                        "{ctx}: head_yaw"
+                    );
+                    assert_eq!(
+                        state.mob_base.flags.contains(BaseFlags::ON_GROUND),
+                        row.on_ground,
+                        "{ctx}: on_ground"
+                    );
+                }
+            },
+        );
+        assert!(ran, "vanilla data is missing");
+    }
+}
 #[cfg(test)]
 #[path = "ai/tests/noai_species_step_tests.rs"]
 mod noai_species_step_tests;
 #[cfg(test)]
-#[path = "ai/tests/oxygen_bonus_tests.rs"]
-mod oxygen_bonus_tests;
+mod oxygen_bonus_tests {
+    use super::super::HashMap;
+    use super::*;
+    use std::sync::Arc;
+    use sunrise_core::nbt::Tag;
+
+    #[derive(serde::Deserialize)]
+    struct Witness {
+        minecraft: String,
+        cases: Vec<Case>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Case {
+        name: String,
+        entity: String,
+        medium: String,
+        effect: Option<String>,
+        stored_oxygen_bonus_bits: Option<String>,
+        ticks: u32,
+        attributes: Vec<AttrRow>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct AttrRow {
+        id: String,
+        base_bits: String,
+    }
+
+    fn saved_attributes(case: &Case) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        let medium = case.medium.as_str();
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                world
+                    .chunks
+                    .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+                let block = match medium {
+                    "air" => None,
+                    "water" => Some("minecraft:water"),
+                    "bubble_column" => Some("minecraft:bubble_column"),
+                    other => panic!("unexpected medium {other}"),
+                };
+                if let Some(name) = block {
+                    let state = registry.default_state(name).unwrap();
+                    for x in 1..=3 {
+                        for z in 1..=3 {
+                            for y in 3..=8 {
+                                world.set(x, y, z, state).unwrap();
+                            }
+                        }
+                    }
+                }
+            },
+            |w, types| {
+                let kind = Arc::new(types.types[case.entity.as_str()].clone());
+                let kind_map = HashMap::from([(case.entity.clone(), kind)]);
+                let mut entries: Vec<(&str, Tag)> = vec![
+                    ("id", Tag::String(case.entity.as_str().into())),
+                    (
+                        "Pos",
+                        Tag::List(vec![
+                            Tag::Double(2.5_f64.to_bits()),
+                            Tag::Double(3.0_f64.to_bits()),
+                            Tag::Double(2.5_f64.to_bits()),
+                        ]),
+                    ),
+                    ("NoAI", Tag::Byte(1)),
+                    ("NoGravity", Tag::Byte(1)),
+                    ("PersistenceRequired", Tag::Byte(1)),
+                ];
+                if let Some(effect) = &case.effect {
+                    entries.push((
+                        "active_effects",
+                        Tag::List(vec![Tag::compound([
+                            ("id", Tag::String(effect.as_str().into())),
+                            ("duration", Tag::Int(100)),
+                            ("amplifier", Tag::Byte(0)),
+                        ])]),
+                    ));
+                }
+                if let Some(bits) = &case.stored_oxygen_bonus_bits {
+                    let raw = u64::from_str_radix(bits, 16).unwrap();
+                    entries.push((
+                        "attributes",
+                        Tag::List(vec![Tag::compound([
+                            ("id", Tag::String("minecraft:oxygen_bonus".into())),
+                            ("base", Tag::Double(raw)),
+                        ])]),
+                    ));
+                }
+                let input = Tag::compound(entries);
+                let (mut base, mut m, mut synced) =
+                    crate::entity_nbt::mob_from_nbt(&input, &kind_map, 1, None).unwrap();
+                let (mut level, mut events) = (crate::health::TestLevel::new(0), Vec::new());
+                for _ in 0..case.ticks {
+                    let old_pos = m.server_old().pos;
+                    assert!(tick(
+                        &mut MobTurn {
+                            mob: &mut m,
+                            base: &mut base,
+                            synced: &mut synced
+                        },
+                        old_pos,
+                        w,
+                        &mut level.level(),
+                        &mut events
+                    ));
+                }
+                if case.ticks > 0 {
+                    assert_eq!(m.fluids.eye_in_water, medium != "air", "{}", case.name);
+                }
+                let tag = crate::entity_nbt::mob_to_nbt(
+                    &m,
+                    &base,
+                    synced.read(),
+                    None,
+                    None,
+                    |_| None,
+                    &Default::default(),
+                );
+                let Some(Tag::List(list)) = tag.get("attributes") else {
+                    panic!("no attributes list for {}", case.name);
+                };
+                for entry in list {
+                    let Some(Tag::String(name)) = entry.get("id") else {
+                        panic!("attribute entry missing id for {}", case.name);
+                    };
+                    let Some(Tag::Double(base_bits)) = entry.get("base") else {
+                        panic!("attribute entry missing double base for {}", case.name);
+                    };
+                    out.push((name.to_string().unwrap(), *base_bits));
+                }
+            },
+        );
+        assert!(ran, "vanilla data is missing");
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Saved `attributes` against the vanilla 26.3 witness `tools/test_mob_oxygen_bonus_parity.py` records (#2679).
+    #[test]
+    #[ignore = "run by tools/test_mob_oxygen_bonus_parity.py"]
+    fn a_mob_losing_air_under_water_saves_oxygen_bonus() {
+        let path = std::env::var_os("SUNRISE_MOB_OXYGEN_BONUS_WITNESS").unwrap_or_else(|| {
+            panic!(
+                "SUNRISE_MOB_OXYGEN_BONUS_WITNESS is unset; run tools/test_mob_oxygen_bonus_parity.py, which records the witness"
+            )
+        });
+        let raw = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+            panic!(
+                "failed to read SUNRISE_MOB_OXYGEN_BONUS_WITNESS ({}): {err}; run tools/test_mob_oxygen_bonus_parity.py",
+                std::path::Path::new(&path).display()
+            )
+        });
+        let witness: Witness = serde_json::from_str(&raw).unwrap();
+        assert_eq!(witness.minecraft, "26.3");
+        assert!(!witness.cases.is_empty());
+        for case in &witness.cases {
+            let expected: Vec<(String, u64)> = case
+                .attributes
+                .iter()
+                .map(|row| {
+                    (
+                        row.id.clone(),
+                        u64::from_str_radix(&row.base_bits, 16).unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(saved_attributes(case), expected, "{}", case.name);
+        }
+    }
+}
 #[cfg(test)]
 #[path = "ai/tests/poison_effect_tests.rs"]
 mod poison_effect_tests;
@@ -3554,7 +4751,7 @@ mod client_old_tests {
                 .chunks
                 .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
         };
-        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+        crate::mobs::world::with_prepared_built_test_world(&[], build, |w, types| {
             let sentinel = OldLiving {
                 pos: Vec3::new(9.0, 9.0, 9.0),
                 yaw: 33.0,
@@ -3602,7 +4799,6 @@ mod client_old_tests {
             assert!((walked.limb_speed - 0.08).abs() < 1.0e-6);
             assert_eq!(walked.body_yaw, 90.0);
         });
-        assert!(ran, "vanilla data is missing");
     }
 
     const WEB_AT: Vec3 = Vec3::new(2.5, 64.0, 2.5);
@@ -3644,7 +4840,7 @@ mod client_old_tests {
                 .unwrap();
             world.set(cell[0], cell[1], cell[2], state).unwrap();
         };
-        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+        crate::mobs::world::with_prepared_built_test_world(&[], build, |w, types| {
             let kind = Arc::new(types.types["minecraft:pig"].clone());
             let mut mob = Mob::new(kind, 0.0);
             let mut base = crate::mobs::living::test_base(&mob, 1, WEB_AT);
@@ -3656,7 +4852,6 @@ mod client_old_tests {
             mob.set_server_old(pose(server_old_at, &base));
             run(w, &mut mob, &mut base, &mut synced);
         });
-        assert!(ran, "vanilla data is missing");
     }
 
     /// One predicted tick over a cobweb at `WEB_CELL`: the pig's stuck multiplier after it, given the moves it recorded and the pose the tick began at.

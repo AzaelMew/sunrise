@@ -5,7 +5,7 @@ use std::sync::Arc;
 #[test]
 #[ignore = "daily"]
 fn a_stroll_scores_its_ground_the_way_the_jar_does() {
-    let ran = crate::mobs::world::with_built_test_world(
+    crate::mobs::world::with_prepared_built_test_world(
         &[],
         |world, registry| {
             let stone = registry.default_state("minecraft:stone").unwrap();
@@ -65,6 +65,4 @@ fn a_stroll_scores_its_ground_the_way_the_jar_does() {
             }
         },
     );
-    // Without the extracted vanilla data the world cannot be built.
-    assert!(ran, "vanilla data is missing");
 }

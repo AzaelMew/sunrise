@@ -5,7 +5,7 @@ use std::sync::Arc;
 #[test]
 #[ignore = "daily"]
 fn a_skeleton_never_freezes() {
-    crate::mobs::world::with_built_test_world(
+    crate::mobs::world::with_prepared_built_test_world(
         &[],
         |world, registry| {
             let stone = registry.default_state("minecraft:stone").unwrap();

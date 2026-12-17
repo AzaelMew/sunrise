@@ -1,10 +1,10 @@
 use super::*;
-use crate::mobs::world::with_test_world;
+use crate::mobs::world::with_prepared_test_world;
 
 /// #2920: a saddled horse ridden forward, ticked on the server; with `client` its rider's client moves it (`travelRidden` without `canSimulateMovement`): it only turns to the rider's look and stops.
-fn ridden(client: bool) -> Option<(Mob, EntityBase, MobSyncedWork)> {
+fn ridden(client: bool) -> (Mob, EntityBase, MobSyncedWork) {
     let mut out = None;
-    with_test_world(&[], |w, types| {
+    with_prepared_test_world(&[], |w, types| {
         let kind = std::sync::Arc::new(types.types["minecraft:horse"].clone());
         let mut m = Mob::new(kind, 0.0);
         let mut base = crate::mobs::living::test_base(&m, 1, Vec3::new(0.5, 64.0, 0.5));
@@ -35,15 +35,13 @@ fn ridden(client: bool) -> Option<(Mob, EntityBase, MobSyncedWork)> {
         }
         out = Some((m, base, synced));
     });
-    out
+    out.unwrap()
 }
 
 #[test]
 #[ignore = "daily"]
 fn the_server_leaves_a_horse_to_its_riders_client() {
-    let Some((_, moved_base, _)) = ridden(false) else {
-        return;
-    };
+    let (_, moved_base, _) = ridden(false);
     // The host's own ride: the horse walks west and falls through the air.
     assert!(moved_base.position().x < 0.4, "{:?}", moved_base.position());
     assert!(
@@ -51,7 +49,7 @@ fn the_server_leaves_a_horse_to_its_riders_client() {
         "{:?}",
         moved_base.position()
     );
-    let (_held, held_base, _) = ridden(true).unwrap();
+    let (_held, held_base, _) = ridden(true);
     assert_eq!(held_base.position(), Vec3::new(0.5, 64.0, 0.5));
     assert_eq!(held_base.velocity, Vec3::ZERO);
     assert_eq!(held_base.yaw, 90.0, "tickRidden still turns it");

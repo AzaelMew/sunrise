@@ -4,9 +4,13 @@ use std::sync::Arc;
 #[test]
 #[ignore = "daily"]
 fn eligible_trader_llama_delay_advances_in_actual_no_ai_tick() {
-    let root = std::path::PathBuf::from(
-        std::env::var_os("SUNRISE_TEST_RESOURCES").expect("prepared resources required"),
-    );
+    let root = crate::prepared_test_root::prepared_root(&[&[
+        "entity-types.json",
+        "movement-properties.nbt",
+        "sunrise-resources.json",
+        "facts.json",
+        "block-tags.json",
+    ]]);
     let mut differences = Vec::new();
     let ran = crate::mobs::world::with_resource_test_world(
         &root,

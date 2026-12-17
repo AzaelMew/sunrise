@@ -18,7 +18,7 @@ fn check(water: bool, no_ai: bool, initial: i32, expected: [i32; 2]) {
             }
         }
     };
-    let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+    crate::mobs::world::with_prepared_built_test_world(&[], build, |w, types| {
         let kind = Arc::new(types.types["minecraft:dolphin"].clone());
         let mut mob = Mob::new(kind, 0.0);
         let mut mob_base = crate::mobs::living::test_base(&mob, 1, Vec3::new(2.5, 3.0, 2.5));
@@ -57,9 +57,6 @@ fn check(water: bool, no_ai: bool, initial: i32, expected: [i32; 2]) {
             );
         }
     });
-    if !ran {
-        eprintln!("Prepared mob data unavailable; Dolphin full-tick coverage did not run");
-    }
 }
 
 /// `Dolphin.tick` restores max air after super.tick for a NoAI dolphin, even when that superclass tick refilled or consumed loaded air.

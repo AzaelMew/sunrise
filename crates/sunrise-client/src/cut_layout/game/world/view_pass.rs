@@ -126,7 +126,7 @@ pub(crate) mod tests {
     ) {
         use sunrise_sim::lan::viewed_levels::areas::{ChunkArea, ChunkAreaMode};
         let ticking = mode == ChunkAreaMode::Ticking;
-        let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
+        let root = crate::prepared_test_root::prepared_root(&[]);
         let home = std::path::PathBuf::from(std::env::var_os("SUNRISE_HOME").unwrap()).join(name);
         let _ = std::fs::remove_dir_all(&home);
         let mut game = open_game(resources, &root, &home);
@@ -337,6 +337,7 @@ pub(crate) mod tests {
             BlockPart, BlockUpdateFlags, BlocksEvent, Compound, Hooks, LevelSide, ModEntry, Mods,
             Registrar, RegistrationContext, Tag,
         };
+        use sunrise_gameplay::game::native_entity_refs::tests::run_fresh_cases;
         use sunrise_protocol::connection_groups::{Cell, Entry, Section};
         use sunrise_sim::{
             lan::{
@@ -344,10 +345,6 @@ pub(crate) mod tests {
                 viewed_levels::areas::{ChunkArea, ChunkAreaMode},
             },
             raw_payloads::{Side, Transport, connection::record_overhead},
-        };
-        use {
-            sunrise_gameplay::game::native_entity_refs::tests::fixture_root,
-            sunrise_gameplay::game::native_entity_refs::tests::run_fresh_cases,
         };
 
         const NAME: &str = "cut_layout::game::server_side::view_pass::tests::a_saved_block_entity_republishes_its_group_before_a_loaded_only_column_is_sent";
@@ -408,9 +405,11 @@ pub(crate) mod tests {
         let mods: Mods = vec![ModEntry::new("view_group", Box::new(Publisher))].into();
         mod_platform::__private::install(mods.clone());
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
-        let content =
-            sunrise_gameplay_common::game::mods::content_root(&fixture_root(), &Default::default())
-                .unwrap();
+        let content = sunrise_gameplay_common::game::mods::content_root(
+            &crate::prepared_test_root::prepared_root(&[]),
+            &Default::default(),
+        )
+        .unwrap();
         let root = content.prepared();
         let home = tempfile::tempdir().unwrap();
         for reopen in [false, true] {
@@ -801,7 +800,7 @@ pub(crate) mod tests {
             (opened, clocks)
         };
         let mut resources = None;
-        let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
+        let root = crate::prepared_test_root::prepared_root(&[]);
         let home = std::path::PathBuf::from(std::env::var_os("SUNRISE_HOME").unwrap())
             .join("view-end-clocks");
         let _ = std::fs::remove_dir_all(&home);

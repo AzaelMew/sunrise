@@ -14,7 +14,7 @@ fn a_controlled_mount_uses_its_riders_known_movement() {
     let mut expected_random = sunrise_core::random::LegacyRandom::new(seed);
     let expected = powder_snow_particle_velocity(player_movement, &mut expected_random).unwrap();
 
-    let ran = crate::mobs::world::with_built_test_world(
+    crate::mobs::world::with_prepared_built_test_world(
         &[],
         |world, registry| {
             for cx in -1..1 {
@@ -62,5 +62,4 @@ fn a_controlled_mount_uses_its_riders_known_movement() {
             )));
         },
     );
-    assert!(ran, "the vanilla test resources must be available");
 }

@@ -1,6 +1,6 @@
 use super::super::piglin::{Activity, angry_at, set_angry_at};
 use super::*;
-use crate::mobs::world::{test_player, with_built_test_world, with_test_world};
+use crate::mobs::world::{test_player, with_prepared_built_test_world, with_prepared_test_world};
 use std::sync::Arc;
 
 /// What `server_ai_step` alone leaves on a piglin whose target lies dead (its celebration ticks and spot, and its `ADMIRING_DISABLED` time to live) and on a brute (its `ANGRY_AT` time to live).
@@ -55,10 +55,9 @@ fn brain_after_one_step(
 #[ignore = "daily"]
 fn the_piglin_brain_runs_inside_server_ai_step() {
     let mut outcome = None;
-    let ran = with_test_world(&[], |w, types| {
+    with_prepared_test_world(&[], |w, types| {
         outcome = Some(brain_after_one_step(w, types))
     });
-    assert!(ran, "vanilla data is missing");
     let (celebration, spot, admire_disabled, anger) = outcome.unwrap();
     assert!(celebration > 0 && spot, "the celebration starts");
     assert_eq!((admire_disabled, anger), (Some(4), Some(4)));
@@ -154,7 +153,7 @@ fn cancelling_row(
 #[test]
 #[ignore = "daily"]
 fn a_row_cancelling_server_ai_step_skips_the_brain_and_the_conversion() {
-    let ran = with_test_world(&[], |w, types| {
+    with_prepared_test_world(&[], |w, types| {
         let mut world = w.clone();
         world.player = None;
         for name in [
@@ -194,7 +193,6 @@ fn a_row_cancelling_server_ai_step_skips_the_brain_and_the_conversion() {
             }
         }
     });
-    assert!(ran, "vanilla data is missing");
 }
 
 /// A stone floor wide enough to walk 16 blocks away on, and `block` at (0, 64, 0).
@@ -237,7 +235,7 @@ fn a_repellent_scanned_on_a_running_goals_only_tick_is_avoided_that_tick() {
             "HoglinAvoidRepellent",
         ),
     ] {
-        let ran = with_built_test_world(&[], repellent_floor(block), |w, types| {
+        with_prepared_built_test_world(&[], repellent_floor(block), |w, types| {
             let mut world = w.clone();
             world.player = None;
             let mut level = crate::health::TestLevel::new(0);
@@ -266,7 +264,6 @@ fn a_repellent_scanned_on_a_running_goals_only_tick_is_avoided_that_tick() {
                 m.ai.goals.running_names()
             );
         });
-        assert!(ran, "vanilla data is missing");
     }
 }
 
@@ -286,7 +283,7 @@ fn a_repellent_scanned_this_tick_is_avoided_this_tick() {
             "HoglinAvoidRepellent",
         ),
     ] {
-        let ran = with_built_test_world(
+        with_prepared_built_test_world(
             &[],
             move |world: &mut crate::world::World,
                   registry: &sunrise_world::registry::BlockRegistry| {
@@ -337,7 +334,6 @@ fn a_repellent_scanned_this_tick_is_avoided_this_tick() {
                 );
             },
         );
-        assert!(ran, "vanilla data is missing");
     }
 }
 
@@ -345,7 +341,7 @@ fn a_repellent_scanned_this_tick_is_avoided_this_tick() {
 #[test]
 #[ignore = "daily"]
 fn an_angry_at_that_runs_out_drops_a_gold_wearer_before_the_activity() {
-    let ran = with_test_world(&[], |w, types| {
+    with_prepared_test_world(&[], |w, types| {
         let mut world = w.clone();
         let mut player = test_player(Vec3::new(4.5, 64.0, 0.5));
         player.gold_armor = true;
@@ -378,14 +374,13 @@ fn an_angry_at_that_runs_out_drops_a_gold_wearer_before_the_activity() {
         // `ANGRY_AT` with 0 ticks left: it goes first.
         assert_eq!(fight(1), (None, Activity::Idle, None), "the memory ran out");
     });
-    assert!(ran, "vanilla data is missing");
 }
 
 /// `Piglin.customServerAiStep` is `Brain.tick`, then `PiglinAi.updateActivity`. In `Brain.tick`, `forgetOutdatedMemories` clears a memory only once its time to live is already 0 (`MemorySlot.tick`) and otherwise counts it down, so a seen item's `ADMIRING_ITEM` with one tick left is still there for that tick's `updateActivity`: the piglin admires through that tick and goes idle on the next.
 #[test]
 #[ignore = "daily"]
 fn a_piglin_admires_through_the_last_tick_of_its_memory() {
-    let ran = with_test_world(&[], |w, types| {
+    with_prepared_test_world(&[], |w, types| {
         let mut world = w.clone();
         world.player = None;
         let mut level = crate::health::TestLevel::new(0);
@@ -420,14 +415,13 @@ fn a_piglin_admires_through_the_last_tick_of_its_memory() {
         );
         assert_eq!(m.extra.piglin.activity, Activity::Idle);
     });
-    assert!(ran, "vanilla data is missing");
 }
 
 /// A piglin admiring a held gold ingot: its `ADMIRING_ITEM` (`admireGoldItem`) runs out in `Brain.tick`, where `StopHoldingItemIfNoLongerAdmiring` finishes it (the game barters the ingot) before `updateActivity`, which then finds the piglin idle. On a tick it also converts, the finish comes first: the ingot isn't dropped at its feet as an interrupted admiring would be, and the zombified piglin doesn't carry it.
 #[test]
 #[ignore = "daily"]
 fn a_held_items_admiring_ends_in_the_brain_before_the_activity_and_the_conversion() {
-    let ran = with_test_world(&[], |w, types| {
+    with_prepared_test_world(&[], |w, types| {
         let mut world = w.clone();
         world.player = None;
         let piglin = |held: i32, conversion: i32| {
@@ -502,7 +496,6 @@ fn a_held_items_admiring_ends_in_the_brain_before_the_activity_and_the_conversio
         );
         // What the zombified piglin carries is the game's to settle, once it has handled the `FinishAdmiring` (`game::piglin_conversion_tests`).
     });
-    assert!(ran, "vanilla data is missing");
 }
 
 /// A piglin converting while it walks onto a slime block: `Mob.convertTo` takes its place where it stood before `travel`, and discards it, so the discarded piglin's block effects (`Entity.applyEffectsFromBlocks`: `isAffectedByBlocks` is false once removed) don't run: `SlimeBlock.stepOn` doesn't slow it, as `TurtleEggBlock.stepOn` wouldn't crack an egg under it. A piglin that doesn't convert is slowed. (A hot floor can't show it: `isInvulnerableToBase` already spares a removed mob.)
@@ -512,7 +505,7 @@ fn a_converted_piglin_takes_no_block_effects_after_its_conversion() {
     // Where the zombified piglin took its place, and the discarded piglin's sideways speed.
     let walk = |under: &'static str, conversion: i32| {
         let mut outcome = None;
-        let ran = with_built_test_world(
+        with_prepared_built_test_world(
             &[],
             super::hurt_teleport_contact_tests::build(under, "minecraft:air"),
             |w, types| {
@@ -545,7 +538,6 @@ fn a_converted_piglin_takes_no_block_effects_after_its_conversion() {
                 outcome = Some((converted_at, [base.velocity.x, base.velocity.z]));
             },
         );
-        assert!(ran, "vanilla data is missing");
         outcome.unwrap()
     };
     let (converted_at, on_slime) = walk("minecraft:slime_block", 300);
@@ -571,7 +563,7 @@ fn a_converted_piglin_takes_no_block_effects_after_its_conversion() {
 #[test]
 #[ignore = "daily"]
 fn a_moving_brutes_fight_growl_comes_from_before_travel() {
-    let ran = with_test_world(&[], |w, types| {
+    with_prepared_test_world(&[], |w, types| {
         let mut world = w.clone();
         world.player = Some(test_player(Vec3::new(4.5, 64.0, 0.5)));
         let mut level = crate::health::TestLevel::new(0);
@@ -613,5 +605,4 @@ fn a_moving_brutes_fight_growl_comes_from_before_travel() {
             "{growls:?} != {before:?}"
         );
     });
-    assert!(ran, "vanilla data is missing");
 }

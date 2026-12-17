@@ -1435,16 +1435,18 @@ pub(crate) fn host_callees(
             match call {
                 ForwarderCall::Routed(route) => {
                     used.insert(label.clone());
-                    note(
-                        route.owner.clone(),
-                        &method,
-                        route.kind,
-                        route.borrow,
-                        arity,
-                    );
+                    // A lent view replaces the receiver; a lent turn is one more argument after it.
+                    let (borrow, arity) = if route.by_view {
+                        (Borrow::None, arity + 1)
+                    } else {
+                        (route.borrow, arity + usize::from(route.lp != Borrow::None))
+                    };
+                    note(route.owner.clone(), &method, route.kind, borrow, arity);
                 }
                 ForwarderCall::Inherent {
-                    owner, receiver, ..
+                    owner,
+                    receiver,
+                    turn,
                 } => {
                     let owner = if owner.contains("::") {
                         owner.to_owned()
@@ -1456,7 +1458,13 @@ pub(crate) fn host_callees(
                         Some(ForwarderBorrow::Shared) => Borrow::Shared,
                         Some(ForwarderBorrow::Mutable) => Borrow::Mutable,
                     };
-                    note(owner, &method, RouteKind::Local, borrow, arity);
+                    note(
+                        owner,
+                        &method,
+                        RouteKind::Local,
+                        borrow,
+                        arity + usize::from(turn),
+                    );
                 }
                 ForwarderCall::Table(owner) => {
                     let owner = split_table(package, owner)?;
@@ -2450,6 +2458,71 @@ mod tests {
                 "{common}::block_state_is_solid(&{common}::of(&self.g.common),state)"
             )));
         }
+    }
+
+    #[test]
+    fn host_callees_count_lent_view_and_turn_arguments() {
+        let callee = |route: Option<HostRoute>, turn: bool| {
+            let area = Area {
+                stem: "fixture".into(),
+                camel: "Fixture".into(),
+                tiers: BTreeMap::from([(
+                    Tier::ServerHost,
+                    vec![entry("fn read(&self, value: u32) -> u32;")],
+                )]),
+                tables: BTreeMap::new(),
+                server_only_tiers: BTreeSet::new(),
+                doc_hidden_tiers: BTreeSet::new(),
+            };
+            let mut routing = Routing::default();
+            let key = "FixtureServerHost::read";
+            if let Some(route) = route {
+                routing
+                    .host
+                    .entry(GameplayPackage::Server)
+                    .or_default()
+                    .insert(key.into(), route);
+            }
+            if turn {
+                routing
+                    .lp
+                    .entry(GameplayPackage::Server)
+                    .or_default()
+                    .insert(key.into());
+            }
+            let callees = host_callees(&[area], GameplayPackage::Server, &routing).unwrap();
+            let callee = callees.iter().find(|callee| callee.label == key).unwrap();
+            (callee.borrow, callee.arity)
+        };
+        assert_eq!(
+            callee(
+                Some(HostRoute {
+                    kind: RouteKind::Local,
+                    owner: "crate::game::ServerGame".into(),
+                    borrow: Borrow::Shared,
+                    by_view: false,
+                    lp: Borrow::Shared,
+                    view: false,
+                }),
+                false,
+            ),
+            (Borrow::Shared, 2)
+        );
+        assert_eq!(
+            callee(
+                Some(HostRoute {
+                    kind: RouteKind::Local,
+                    owner: "crate::game::ServerGame".into(),
+                    borrow: Borrow::Shared,
+                    by_view: true,
+                    lp: Borrow::None,
+                    view: false,
+                }),
+                false,
+            ),
+            (Borrow::None, 2)
+        );
+        assert_eq!(callee(None, true), (Borrow::Shared, 2));
     }
 
     fn entry(source: &str) -> Entry {

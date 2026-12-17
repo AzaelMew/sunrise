@@ -1,5 +1,5 @@
 use super::*;
-use crate::mobs::world::with_test_world;
+use crate::mobs::world::with_prepared_test_world;
 
 /// The ambient sound one tick of `play_ambient` makes, after `setup`.
 fn sound(
@@ -24,35 +24,32 @@ fn sound(
 #[test]
 #[ignore = "daily"]
 fn a_villager_is_silent_asleep_and_noisy_while_trading() {
-    assert!(
-        with_test_world(&[], |w, types| {
-            assert_eq!(
-                sound(w, types, "minecraft:villager", |_| {}),
-                Some("entity.villager.ambient")
-            );
-            assert_eq!(
-                sound(w, types, "minecraft:villager", |m| m.extra.flag2 = true),
-                Some("entity.villager.trade")
-            );
-            assert_eq!(
-                sound(w, types, "minecraft:villager", |m| m.extra.ints[1] = 1),
-                None,
-                "asleep"
-            );
-            assert_eq!(
-                sound(w, types, "minecraft:villager", |m| {
-                    m.extra.ints[1] = 1;
-                    m.extra.flag2 = true;
-                }),
-                None,
-                "sleeping wins over trading"
-            );
-            let trading = |m: &mut Mob| m.extra.flag2 = true;
-            assert_eq!(
-                sound(w, types, "minecraft:wandering_trader", trading),
-                Some("entity.wandering_trader.trade")
-            );
-        }),
-        "vanilla data is missing"
-    );
+    with_prepared_test_world(&[], |w, types| {
+        assert_eq!(
+            sound(w, types, "minecraft:villager", |_| {}),
+            Some("entity.villager.ambient")
+        );
+        assert_eq!(
+            sound(w, types, "minecraft:villager", |m| m.extra.flag2 = true),
+            Some("entity.villager.trade")
+        );
+        assert_eq!(
+            sound(w, types, "minecraft:villager", |m| m.extra.ints[1] = 1),
+            None,
+            "asleep"
+        );
+        assert_eq!(
+            sound(w, types, "minecraft:villager", |m| {
+                m.extra.ints[1] = 1;
+                m.extra.flag2 = true;
+            }),
+            None,
+            "sleeping wins over trading"
+        );
+        let trading = |m: &mut Mob| m.extra.flag2 = true;
+        assert_eq!(
+            sound(w, types, "minecraft:wandering_trader", trading),
+            Some("entity.wandering_trader.trade")
+        );
+    });
 }

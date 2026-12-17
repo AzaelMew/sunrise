@@ -63,7 +63,7 @@ impl<'a> EntityTags<'a> {
     /// Compare a Rust string's UTF-16 units with the tags without allocating or replacing unpaired surrogates.
     pub fn contains(&self, tag: &str) -> bool {
         match self.0 {
-            Backing::Set(set) => with_key(tag.encode_utf16(), |key| set.contains(key)),
+            Backing::Set(set) => sunrise_core::nbt::with_key(tag, |key| set.contains(key)),
             Backing::Saved(_) => self
                 .iter_utf16()
                 .any(|units| units.iter().copied().eq(tag.encode_utf16())),
@@ -73,22 +73,10 @@ impl<'a> EntityTags<'a> {
     /// Whether a tag has exactly these UTF-16 code units.
     pub fn contains_utf16(&self, tag: &[u16]) -> bool {
         match self.0 {
-            Backing::Set(set) => with_key(tag.iter().copied(), |key| set.contains(key)),
+            Backing::Set(set) => set.contains(tag),
             Backing::Saved(_) => self.iter_utf16().any(|units| units == tag),
         }
     }
-}
-
-/// `units` as a lookup key in a per-thread buffer, so a set probe allocates nothing.
-fn with_key<R>(units: impl Iterator<Item = u16>, f: impl FnOnce(&JavaString) -> R) -> R {
-    thread_local! {
-        static KEY: std::cell::RefCell<JavaString> = Default::default();
-    }
-    KEY.with_borrow_mut(|key| {
-        key.0.clear();
-        key.0.extend(units);
-        f(key)
-    })
 }
 
 impl fmt::Debug for EntityTags<'_> {

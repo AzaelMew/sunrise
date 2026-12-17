@@ -208,10 +208,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn tag_writes_keep_one_authority_and_set_order_from_bodyless_through_staging_to_live() {
-        let Some(v) = crate::test_fixtures::vanilla() else {
-            eprintln!("skipped k_tag lifecycle: prepared resources unavailable");
-            return;
-        };
+        let v = crate::test_fixtures::prepared_vanilla();
         let mut state = BodyState::default();
         let mut heard = (20, 5.0);
         let held_order;

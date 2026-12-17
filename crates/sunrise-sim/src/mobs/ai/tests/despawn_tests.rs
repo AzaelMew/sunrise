@@ -34,7 +34,7 @@ fn an_untamed_feline_goes_once_it_is_old() {
 #[test]
 #[ignore = "daily"]
 fn a_named_fish_or_axolotl_never_despawns() {
-    crate::mobs::world::with_test_world(&[], |w, types| {
+    crate::mobs::world::with_prepared_test_world(&[], |w, types| {
         let far = MobWorld {
             side: crate::motion::dry_side(),
             variant_tables: None,

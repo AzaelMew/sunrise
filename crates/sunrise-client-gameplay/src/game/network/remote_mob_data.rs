@@ -1491,7 +1491,7 @@ pub mod tests {
 
     #[cfg(test)]
     fn receive(r: &mut Replica, values: &[(u8, i32, Value)]) {
-        let _ = r.receive(values, &builtin(), 99);
+        let _ = r.receive(values, &Builtin::default(), 99);
     }
 
     #[cfg(test)]

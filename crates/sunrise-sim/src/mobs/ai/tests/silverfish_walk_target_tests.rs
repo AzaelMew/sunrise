@@ -1,5 +1,5 @@
 use super::*;
-use crate::mobs::world::with_built_test_world;
+use crate::mobs::world::with_prepared_built_test_world;
 
 /// `Silverfish.getWalkTargetValue`: a block standing on an infested host (a stone-family block) is worth 10, and everywhere else falls through to the monster's light value. Sunrise treated stone like any other block, so a silverfish had no reason to walk back into the wall.
 #[test]
@@ -24,7 +24,7 @@ fn a_silverfish_prefers_a_block_on_an_infested_host() {
         }
         world.set(2, 64, 0, dirt).unwrap();
     };
-    let ran = with_built_test_world(&[], build, |w, types| {
+    with_prepared_built_test_world(&[], build, |w, types| {
         let m = Mob::new(
             std::sync::Arc::new(types.types["minecraft:silverfish"].clone()),
             0.0,
@@ -38,5 +38,4 @@ fn a_silverfish_prefers_a_block_on_an_infested_host() {
         let dirt = walk_target_value(&m, &base, w, [2, 65, 0]);
         assert!(dirt < 10.0, "standing on dirt falls through, got {dirt}");
     });
-    assert!(ran, "vanilla data is missing");
 }

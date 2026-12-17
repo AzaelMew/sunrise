@@ -4,13 +4,9 @@ use std::sync::Arc;
 
 /// `Animal.mobInteract` (#2780): food grows a tamed baby cat or wolf (`canAgeUp`), so `Wolf.mobInteract` and `Cat.mobInteract` see the click consumed and do not make it sit. Only an adult that cannot breed now, or an age-locked baby, leaves the food to the sit toggle.
 #[test]
+#[ignore = "daily"]
 fn food_grows_a_tamed_baby_cat_or_wolf() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/sunrise-client")
-        .join(sunrise_core::VANILLA_VERSION);
-    if !root.join("entity-types.json").exists() {
-        return;
-    }
+    let root = crate::prepared_test_root::prepared_root(&[&["entity-types.json"]]);
     let data = MobTypes::load(&root).unwrap();
     let mut level = crate::health::TestLevel::new(0);
     for id in ["minecraft:wolf", "minecraft:cat"] {
@@ -100,13 +96,9 @@ fn a_mob_that_cannot_be_a_baby_never_takes_the_food_that_grows_it() {
 
 /// `Turtle.canFallInLove` (#8612): a turtle that already carries an egg cannot fall in love, so `Animal.mobInteract` refuses its food — it is neither eaten nor turned into love mode.
 #[test]
+#[ignore = "daily"]
 fn a_turtle_carrying_an_egg_refuses_its_food() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/sunrise-client")
-        .join(sunrise_core::VANILLA_VERSION);
-    if !root.join("entity-types.json").exists() {
-        return;
-    }
+    let root = crate::prepared_test_root::prepared_root(&[&["entity-types.json"]]);
     let data = MobTypes::load(&root).unwrap();
     let mut level = crate::health::TestLevel::new(0);
     let kind = Arc::new(data.types.get("minecraft:turtle").unwrap().clone());

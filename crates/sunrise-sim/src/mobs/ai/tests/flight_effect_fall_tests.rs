@@ -4,12 +4,8 @@ use std::sync::Arc;
 #[test]
 #[ignore = "daily"]
 fn flight_effects_reset_accumulated_fall_distance_even_without_ai() {
-    let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
-    let ran = crate::mobs::world::with_resource_test_world(
-        &root,
+    crate::mobs::world::with_prepared_built_test_world(
         &[],
-        true,
-        true,
         |world, _| {
             world
                 .chunks
@@ -76,5 +72,4 @@ fn flight_effects_reset_accumulated_fall_distance_even_without_ai() {
             assert!(failures.is_empty(), "fall distance differs: {failures:?}");
         },
     );
-    assert!(ran, "prepared resources must run the integration fixture");
 }

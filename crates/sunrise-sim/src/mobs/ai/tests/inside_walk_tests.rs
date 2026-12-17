@@ -115,7 +115,7 @@ fn a_part_pushes_a_mob_once_a_block_in_walk_order() {
         return;
     }
     reset(usize::MAX, usize::MAX, true);
-    let ran = crate::mobs::world::with_built_test_world(
+    crate::mobs::world::with_prepared_built_test_world(
         &[],
         |world, registry| {
             world.chunks.insert(
@@ -166,7 +166,6 @@ fn a_part_pushes_a_mob_once_a_block_in_walk_order() {
             assert!(crate::block_contact::take_pending().is_empty());
         },
     );
-    assert!(ran, "the vanilla test resources must be available");
 }
 
 /// A killing write stops the mob's flush: the walk still reaches both blocks, the writes after the death never apply.
@@ -176,7 +175,7 @@ fn a_killing_write_stops_the_mobs_flush() {
     if !in_contact_test_process("a_killing_write_stops_the_mobs_flush") {
         return;
     }
-    let ran = crate::mobs::world::with_built_contact_test_world(
+    crate::mobs::world::with_prepared_built_contact_test_world(
         |world, registry| {
             reset(0, usize::MAX, true);
             world.chunks.insert(
@@ -219,7 +218,6 @@ fn a_killing_write_stops_the_mobs_flush() {
             assert!(!mob.has_effect("minecraft:wither"));
         },
     );
-    assert!(ran, "the vanilla test resources must be available");
 }
 
 /// A panicking part is contained mid-walk: the mob's tick answers, its state keeps what it had, and the level host still answers after (the lifted rows themselves are #2285's restoration, its own tests'; the item batch test proves the lifted pair end to end).
@@ -230,7 +228,7 @@ fn a_panicking_part_leaves_the_mobs_tick_restored() {
         return;
     }
     reset(usize::MAX, 0, true);
-    let ran = crate::mobs::world::with_built_test_world(
+    crate::mobs::world::with_prepared_built_test_world(
         &[],
         |world, registry| {
             world.chunks.insert(
@@ -281,7 +279,6 @@ fn a_panicking_part_leaves_the_mobs_tick_restored() {
             );
         },
     );
-    assert!(ran, "the vanilla test resources must be available");
 }
 
 /// Without a listening part the walk runs its vanilla moments only: nothing of the part plumbing applies, exactly what main did with no listener.
@@ -292,7 +289,7 @@ fn a_mob_without_a_part_keeps_vanilla_behavior() {
         return;
     }
     reset(usize::MAX, usize::MAX, false);
-    let ran = crate::mobs::world::with_built_test_world(
+    crate::mobs::world::with_prepared_built_test_world(
         &[],
         |world, registry| {
             world.chunks.insert(
@@ -341,7 +338,6 @@ fn a_mob_without_a_part_keeps_vanilla_behavior() {
             assert!(crate::block_contact::take_pending().is_empty());
         },
     );
-    assert!(ran, "the vanilla test resources must be available");
 }
 
 /// The walk's block order on a diagonal move is vanilla's own sweep: the x cells of the move come before the z cells the box enters.
@@ -352,7 +348,7 @@ fn a_diagonal_move_walks_blocks_in_vanillas_order() {
         return;
     }
     reset(usize::MAX, usize::MAX, true);
-    let ran = crate::mobs::world::with_built_test_world(
+    crate::mobs::world::with_prepared_built_test_world(
         &[],
         |world, registry| {
             world.chunks.insert(
@@ -403,7 +399,6 @@ fn a_diagonal_move_walks_blocks_in_vanillas_order() {
             let _ = z_last;
         },
     );
-    assert!(ran, "the vanilla test resources must be available");
 }
 
 /// #478: a part's `AddEffect` write is `LivingEntity.addEffect` on a mob, so a second write updates the one instance instead of listing it twice. The stored modifier `addEffect` adds is covered by `effect_modifier_tests`, which read no registry.
@@ -419,7 +414,7 @@ fn a_parts_add_effect_write_merges_into_one_instance() {
     let mut mob_synced = MobSyncedWork::for_mob(&mob, None);
     let mut level = crate::health::TestLevel::new(0);
     let wither = mod_api::__private::effect_key("minecraft:wither").expect("a resolved key");
-    let ran = crate::mobs::world::with_test_world(&[], |w, _| {
+    crate::mobs::world::with_prepared_test_world(&[], |w, _| {
         let mut events = Vec::new();
         let mut effects = mod_api::InsideEffects::default();
         effects.advance_step(0);
@@ -440,7 +435,6 @@ fn a_parts_add_effect_write_merges_into_one_instance() {
         };
         effects.apply_and_clear(&mut access);
     });
-    assert!(ran, "the vanilla test resources must be available");
     assert_eq!(
         mob.extra.effects,
         vec![crate::mobs::StoredEffect::new("minecraft:wither", 40, 1)]

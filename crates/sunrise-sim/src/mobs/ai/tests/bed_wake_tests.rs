@@ -1,5 +1,5 @@
 use super::*;
-use crate::mobs::world::with_test_world;
+use crate::mobs::world::with_prepared_test_world;
 
 #[test]
 #[ignore = "daily"]
@@ -28,7 +28,7 @@ fn loaded_sleeping_position_refreshes_in_actual_mob_tick() {
             world.set(0, 64, z, registry.id(&bed).unwrap()).unwrap();
         }
     };
-    let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+    crate::mobs::world::with_prepared_built_test_world(&[], build, |w, types| {
         assert_eq!(w.block_name(0, 64, 0), "minecraft:red_bed");
         assert_eq!(w.prop(0, 64, 0, "part"), Some("head"));
         assert_eq!(w.prop(0, 64, 0, "facing"), Some("north"));
@@ -135,13 +135,12 @@ fn loaded_sleeping_position_refreshes_in_actual_mob_tick() {
             "refresh must not re-run startSleeping side effects"
         );
     });
-    assert!(ran, "prepared Mob/bed world must actually run");
 }
 
 /// `LivingEntity.tick` wakes a sleeper whose bed is gone before `aiStep` — `Mob.no_ai` skips the step, not the check (#7875).
-fn no_ai_sleeper() -> Option<Mob> {
+fn no_ai_sleeper() -> Mob {
     let mut out = None;
-    with_test_world(&[], |w, types| {
+    with_prepared_test_world(&[], |w, types| {
         let kind = std::sync::Arc::new(types.types["minecraft:villager"].clone());
         let mut m = Mob::new(kind, 0.0);
         let mut base = crate::mobs::living::test_base(&m, 1, Vec3::new(0.5, 64.0, 0.5));
@@ -172,13 +171,13 @@ fn no_ai_sleeper() -> Option<Mob> {
         );
         out = Some(m);
     });
-    out
+    out.unwrap()
 }
 
 #[test]
 #[ignore = "daily"]
 fn a_sleeper_without_ai_still_stands_when_its_bed_is_gone() {
-    let Some(m) = no_ai_sleeper() else { return };
+    let m = no_ai_sleeper();
     assert!(
         !super::super::villager::sleeping(&m),
         "a missing bed wakes a no-AI sleeper"

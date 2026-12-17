@@ -4,12 +4,8 @@ use std::sync::Arc;
 #[test]
 #[ignore = "daily"]
 fn breathing_effects_and_bubble_columns_preserve_mob_air() {
-    let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
-    let ran = crate::mobs::world::with_resource_test_world(
-        &root,
+    crate::mobs::world::with_prepared_built_test_world(
         &[],
-        true,
-        true,
         |world, registry| {
             world
                 .chunks
@@ -125,9 +121,5 @@ fn breathing_effects_and_bubble_columns_preserve_mob_air() {
             }
             assert!(failures.is_empty(), "mob air/health differs: {failures:?}");
         },
-    );
-    assert!(
-        ran,
-        "prepared resources must run the production breathing fixture"
     );
 }
