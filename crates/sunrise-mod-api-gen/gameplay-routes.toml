@@ -945,6 +945,11 @@ kind = "shared_trait"
 lp = "shared"
 owner = "::sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1<'_>"
 
+[host.client."LevelWorldgenBackend::level_biome_precipitation_at"]
+borrow = "shared"
+kind = "shared_trait"
+owner = "::sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1<'_>"
+
 [host.client."LevelWorldgenBackend::level_biome_properties"]
 borrow = "shared"
 kind = "shared_trait"
@@ -955,6 +960,11 @@ owner = "::sunrise_gameplay_common::game::native_level_refs_common::NativeLevelR
 borrow = "shared"
 kind = "shared_trait"
 lp = "shared"
+owner = "::sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1<'_>"
+
+[host.client."LevelWorldgenBackend::level_biome_temperature_at"]
+borrow = "shared"
+kind = "shared_trait"
 owner = "::sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1<'_>"
 
 [host.client."LevelWorldgenBackend::level_client_biome"]
@@ -2300,6 +2310,11 @@ kind = "shared_trait"
 lp = "shared"
 owner = "::sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1<'_>"
 
+[host.server."LevelWorldgenBackend::level_biome_precipitation_at"]
+borrow = "shared"
+kind = "shared_trait"
+owner = "::sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1<'_>"
+
 [host.server."LevelWorldgenBackend::level_biome_properties"]
 borrow = "shared"
 kind = "shared_trait"
@@ -2310,6 +2325,11 @@ owner = "::sunrise_gameplay_common::game::native_level_refs_common::NativeLevelR
 borrow = "shared"
 kind = "shared_trait"
 lp = "shared"
+owner = "::sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1<'_>"
+
+[host.server."LevelWorldgenBackend::level_biome_temperature_at"]
+borrow = "shared"
+kind = "shared_trait"
 owner = "::sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1<'_>"
 
 [host.server."LevelsHost::chunk"]
