@@ -412,6 +412,7 @@ class DailySummaryTests(unittest.TestCase):
         for bad_jobs, bad_result in (
             ([entry for entry in GREEN_JOBS if not entry["name"].startswith("shards / ")] + [job("shards / plan")], "success"),
             (jobs, "failure"),
+            (jobs, "cancelled"),
         ):
             api = Api(bad_jobs)
             _, out = self.run_summary(api, [], results=dict(LEGS, shards={"result": bad_result}))

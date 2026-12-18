@@ -134,6 +134,7 @@ READERS = {
         "crates/sunrise-client/src/cut_layout/game/network/remote/fixtures/signed_textures.json",
         "crates/sunrise-core/src/prepared_test_root.rs",
     ],
+    "sunrise-relay": ["docs/play-with-friends.md"],
     "sunrise-release-sign": [
         "tests/install_ps1_signature.ps1", "tools/ci/sign_native_build.sh", "tools/ci/sign_release.sh",
     ],

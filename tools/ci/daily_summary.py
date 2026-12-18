@@ -26,7 +26,8 @@ green, and nor is a leg whose call was cancelled with only such jobs: nothing is
 by hand never gets here: daily.yml runs the summary only when the run was not cancelled.
 It also outputs `sdk_green`: whether the legs sdk-publish waits for (SDK_LEGS) all ran and passed, by the same rules.
 A job it does not know, or an expected leg with no job, is a red leg ("did not report"), never green; so is a
-shard of the matrix (tools/ci/ignored_shards.py, which builds it) with no job of its name. Each comment
+shard of the matrix (tools/ci/ignored_shards.py, which builds it) with no job of its name. The exception is a
+matrix whose plan succeeded and skipped its placeholder: not dispatched, so neither red nor green. Each comment
 names this run's URL, and none is posted twice for one run (a rerun of failed jobs, or a retry after a partial
 write, completes what is missing). `daily_summary.py --seen SHA` prints a completed real daily run of SHA, if any.
 `daily_summary.py --after JOB RESULT` reports a job that runs after the summary (the SDK's publish, `sdk-publish`) the
