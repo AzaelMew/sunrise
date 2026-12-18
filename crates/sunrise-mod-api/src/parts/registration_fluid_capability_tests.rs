@@ -349,6 +349,80 @@ mod tests {
     }
 
     #[test]
+    fn neoforge_type_typed_fluid_intersection_parses_at_load_and_runtime() {
+        let reader = load();
+        let load_json = serde_json::json!({
+            "ingredient": {
+                "neoforge:type": "neoforge:intersection",
+                "children": ["#minecraft:water", ["minecraft:water", "minecraft:lava"]],
+            },
+            "amount": 1000,
+        });
+        let loaded = SizedFluidIngredient::from_json(
+            &load_json,
+            &OwningLoad::new(DataLoadOrigin::ServerDataLoad, &reader),
+        )
+        .unwrap();
+        assert!(loaded.test(&stack("minecraft:water", 1000)));
+        assert!(!loaded.test(&stack("minecraft:lava", 1000)));
+        assert!(!loaded.test(&stack("minecraft:water", 999)));
+
+        let tags = reader.tags.as_ref().unwrap();
+        let parse_runtime = |json: &str| {
+            crate::__private::parse_runtime_fluid_ingredient(
+                json,
+                &|tag| {
+                    tags.iter()
+                        .find(|(name, _)| name == tag)
+                        .map(|(_, members)| members.to_vec())
+                },
+                &mod_vocab::__private::fluid_key,
+            )
+        };
+        let runtime = parse_runtime(
+            r##"{"ingredient":{"neoforge:type":"neoforge:intersection","children":["#minecraft:water",["minecraft:water","minecraft:lava"]]},"amount":1000}"##,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(runtime.test(&stack("minecraft:water", 1000)));
+        assert!(!runtime.test(&stack("minecraft:lava", 1000)));
+        assert!(!runtime.test(&stack("minecraft:water", 999)));
+
+        let guide_loaded = SizedFluidIngredient::from_json(
+            &serde_json::json!({
+                "ingredient": {
+                    "neoforge:fluid_ingredient_type": "neoforge:intersection",
+                    "children": ["#minecraft:water", ["minecraft:water", "minecraft:lava"]],
+                },
+                "amount": 1000,
+            }),
+            &OwningLoad::new(DataLoadOrigin::ServerDataLoad, &reader),
+        )
+        .unwrap();
+        assert!(guide_loaded.test(&stack("minecraft:water", 1000)));
+        assert!(!guide_loaded.test(&stack("minecraft:lava", 1000)));
+        let guide_runtime = parse_runtime(
+            r##"{"ingredient":{"neoforge:fluid_ingredient_type":"neoforge:intersection","children":["#minecraft:water",["minecraft:water","minecraft:lava"]]},"amount":1000}"##,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(guide_runtime.test(&stack("minecraft:water", 1000)));
+        assert!(!guide_runtime.test(&stack("minecraft:lava", 1000)));
+
+        // Item ingredients keep reading only `neoforge:ingredient_type` then `type`.
+        for key in ["neoforge:type", "neoforge:fluid_ingredient_type"] {
+            let item = crate::__private::ingredient_parser::WalkedIngredient::<()>::walk(
+                &serde_json::json!({key: "neoforge:compound", "children": ["minecraft:water"]}),
+                &HashMap::new(),
+                &|_| None,
+                &|_, _| None,
+                &|_| None,
+            );
+            assert!(item.is_none());
+        }
+    }
+
+    #[test]
     fn partial_and_fake_hosts_decline_recipe_fluid_ingredient_without_panicking() {
         struct BareHost;
         impl crate::Host for BareHost {}

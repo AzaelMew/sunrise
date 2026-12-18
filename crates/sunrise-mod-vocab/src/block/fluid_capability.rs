@@ -131,7 +131,7 @@ pub enum FluidIngredientError {
 
 /// A set of accepted fluids, as NeoForge's `FluidIngredient`: a fluid
 /// (`minecraft:water`), a `#tag`, a list of them, or the three shapes with
-/// their children, parsed from a recipe's JSON by the same walk an item
+/// their children (typed by `neoforge:type`, `neoforge:fluid_ingredient_type`, `neoforge:ingredient_type`, or `type`), parsed from a recipe's JSON by the same walk an item
 /// [`Ingredient`](crate::Ingredient) parses its own with, over the fluid
 /// tags the load's [`DataLoadContext`] holds. A kind outside the standard
 /// shapes fails the parse: fluids have no custom ingredient hook.
@@ -200,7 +200,7 @@ impl FluidIngredient {
         let fluids = source.order.iter().map(|id| keys[id]).collect();
         Ok(Self { fluids })
     }
-    /// Parse a fluid (including the `minecraft:empty` sentinel), `#tag`, list, or `neoforge:compound`/`intersection`/`difference` shape (no `neoforge:components` or custom kinds) against this load's fluid registry; non-string list entries return `Invalid`.
+    /// Parse a fluid (including the `minecraft:empty` sentinel), `#tag`, list, or `neoforge:compound`/`intersection`/`difference` shape typed by `neoforge:type`, `neoforge:fluid_ingredient_type`, `neoforge:ingredient_type`, or `type` (no `neoforge:components` or custom kinds) against this load's fluid registry; non-string list entries return `Invalid`.
     pub fn from_json(
         v: &serde_json::Value,
         context: &dyn DataLoadContext,
@@ -271,7 +271,7 @@ impl SizedFluidIngredient {
         };
         Some(Self { ingredient, amount })
     }
-    /// Parse `{"ingredient": <fluid ingredient>, "amount": n}` with a positive `u32` millibucket `amount` (defaults to 1000 mB) against this load's fluid registry.
+    /// Parse `{"ingredient": <fluid ingredient>, "amount": n}` with a positive `u32` millibucket `amount` (defaults to 1000 mB) against this load's fluid registry; typed shapes accept `neoforge:type`, `neoforge:fluid_ingredient_type`, `neoforge:ingredient_type`, or `type`.
     pub fn from_json(v: &serde_json::Value, context: &dyn DataLoadContext) -> Option<Self> {
         let fluid_tags = context.fluid_tags();
         Self::parse_with(

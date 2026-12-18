@@ -31,7 +31,7 @@ pub trait NativeLevelRefsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         }
     }
 
-    /// `LevelReader.getBiome` biome table slot via this level's `BiomeZoom` (`None` when the selected column is absent).
+    /// `LevelReader::getBiome` biome table slot via this level's `BiomeZoom` (`None` when the selected column is absent).
     fn native_read_biome_id(
         &self,
         lp: &crate::game::Turn<Self::TurnSide>,
@@ -51,9 +51,14 @@ pub trait NativeLevelRefsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         Some(chunk.biome(qx << 2, y, qz << 2))
     }
 
-    /// `LevelReader.getBiome` via this level's `BiomeZoom` (`None` when the selected column is absent).
-    fn native_read_biome(&self, level: LevelRef, pos: [i32; 3]) -> Option<String> {
-        let biome = self.native_read_biome_id(level, pos)?;
+    /// `LevelReader::getBiome` via this level's `BiomeZoom` (`None` when the selected column is absent).
+    fn native_read_biome(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Option<String> {
+        let biome = self.native_read_biome_id(lp, level, pos)?;
         Some(world_biomes!(self).get(biome).name.clone())
     }
 
@@ -119,32 +124,39 @@ pub trait NativeLevelRefsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         world_biomes!(self).properties(biome)
     }
 
-    /// `Biome.getTemperature(pos, seaLevel)` with the frozen modifier and altitude drop applied at `pos`.
-    fn level_biome_temperature_at(&self, level: LevelRef, pos: [i32; 3]) -> Option<f32> {
-        let (biome, sea_level) = self.native_biome_climate(level, pos)?;
+    /// `Biome::getTemperature(pos, seaLevel)` with the frozen modifier and altitude drop applied at `pos`.
+    fn level_biome_temperature_at(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Option<f32> {
+        let (biome, sea_level) = self.native_biome_climate(lp, level, pos)?;
         Some(biome.temperature_at(block_pos(pos), sea_level))
     }
 
-    /// `Biome.getPrecipitationAt(pos, seaLevel)` from the same height-adjusted temperature.
+    /// `Biome::getPrecipitationAt(pos, seaLevel)` from the same height-adjusted temperature.
     fn level_biome_precipitation_at(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         level: LevelRef,
         pos: [i32; 3],
     ) -> Option<mod_api::Precipitation> {
-        let (biome, sea_level) = self.native_biome_climate(level, pos)?;
+        let (biome, sea_level) = self.native_biome_climate(lp, level, pos)?;
         Some(biome.precipitation_at(block_pos(pos), sea_level))
     }
 
-    /// Resolved biome climate at `pos` and `Level.getSeaLevel` (advertised client sea level first), or `None`.
+    /// Resolved biome climate at `pos` and `Level::getSeaLevel` (advertised client sea level first), or `None`.
     fn native_biome_climate<'a>(
         &'a self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         level: LevelRef,
         pos: [i32; 3],
     ) -> Option<(&'a BiomeInfo, i32)>
     where
         '__sg: 'a,
     {
-        let biome = self.native_read_biome_id(level, pos)?;
+        let biome = self.native_read_biome_id(lp, level, pos)?;
         let info = world_biomes!(self).resolved(biome)?;
         let sea_level =
             <Self::State as crate::game::side_ops::world::SideOps>::side_remote_sea_level(

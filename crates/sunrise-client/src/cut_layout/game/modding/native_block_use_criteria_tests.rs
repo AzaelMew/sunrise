@@ -691,7 +691,7 @@ fn custom_trigger_borrows_conditions_and_uses_the_target_players_predicate() {
 #[ignore = "daily"]
 fn custom_trigger_tests_entity_type_tags_lists_and_ids() {
     use mod_api::EntityTypeKey;
-    use sunrise_gameplay::game::native_guest_turn_tests::with_guests_at;
+    use sunrise_gameplay::game::native_guest_turn_tests::{admit_fixture_guests, with_guests_at};
 
     struct EntityTypes<'a> {
         skeleton: EntityTypeKey,
@@ -739,76 +739,84 @@ fn custom_trigger_tests_entity_type_tags_lists_and_ids() {
     }
 
     with_guests_at(crate::prepared_test_root::prepared_root(&[]), |g| {
-        install(g);
-        let p = g.player(12).unwrap();
-        let skeleton = key("minecraft:skeleton");
-        let pig = key("minecraft:pig");
-        let trigger = Identifier::parse("minecraft:test_entity_types").unwrap();
-        let mut seen = Vec::new();
-        assert_eq!(
-            p.trigger_criterion(
-                g,
-                &trigger,
-                &mut EntityTypes {
-                    skeleton,
-                    pig,
-                    seen: &mut seen,
-                }
-            ),
-            Ok(())
-        );
-        // Tags, leading-colon spellings, lists, and ids match as vanilla `EntityTypePredicate` does, and an absent key passes.
-        assert_eq!(
-            seen,
-            [
-                true, false, true, false, true, false, true, false, true, false, true, false, true
-            ]
-        );
-        assert!(has(g, "entity_types"));
-
-        let bad_trigger = Identifier::parse("minecraft:test_entity_type_malformed").unwrap();
-        for conditions in [
-            json!({"type": null}),
-            json!({"type": 3}),
-            json!({"type": [null]}),
-            json!({"type": ["minecraft:pig", 3]}),
-            json!({"type": [["minecraft:pig"]]}),
-            json!({"type": ["#minecraft:skeletons"]}),
-            json!({"type": "Pig"}),
-        ] {
-            let mut tree = a::Tree::default();
-            tree.by_id.insert("test:entity_type_malformed".into(), 0);
-            tree.by_trigger
-                .entry(bad_trigger.as_str().into())
-                .or_default()
-                .push((0, 0));
-            tree.list.push(a::Advancement {
-                id: "test:entity_type_malformed".into(),
-                parent: None,
-                display: None,
-                criteria: vec![a::Criterion {
-                    name: "seen".into(),
-                    trigger: bad_trigger.as_str().into(),
-                    conditions: conditions.clone().into(),
-                    player: None,
-                }],
-                requirements: vec![vec!["seen".into()]],
-                rewards: Default::default(),
-            });
-            g.adv.tree = Arc::new(tree);
-            let result = p.trigger_criterion(g, &bad_trigger, &mut SingleType(pig));
-            assert!(
-                matches!(
-                    result,
-                    Err(TriggerCriterionError::Test(CriterionTestError::Refused(_)))
+        g.with_turn(|g, lp| {
+            install(g, lp);
+            admit_fixture_guests(g, lp, &[12]);
+            let p = g.player(lp, 12).unwrap();
+            let skeleton = key("minecraft:skeleton");
+            let pig = key("minecraft:pig");
+            let trigger = Identifier::parse("minecraft:test_entity_types").unwrap();
+            let mut seen = Vec::new();
+            assert_eq!(
+                p.trigger_criterion(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g, lp },
+                    &trigger,
+                    &mut EntityTypes {
+                        skeleton,
+                        pig,
+                        seen: &mut seen,
+                    }
                 ),
-                "expected refusal for {conditions}, got {result:?}"
+                Ok(())
             );
-            assert!(
-                !has(g, "entity_type_malformed"),
-                "malformed predicate {conditions} must not award the criterion"
+            // Tags, leading-colon spellings, lists, and ids match as vanilla `EntityTypePredicate` does, and an absent key passes.
+            assert_eq!(
+                seen,
+                [
+                    true, false, true, false, true, false, true, false, true, false, true, false,
+                    true
+                ]
             );
-        }
+            assert!(has(g, "entity_types"));
+
+            let bad_trigger = Identifier::parse("minecraft:test_entity_type_malformed").unwrap();
+            for conditions in [
+                json!({"type": null}),
+                json!({"type": 3}),
+                json!({"type": [null]}),
+                json!({"type": ["minecraft:pig", 3]}),
+                json!({"type": [["minecraft:pig"]]}),
+                json!({"type": ["#minecraft:skeletons"]}),
+                json!({"type": "Pig"}),
+            ] {
+                let mut tree = a::Tree::default();
+                tree.by_id.insert("test:entity_type_malformed".into(), 0);
+                tree.by_trigger
+                    .entry(bad_trigger.as_str().into())
+                    .or_default()
+                    .push((0, 0));
+                tree.list.push(a::Advancement {
+                    id: "test:entity_type_malformed".into(),
+                    parent: None,
+                    display: None,
+                    criteria: vec![a::Criterion {
+                        name: "seen".into(),
+                        trigger: bad_trigger.as_str().into(),
+                        conditions: conditions.clone().into(),
+                        player: None,
+                    }],
+                    requirements: vec![vec!["seen".into()]],
+                    rewards: Default::default(),
+                });
+                g.adv.tree = Arc::new(tree);
+                let result = p.trigger_criterion(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g, lp },
+                    &bad_trigger,
+                    &mut SingleType(pig),
+                );
+                assert!(
+                    matches!(
+                        result,
+                        Err(TriggerCriterionError::Test(CriterionTestError::Refused(_)))
+                    ),
+                    "expected refusal for {conditions}, got {result:?}"
+                );
+                assert!(
+                    !has(g, "entity_type_malformed"),
+                    "malformed predicate {conditions} must not award the criterion"
+                );
+            }
+        });
     });
 }
 

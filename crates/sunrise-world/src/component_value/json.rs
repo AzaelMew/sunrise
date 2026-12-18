@@ -320,7 +320,11 @@ pub fn normalize_template_patch_snbt_json(
     if components.is_empty() {
         return Ok(None);
     }
-    let mut seen = std::collections::HashSet::with_capacity(components.len());
+    // LOOKUP
+    let mut seen = sunrise_core::fast_hash::FxHashSet::with_capacity_and_hasher(
+        components.len(),
+        Default::default(),
+    );
     for raw_key in components.keys() {
         let normalized = if let Some(removed) = raw_key.strip_prefix('!') {
             let id =

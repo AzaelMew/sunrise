@@ -1116,7 +1116,7 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn recipe_fluid_ingredient_follows_live_tags_and_reloads() {
         use {
-            crate::game::server_side::native_entity_refs::tests::with_game_role_client,
+            crate::native_item_places_test_support::with_game_role_client,
             sunrise_core::prepared_test_support::{SERVER_INPUTS, WORLDGEN_INPUTS},
             sunrise_gameplay::game::lan::sync,
             sunrise_gameplay::game::native_entity_refs::tests::{run_fresh_cases, with_game_at},
@@ -1143,6 +1143,7 @@ pub(crate) mod tests {
         fn check_unpublished<H: mod_api::prelude::RecipesHost + ?Sized>(recipes: &H) {
             assert!(recipes.recipe_fluid_ingredient(PLAIN).unwrap().is_none());
             assert!(recipes.recipe_fluid_ingredient(TAG).unwrap().is_none());
+            assert!(recipes.recipe_fluid_ingredient(COOLANT).unwrap().is_none());
             assert_eq!(
                 recipes.recipe_fluid_ingredient("not json").unwrap_err(),
                 mod_api::RecipeJsonError::InvalidJson
@@ -1211,8 +1212,13 @@ pub(crate) mod tests {
                 event: &mut TagsUpdatedEvent,
             ) {
                 let mut seen = self.seen.lock().unwrap();
-                let emptied = seen.len() % 2 == 1;
                 let water = context.fluid_key("minecraft:water").unwrap();
+                // Login binds the synced damage types before any fluid tag arrives.
+                if context.tags().fluid_tags(water).is_none() {
+                    check_unpublished(context);
+                    return;
+                }
+                let emptied = seen.len() % 2 == 1;
                 let lava = context.fluid_key("minecraft:lava").unwrap();
                 check_all(context, water, lava, emptied);
                 seen.push(event.cause);
@@ -1252,64 +1258,93 @@ pub(crate) mod tests {
         mod_platform::testing::with_mods(mods, || {
             let mut packets = Vec::new();
             with_game_at(root.clone(), |game| {
-                let host: &dyn mod_api::Host = game;
-                check_unpublished(host);
+                game.with_turn(|game, lp| {
+                    let at = sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    };
+                    let host: &dyn mod_api::Host = &at;
+                    check_unpublished(host);
 
-                let mut request = WorldRequest::new(
-                    "test",
-                    Some("test"),
-                    Some(1),
-                    true,
-                    None,
-                    Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla()),
-                )
-                .unwrap();
-                request.save_root = save.path().to_owned();
-                game.load_world(request).unwrap();
-                let host: &dyn mod_api::Host = game;
-                let water = host.fluid_key("minecraft:water").unwrap();
-                let lava = host.fluid_key("minecraft:lava").unwrap();
-                check_all(host, water, lava, false);
-
-                let packet = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-                    sync::sync_data(
-                        &game.options.resources,
-                        &game.res.core.item_data,
-                        GameItems::items(game),
-                        &game.pack_files(),
+                    let mut request = WorldRequest::new(
+                        "test",
+                        Some("test"),
+                        Some(1),
+                        true,
+                        None,
+                        Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla()),
                     )
-                    .unwrap()
-                    .tags
-                    .clone()
-                };
-                packets.push(packet(game));
-
-                write_coolant(true, &[]);
-                game.reload_datapacks(true, &game.level.enabled_features.clone())
                     .unwrap();
-                let host: &dyn mod_api::Host = game;
-                check_all(host, water, lava, true);
-                packets.push(packet(game));
+                    request.save_root = save.path().to_owned();
+                    game.load_world(lp, request).unwrap();
+                    let at = sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    };
+                    let host: &dyn mod_api::Host = &at;
+                    let water = host.fluid_key("minecraft:water").unwrap();
+                    let lava = host.fluid_key("minecraft:lava").unwrap();
+                    check_all(host, water, lava, false);
+
+                    let packet = |game: &sunrise_gameplay::game::ServerGame<'_>| {
+                        sync::sync_data(
+                            &game.options.resources,
+                            &game.res.core.item_data,
+                            GameItems::items(game),
+                            &game.pack_files(),
+                            &GameItems::items(game).loot_generation_arc(),
+                            &NoSources,
+                        )
+                        .unwrap()
+                        .tags
+                        .clone()
+                    };
+                    packets.push(packet(game));
+
+                    write_coolant(true, &[]);
+                    game.reload_datapacks(lp, true, &game.level.enabled_features.clone())
+                        .unwrap();
+                    let at = sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    };
+                    let host: &dyn mod_api::Host = &at;
+                    check_all(host, water, lava, true);
+                    packets.push(packet(game));
+                });
             });
-            with_game_role_client(root, ExecutionRole::Client, |game| {
-                let host: &dyn mod_api::Host = game;
-                check_unpublished(host);
+            with_game_role_client(root.clone(), ExecutionRole::Client, |game| {
+                game.with_here(|game, lp| {
+                    let at = sunrise_client_gameplay::game::client_side::ClientAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    };
+                    let host: &dyn mod_api::Host = &at;
+                    check_unpublished(host);
 
-                let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-                game.connect_local(pipe, "Steve").unwrap();
-                game.handle_packet(login()).unwrap();
-                let host: &dyn mod_api::Host = game;
-                check_unpublished(host);
+                    let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
+                    game.connect_local(lp, pipe, "Steve").unwrap();
+                    sync_damage_types(game);
+                    game.handle_packet(lp, login()).unwrap();
+                    let at = sunrise_client_gameplay::game::client_side::ClientAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    };
+                    let host: &dyn mod_api::Host = &at;
+                    check_unpublished(host);
 
-                let water =
-                    mod_api::prelude::BlockStatesHost::fluid_key(game, "minecraft:water").unwrap();
-                let lava =
-                    mod_api::prelude::BlockStatesHost::fluid_key(game, "minecraft:lava").unwrap();
-                for (index, packet) in packets.into_iter().enumerate() {
-                    game.handle_packet(C::UpdateTags(packet)).unwrap();
-                    let host: &dyn mod_api::Host = game;
-                    check_all(host, water, lava, index == 1);
-                }
+                    let water = mod_api::__private::fluid_key("minecraft:water").unwrap();
+                    let lava = mod_api::__private::fluid_key("minecraft:lava").unwrap();
+                    for (index, packet) in packets.into_iter().enumerate() {
+                        game.handle_packet(lp, C::UpdateTags(packet)).unwrap();
+                        let at = sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: &*game,
+                            lp: &*lp,
+                        };
+                        let host: &dyn mod_api::Host = &at;
+                        check_all(host, water, lava, index == 1);
+                    }
+                });
             });
         });
         let received = TagsUpdateCause::ClientPacketReceived {

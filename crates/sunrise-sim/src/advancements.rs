@@ -1101,7 +1101,7 @@ fn range_f(v: &Value, x: f64) -> bool {
 pub fn range_i(v: &Value, x: i64) -> bool {
     range_f(v, x as f64)
 }
-/// `Identifier.bySeparator`: an omitted or empty namespace defaults to `minecraft:`.
+/// `Identifier::bySeparator`: an omitted or empty namespace defaults to `minecraft:`.
 pub fn full(id: &str) -> std::borrow::Cow<'_, str> {
     match id.split_once(':') {
         Some(("", path)) => format!("minecraft:{path}").into(),

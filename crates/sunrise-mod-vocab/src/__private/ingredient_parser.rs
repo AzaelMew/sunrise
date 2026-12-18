@@ -2,12 +2,19 @@ use crate::item::crafting::{IngredientRule, Shape};
 use serde_json::Value;
 use std::collections::HashSet;
 
-/// The kind an ingredient object names: `neoforge:ingredient_type` in
-/// current NeoForge, `type` in older packs.
-fn ingredient_kind(o: &serde_json::Map<String, Value>) -> Option<&str> {
-    o.get("neoforge:ingredient_type")
-        .or_else(|| o.get("type"))?
-        .as_str()
+/// The kind an ingredient names: items read `neoforge:ingredient_type` then `type`; NeoForge 26.3 fluids also read `neoforge:type` and `neoforge:fluid_ingredient_type` first.
+fn ingredient_kind(o: &serde_json::Map<String, Value>, fluid: bool) -> Option<&str> {
+    if fluid {
+        o.get("neoforge:type")
+            .or_else(|| o.get("neoforge:fluid_ingredient_type"))
+            .or_else(|| o.get("neoforge:ingredient_type"))
+            .or_else(|| o.get("type"))?
+            .as_str()
+    } else {
+        o.get("neoforge:ingredient_type")
+            .or_else(|| o.get("type"))?
+            .as_str()
+    }
 }
 
 /// A mod's own kind: a namespaced type that is not minecraft's.
@@ -89,6 +96,7 @@ impl<A> WalkedIngredient<A> {
             convert,
             convert,
             &|id| Some(id.to_owned()),
+            false,
         )
     }
 
@@ -113,27 +121,7 @@ impl<A> WalkedIngredient<A> {
             convert_components,
             convert_display,
             &|id| Some(id.to_owned()),
-        )
-    }
-
-    // hidden: the game-owned adapter resolves ids using its own load-time registry.
-    #[doc(hidden)]
-    pub fn walk_resolved(
-        v: &Value,
-        tags: &std::collections::HashMap<String, Vec<String>>,
-        block_tags: &dyn Fn(&str) -> Option<Vec<String>>,
-        custom: CustomIds<'_, A>,
-        convert: IngredientData<'_>,
-        resolve: &dyn Fn(&str) -> Option<String>,
-    ) -> Option<Self> {
-        Self::walk_resolved_with_components(
-            v,
-            &|tag| tags.get(tag).cloned(),
-            block_tags,
-            custom,
-            convert,
-            convert,
-            resolve,
+            false,
         )
     }
 
@@ -151,6 +139,7 @@ impl<A> WalkedIngredient<A> {
             &|_| None,
             &|_| None,
             resolve,
+            true,
         )
     }
 
@@ -162,6 +151,7 @@ impl<A> WalkedIngredient<A> {
         convert_components: IngredientData<'_>,
         convert_display: IngredientData<'_>,
         resolve: &dyn Fn(&str) -> Option<String>,
+        fluid: bool,
     ) -> Option<Self> {
         let mut list: Vec<String> = Vec::new();
         let mut valid = true;
@@ -212,6 +202,7 @@ impl<A> WalkedIngredient<A> {
                     convert_components,
                     convert_display,
                     resolve,
+                    fluid,
                 );
             }
             _ => return None,
@@ -252,10 +243,9 @@ impl<A> WalkedIngredient<A> {
         convert_components: IngredientData<'_>,
         convert_display: IngredientData<'_>,
         resolve: &dyn Fn(&str) -> Option<String>,
+        fluid: bool,
     ) -> Option<Self> {
-        // Current NeoForge marks a custom ingredient with
-        // `neoforge:ingredient_type`; `type` is the older packs' key.
-        let kind = ingredient_kind(o)?;
+        let kind = ingredient_kind(o, fluid)?;
         let children = || {
             o.get("children")
                 .or_else(|| o.get("ingredients"))
@@ -279,6 +269,7 @@ impl<A> WalkedIngredient<A> {
                             convert_components,
                             convert_display,
                             resolve,
+                            fluid,
                         )
                     })
                     .collect::<Option<_>>()?;
@@ -307,6 +298,7 @@ impl<A> WalkedIngredient<A> {
                             convert_components,
                             convert_display,
                             resolve,
+                            fluid,
                         )
                     })
                     .collect::<Option<_>>()?;
@@ -330,6 +322,7 @@ impl<A> WalkedIngredient<A> {
                     convert_components,
                     convert_display,
                     resolve,
+                    fluid,
                 )?;
                 let gone = Self::walk_resolved_with_components(
                     o.get("subtracted")?,
@@ -339,6 +332,7 @@ impl<A> WalkedIngredient<A> {
                     convert_components,
                     convert_display,
                     resolve,
+                    fluid,
                 )?;
                 let kept = base
                     .order
@@ -370,6 +364,7 @@ impl<A> WalkedIngredient<A> {
                     convert_components,
                     convert_display,
                     resolve,
+                    fluid,
                 )?;
                 let mut patch = convert_components(o.get("components")?.as_object()?)?;
                 let mut removed = Vec::new();
@@ -401,6 +396,7 @@ impl<A> WalkedIngredient<A> {
                     convert_components,
                     convert_display,
                     resolve,
+                    fluid,
                 )?;
                 return Some(Self {
                     set: base.set.clone(),

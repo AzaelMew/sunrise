@@ -281,10 +281,7 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
     quote!(#implementation #inherent #export).into()
 }
 
-/// Generate the defaults of a host area trait. Methods with a written body keep it; methods marked
-/// `#[decline_unavailable]` do nothing or return `false` / `None`, according to their return type.
-/// Others panic if unimplemented.
-/// The same declarations drive game forwarders in the build-time API generator.
+/// Generate the defaults of a host area trait, keeping written bodies, declining `#[decline_unavailable]` methods, and panicking on unimplemented ones; the same declarations drive game forwarders in the build-time API generator.
 /// A backend trait may carry `#[table_backend("path")]`: the game answers its reads from the
 /// borrowed view at `path`, which implements the trait, and `Game` forwards to it. Methods can
 /// opt out of generated conversion in either direction with `#[forward_api_inputs]` or

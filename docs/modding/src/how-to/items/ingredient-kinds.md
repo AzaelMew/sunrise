@@ -125,7 +125,7 @@ Parsing returns `Result<FluidIngredient, FluidIngredientError>`. Invalid shapes,
 ```
 
 - Omit `amount` to require one bucket (1000 millibuckets); explicit amounts must be positive `u32` millibucket values.
-- Supported NeoForge subset: registered fluid IDs (bare names as `minecraft:`, including the `minecraft:empty` sentinel), `#tag`, lists, and `neoforge:compound`, `neoforge:intersection`, and `neoforge:difference`. `neoforge:components` (components are not checked) and custom fluid ingredient types are not supported and return `None`.
+- Supported NeoForge subset: registered fluid IDs (bare names as `minecraft:`, including the `minecraft:empty` sentinel), `#tag`, lists, and `neoforge:compound`, `neoforge:intersection`, and `neoforge:difference`. Typed shapes accept `neoforge:type` and `neoforge:fluid_ingredient_type` as well as `neoforge:ingredient_type` and `type`. `neoforge:components` (components are not checked) and custom fluid ingredient types are not supported and return `None`; invalid shapes, unknown fluid names, missing tags, direct `[]`, and mixed lists holding a non-string entry also fail parsing.
 - Invalid input, including zero, negative, or out-of-range `u32` amounts, returns `None`.
 - `test(&FluidStack)` requires both a matching fluid and at least the requested amount.
 

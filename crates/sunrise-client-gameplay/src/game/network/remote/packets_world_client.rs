@@ -19,12 +19,7 @@ impl crate::game::ClientGame<'_> {
         lp: &mut crate::game::ClientTurn,
         p: play::BlockEvent,
     ) -> Result<()> {
-        // Level.blockEvent on the client level: the block's triggerEvent
-        // runs on the client's copy of whatever is at pos (a piston's
-        // moveBlocks builds the moving block entities it animates, a note
-        // block plays); what it doesn't handle reaches the client copy of
-        // the block entity (chest lids, shulker boxes). The packet's block
-        // id is never read: a server or Via proxy may name a different block.
+        // Level.blockEvent triggers the block at pos and reaches its block entity; the packet's block id is never read.
         let pos = sunrise_core::position::BlockPos::new(p.pos[0], p.pos[1], p.pos[2]);
         let triggered = self.with_level(lp, |b, level, ticks| {
             b.client_block_event(level, ticks, pos, i32::from(p.b0), i32::from(p.b1))
